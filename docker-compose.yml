@@ -1,0 +1,24 @@
+services:
+  model:
+    build:
+      context: ./model
+      dockerfile: Dockerfile
+
+    container_name: ai_model
+    networks:
+      - internal
+
+  backend:
+    build:
+      context: ./backend/
+      dockerfile: Dockerfile
+
+    container_name: backend
+    ports:
+      - "8080:8080"
+
+    depends_on:
+      - model
+
+    networks:
+      - internal
