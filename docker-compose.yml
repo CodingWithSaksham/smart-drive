@@ -5,6 +5,8 @@ services:
       dockerfile: Dockerfile
 
     container_name: ai_model
+    ports:
+      - "5000"
     networks:
       - internal
 
@@ -22,3 +24,7 @@ services:
 
     networks:
       - internal
+
+networks:
+  internal-net:
+    driver: bridge
