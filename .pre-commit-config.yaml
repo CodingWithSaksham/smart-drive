@@ -1,0 +1,146 @@
+default_language_version:
+  python: python3.11
+
+repos:
+  # General file hygiene
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: "^tests/fixtures/"
+      - id: end-of-file-fixer
+        exclude: "^tests/fixtures/"
+      - id: check-yaml
+        args: [--unsafe] # allow custom YAML tags (e.g. in docker-compose)
+      - id: check-toml
+      - id: check-json
+      - id: check-added-large-files
+        args: [--maxkb=500]
+      - id: check-merge-conflict
+      - id: check-case-conflict # catches macOS/Windows case-insensitive FS bugs
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: debug-statements # catches leftover breakpoint() / pdb.set_trace()
+      - id: detect-private-key # never commit secrets
+
+  # Ruff — lint + autofix + import sort
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.7
+    hooks:
+      # Lint (and auto-fix what it can)
+      - id: ruff
+        name: ruff lint
+        args:
+          - --fix # auto-fix safe violations
+          - --exit-non-zero-on-fix # fail if fixes were applied (forces re-stage)
+          - --select=E,W,F,I,UP,B,S,N,C90,RUF
+            # E/W  pycodestyle errors/warnings
+            # F    pyflakes (undefined names, unused imports)
+            # I    isort (import order)
+            # UP   pyupgrade (modern Python syntax)
+            # B    bugbear (common bugs and design issues)
+            # S    bandit security rules
+            # N    pep8-naming
+            # C90  McCabe complexity
+            # RUF  ruff-specific rules
+          - --ignore=S101,S603,S607
+            # S101 assert in tests is fine
+            # S603/S607 subprocess in scripts is fine
+          - --line-length=100
+        types: [python]
+        exclude: "proto/.*_pb2.*\\.py$" # skip generated protobuf files
+
+      # Formatter (black-compatible)
+      - id: ruff-format
+        name: ruff format
+        args: [--line-length=100]
+        types: [python]
+        exclude: "proto/.*_pb2.*\\.py$"
+
+  # Pytest
+  # Uses pytest-xdist (-n auto) for parallelism as configured in pytest.ini.
+  # Runs ONLY unit tests (no integration tag) so the hook is fast.
+  # Integration tests should run in CI, not pre-commit.
+
+  - repo: local
+    hooks:
+      - id: pytest
+        name: pytest
+        language: system
+        entry: python -m pytest
+        args:
+          - services/model/tests/
+          - -m=not integration # skip tests marked @pytest.mark.integration
+          - --ignore=service/model/tests/test_pipeline.py # integration test file
+          - -n=auto # parallel workers (overrides pytest.ini for safety)
+          - --dist=loadscope # keep async tests in same worker
+          - --timeout=60 # kill any test hanging > 60s
+          - -q # quiet output in pre-commit context
+          - --no-header
+          - --tb=short
+        pass_filenames: false
+        always_run: false # only runs when Python files change
+        types: [python]
+        stages: [pre-commit]
+
+  # Go test — integration client
+  # Runs `go test ./...` in the go-integration directory.
+  # Only triggers when .go files change.
+
+  - repo: local
+    hooks:
+      - id: go-test
+        name: go test (cv client)
+        language: system
+        entry: bash -c 'cd go-integration && go test ./... -count=1 -timeout=30s'
+        types: [go]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: go-vet
+        name: go vet (cv client)
+        language: system
+        entry: bash -c 'cd go-integration && go vet ./...'
+        types: [go]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: gofmt
+        name: gofmt (cv client)
+        language: system
+        entry: bash -c 'gofmt -l -w go-integration/ && git diff --exit-code go-integration/'
+        types: [go]
+        pass_filenames: false
+        stages: [pre-commit]
+
+  - repo: local
+    hooks:
+      # Proto hygiene
+      # Ensures generated stubs are up to date when face.proto changes.
+      - id: proto-compile-check
+        name: proto stubs up to date
+        language: system
+        entry: bash scripts/compile_proto.sh
+        files: "^proto/.*\\.proto$"
+        pass_filenames: false
+        stages: [pre-commit]
+
+      #  Docker Compose lint
+      - id: docker-compose-lint
+        name: docker compose config
+        language: system
+        entry: docker compose config --quiet
+        files: '^docker-compose(\\..*)?\.ya?ml$'
+        pass_filenames: false
+        stages: [pre-commit]
+
+        # Commitlint
+      - id: commit-check
+        name: commit-check (conventional commits)
+        entry: go run commit_check.go
+        language: golang
+        stages: [commit-msg]
+        always_run: true
+        pass_filenames: false
+        args: [".git/COMMIT_EDITMSG", "--file"]
