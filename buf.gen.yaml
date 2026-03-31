@@ -13,7 +13,7 @@ plugins:
     out: .
     opt:
       - paths=source_relative
-      - Mface/v1/face.proto=github.com/smartdrive/internal/gen/face/v1
+      - Mface/v1/face.proto=github.com/creative-computing-society/smartdrive/internal/gen/face/v1
 
   # Go gRPC service interfaces
   - remote: buf.build/grpc/go
