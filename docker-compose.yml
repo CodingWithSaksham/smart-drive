@@ -1,6 +1,6 @@
 x-go-base: &go-base
   restart: unless-stopped
-  networks: [smartdrive]
+  networks: [smartdrive, postgres, redis]
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }
@@ -15,7 +15,7 @@ x-model-base: &model-base
     context: ./services/model
     dockerfile: Dockerfile
   restart: unless-stopped
-  networks: [smartdrive]
+  networks: [smartdrive, postgres, redis]
   depends_on:
     kafka: { condition: service_healthy }
     redis: { condition: service_healthy }
@@ -30,18 +30,16 @@ x-model-base: &model-base
     BATCH_SIZE: "16"
 
 services:
-  # ── Infrastructure ──────────────────────────────────────────────────────────
+  # Infrastructure
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: smartdrive
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartdrive}
       POSTGRES_DB: smartdrive
     volumes:
       - pg-data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
     networks: [smartdrive]
     restart: unless-stopped
     healthcheck:
@@ -58,8 +56,6 @@ services:
       --maxmemory-policy allkeys-lru
       --save 60 1000
       --appendonly yes
-    ports:
-      - "6379:6379"
     volumes:
       - redis-data:/data
     networks: [smartdrive]
@@ -129,19 +125,21 @@ services:
     networks: [smartdrive]
     restart: unless-stopped
 
-  # ── Go Services ─────────────────────────────────────────────────────────────
+  # Go Services
 
   auth-service:
     <<: *go-base
     build:
       context: ./services/auth-service
       dockerfile: Dockerfile
+    env_file: ./services/auth-service/.env
     ports:
       - "8081:8081"
     environment:
       SERVICE_NAME: auth-service
       PORT: "8081"
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
+      REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-prod}
 
   payment-service:
@@ -170,7 +168,6 @@ services:
       KAFKA_BROKERS: kafka:9092
     depends_on:
       kafka: { condition: service_healthy }
-      redis: { condition: service_healthy }
 
   event-service:
     <<: *go-base
@@ -188,8 +185,9 @@ services:
       QUERY_SERVICE_ADDR: query-service:50052
     depends_on:
       kafka: { condition: service_healthy }
+    networks: [postgres]
 
-  # ── Python CV Services ───────────────────────────────────────────────────────
+  # Python CV Services
 
   embedding-service:
     <<: *model-base
@@ -205,8 +203,6 @@ services:
     environment:
       WORKER_PROCESSES: "4"
       BATCH_SIZE: "16"
-    deploy:
-      replicas: 2 # scale with: docker compose up --scale indexer=4 -d
 
   query-service:
     <<: *model-base
@@ -225,7 +221,7 @@ services:
     environment:
       GATEWAY_PORT: "8000"
 
-  # ── Dev Tools (profile: tools) ───────────────────────────────────────────────
+  # Dev Tools (profile: tools)
 
   kafdrop:
     image: obsidiandynamics/kafdrop:latest
@@ -250,6 +246,14 @@ services:
 networks:
   smartdrive:
     driver: bridge
+
+  postgres:
+    driver: bridge
+    internal: true
+
+  redis:
+    driver: bridge
+    internal: true
 
 volumes:
   pg-data:

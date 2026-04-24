@@ -1,0 +1,312 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
+	"github.com/gofiber/fiber/v3"
+	"github.com/redis/go-redis/v9"
+)
+
+const userCachePrefix = "user_profile:"
+
+// AuthHandler handles HTTP requests for authentication endpoints.
+// It owns the response-level Redis cache for user profiles — keeping
+// caching out of the service layer where it would mix business logic
+// with infrastructure concerns.
+type AuthHandler struct {
+	authService  interfaces.AuthServiceInterface
+	redisClient  *redis.Client
+	userCacheTTL time.Duration
+}
+
+/*
+NewAuthHandler wires the handler to its dependencies.
+
+Args:
+
+	authService  (interfaces.AuthServiceInterface): Authentication service.
+	redisClient  (*redis.Client): Redis client for user-profile caching. Pass nil to disable caching.
+	userCacheTTL (time.Duration): How long to cache a user profile (should match access-token lifetime).
+
+Returns:
+
+	*AuthHandler: Ready-to-use auth handler.
+*/
+func NewAuthHandler(authService interfaces.AuthServiceInterface, redisClient *redis.Client, userCacheTTL time.Duration) *AuthHandler {
+	return &AuthHandler{
+		authService:  authService,
+		redisClient:  redisClient,
+		userCacheTTL: userCacheTTL,
+	}
+}
+
+// cacheUser serialises user to JSON and stores it under user_profile:<id>.
+// Failures are silently swallowed — a cache miss is never fatal.
+func (h *AuthHandler) cacheUser(ctx context.Context, user *models.User) {
+	if h.redisClient == nil {
+		return
+	}
+	b, err := json.Marshal(user)
+	if err != nil {
+		return
+	}
+	h.redisClient.Set(ctx, userCachePrefix+user.ID.String(), b, h.userCacheTTL)
+}
+
+// getCachedUser fetches a user from cache. Returns nil on miss or any error.
+func (h *AuthHandler) getCachedUser(ctx context.Context, userID string) *models.User {
+	if h.redisClient == nil {
+		return nil
+	}
+	raw, err := h.redisClient.Get(ctx, userCachePrefix+userID).Bytes()
+	if err != nil {
+		return nil
+	}
+	var user models.User
+	if err := json.Unmarshal(raw, &user); err != nil {
+		return nil
+	}
+	return &user
+}
+
+// evictUser removes the cached profile for userID. Silently ignores errors.
+func (h *AuthHandler) evictUser(ctx context.Context, userID string) {
+	if h.redisClient == nil {
+		return
+	}
+	h.redisClient.Del(ctx, userCachePrefix+userID)
+}
+
+/*
+Register handles new user sign-up (email + password). Sends an OTP for verification.
+
+POST /api/v1/auth/register
+Body: {"email":"user@example.com","password":"password123"}
+
+Returns:
+
+	200: {"message":"OTP sent to email. Please verify within 5 minutes."}
+	400: Invalid/malformed request body.
+	409: Email already registered.
+	500: Unexpected server error.
+*/
+func (h *AuthHandler) Register(c fiber.Ctx) error {
+	var req models.RegisterRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return utils.ValidationError(c, "Invalid request body")
+	}
+
+	if err := h.authService.Register(c.Context(), req.Email, req.Password); err != nil {
+		if err.Error() == "email already registered" {
+			return utils.ErrorResponse(c, fiber.StatusConflict, "email_exists", err.Error())
+		}
+		return utils.InternalError(c, err.Error())
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, fiber.Map{
+		"message": "OTP sent to email. Please verify within 5 minutes.",
+	})
+}
+
+/*
+VerifyOTP validates the 6-digit OTP and activates the account, returning JWT tokens.
+On success the user profile is written to the cache so the first /me call is free.
+
+POST /api/v1/auth/verify-otp
+Body: {"email":"user@example.com","otp":"123456"}
+
+Returns:
+
+	200: AuthResponse with access + refresh tokens.
+	400: Invalid or expired OTP, or malformed body.
+	429: Too many failed OTP attempts.
+	500: Unexpected server error.
+*/
+func (h *AuthHandler) VerifyOTP(c fiber.Ctx) error {
+	var req models.VerifyOTPRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return utils.ValidationError(c, "Invalid request body")
+	}
+
+	authResp, err := h.authService.VerifyOTP(c.Context(), req.Email, req.OTP)
+	if err != nil {
+		switch err.Error() {
+		case "invalid OTP", "OTP expired or not found":
+			return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_otp", err.Error())
+		case "too many failed attempts, please request a new OTP":
+			return utils.ErrorResponse(c, fiber.StatusTooManyRequests, "too_many_attempts", err.Error())
+		}
+		return utils.InternalError(c, err.Error())
+	}
+
+	// Prime the cache so the first GET /me after verification hits Redis, not Postgres.
+	h.cacheUser(c.Context(), authResp.User)
+
+	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
+}
+
+/*
+ResendOTP re-generates and emails a fresh OTP for an unverified account.
+
+POST /api/v1/auth/resend-otp
+Body: {"email":"user@example.com"}
+
+Returns:
+
+	200: {"message":"OTP resent to email"}
+	400: Malformed body or email already verified.
+	404: No account for this email.
+	500: Unexpected server error.
+*/
+func (h *AuthHandler) ResendOTP(c fiber.Ctx) error {
+	var req models.ResendOTPRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return utils.ValidationError(c, "Invalid request body")
+	}
+
+	if err := h.authService.ResendOTP(c.Context(), req.Email); err != nil {
+		switch err.Error() {
+		case "user not found":
+			return utils.ErrorResponse(c, fiber.StatusNotFound, "user_not_found", err.Error())
+		case "email already verified":
+			return utils.ErrorResponse(c, fiber.StatusBadRequest, "already_verified", err.Error())
+		}
+		return utils.InternalError(c, err.Error())
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, fiber.Map{
+		"message": "OTP resent to email",
+	})
+}
+
+/*
+Login authenticates a verified user with email + password and returns JWT tokens.
+On success the user profile is written to the cache so the first /me call is free.
+
+POST /api/v1/auth/login
+Body: {"email":"user@example.com","password":"password123"}
+
+Returns:
+
+	200: AuthResponse with access + refresh tokens.
+	400: Malformed request body.
+	401: Wrong credentials.
+	403: Account exists but email is not yet verified.
+	500: Unexpected server error.
+*/
+func (h *AuthHandler) Login(c fiber.Ctx) error {
+	var req models.LoginRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return utils.ValidationError(c, "Invalid request body")
+	}
+
+	authResp, err := h.authService.Login(c.Context(), req.Email, req.Password)
+	if err != nil {
+		switch err.Error() {
+		case "invalid email or password":
+			return utils.UnauthorizedError(c, "Invalid email or password")
+		case "email not verified, please verify your email first":
+			return utils.ErrorResponse(c, fiber.StatusForbidden, "email_not_verified", err.Error())
+		}
+		return utils.InternalError(c, err.Error())
+	}
+
+	// Prime the cache so the first GET /me after login hits Redis, not Postgres.
+	h.cacheUser(c.Context(), authResp.User)
+
+	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
+}
+
+/*
+RefreshToken exchanges a valid refresh token for a new access + refresh token pair.
+The old refresh token is revoked (token rotation).
+
+POST /api/v1/auth/refresh
+Body: {"refresh_token":"..."}
+
+Returns:
+
+	200: AuthResponse with fresh token pair.
+	400: Malformed request body.
+	401: Token invalid, expired, revoked, or wrong type.
+	500: Unexpected server error.
+*/
+func (h *AuthHandler) RefreshToken(c fiber.Ctx) error {
+	var req models.RefreshTokenRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return utils.ValidationError(c, "Invalid request body")
+	}
+
+	authResp, err := h.authService.RefreshToken(c.Context(), req.RefreshToken)
+	if err != nil {
+		return utils.UnauthorizedError(c, err.Error())
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
+}
+
+/*
+Logout revokes the supplied refresh token and evicts the user's cached profile.
+
+POST /api/v1/auth/logout
+Body: {"refresh_token":"..."}
+
+Returns:
+
+	200: {"message":"Logged out successfully"}
+	400: Malformed request body.
+	500: Unexpected server error.
+*/
+func (h *AuthHandler) Logout(c fiber.Ctx) error {
+	var req models.RefreshTokenRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return utils.ValidationError(c, "Invalid request body")
+	}
+
+	// Grab the userID from Locals before revoking — middleware may have set it.
+	// If not present we skip eviction (the token is being revoked anyway).
+	if userID, ok := c.Locals("userID").(string); ok && userID != "" {
+		h.evictUser(c.Context(), userID)
+	}
+
+	if err := h.authService.Logout(c.Context(), req.RefreshToken); err != nil {
+		return utils.InternalError(c, err.Error())
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, fiber.Map{
+		"message": "Logged out successfully",
+	})
+}
+
+/*
+GetMe returns the profile of the currently authenticated user.
+Serves from the Redis cache when available; falls back to the value
+injected by RequireAuth middleware (which itself hit Postgres).
+The response is re-cached on every miss so subsequent calls are fast.
+
+GET /api/v1/auth/me
+Headers: Authorization: Bearer <access_token>
+
+Returns:
+
+	200: models.User (password hash omitted via json:"-").
+	401: Missing or invalid token (enforced by upstream middleware).
+*/
+func (h *AuthHandler) GetMe(c fiber.Ctx) error {
+	user := c.Locals("user").(*models.User)
+
+	// Try cache first.
+	if cached := h.getCachedUser(c.Context(), user.ID.String()); cached != nil {
+		return utils.SuccessResponse(c, fiber.StatusOK, cached)
+	}
+
+	// Cache miss - persist the DB-loaded user so the next call is fast.
+	h.cacheUser(c.Context(), user)
+
+	return utils.SuccessResponse(c, fiber.StatusOK, user)
+}

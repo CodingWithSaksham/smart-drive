@@ -58,6 +58,13 @@ repos:
         types: [python]
         exclude: "proto/.*_pb2.*\\.py$"
 
+  # Commit citizen for good commit message habbits
+  - repo: https://github.com/commitizen-tools/commitizen
+    rev: v3.29.1
+    hooks:
+      - id: commitizen
+        stages: [commit-msg]
+
   # Pytest
   # Uses pytest-xdist (-n auto) for parallelism as configured in pytest.ini.
   # Runs ONLY unit tests (no integration tag) so the hook is fast.
@@ -73,7 +80,7 @@ repos:
           - services/model/tests/
           - -m=not integration # skip tests marked @pytest.mark.integration
           - --ignore=service/model/tests/test_pipeline.py # integration test file
-          - -n=auto # parallel workers (overrides pytest.ini for safety)
+          - -n=2 # parallel workers (overrides pytest.ini for safety)
           - --dist=loadscope # keep async tests in same worker
           - --timeout=60 # kill any test hanging > 60s
           - -q # quiet output in pre-commit context
@@ -86,16 +93,6 @@ repos:
 
   - repo: local
     hooks:
-      # Proto hygiene
-      # Ensures generated stubs are up to date when face.proto changes.
-      - id: proto-compile-check
-        name: proto stubs up to date
-        language: system
-        entry: bash scripts/compile_proto.sh
-        files: "^proto/.*\\.proto$"
-        pass_filenames: false
-        stages: [pre-commit]
-
       #  Docker Compose lint
       - id: docker-compose-lint
         name: docker compose config
@@ -104,13 +101,3 @@ repos:
         files: '^docker-compose(\\..*)?\.ya?ml$'
         pass_filenames: false
         stages: [pre-commit]
-
-        # Commitlint
-      - id: commit-check
-        name: commit-check (conventional commits)
-        entry: go run commit_check.go
-        language: golang
-        stages: [commit-msg]
-        always_run: true
-        pass_filenames: false
-        args: [".git/COMMIT_EDITMSG", "--file"]
