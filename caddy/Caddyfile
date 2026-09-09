@@ -1,0 +1,104 @@
+# caddy/Caddyfile
+#
+# SmartDrive — Caddy reverse proxy (replaces nginx/nginx.conf)
+#
+# Topology: Client -> Caddy (:80/:443/:50052) -> upstream services (Docker DNS)
+#
+# Routes (prefix stripped, as nginx did via `rewrite ^/api/X/(.*) /$1`):
+#   /api/auth/       -> auth-service:8081
+#   /api/payments/   -> payment-service:8082
+#   /api/av/         -> anti-virus-service:8083
+#   /api/events/     -> event-service:8084   (placeholder upstream, 502 until it ships)
+#   /api/model/      -> model-gateway:8000
+#   /ws/             -> event-service:8084   (websockets upgrade automatically)
+#   :50052 (gRPC)    -> query-service:50052  (h2c passthrough)
+#
+# Dev TLS: `tls internal` generates a self-signed cert on first start —
+# no cert files needed. Point api.smartdrive.app at 127.0.0.1 in /etc/hosts.
+
+{
+	# Future: remove `tls internal` and set `email` here for Let's Encrypt.
+}
+
+api.smartdrive.app {
+	tls internal
+
+	encode gzip
+
+	# Security headers (nginx equivalents)
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options    "nosniff"
+		X-Frame-Options           "DENY"
+		Referrer-Policy           "strict-origin-when-cross-origin"
+		Permissions-Policy        "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	request_body {
+		max_size 10MB
+	}
+
+	# Health check (no auth)
+	handle /healthz {
+		header Content-Type application/json
+		respond `{"status":"ok"}` 200
+	}
+
+	# Auth service
+	handle_path /api/auth/* {
+		reverse_proxy auth-service:8081
+	}
+
+	# Payment service
+	handle_path /api/payments/* {
+		reverse_proxy payment-service:8082
+	}
+
+	# Anti-virus service
+	handle_path /api/av/* {
+		request_body {
+			max_size 100MB
+		}
+		reverse_proxy anti-virus-service:8083
+	}
+
+	# Event service
+	handle /api/events/*/images {
+		request_body {
+			max_size 500MB
+		}
+		uri strip_prefix /api/events
+		reverse_proxy event-service:8084
+	}
+
+	handle_path /api/events/* {
+		reverse_proxy event-service:8084
+	}
+
+	# CV service
+	handle /api/model/faces/register {
+		request_body {
+			max_size 20MB
+		}
+		uri strip_prefix /api/model
+		reverse_proxy model-gateway:8000
+	}
+
+	handle_path /api/model/* {
+		reverse_proxy model-gateway:8000
+	}
+
+	# Catch-all: 404 for unmapped paths
+	handle {
+		header Content-Type application/json
+		respond `{"error":"not found"}` 404
+	}
+}
+
+# gRPC passthrough, model QueryService, exposed for external clients
+# (e.g. mobile). Upstream is a plaintext gRPC server, hence h2c.
+api.smartdrive.app:50052 {
+	tls internal
+	reverse_proxy h2c://query-service:50052
+}
