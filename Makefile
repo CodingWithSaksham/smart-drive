@@ -1,7 +1,14 @@
 SERVICES       := auth-service payment-service anti-virus-service event-service
 MODEL_DIR      := services/model
 GO_SERVICES    := $(addprefix services/,$(SERVICES))
-DOCKER_COMPOSE := docker compose
+
+# Compose: every service dir owns a self-contained docker-compose.yml with its
+# deps inline. up/build run the files chained one at a time under the shared
+# project smartdrive — a single merged `-f` run would resolve every build
+# context to the repo root instead of each service dir. Infra definitions are
+# byte-identical across files, so later files reuse already-running containers.
+COMPOSE_FILES  := docker-compose.yml $(wildcard services/*/docker-compose.yml)
+PROJECT        := docker compose -p smartdrive
 
 .PHONY: all build test lint fmt vet tidy up down logs clean \
         proto gen-proto install-tools install-hooks
@@ -9,26 +16,31 @@ DOCKER_COMPOSE := docker compose
 # Dev environment
 
 up:
-	$(DOCKER_COMPOSE) up -d
+	@for f in $(COMPOSE_FILES); do \
+	    echo "=== up $$f ==="; \
+	    $(PROJECT) -f $$f up -d || exit 1; \
+	done
 	@echo "All services running. Logs: make logs"
 
 down:
-	$(DOCKER_COMPOSE) down
+	$(PROJECT) $(addprefix -f ,$(COMPOSE_FILES)) down
 
 logs:
-	$(DOCKER_COMPOSE) logs -f --tail=50
+	$(PROJECT) $(addprefix -f ,$(COMPOSE_FILES)) logs -f --tail=50
+
+config:
+	$(PROJECT) $(addprefix -f ,$(COMPOSE_FILES)) config
 
 clean:
-	$(DOCKER_COMPOSE) down -v --remove-orphans
+	$(PROJECT) $(addprefix -f ,$(COMPOSE_FILES)) down -v --remove-orphans
 
 # Build
 
 build:
-ifdef SERVICE
-	$(DOCKER_COMPOSE) build $(SERVICE)
-else
-	$(DOCKER_COMPOSE) build
-endif
+	@for f in $(COMPOSE_FILES); do \
+	    echo "=== build $$f ==="; \
+	    $(PROJECT) -f $$f build $(if $(SERVICE),$(SERVICE),) || exit 1; \
+	done
 
 # Test
 

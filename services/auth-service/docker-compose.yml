@@ -1,0 +1,85 @@
+# auth-service — self-contained dev stack.
+# Consumes: postgres, redis.
+#   Standalone: docker compose up -d
+#   Full stack: make up (merged with the other service files, project smartdrive)
+#
+# The postgres/redis definitions below are shared dependencies — keep them
+# byte-identical to their copies in the other service compose files so the
+# -f merge resolves to a single instance.
+
+x-go-env: &go-env
+  ENVIRONMENT: dev
+  LOG_LEVEL: debug
+  JWKS_URL: http://auth-service:8081/jwks
+  OTEL_ENDPOINT: "" # set to otel-collector:4317 to enable tracing
+
+services:
+  auth-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks: [smartdrive, postgres, redis]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    env_file: .env
+    ports:
+      - "8081:8081"
+    environment:
+      <<: *go-env
+      SERVICE_NAME: auth-service
+      PORT: "8081"
+      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-prod}
+
+  # ---- shared dependency: postgres (identical copy in payment/event compose files) ----
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: smartdrive
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartdrive}
+      POSTGRES_DB: smartdrive
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    networks: [smartdrive]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smartdrive"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---- shared dependency: redis (identical copy in model/event compose files) ----
+  redis:
+    image: redis:8.8-alpine
+    command: >
+      redis-server
+      --maxmemory 2gb
+      --maxmemory-policy allkeys-lru
+      --save 60 1000
+      --appendonly yes
+    volumes:
+      - redis-data:/data
+    networks: [smartdrive]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+networks:
+  smartdrive:
+    driver: bridge
+  postgres:
+    driver: bridge
+    internal: true
+  redis:
+    driver: bridge
+    internal: true
+
+volumes:
+  pg-data:
+  redis-data:

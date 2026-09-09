@@ -1,240 +1,28 @@
-x-go-base: &go-base
-  restart: unless-stopped
-  networks: [smartdrive, postgres, redis]
-  depends_on:
-    postgres: { condition: service_healthy }
-    redis: { condition: service_healthy }
-  environment:
-    ENVIRONMENT: dev
-    LOG_LEVEL: debug
-    JWKS_URL: http://auth-service:8081/jwks
-    OTEL_ENDPOINT: "" # set to otel-collector:4317 to enable tracing
-
-x-model-base: &model-base
-  build:
-    context: ./services/model
-    dockerfile: Dockerfile
-  restart: unless-stopped
-  networks: [smartdrive, postgres, redis]
-  depends_on:
-    kafka: { condition: service_healthy }
-    redis: { condition: service_healthy }
-  environment:
-    KAFKA_BROKERS: kafka:9092
-    REDIS_URL: redis://redis:6379/0
-    FACE_MODEL: face_recognition
-    FACE_TOLERANCE: "0.45"
-    EMBEDDING_DIM: "128"
-    LOG_LEVEL: INFO
-    WORKER_PROCESSES: "0"
-    BATCH_SIZE: "16"
-
 services:
-  # Infrastructure
-
-  postgres:
-    image: postgres:18-alpine
-    environment:
-      POSTGRES_USER: smartdrive
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartdrive}
-      POSTGRES_DB: smartdrive
-    volumes:
-      - pg-data:/var/lib/postgresql/data
-    networks: [smartdrive]
+  caddy:
+    image: caddy:2.11.4-alpine
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U smartdrive"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  redis:
-    image: redis:7.2-alpine
-    command: >
-      redis-server
-      --maxmemory 2gb
-      --maxmemory-policy allkeys-lru
-      --save 60 1000
-      --appendonly yes
-    volumes:
-      - redis-data:/data
-    networks: [smartdrive]
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    volumes:
-      - zk-data:/var/lib/zookeeper/data
-      - zk-logs:/var/lib/zookeeper/log
-    networks: [smartdrive]
-    restart: unless-stopped
-
-  kafka:
-    image: confluentinc/cp-kafka:7.5.0
-    depends_on: [zookeeper]
-    environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-      KAFKA_NUM_PARTITIONS: 8
-      KAFKA_LOG_RETENTION_HOURS: 168
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_MESSAGE_MAX_BYTES: 10485760
-    volumes:
-      - kafka-data:/var/lib/kafka/data
-    networks: [smartdrive]
-    restart: unless-stopped
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "kafka-broker-api-versions",
-          "--bootstrap-server",
-          "localhost:9092",
-        ]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-
-  nginx:
-    image: nginx:1.27-alpine
     ports:
       - "80:80"
       - "443:443"
       - "50052:50052" # gRPC query service (external)
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./nginx/certs:/etc/nginx/certs:ro
-    depends_on:
-      - auth-service
-      - payment-service
-      - anti-virus-service
-      - event-service
-      - model-gateway
-    networks: [smartdrive]
-    restart: unless-stopped
-
-  # Go Services
-
-  auth-service:
-    <<: *go-base
-    build:
-      context: ./services/auth-service
-      dockerfile: Dockerfile
-    env_file: ./services/auth-service/.env
-    ports:
-      - "8081:8081"
-    environment:
-      SERVICE_NAME: auth-service
-      PORT: "8081"
-      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-prod}
-
-  payment-service:
-    <<: *go-base
-    build:
-      context: ./services/payment-service
-      dockerfile: Dockerfile
-    ports:
-      - "8082:8082"
-    environment:
-      SERVICE_NAME: payment-service
-      PORT: "8082"
-      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
-      STRIPE_KEY: ${STRIPE_KEY:-}
-
-  anti-virus-service:
-    <<: *go-base
-    build:
-      context: ./services/anti-virus-service
-      dockerfile: Dockerfile
-    ports:
-      - "8083:8083"
-    environment:
-      SERVICE_NAME: anti-virus-service
-      PORT: "8083"
-      KAFKA_BROKERS: kafka:9092
-    depends_on:
-      kafka: { condition: service_healthy }
-
-  event-service:
-    <<: *go-base
-    build:
-      context: ./services/event-service
-      dockerfile: Dockerfile
-    ports:
-      - "8084:8084"
-    environment:
-      SERVICE_NAME: event-service
-      PORT: "8084"
-      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
-      KAFKA_BROKERS: kafka:9092
-      MODEL_GATEWAY_URL: http://model-gateway:8000
-      QUERY_SERVICE_ADDR: query-service:50052
-    depends_on:
-      kafka: { condition: service_healthy }
-    networks: [postgres]
-
-  # Python CV Services
-
-  embedding-service:
-    <<: *model-base
-    command: python -m embedding.server
-    ports:
-      - "50051:50051"
-    environment:
-      EMBEDDING_GRPC_PORT: "50051"
-
-  indexer:
-    <<: *model-base
-    command: python -m indexer.consumer
-    environment:
-      WORKER_PROCESSES: "4"
-      BATCH_SIZE: "16"
-
-  query-service:
-    <<: *model-base
-    command: python -m query.server
-    ports:
-      - "50052:50052"
-    environment:
-      QUERY_GRPC_PORT: "50052"
-      FAISS_CACHE_SIZE: "32"
-
-  model-gateway:
-    <<: *model-base
-    command: python -m gateway.main
-    ports:
-      - "8000:8000"
-    environment:
-      GATEWAY_PORT: "8000"
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data # certs (tls internal), config
 
   # Dev Tools (profile: tools)
 
   kafdrop:
-    image: obsidiandynamics/kafdrop:latest
+    image: obsidiandynamics/kafdrop:4.0.2
     environment:
       KAFKA_BROKERCONNECT: kafka:9092
     ports:
       - "9000:9000"
     networks: [smartdrive]
-    depends_on: [kafka]
     profiles: [tools]
 
   pgadmin:
-    image: dpage/pgadmin4:latest
+    image: dpage/pgadmin4:9.17
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@smartdrive.app
       PGADMIN_DEFAULT_PASSWORD: admin
@@ -247,17 +35,5 @@ networks:
   smartdrive:
     driver: bridge
 
-  postgres:
-    driver: bridge
-    internal: true
-
-  redis:
-    driver: bridge
-    internal: true
-
 volumes:
-  pg-data:
-  redis-data:
-  zk-data:
-  zk-logs:
-  kafka-data:
+  caddy-data:
