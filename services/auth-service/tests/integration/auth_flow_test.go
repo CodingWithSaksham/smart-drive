@@ -153,7 +153,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
 	if testing.Short() {
-		t.Skip("integration tests need compose postgres/redis — run: docker compose -p smartdrive -f services/auth-service/docker-compose.yml --profile test run --rm auth-test")
+		t.Skip("integration tests need compose postgres/redis — run: docker compose -p smartdrive -f services/auth-service/docker-compose.yml --profile test run --rm --build auth-test")
 	}
 
 	ctx := context.Background()
@@ -173,6 +173,11 @@ func newTestEnv(t *testing.T) *testEnv {
 	// instead of a pristine container each, so reset both here. Postgres gets
 	// TRUNCATE; Redis gets FLUSHDB, which is scoped to the logical database
 	// from REDIS_URL (db 1) and so cannot touch the dev auth-service's db 0.
+	//
+	// Because this reset mutates shared state, top-level tests must NOT call
+	// t.Parallel(): a reset that lands after a peer's first write would delete
+	// that peer's users and tokens mid-run. Nested subtests are free to run in
+	// parallel — they share their parent's env and reset nothing.
 	if err := db.Exec("TRUNCATE users, refresh_tokens RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
@@ -337,7 +342,6 @@ func registerAndVerify(t *testing.T, env *testEnv, email, password string) model
 // Register
 
 func TestRegister(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t)
 
 	t.Run("new user — 200 and OTP stored in real Redis", func(t *testing.T) {
@@ -409,7 +413,6 @@ func TestRegister(t *testing.T) {
 // VerifyOTP
 
 func TestVerifyOTP(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t)
 
 	t.Run("correct OTP — 200 with real JWT tokens", func(t *testing.T) {
@@ -624,7 +627,6 @@ func TestResendOTP(t *testing.T) {
 // Login
 
 func TestLogin(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t)
 
 	const email = "login@example.com"
