@@ -57,7 +57,7 @@ func main() {
 	oauthService := service.NewOAuthService(cfg)
 	authService := service.NewAuthService(userRepo, tokenRepo, jwtService, emailService, oauthService, redisClient)
 
-	authHandler := handlers.NewAuthHandler(authService, redisClient, cfg.JWT.AccessTokenExpiry)
+	authHandler := handlers.NewAuthHandler(authService, handlers.NewRedisUserCache(redisClient), cfg.JWT.AccessTokenExpiry)
 	oauthHandler := handlers.NewOAuthHandler(authService, oauthService, cfg)
 	jwksHandler := handlers.NewJWKSHandler(jwtService)
 	healthHandler := handlers.NewHealthHandler(db, redisClient)

@@ -7,7 +7,7 @@ import (
 )
 
 /*
-Send success response with data
+SuccessResponse sends success response with data
 
 Args:
 
@@ -19,12 +19,12 @@ Returns:
 
 	error: Fiber error if response fails
 */
-func SuccessResponse(c fiber.Ctx, statusCode int, data interface{}) error {
+func SuccessResponse(c fiber.Ctx, statusCode int, data any) error {
 	return c.Status(statusCode).JSON(data)
 }
 
 /*
-Send error response
+ErrorResponse sends error response
 
 Args:
 
@@ -45,7 +45,7 @@ func ErrorResponse(c fiber.Ctx, statusCode int, err string, message string) erro
 }
 
 /*
-Send validation error response
+ValidationError sends validation error response
 
 Args:
 
@@ -61,7 +61,7 @@ func ValidationError(c fiber.Ctx, message string) error {
 }
 
 /*
-Send unauthorized error response
+UnauthorizedError sends unauthorized error response
 
 Args:
 
@@ -77,7 +77,7 @@ func UnauthorizedError(c fiber.Ctx, message string) error {
 }
 
 /*
-Send internal server error response
+InternalError sends internal server error response
 
 Args:
 

@@ -1,8 +1,3 @@
-# auth-service — self-contained dev stack.
-# Consumes: postgres, redis.
-#   Standalone: docker compose up -d
-#   Full stack: make up (merged with the other service files, project smartdrive)
-#
 # The postgres/redis definitions below are shared dependencies — keep them
 # byte-identical to their copies in the other service compose files so the
 # -f merge resolves to a single instance.
@@ -34,7 +29,6 @@ services:
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-prod}
 
-  # ---- shared dependency: postgres (identical copy in payment/event compose files) ----
   postgres:
     image: postgres:18-alpine
     environment:
@@ -51,7 +45,6 @@ services:
       timeout: 3s
       retries: 10
 
-  # ---- shared dependency: redis (identical copy in model/event compose files) ----
   redis:
     image: redis:8.8-alpine
     command: >

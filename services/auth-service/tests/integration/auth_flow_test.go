@@ -84,6 +84,70 @@ func requireDocker(t *testing.T) {
 	}
 }
 
+// startPostgres boots a Postgres container, connects GORM to it, and applies
+// the schema via AutoMigrate. It returns an error rather than calling t.Fatalf
+// so newTestEnv can run it on its own goroutine.
+func startPostgres(ctx context.Context, t *testing.T) (*gorm.DB, error) {
+	pgContainer, err := tcpostgres.Run(ctx,
+		"postgres:18-alpine",
+		tcpostgres.WithDatabase("authtest"),
+		tcpostgres.WithUsername("test"),
+		tcpostgres.WithPassword("test"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).
+				WithStartupTimeout(60*time.Second),
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("start postgres container: %w", err)
+	}
+	t.Cleanup(func() { pgContainer.Terminate(ctx) })
+
+	pgDSN, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		return nil, fmt.Errorf("postgres DSN: %w", err)
+	}
+
+	db, err := database.NewPostgresDB(pgDSN)
+	if err != nil {
+		return nil, fmt.Errorf("connect to postgres: %w", err)
+	}
+
+	// Run schema migrations via GORM AutoMigrate (uses the same models as prod)
+	if err := db.AutoMigrate(&models.User{}, &models.RefreshToken{}); err != nil {
+		return nil, fmt.Errorf("automigrate: %w", err)
+	}
+	return db, nil
+}
+
+// startRedis boots a Redis container and returns a connected, pinged client.
+func startRedis(ctx context.Context, t *testing.T) (*redis.Client, error) {
+	redisContainer, err := tcredis.Run(ctx,
+		"redis:7-alpine",
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Ready to accept connections").
+				WithStartupTimeout(30*time.Second),
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("start redis container: %w", err)
+	}
+	t.Cleanup(func() { redisContainer.Terminate(ctx) })
+
+	redisAddr, err := redisContainer.Endpoint(ctx, "")
+	if err != nil {
+		return nil, fmt.Errorf("redis endpoint: %w", err)
+	}
+
+	client := redis.NewClient(&redis.Options{Addr: redisAddr})
+	if err := client.Ping(ctx).Err(); err != nil {
+		return nil, fmt.Errorf("ping redis: %w", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return client, nil
+}
+
 // newTestEnv spins up Postgres + Redis containers, runs migrations, and returns
 // a fully wired Fiber app backed by real infrastructure.
 func newTestEnv(t *testing.T) *testEnv {
@@ -97,66 +161,36 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	ctx := context.Background()
 
-	var db *gorm.DB
-	var redisClient *redis.Client
+	// Container boot dominates setup cost and every test builds its own env,
+	// so start Postgres and Redis concurrently. The goroutines only report
+	// errors — t.Fatalf must run on the test goroutine.
+	var (
+		wg          sync.WaitGroup
+		db          *gorm.DB
+		redisClient *redis.Client
+		pgErr       error
+		redisErr    error
+	)
 
+	wg.Add(2)
 	go func() {
-		pgContainer, err := tcpostgres.Run(ctx,
-			"postgres:18-alpine",
-			tcpostgres.WithDatabase("authtest"),
-			tcpostgres.WithUsername("test"),
-			tcpostgres.WithPassword("test"),
-			testcontainers.WithWaitStrategy(
-				wait.ForLog("database system is ready to accept connections").
-					WithOccurrence(2).
-					WithStartupTimeout(60*time.Second),
-			),
-		)
-		if err != nil {
-			t.Fatalf("start postgres container: %v", err)
-		}
-		t.Cleanup(func() { pgContainer.Terminate(ctx) })
-
-		pgDSN, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
-		if err != nil {
-			t.Fatalf("postgres DSN: %v", err)
-		}
-
-		db, err := database.NewPostgresDB(pgDSN)
-		if err != nil {
-			t.Fatalf("connect to postgres: %v", err)
-		}
-
-		// Run schema migrations via GORM AutoMigrate (uses the same models as prod)
-		if err := db.AutoMigrate(&models.User{}, &models.RefreshToken{}); err != nil {
-			t.Fatalf("automigrate: %v", err)
-		}
+		defer wg.Done()
+		db, pgErr = startPostgres(ctx, t)
 	}()
+	go func() {
+		defer wg.Done()
+		redisClient, redisErr = startRedis(ctx, t)
+	}()
+	wg.Wait()
 
-	go func(t *testing.T) {
-		redisContainer, err := tcredis.Run(ctx,
-			"redis:7-alpine",
-			testcontainers.WithWaitStrategy(
-				wait.ForLog("Ready to accept connections").
-					WithStartupTimeout(30*time.Second),
-			),
-		)
-		if err != nil {
-			t.Fatalf("start redis container: %v", err)
-		}
-		t.Cleanup(func() { redisContainer.Terminate(ctx) })
-
-		redisAddr, err := redisContainer.Endpoint(ctx, "")
-		if err != nil {
-			t.Fatalf("redis endpoint: %v", err)
-		}
-
-		redisClient = redis.NewClient(&redis.Options{Addr: redisAddr})
-		if err := redisClient.Ping(ctx).Err(); err != nil {
-			t.Fatalf("ping redis: %v", err)
-		}
-		t.Cleanup(func() { redisClient.Close() })
-	}(t)
+	// Each variable above is written by exactly one goroutine and read only
+	// after wg.Wait, which orders those writes before these reads.
+	if pgErr != nil {
+		t.Fatalf("%v", pgErr)
+	}
+	if redisErr != nil {
+		t.Fatalf("%v", redisErr)
+	}
 
 	// JWT service
 	// Use the real RSA keys committed to the repo (keys/ directory).
@@ -182,7 +216,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	authSvc := service.NewAuthService(userRepo, tokenRepo, jwtSvc, emailer, nil, redisClient)
 
 	// Fiber app
-	authHandler := handlers.NewAuthHandler(authSvc, redisClient, 60)
+	authHandler := handlers.NewAuthHandler(authSvc, handlers.NewRedisUserCache(redisClient), 60)
 	jwksHandler := handlers.NewJWKSHandler(jwtSvc)
 
 	app := fiber.New(fiber.Config{
