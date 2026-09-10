@@ -1,0 +1,140 @@
+# event-service — PLACEHOLDER dev stack.
+# Consumes: postgres, redis, kafka (+zookeeper).
+#
+# The service has no code yet, so it sits behind the `events` profile:
+# `make up` and standalone stacks skip it. When the Dockerfile lands,
+# remove the profiles line and this note, then run as usual.
+#
+#   Full stack: make up --profile events   (once the service exists)
+#
+# The dependency definitions below are shared — keep them byte-identical to
+# their copies in the other service compose files so the -f merge resolves
+# to a single instance.
+
+x-go-env: &go-env
+  ENVIRONMENT: dev
+  LOG_LEVEL: debug
+  JWKS_URL: http://auth-service:8081/jwks
+  OTEL_ENDPOINT: "" # set to otel-collector:4317 to enable tracing
+
+services:
+  event-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks: [smartdrive, postgres, redis]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+    ports:
+      - "8084:8084"
+    environment:
+      <<: *go-env
+      SERVICE_NAME: event-service
+      PORT: "8084"
+      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
+      KAFKA_BROKERS: kafka:9092
+      MODEL_GATEWAY_URL: http://model-gateway:8000
+      QUERY_SERVICE_ADDR: query-service:50052
+    profiles: [events] # ponytail: remove when services/event-service/Dockerfile exists
+
+  # ---- shared dependency: postgres (identical copy in auth/payment compose files) ----
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: smartdrive
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartdrive}
+      POSTGRES_DB: smartdrive
+    volumes:
+      # postgres:18 moved the default PGDATA under /var/lib/postgresql/<major>.
+      # The image refuses to start when a volume is mounted at the legacy
+      # /var/lib/postgresql/data path, so the mount must be the parent dir.
+      - pg-data:/var/lib/postgresql
+    networks: [smartdrive]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smartdrive"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---- shared dependency: redis (identical copy in auth/model compose files) ----
+  redis:
+    image: redis:8.8-alpine
+    command: >
+      redis-server
+      --maxmemory 2gb
+      --maxmemory-policy allkeys-lru
+      --save 60 1000
+      --appendonly yes
+    volumes:
+      - redis-data:/data
+    networks: [smartdrive]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---- shared dependency: zookeeper (identical copy in av/model compose files) ----
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.16
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zk-data:/var/lib/zookeeper/data
+      - zk-logs:/var/lib/zookeeper/log
+    networks: [smartdrive]
+    restart: unless-stopped
+
+  # ---- shared dependency: kafka (identical copy in av/model compose files) ----
+  kafka:
+    image: confluentinc/cp-kafka:7.5.16
+    depends_on: [zookeeper]
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 8
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_MESSAGE_MAX_BYTES: 10485760
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks: [smartdrive]
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "kafka-broker-api-versions",
+          "--bootstrap-server",
+          "localhost:9092",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+networks:
+  smartdrive:
+    driver: bridge
+  postgres:
+    driver: bridge
+    internal: true
+  redis:
+    driver: bridge
+    internal: true
+
+volumes:
+  pg-data:
+  redis-data:
+  zk-data:
+  zk-logs:
+  kafka-data:
