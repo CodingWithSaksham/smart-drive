@@ -1,6 +1,4 @@
 """
-shared/face_model.py
-
 Unified face model abstraction.
 Supports:
   - face_recognition  (dlib HOG/CNN, 128-d embeddings)
@@ -43,11 +41,6 @@ class BaseFaceModel(ABC):
     @property
     @abstractmethod
     def embedding_dim(self) -> int: ...
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  face_recognition backend (default)
-# ──────────────────────────────────────────────────────────────────────────────
 
 
 class FaceRecognitionModel(BaseFaceModel):
@@ -160,11 +153,6 @@ def load_model(name: str = "face_recognition") -> BaseFaceModel:
         return InsightFaceModel()
     else:
         raise ValueError(f"Unknown face model: {name!r}. Use 'face_recognition' or 'insightface'.")
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  Helpers
-# ──────────────────────────────────────────────────────────────────────────────
 
 
 def _is_bgr(img: np.ndarray) -> bool:

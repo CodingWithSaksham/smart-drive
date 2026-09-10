@@ -1,6 +1,4 @@
 """
-query/server.py
-
 gRPC QueryService — handles real-time queries from the Go backend.
 
 Supports:
@@ -8,8 +6,6 @@ Supports:
   - filter_by_timestamp: metadata scan by time range
   - filter_combined:    both, intersected
   - event_index_status:  progress tracking
-
-Streaming responses — Go backend can start displaying results immediately.
 """
 
 from __future__ import annotations
@@ -118,7 +114,7 @@ class QueryServicer:
             count,
         )
 
-    async def filter_by_timestamp(self, request, context) -> AsyncGenerator:
+    async def filter_by_timestamp(self, request) -> AsyncGenerator:
         """Stream ImageMatch for all images within a time window."""
         event_id = request.event_id
         start_ts = request.start_ts

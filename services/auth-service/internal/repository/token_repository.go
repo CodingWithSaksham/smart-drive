@@ -75,7 +75,7 @@ Returns:
 */
 func (r *TokenRepository) Revoke(tokenHash string) error {
 	result := r.db.Model(&models.RefreshToken{}).
-		Where("token_hash = ?", tokenHash).
+		Where("token_hash = ? AND revoked = ?", tokenHash, false).
 		Update("revoked", true)
 
 	if result.Error != nil {

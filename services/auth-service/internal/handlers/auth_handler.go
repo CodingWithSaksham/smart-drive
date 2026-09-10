@@ -3,67 +3,57 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
-	"github.com/redis/go-redis/v9"
 )
 
 const userCachePrefix = "user_profile:"
 
 // AuthHandler handles HTTP requests for authentication endpoints.
-// It owns the response-level Redis cache for user profiles — keeping
+// It owns the response-level cache for user profiles — keeping
 // caching out of the service layer where it would mix business logic
 // with infrastructure concerns.
 type AuthHandler struct {
 	authService  interfaces.AuthServiceInterface
-	redisClient  *redis.Client
+	cache        interfaces.UserCache
 	userCacheTTL time.Duration
 }
 
-/*
-NewAuthHandler wires the handler to its dependencies.
-
-Args:
-
-	authService  (interfaces.AuthServiceInterface): Authentication service.
-	redisClient  (*redis.Client): Redis client for user-profile caching. Pass nil to disable caching.
-	userCacheTTL (time.Duration): How long to cache a user profile (should match access-token lifetime).
-
-Returns:
-
-	*AuthHandler: Ready-to-use auth handler.
-*/
-func NewAuthHandler(authService interfaces.AuthServiceInterface, redisClient *redis.Client, userCacheTTL time.Duration) *AuthHandler {
+// NewAuthHandler wires the handler to its dependencies.
+// Pass nil for cache to disable user-profile caching entirely.
+func NewAuthHandler(authService interfaces.AuthServiceInterface, cache interfaces.UserCache, userCacheTTL time.Duration) *AuthHandler {
 	return &AuthHandler{
 		authService:  authService,
-		redisClient:  redisClient,
+		cache:        cache,
 		userCacheTTL: userCacheTTL,
 	}
 }
 
 // cacheUser serialises user to JSON and stores it under user_profile:<id>.
-// Failures are silently swallowed — a cache miss is never fatal.
+// Failures are silently swallowed, a cache miss is never fatal.
 func (h *AuthHandler) cacheUser(ctx context.Context, user *models.User) {
-	if h.redisClient == nil {
+	if h.cache == nil {
 		return
 	}
 	b, err := json.Marshal(user)
 	if err != nil {
 		return
 	}
-	h.redisClient.Set(ctx, userCachePrefix+user.ID.String(), b, h.userCacheTTL)
+	h.cache.Set(ctx, userCachePrefix+user.ID.String(), b, h.userCacheTTL)
 }
 
 // getCachedUser fetches a user from cache. Returns nil on miss or any error.
 func (h *AuthHandler) getCachedUser(ctx context.Context, userID string) *models.User {
-	if h.redisClient == nil {
+	if h.cache == nil {
 		return nil
 	}
-	raw, err := h.redisClient.Get(ctx, userCachePrefix+userID).Bytes()
+	raw, err := h.cache.Get(ctx, userCachePrefix+userID)
 	if err != nil {
 		return nil
 	}
@@ -76,10 +66,10 @@ func (h *AuthHandler) getCachedUser(ctx context.Context, userID string) *models.
 
 // evictUser removes the cached profile for userID. Silently ignores errors.
 func (h *AuthHandler) evictUser(ctx context.Context, userID string) {
-	if h.redisClient == nil {
+	if h.cache == nil {
 		return
 	}
-	h.redisClient.Del(ctx, userCachePrefix+userID)
+	h.cache.Del(ctx, userCachePrefix+userID)
 }
 
 /*
@@ -260,6 +250,7 @@ Returns:
 
 	200: {"message":"Logged out successfully"}
 	400: Malformed request body.
+	401: Refresh token was not found or is already revoked.
 	500: Unexpected server error.
 */
 func (h *AuthHandler) Logout(c fiber.Ctx) error {
@@ -275,6 +266,9 @@ func (h *AuthHandler) Logout(c fiber.Ctx) error {
 	}
 
 	if err := h.authService.Logout(c.Context(), req.RefreshToken); err != nil {
+		if errors.Is(err, service.ErrRefreshTokenAlreadyRevoked) {
+			return utils.UnauthorizedError(c, "refresh token already revoked")
+		}
 		return utils.InternalError(c, err.Error())
 	}
 

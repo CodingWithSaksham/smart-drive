@@ -2,10 +2,10 @@
 
 test:
 	REDIS_URL=redis://localhost:6379/0 \
-	pytest tests/ -v --tb=short
+	uv run pytest
 
 test-unit:
-	pytest tests/ -v --tb=short -k "not asyncio"
+	uv run pytest -k "not asyncio"
 
 health:
 	@curl -s http://localhost:8000/health | python3 -m json.tool
@@ -27,3 +27,7 @@ smoke:
 	@echo "=== Checking index status ==="
 	@sleep 3
 	@curl -s http://localhost:8000/events/evt_test_001/status | python3 -m json.tool
+
+
+coverage:
+	xdg-open htmlcov/index.html 2>/dev/null || open htmlcov/index.html

@@ -42,7 +42,10 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartdrive}
       POSTGRES_DB: smartdrive
     volumes:
-      - pg-data:/var/lib/postgresql/data
+      # postgres:18 moved the default PGDATA under /var/lib/postgresql/<major>.
+      # The image refuses to start when a volume is mounted at the legacy
+      # /var/lib/postgresql/data path, so the mount must be the parent dir.
+      - pg-data:/var/lib/postgresql
     networks: [smartdrive]
     restart: unless-stopped
     healthcheck:
