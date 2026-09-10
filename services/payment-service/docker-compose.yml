@@ -34,6 +34,19 @@ services:
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
       STRIPE_KEY: ${STRIPE_KEY:-}
 
+  # Test service — CI runs it as:
+  #   docker compose -p smartdrive -f services/payment-service/docker-compose.yml \
+  #     --profile test run --rm --build payment-test
+  # Targets the builder stage so the Go toolchain is present. -race needs cgo,
+  # so the builder stage must install gcc + musl-dev alongside git.
+  payment-test:
+    build:
+      context: .
+      target: builder
+    profiles: [test]
+    networks: [smartdrive]
+    command: go test ./... -race -count=1
+
   # ---- shared dependency: postgres (identical copy in auth/event compose files) ----
   postgres:
     image: postgres:18-alpine

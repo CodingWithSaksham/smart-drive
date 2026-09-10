@@ -32,6 +32,19 @@ services:
       KAFKA_BROKERS: kafka:9092
       CLAMD_HOST: clamd
 
+  # Test service — CI runs it as:
+  #   docker compose -p smartdrive -f services/anti-virus-service/docker-compose.yml \
+  #     --profile test run --rm --build anti-virus-test
+  # Targets the builder stage so the Go toolchain is present. -race needs cgo,
+  # so the builder stage must install gcc + musl-dev alongside git.
+  anti-virus-test:
+    build:
+      context: .
+      target: builder
+    profiles: [test]
+    networks: [smartdrive]
+    command: go test ./... -race -count=1
+
   # ---- shared dependency: zookeeper (identical copy in model/event compose files) ----
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.16

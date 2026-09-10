@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# No job writes anything; every job only reads the repo.
+permissions:
+  contents: read
+
+jobs:
+  auth-service:
+    name: auth-service (full suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # Generate a throwaway pair into the build context before `--build` copies it into the image.
+      - name: Generate ephemeral test RSA keys
+        run: |
+          mkdir -p services/auth-service/keys
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+            -out services/auth-service/keys/private.pem
+          openssl pkey -pubout -in services/auth-service/keys/private.pem \
+            -out services/auth-service/keys/public.pem
+
+      - name: Run auth microservice unit tests
+        run: |
+          docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
+            --profile test run --rm --build auth-test
+
+  payment-service:
+    name: payment-service (full suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run payment microservice unit tests
+        run: |
+          docker compose -p smartdrive -f services/payment-service/docker-compose.yml \
+            --profile test run --rm --build payment-test
+
+  anti-virus-service:
+    name: anti-virus-service (full suite) [known red]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: go test ./... in compose
+        run: |
+          docker compose -p smartdrive -f services/anti-virus-service/docker-compose.yml \
+            --profile test run --rm --build anti-virus-test
+
+  model:
+    name: model (pytest suite)
+    runs-on: ubuntu-latest
+    # dlib compiles from source and a fresh runner starts with no image cache.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: pytest (unit + pipeline)
+        run: |
+          docker compose -p smartdrive -f services/model/docker-compose.yml \
+            --profile test run --rm --build model-test

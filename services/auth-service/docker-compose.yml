@@ -41,7 +41,9 @@ services:
     environment:
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive_test?sslmode=disable
       REDIS_URL: redis://redis:6379/1
-    command: go test ./tests/integration -race -count=1
+    # Full suite: unit + integration. Postgres/Redis above are what lets the
+    # integration half run instead of skipping.
+    command: go test ./... -race -count=1
 
   postgres:
     image: postgres:18-alpine
