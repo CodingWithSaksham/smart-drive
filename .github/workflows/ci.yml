@@ -6,7 +6,6 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A new push to the same branch cancels the previous run (Dependabot force-pushes on rebase).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -14,16 +13,6 @@ concurrency:
 # No job writes anything; every job only reads the repo.
 permissions:
   contents: read
-
-# Every job is a thin wrapper around one docker compose service, so CI runs the
-# exact command a developer runs locally:
-#
-#   docker compose -p smartdrive -f services/<svc>/docker-compose.yml \
-#     --profile test run --rm --build <svc>-test
-#
-# Each service owns its stack (postgres, redis, kafka, ...) inline, the `test`
-# profile keeps the runner out of `up`, and `run` starts only that service's
-# declared dependencies and propagates the test exit code.
 
 jobs:
   auth-service:
@@ -33,9 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # keys/ is gitignored, so a clean checkout has no RSA keypair and the JWT
-      # unit tests fail during setup. Generate a throwaway pair into the build
-      # context before `--build` copies it into the image.
+      # Generate a throwaway pair into the build context before `--build` copies it into the image.
       - name: Generate ephemeral test RSA keys
         run: |
           mkdir -p services/auth-service/keys
@@ -44,7 +31,7 @@ jobs:
           openssl pkey -pubout -in services/auth-service/keys/private.pem \
             -out services/auth-service/keys/public.pem
 
-      - name: go test ./... (unit + integration) in compose
+      - name: Run auth microservice unit tests
         run: |
           docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
             --profile test run --rm --build auth-test
@@ -56,15 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: go test ./... in compose
+      - name: Run payment microservice unit tests
         run: |
           docker compose -p smartdrive -f services/payment-service/docker-compose.yml \
             --profile test run --rm --build payment-test
 
-  # KNOWN RED — pre-existing compile errors, deliberately left unfixed:
-  #   cmd/api/main.go:15                declared and not used: cfg
-  #   internal/service/interfaces.go:32 undefined: Batch / BatchFile
-  # No continue-on-error: the red signal is the point.
   anti-virus-service:
     name: anti-virus-service (full suite) [known red]
     runs-on: ubuntu-latest
@@ -85,7 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: pytest (unit + pipeline) in compose
+      - name: pytest (unit + pipeline)
         run: |
           docker compose -p smartdrive -f services/model/docker-compose.yml \
             --profile test run --rm --build model-test
