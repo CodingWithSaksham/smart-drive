@@ -4,18 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/moby/moby/client"
-	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
-	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/database"
@@ -26,9 +25,9 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/redis/go-redis/v9"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/wait"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // captureEmailSender records every OTP email instead of sending it over SMTP.
@@ -71,125 +70,114 @@ type testEnv struct {
 	redis   *redis.Client
 }
 
-// requireDocker skips the test if Docker is unavailable — keeps CI from
-// failing when Docker is not installed (e.g. lightweight CI runners).
-func requireDocker(t *testing.T) {
-	t.Helper()
-	cli, err := testcontainers.NewDockerClientWithOpts(context.Background())
+// testDBName is the database the integration suite owns. It is separate from the
+// smartdrive database the dev stack uses, so a test run never writes dev data.
+const testDBName = "smartdrive_test"
+
+// adminURLFrom rewrites a database URL to point at the postgres maintenance
+// database, so we can issue CREATE DATABASE from a connection that is not itself
+// targeting the database we are about to create.
+func adminURLFrom(databaseURL string) (string, error) {
+	u, err := url.Parse(databaseURL)
 	if err != nil {
-		t.Skip("Docker unavailable, skipping integration test:", err)
+		return "", fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
-	if _, err := cli.Ping(context.Background(), client.PingOptions{}); err != nil {
-		t.Skip("Docker daemon not reachable, skipping integration test:", err)
-	}
+	u.Path = "/postgres"
+	return u.String(), nil
 }
 
-// startPostgres boots a Postgres container, connects GORM to it, and applies
-// the schema via AutoMigrate. It returns an error rather than calling t.Fatalf
-// so newTestEnv can run it on its own goroutine.
+// ensureTestDB creates the test database if it does not already exist. It is
+// idempotent, so it is safe on every run and needs no Postgres init script.
+// gorm.Open is used directly rather than database.NewPostgresDB because that
+// helper runs AutoMigrate, which must not touch the maintenance database.
+func ensureTestDB(adminURL string) error {
+	db, err := gorm.Open(postgres.Open(adminURL), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		return fmt.Errorf("connect to admin database: %w", err)
+	}
+
+	var exists bool
+	if err := db.Raw(
+		"SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = ?)", testDBName,
+	).Scan(&exists).Error; err != nil {
+		return fmt.Errorf("check for test database: %w", err)
+	}
+	if exists {
+		return nil
+	}
+
+	if err := db.Exec("CREATE DATABASE " + testDBName).Error; err != nil {
+		return fmt.Errorf("create test database: %w", err)
+	}
+	return nil
+}
+
+// startPostgres connects to the compose-managed Postgres and returns a migrated
+// *gorm.DB. It returns an error rather than calling t.Fatalf so the caller can
+// report it from the test goroutine.
 func startPostgres(ctx context.Context, t *testing.T) (*gorm.DB, error) {
-	pgContainer, err := tcpostgres.Run(ctx,
-		"postgres:18-alpine",
-		tcpostgres.WithDatabase("authtest"),
-		tcpostgres.WithUsername("test"),
-		tcpostgres.WithPassword("test"),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(60*time.Second),
-		),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("start postgres container: %w", err)
-	}
-	t.Cleanup(func() { pgContainer.Terminate(ctx) })
-
-	pgDSN, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
-	if err != nil {
-		return nil, fmt.Errorf("postgres DSN: %w", err)
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		return nil, errors.New("DATABASE_URL is not set — run via the auth-test compose service")
 	}
 
-	db, err := database.NewPostgresDB(pgDSN)
+	adminURL, err := adminURLFrom(databaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("connect to postgres: %w", err)
+		return nil, err
+	}
+	if err := ensureTestDB(adminURL); err != nil {
+		return nil, err
 	}
 
-	// Run schema migrations via GORM AutoMigrate (uses the same models as prod)
-	if err := db.AutoMigrate(&models.User{}, &models.RefreshToken{}); err != nil {
-		return nil, fmt.Errorf("automigrate: %w", err)
-	}
-	return db, nil
+	// NewPostgresDB runs AutoMigrate(&models.User{}, &models.RefreshToken{}).
+	return database.NewPostgresDB(databaseURL)
 }
 
-// startRedis boots a Redis container and returns a connected, pinged client.
+// startRedis connects to the compose-managed Redis. REDIS_URL should point at a
+// dedicated logical database (db 1) so newTestEnv's FLUSHDB cannot reach the
+// dev auth-service's keys in db 0.
 func startRedis(ctx context.Context, t *testing.T) (*redis.Client, error) {
-	redisContainer, err := tcredis.Run(ctx,
-		"redis:7-alpine",
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("Ready to accept connections").
-				WithStartupTimeout(30*time.Second),
-		),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("start redis container: %w", err)
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		return nil, errors.New("REDIS_URL is not set — run via the auth-test compose service")
 	}
-	t.Cleanup(func() { redisContainer.Terminate(ctx) })
-
-	redisAddr, err := redisContainer.Endpoint(ctx, "")
-	if err != nil {
-		return nil, fmt.Errorf("redis endpoint: %w", err)
-	}
-
-	client := redis.NewClient(&redis.Options{Addr: redisAddr})
-	if err := client.Ping(ctx).Err(); err != nil {
-		return nil, fmt.Errorf("ping redis: %w", err)
-	}
-	t.Cleanup(func() { client.Close() })
-	return client, nil
+	return database.NewRedisClient(redisURL)
 }
 
-// newTestEnv spins up Postgres + Redis containers, runs migrations, and returns
-// a fully wired Fiber app backed by real infrastructure.
+// newTestEnv connects to the compose-managed Postgres and Redis, resets both to
+// a known-empty state, and returns a fully wired Fiber app backed by real
+// infrastructure.
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
 	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
+		t.Skip("integration tests need compose postgres/redis — run: docker compose -p smartdrive -f services/auth-service/docker-compose.yml --profile test run --rm auth-test")
 	}
-
-	requireDocker(t)
 
 	ctx := context.Background()
 
-	// Container boot dominates setup cost and every test builds its own env,
-	// so start Postgres and Redis concurrently. The goroutines only report
-	// errors — t.Fatalf must run on the test goroutine.
-	var (
-		wg          sync.WaitGroup
-		db          *gorm.DB
-		redisClient *redis.Client
-		pgErr       error
-		redisErr    error
-	)
-
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		db, pgErr = startPostgres(ctx, t)
-	}()
-	go func() {
-		defer wg.Done()
-		redisClient, redisErr = startRedis(ctx, t)
-	}()
-	wg.Wait()
-
-	// Each variable above is written by exactly one goroutine and read only
-	// after wg.Wait, which orders those writes before these reads.
-	if pgErr != nil {
-		t.Fatalf("%v", pgErr)
+	db, err := startPostgres(ctx, t)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
-	if redisErr != nil {
-		t.Fatalf("%v", redisErr)
+
+	redisClient, err := startRedis(ctx, t)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	t.Cleanup(func() { redisClient.Close() })
+
+	// Tests share one long-lived Postgres database and one Redis database
+	// instead of a pristine container each, so reset both here. Postgres gets
+	// TRUNCATE; Redis gets FLUSHDB, which is scoped to the logical database
+	// from REDIS_URL (db 1) and so cannot touch the dev auth-service's db 0.
+	if err := db.Exec("TRUNCATE users, refresh_tokens RESTART IDENTITY CASCADE").Error; err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if err := redisClient.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush redis: %v", err)
 	}
 
 	// JWT service
@@ -216,7 +204,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	authSvc := service.NewAuthService(userRepo, tokenRepo, jwtSvc, emailer, nil, redisClient)
 
 	// Fiber app
-	authHandler := handlers.NewAuthHandler(authSvc, handlers.NewRedisUserCache(redisClient), 60)
+	authHandler := handlers.NewAuthHandler(authSvc, handlers.NewRedisUserCache(redisClient), 15*time.Minute)
 	jwksHandler := handlers.NewJWKSHandler(jwtSvc)
 
 	app := fiber.New(fiber.Config{
