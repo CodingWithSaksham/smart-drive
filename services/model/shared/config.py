@@ -54,5 +54,11 @@ class Config(BaseSettings):
     log_level: str = "INFO"
     otel_endpoint: str = ""
 
+    # Auth (JWT validation via auth-service JWKS)
+    jwks_url: str = ""  # REQUIRED in deployed gateway: set JWKS_URL env
+    # (e.g. https://auth.domain.com/.well-known/jwks.json)
+    jwks_cache_ttl: int = Field(default=300, ge=0)  # 0 = always refetch (tests)
+    auth_enabled: bool = True  # dev-only bypass; disable at your own risk
+
 
 cfg = Config()

@@ -16,10 +16,12 @@ import logging
 from typing import TYPE_CHECKING
 
 from aiokafka import AIOKafkaProducer
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from redis.asyncio import from_url
 import uvicorn
 
+from gateway.auth import require_auth
+from gateway.jwks import JWKSProvider
 from gateway.routes import events, face
 from shared.config import cfg
 from shared.store import EmbeddingStore, IndexStatusStore
@@ -32,7 +34,15 @@ logging.basicConfig(level=cfg.log_level)
 logger = logging.getLogger("gateway")
 
 
+def _validate_auth_config() -> None:
+    """JWKS is a hard dependency: refuse to boot a protected gateway without it."""
+    if cfg.auth_enabled and not cfg.jwks_url:
+        raise RuntimeError("AUTH_ENABLED is true but JWKS_URL is not set")
+
+
 async def startup(app: FastAPI) -> None:
+    _validate_auth_config()
+
     app.state.redis = from_url(cfg.redis_url, decode_responses=False)
     app.state.embedding_store = EmbeddingStore(app.state.redis)
     app.state.status_store = IndexStatusStore(app.state.redis)
@@ -44,6 +54,10 @@ async def startup(app: FastAPI) -> None:
         enable_idempotence=True,
     )
     await app.state.producer.start()
+
+    app.state.jwks = (
+        JWKSProvider(cfg.jwks_url, ttl=cfg.jwks_cache_ttl) if cfg.auth_enabled else None
+    )
     logger.info("Gateway ready")
 
 
@@ -52,6 +66,8 @@ async def shutdown(app: FastAPI) -> None:
         await app.state.producer.stop()
     if app.state.redis:
         await app.state.redis.close()
+    if app.state.jwks:
+        await app.state.jwks.aclose()
 
 
 @asynccontextmanager
@@ -69,8 +85,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.include_router(face.router)
-app.include_router(events.router)
+app.include_router(face.router, dependencies=[Depends(require_auth)])
+app.include_router(events.router, dependencies=[Depends(require_auth)])
 
 
 @app.get("/health")
