@@ -53,6 +53,28 @@ services:
     environment:
       GATEWAY_PORT: "8000"
 
+  # Test service — CI runs it as:
+  #   docker compose -p smartdrive -f services/model/docker-compose.yml \
+  #     --profile test run --rm --build model-test
+  # Not derived from *model-base: it builds the `test` target (dev deps + suite)
+  # rather than the shipped runtime image.
+  model-test:
+    build:
+      context: .
+      target: test
+    profiles: [test]
+    networks: [smartdrive]
+    depends_on:
+      kafka: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      # Both values are the defaults in shared/config.py (asserted by
+      # tests/test_config.py) and both are compose service names, so the
+      # container resolves them with no extra wiring.
+      KAFKA_BROKERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+    command: uv run --frozen pytest tests/ -n 4 --dist=loadscope --timeout=60 --no-cov
+
   # ---- shared dependencies -----
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.16

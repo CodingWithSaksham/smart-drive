@@ -1,0 +1,11 @@
+# The build context is services/model, so the repo-root .dockerignore does not
+# apply here — this file is what keeps the local .venv (and test scratch) out of
+# the image and out of the context upload.
+.git
+.venv
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+__pycache__
+*.pyc
