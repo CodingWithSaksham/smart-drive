@@ -1,15 +1,8 @@
-import os
-import sys
-
 import numpy as np
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
 
 # Common numpy fixtures
-
-
 @pytest.fixture
 def norm_vec_128():
     """A normalized 128-d float32 embedding vector."""
@@ -46,8 +39,6 @@ def random_bgr_image():
 
 
 # Event FAISS index fixture
-
-
 @pytest.fixture
 def empty_faiss_index():
     from shared.faiss_index import EventFaissIndex
@@ -75,8 +66,6 @@ async def populated_faiss_index():
 
 
 # Redis mock fixture
-
-
 @pytest.fixture
 def redis_mock():
     """Async Redis mock backed by a real dict."""
@@ -113,8 +102,6 @@ def redis_mock():
 
 
 # Store fixtures
-
-
 @pytest.fixture
 def embedding_store(redis_mock):
     from shared.store import EmbeddingStore

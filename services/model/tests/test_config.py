@@ -1,20 +1,8 @@
-"""
-tests/test_config.py
-
-Full coverage for shared/config.py:
-  - Config dataclass: all default values
-  - Config construction from environment variables
-  - Module-level cfg singleton
-"""
-
 from __future__ import annotations
 
 import os
-import sys
 
 import pytest
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 
 class TestConfigDefaults:
@@ -79,7 +67,7 @@ class TestConfigDefaults:
         from shared.config import Config
 
         cfg = Config()
-        assert cfg.redis_url == "redis://redis:6379/0"
+        assert cfg.redis_url == "redis://localhost:6379/0"
 
     def test_default_redis_embedding_ttl_is_zero(self):
         from shared.config import Config

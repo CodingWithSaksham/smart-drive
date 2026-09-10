@@ -1,11 +1,3 @@
-"""
-shared/exif.py
-
-EXIF timestamp extraction.
-Supports JPEG/TIFF native EXIF and PNG/WebP text chunks.
-Falls back gracefully when EXIF is missing.
-"""
-
 from __future__ import annotations
 
 import io

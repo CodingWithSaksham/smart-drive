@@ -23,9 +23,6 @@ def _get_faiss() -> ModuleType:
     return _faiss
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-
-
 @dataclass
 class IndexEntry:
     image_id: str
@@ -48,11 +45,11 @@ class EventFaissIndex:
 
         faiss = _get_faiss()
         self._index = faiss.IndexFlatIP(dim)  # Inner product on normalized = cosine
-        self._id_map: dict[int, IndexEntry] = {}  # faiss internal id → metadata
+        self._id_map: dict[int, IndexEntry] = {}  # faiss internal id to metadata
         self._next_id: int = 0
         self._is_ivf = False
 
-    # ── Public async API ──────────────────────────────────────────────────────
+    # Public async API
 
     async def add(self, embedding: np.ndarray, image_id: str, taken_at: int = 0) -> None:
         """Add a single face embedding to the index."""
@@ -181,7 +178,7 @@ class EventFaissIndex:
     def size(self) -> int:
         return self._index.ntotal
 
-    # ── Internal sync helpers (run in executor) ───────────────────────────────
+    # Internal sync helpers (run in executor)
 
     def _add_sync(self, vec: np.ndarray, image_id: str, taken_at: int) -> None:
         fid = self._next_id
@@ -197,7 +194,7 @@ class EventFaissIndex:
     ) -> None:
         start_id = self._next_id
         self._index.add(mat)
-        for i, (img_id, ts) in enumerate(zip(image_ids, taken_ats)):
+        for i, (img_id, ts) in enumerate(zip(image_ids, taken_ats, strict=True)):
             self._id_map[start_id + i] = IndexEntry(image_id=img_id, taken_at=ts)
         self._next_id += len(image_ids)
 
@@ -225,11 +222,6 @@ class EventFaissIndex:
         ivf.nprobe = 10  # search 10 clusters per query (balance speed/recall)
         self._index = ivf
         self._is_ivf = True
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  Index Registry (in-memory, per query-service instance)
-# ──────────────────────────────────────────────────────────────────────────────
 
 
 class FaissIndexRegistry:

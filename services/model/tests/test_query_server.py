@@ -1,15 +1,3 @@
-"""
-tests/test_query_server.py
-
-Full coverage for query/server.py:
-  - _make_image_match / _make_status_response / _make_health_response
-  - QueryServicer: filter_by_person, filter_by_timestamp, filter_combined,
-                   event_index_status, health
-
-All dependencies (FAISS, Redis, Kafka) are mocked via AsyncMock.
-Streaming methods (async generators) are tested by collecting all yielded values.
-"""
-
 from __future__ import annotations
 
 import os
@@ -344,7 +332,7 @@ class TestFilterByTimestamp:
         idx = _make_faiss_index(ts_results=ts_results)
         servicer, _ = _make_servicer(faiss_idx=idx)
         req = _make_request(event_id="evt_1", start_ts=500, end_ts=3000, limit=0)
-        results = await _collect_stream(servicer.filter_by_timestamp(req, _make_context()))
+        results = await _collect_stream(servicer.filter_by_timestamp(req))
         assert len(results) == 2
 
     @pytest.mark.asyncio
@@ -353,7 +341,7 @@ class TestFilterByTimestamp:
         idx = _make_faiss_index(ts_results=ts_results)
         servicer, _ = _make_servicer(faiss_idx=idx)
         req = _make_request(event_id="evt_1", start_ts=0, end_ts=9999, limit=0)
-        results = await _collect_stream(servicer.filter_by_timestamp(req, _make_context()))
+        results = await _collect_stream(servicer.filter_by_timestamp(req))
         assert results[0].confidence == 1.0
 
     @pytest.mark.asyncio
@@ -362,7 +350,7 @@ class TestFilterByTimestamp:
         idx = _make_faiss_index(ts_results=ts_results)
         servicer, _ = _make_servicer(faiss_idx=idx)
         req = _make_request(event_id="evt_1", start_ts=0, end_ts=99999, limit=0)
-        results = await _collect_stream(servicer.filter_by_timestamp(req, _make_context()))
+        results = await _collect_stream(servicer.filter_by_timestamp(req))
         assert results[0].taken_at == 54321
 
     @pytest.mark.asyncio
@@ -371,7 +359,7 @@ class TestFilterByTimestamp:
         idx = _make_faiss_index(ts_results=ts_results)
         servicer, _ = _make_servicer(faiss_idx=idx)
         req = _make_request(event_id="evt_1", start_ts=0, end_ts=99999, limit=4)
-        results = await _collect_stream(servicer.filter_by_timestamp(req, _make_context()))
+        results = await _collect_stream(servicer.filter_by_timestamp(req))
         assert len(results) == 4
 
     @pytest.mark.asyncio
@@ -380,7 +368,7 @@ class TestFilterByTimestamp:
         idx = _make_faiss_index(ts_results=ts_results)
         servicer, _ = _make_servicer(faiss_idx=idx)
         req = _make_request(event_id="evt_1", start_ts=0, end_ts=99999, limit=0)
-        results = await _collect_stream(servicer.filter_by_timestamp(req, _make_context()))
+        results = await _collect_stream(servicer.filter_by_timestamp(req))
         assert len(results) == 7
 
     @pytest.mark.asyncio
@@ -388,7 +376,7 @@ class TestFilterByTimestamp:
         idx = _make_faiss_index(ts_results=[])
         servicer, _ = _make_servicer(faiss_idx=idx)
         req = _make_request(event_id="evt_1", start_ts=0, end_ts=9999, limit=0)
-        results = await _collect_stream(servicer.filter_by_timestamp(req, _make_context()))
+        results = await _collect_stream(servicer.filter_by_timestamp(req))
         assert results == []
 
     @pytest.mark.asyncio
@@ -396,7 +384,7 @@ class TestFilterByTimestamp:
         idx = _make_faiss_index(ts_results=[])
         servicer, _ = _make_servicer(faiss_idx=idx)
         req = _make_request(event_id="evt_1", start_ts=1000, end_ts=9000, limit=0)
-        await _collect_stream(servicer.filter_by_timestamp(req, _make_context()))
+        await _collect_stream(servicer.filter_by_timestamp(req))
         idx.filter_by_timestamp.assert_called_once_with(start_ts=1000, end_ts=9000)
 
 

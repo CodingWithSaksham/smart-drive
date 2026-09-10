@@ -1,54 +1,58 @@
-from dataclasses import dataclass, field
-import os
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-@dataclass(frozen=True)
-class Config:
-    kafka_brokers: str = field(default_factory=lambda: os.getenv("KAFKA_BROKERS", "kafka:9092"))
-    kafka_group_id: str = field(default_factory=lambda: os.getenv("KAFKA_GROUP_ID", "cv-indexer"))
+class Config(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Kafka
+    kafka_brokers: str = "kafka:9092"
+    kafka_group_id: str = "cv-indexer"
 
     topic_image_index: str = "sd.image.index"
     topic_image_indexed: str = "sd.image.indexed"
     topic_face_register: str = "sd.face.register"
     topic_index_dlq: str = "sd.image.index.dlq"
 
-    redis_url: str = field(default_factory=lambda: os.getenv("REDIS_URL", "redis://redis:6379/0"))
-    redis_embedding_ttl: int = 0
-    redis_status_ttl: int = 86_400 * 7
+    # Redis
+    redis_url: str = "redis://redis:6379/0"
+    redis_embedding_ttl: int = Field(default=0, ge=0)
+    redis_status_ttl: int = Field(default=86_400 * 7, ge=0)
 
-    postgres_dsn: str = field(
-        default_factory=lambda: os.getenv(
-            "POSTGRES_DSN",
-            "postgresql://smartdrive:smartdrive@postgres:5432/smartdrive",
-        )
-    )
+    # PostgreSQL
+    postgres_dsn: str = "postgresql://smartdrive:smartdrive@postgres:5432/smartdrive"
 
-    embedding_grpc_port: int = field(
-        default_factory=lambda: int(os.getenv("EMBEDDING_GRPC_PORT", "50051"))
-    )
-    query_grpc_port: int = field(default_factory=lambda: int(os.getenv("QUERY_GRPC_PORT", "50052")))
+    # gRPC
+    embedding_grpc_port: int = Field(default=50051, ge=1, le=65535)
+    query_grpc_port: int = Field(default=50052, ge=1, le=65535)
 
-    face_model: str = field(default_factory=lambda: os.getenv("FACE_MODEL", "face_recognition"))
-    face_tolerance: float = field(
-        default_factory=lambda: float(os.getenv("FACE_TOLERANCE", "0.45"))
-    )
-    embedding_dim: int = 128
+    # Face recognition
+    face_model: str = "face_recognition"
+    face_tolerance: float = Field(default=0.45, ge=0.0, le=1.0)
+    embedding_dim: int = Field(default=128, gt=0)
 
-    faiss_index_type: str = field(default_factory=lambda: os.getenv("FAISS_INDEX_TYPE", "flat"))
-    faiss_nlist: int = 100
+    # FAISS
+    faiss_index_type: str = "flat"
+    faiss_nlist: int = Field(default=100, gt=0)
 
-    worker_processes: int = field(default_factory=lambda: int(os.getenv("WORKER_PROCESSES", "0")))
-    batch_size: int = field(default_factory=lambda: int(os.getenv("BATCH_SIZE", "16")))
-    max_image_size_mb: int = field(
-        default_factory=lambda: int(os.getenv("MAX_IMAGE_SIZE_MB", "20"))
-    )
+    # Workers
+    worker_processes: int = Field(default=0, ge=0)
+    batch_size: int = Field(default=16, gt=0)
 
-    gateway_host: str = field(default_factory=lambda: os.getenv("GATEWAY_HOST", "0.0.0.0"))
-    gateway_port: int = field(default_factory=lambda: int(os.getenv("GATEWAY_PORT", "8000")))
+    # Images
+    max_image_size_mb: int = Field(default=20, gt=0)
 
-    log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
-    otel_endpoint: str = field(default_factory=lambda: os.getenv("OTEL_ENDPOINT", ""))
+    # Gateway
+    gateway_host: str = "0.0.0.0"
+    gateway_port: int = Field(default=8000, ge=1, le=65535)
+
+    # Observability
+    log_level: str = "INFO"
+    otel_endpoint: str = ""
 
 
-# Module-level singleton
 cfg = Config()
