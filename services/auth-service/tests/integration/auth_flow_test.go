@@ -847,7 +847,7 @@ func TestLogout(t *testing.T) {
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
-	t.Run("double logout — 500 (already revoked)", func(t *testing.T) {
+	t.Run("double logout — 401 (already revoked)", func(t *testing.T) {
 		r := post(t, env, "/api/v1/auth/login", map[string]string{
 			"email": email, "password": password,
 		})
@@ -856,7 +856,7 @@ func TestLogout(t *testing.T) {
 
 		post(t, env, "/api/v1/auth/logout", map[string]string{"refresh_token": auth.RefreshToken})
 		resp := post(t, env, "/api/v1/auth/logout", map[string]string{"refresh_token": auth.RefreshToken})
-		mustBe(t, http.StatusInternalServerError, resp.StatusCode)
+		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 }
 

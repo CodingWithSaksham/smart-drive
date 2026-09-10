@@ -3,10 +3,12 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
 )
@@ -263,6 +265,9 @@ func (h *AuthHandler) Logout(c fiber.Ctx) error {
 	}
 
 	if err := h.authService.Logout(c.Context(), req.RefreshToken); err != nil {
+		if errors.Is(err, service.ErrRefreshTokenAlreadyRevoked) {
+			return utils.UnauthorizedError(c, "refresh token already revoked")
+		}
 		return utils.InternalError(c, err.Error())
 	}
 

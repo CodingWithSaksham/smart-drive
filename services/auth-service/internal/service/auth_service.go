@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -400,6 +401,11 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshTokenString strin
 	return s.generateTokens(ctx, user)
 }
 
+// ErrRefreshTokenAlreadyRevoked is returned by Logout when the supplied refresh
+// token exists but has already been revoked. Handlers map it to 401 so a
+// repeated logout is reported as an auth failure rather than a server fault.
+var ErrRefreshTokenAlreadyRevoked = errors.New("refresh token already revoked")
+
 /*
 Logout user by revoking refresh token
 
@@ -415,6 +421,9 @@ Returns:
 func (s *AuthService) Logout(ctx context.Context, refreshTokenString string) error {
 	tokenHash := utils.HashToken(refreshTokenString)
 	if err := s.tokenRepo.Revoke(tokenHash); err != nil {
+		if errors.Is(err, repository.ErrTokenNotFound) {
+			return ErrRefreshTokenAlreadyRevoked
+		}
 		return fmt.Errorf("failed to revoke token: %w", err)
 	}
 	return nil

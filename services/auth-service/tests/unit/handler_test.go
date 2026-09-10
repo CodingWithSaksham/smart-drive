@@ -741,6 +741,16 @@ func TestLogoutHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("already-revoked token — 401", func(t *testing.T) {
+		t.Parallel()
+		svc := new(MockAuthService)
+		svc.On("Logout", mock.Anything).Return(service.ErrRefreshTokenAlreadyRevoked)
+		h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
+		app := newApp(http.MethodPost, "/logout", h.Logout)
+		resp := do(t, app, postJSON(t, "/logout", validBody))
+		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
 	t.Run("logout evicts user cache when userID is in Locals", func(t *testing.T) {
 		t.Parallel()
 		userID := uuid.New()
