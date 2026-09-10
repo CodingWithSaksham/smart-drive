@@ -115,9 +115,8 @@ func ensureTestDB(adminURL string) error {
 }
 
 // startPostgres connects to the compose-managed Postgres and returns a migrated
-// *gorm.DB. It returns an error rather than calling t.Fatalf so the caller can
-// report it from the test goroutine.
-func startPostgres(ctx context.Context, t *testing.T) (*gorm.DB, error) {
+// *gorm.DB.
+func startPostgres() (*gorm.DB, error) {
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
 		return nil, errors.New("DATABASE_URL is not set — run via the auth-test compose service")
@@ -138,7 +137,7 @@ func startPostgres(ctx context.Context, t *testing.T) (*gorm.DB, error) {
 // startRedis connects to the compose-managed Redis. REDIS_URL should point at a
 // dedicated logical database (db 1) so newTestEnv's FLUSHDB cannot reach the
 // dev auth-service's keys in db 0.
-func startRedis(ctx context.Context, t *testing.T) (*redis.Client, error) {
+func startRedis() (*redis.Client, error) {
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
 		return nil, errors.New("REDIS_URL is not set — run via the auth-test compose service")
@@ -158,12 +157,12 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	ctx := context.Background()
 
-	db, err := startPostgres(ctx, t)
+	db, err := startPostgres()
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
 
-	redisClient, err := startRedis(ctx, t)
+	redisClient, err := startRedis()
 	if err != nil {
 		t.Fatalf("%v", err)
 	}

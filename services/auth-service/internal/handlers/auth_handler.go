@@ -250,6 +250,7 @@ Returns:
 
 	200: {"message":"Logged out successfully"}
 	400: Malformed request body.
+	401: Refresh token was not found or is already revoked.
 	500: Unexpected server error.
 */
 func (h *AuthHandler) Logout(c fiber.Ctx) error {
