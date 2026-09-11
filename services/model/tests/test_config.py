@@ -159,6 +159,20 @@ class TestConfigDefaults:
         cfg = Config()
         assert cfg.otel_endpoint == ""
 
+    @pytest.mark.unit
+    def test_default_jwks_cache_ttl(self):
+        from shared.config import Config
+
+        cfg = Config()
+        assert cfg.jwks_cache_ttl == 300
+
+    @pytest.mark.unit
+    def test_default_auth_enabled(self):
+        from shared.config import Config
+
+        cfg = Config()
+        assert cfg.auth_enabled is True
+
 
 class TestConfigFromEnv:
     """
@@ -219,6 +233,23 @@ class TestConfigFromEnv:
     def test_query_grpc_port_from_env(self, monkeypatch):
         cfg = self._config_with_env(monkeypatch, "QUERY_GRPC_PORT", "50062")
         assert cfg.query_grpc_port == 50062
+
+    @pytest.mark.unit
+    def test_jwks_url_from_env(self, monkeypatch):
+        cfg = self._config_with_env(
+            monkeypatch, "JWKS_URL", "https://auth.example.com/.well-known/jwks.json"
+        )
+        assert cfg.jwks_url == "https://auth.example.com/.well-known/jwks.json"
+
+    @pytest.mark.unit
+    def test_jwks_cache_ttl_from_env(self, monkeypatch):
+        cfg = self._config_with_env(monkeypatch, "JWKS_CACHE_TTL", "60")
+        assert cfg.jwks_cache_ttl == 60
+
+    @pytest.mark.unit
+    def test_auth_enabled_from_env(self, monkeypatch):
+        cfg = self._config_with_env(monkeypatch, "AUTH_ENABLED", "false")
+        assert cfg.auth_enabled is False
 
 
 class TestConfigSingleton:

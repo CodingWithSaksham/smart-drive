@@ -52,6 +52,7 @@ services:
       - "8000:8000"
     environment:
       GATEWAY_PORT: "8000"
+      JWKS_URL: http://auth-service:8081/.well-known/jwks.json
 
   # Test service — CI runs it as:
   #   docker compose -p smartdrive -f services/model/docker-compose.yml \
