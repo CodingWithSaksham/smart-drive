@@ -21,6 +21,8 @@ services:
     env_file: .env
     ports:
       - "8081:8081"
+    volumes:
+      - ./keys:/keys:ro
     environment:
       <<: *go-env
       SERVICE_NAME: auth-service
