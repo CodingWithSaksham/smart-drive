@@ -1,32 +1,47 @@
 package unit_test
 
 import (
-	"os"
 	"testing"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 )
 
-func TestLoad(t *testing.T) {
-	t.Parallel()
-	t.Run("loads with valid config", func(t *testing.T) {
-		// Set required env vars
-		os.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-		os.Setenv("SMTP_HOST", "smtp.test.com")
-		os.Setenv("SMTP_USER", "test@test.com")
-		os.Setenv("SMTP_PASSWORD", "testpass")
-		os.Setenv("GOOGLE_CLIENT_ID", "test-client-id")
-		os.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+// requiredEnvVars are the variables config.Load() refuses to start without.
+var requiredEnvVars = []string{
+	"DATABASE_URL",
+	"SMTP_HOST",
+	"SMTP_USER",
+	"SMTP_PASSWORD",
+	"GOOGLE_CLIENT_ID",
+	"GOOGLE_CLIENT_SECRET",
+}
 
-		defer func() {
-			os.Unsetenv("DATABASE_URL")
-			os.Unsetenv("SMTP_HOST")
-			os.Unsetenv("SMTP_USER")
-			os.Unsetenv("SMTP_PASSWORD")
-			os.Unsetenv("GOOGLE_CLIENT_ID")
-			os.Unsetenv("GOOGLE_CLIENT_SECRET")
-		}()
+// defaultedEnvVars are read with a fallback, so blanking them exercises the
+// documented default rather than whatever the developer's shell happens to set.
+var defaultedEnvVars = []string{
+	"PORT",
+	"ENV",
+	"ACCESS_TOKEN_EXPIRY",
+	"REFRESH_TOKEN_EXPIRY",
+}
+
+// These tests are deliberately NOT parallel. They mutate process-wide
+// environment variables, and t.Setenv panics when a test is parallel. They
+// previously used os.Setenv/os.Unsetenv/os.Clearenv from parallel tests, so
+// they raced with every other test in the package: a Clearenv() landing between
+// another test's Setenv and its config.Load() produced spurious "DATABASE_URL is
+// required" failures. t.Setenv restores each variable automatically and scopes
+// the change to the test that made it.
+
+func TestLoad(t *testing.T) {
+	t.Run("loads with valid config", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
+		t.Setenv("SMTP_HOST", "smtp.test.com")
+		t.Setenv("SMTP_USER", "test@test.com")
+		t.Setenv("SMTP_PASSWORD", "testpass")
+		t.Setenv("GOOGLE_CLIENT_ID", "test-client-id")
+		t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
 
 		cfg, err := config.Load()
 		if err != nil {
@@ -39,32 +54,29 @@ func TestLoad(t *testing.T) {
 	})
 
 	t.Run("fails without required config", func(t *testing.T) {
-		os.Clearenv()
-		_, err := config.Load()
-		if err == nil {
+		// Blank each required var individually rather than calling
+		// os.Clearenv(), which would wipe the entire process environment.
+		for _, key := range requiredEnvVars {
+			t.Setenv(key, "")
+		}
+
+		if _, err := config.Load(); err == nil {
 			t.Error("Load() should fail without required config")
 		}
 	})
 }
 
 func TestConfigDefaults(t *testing.T) {
-	t.Parallel()
+	for _, key := range defaultedEnvVars {
+		t.Setenv(key, "")
+	}
 
-	os.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-	os.Setenv("SMTP_HOST", "smtp.test.com")
-	os.Setenv("SMTP_USER", "test@test.com")
-	os.Setenv("SMTP_PASSWORD", "testpass")
-	os.Setenv("GOOGLE_CLIENT_ID", "test-id")
-	os.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
-
-	defer func() {
-		os.Unsetenv("DATABASE_URL")
-		os.Unsetenv("SMTP_HOST")
-		os.Unsetenv("SMTP_USER")
-		os.Unsetenv("SMTP_PASSWORD")
-		os.Unsetenv("GOOGLE_CLIENT_ID")
-		os.Unsetenv("GOOGLE_CLIENT_SECRET")
-	}()
+	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
+	t.Setenv("SMTP_HOST", "smtp.test.com")
+	t.Setenv("SMTP_USER", "test@test.com")
+	t.Setenv("SMTP_PASSWORD", "testpass")
+	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
+	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
 
 	cfg, err := config.Load()
 	if err != nil {
