@@ -18,12 +18,11 @@ from types import SimpleNamespace
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import FastAPI
-from fastapi.routing import APIRoute
 import httpx
 import jwt
 import pytest
 
-from gateway.auth import AuthClaimsDep, require_auth
+from gateway.auth import AuthClaimsDep
 from gateway.jwks import JWKSProvider
 import gateway.main as main
 from shared.config import cfg
@@ -378,22 +377,24 @@ async def test_25_real_app_health_needs_no_token(real_app):
     assert response.json()["healthy"] is True
 
 
-def test_26_protected_routes_carry_require_auth():
-    protected = [
-        route
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith(("/faces", "/events"))
-    ]
-    assert protected
-    for route in protected:
-        assert any(dep.call is require_auth for dep in route.dependant.dependencies), route.path
+async def test_26_protected_routes_reject_anonymous(real_app):
+    """Every route the gateway exposes sits behind require_auth.
 
-    health = next(
-        route
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path == "/health"
-    )
-    assert not any(dep.call is require_auth for dep in health.dependant.dependencies)
+    Checked by request rather than by sweeping app.routes: FastAPI >= 0.141
+    appends an opaque wrapper per include_router instead of flattening the
+    child router's routes into app.routes, so there is no flat list of
+    APIRoutes to introspect any more. Refusing before the handler runs is the
+    property that actually matters — a 401 (not a 422 from body validation)
+    also proves the dependency resolves ahead of the request model.
+    """
+    for method, path in (
+        ("POST", "/faces/register"),
+        ("DELETE", "/faces/anyone"),
+        ("POST", "/events/evt_1/index"),
+        ("GET", "/events/evt_1/status"),
+    ):
+        response = await real_app.request(method, path)
+        assert response.status_code == 401, f"{method} {path}"
 
 
 # ── Matrix 27: the dev bypass boots and shuts down without a JWKS_URL ─────────
