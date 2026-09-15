@@ -14,6 +14,14 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
+const (
+	// oauthBindingCookie carries the secret an exchange code is bound to. It is
+	// HttpOnly so page scripts cannot read it, and never appears in a URL.
+	oauthBindingCookie = "oauth_binding"
+	// oauthBindingCookieMaxAge mirrors the exchange code TTL in the service.
+	oauthBindingCookieMaxAge = 60
+)
+
 type OAuthHandler struct {
 	authService  interfaces.AuthServiceInterface
 	oauthService *service.OAuthService
@@ -105,17 +113,38 @@ func (h *OAuthHandler) GoogleCallback(c fiber.Ctx) error {
 		return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/error?reason=oauth_failed")
 	}
 
-	exchangeCode, err := h.authService.CreateOAuthExchangeCode(c.Context(), authResp)
+	// The code travels in a URL, so bind it to a secret delivered separately:
+	// an HttpOnly cookie the page cannot read and a URL cannot leak. A stolen
+	// code is then useless without also holding that cookie.
+	binding, err := utils.GenerateSecureToken()
 	if err != nil {
 		return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/error?reason=oauth_failed")
 	}
+
+	exchangeCode, err := h.authService.CreateOAuthExchangeCode(c.Context(), authResp, binding)
+	if err != nil {
+		return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/error?reason=oauth_failed")
+	}
+
+	c.Cookie(&fiber.Cookie{
+		Name:     oauthBindingCookie,
+		Value:    binding,
+		HTTPOnly: true,
+		Secure:   h.cfg.Server.Env == "production",
+		SameSite: fiber.CookieSameSiteLaxMode,
+		MaxAge:   oauthBindingCookieMaxAge,
+	})
 
 	return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/callback?code=" + url.QueryEscape(exchangeCode))
 }
 
 /*
 GoogleExchange trades the single-use code from the OAuth callback redirect for
-the access and refresh tokens it stands for. Each code works exactly once.
+the access and refresh tokens it stands for. Each code works exactly once, and
+only for the browser that holds the binding cookie it was issued with.
+
+The frontend must send credentials on this request (fetch with
+credentials:"include"), or the binding cookie will not accompany it.
 
 POST /api/v1/auth/oauth/exchange
 Body: {"code":"..."}
@@ -124,7 +153,7 @@ Returns:
 
 	200: Access + refresh tokens
 	400: Missing or malformed request body
-	401: Code unknown, expired, or already used
+	401: Code unknown, expired, already used, or not bound to this browser
 */
 func (h *OAuthHandler) GoogleExchange(c fiber.Ctx) error {
 	var req models.OAuthExchangeRequest
@@ -135,10 +164,17 @@ func (h *OAuthHandler) GoogleExchange(c fiber.Ctx) error {
 		return utils.ValidationError(c, "code is required")
 	}
 
-	authResp, err := h.authService.ExchangeOAuthCode(c.Context(), req.Code)
+	authResp, err := h.authService.ExchangeOAuthCode(c.Context(), req.Code, c.Cookies(oauthBindingCookie))
 	if err != nil {
 		return utils.ErrorResponse(c, fiber.StatusUnauthorized, "invalid_code", "Invalid or expired code")
 	}
+
+	// Spent; drop it so a later flow cannot inherit it.
+	c.Cookie(&fiber.Cookie{
+		Name:   oauthBindingCookie,
+		Value:  "",
+		MaxAge: -1,
+	})
 
 	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
 }

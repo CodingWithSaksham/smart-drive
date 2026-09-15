@@ -68,17 +68,20 @@ func GenerateOTP() (string, error) {
 }
 
 /*
-Generate a high-entropy, URL-safe single-use code.
+Generate a high-entropy, URL-safe token.
+
+Used for OAuth exchange codes and the cookie value they are bound to — both
+need to be unguessable, and the code additionally has to survive a URL.
 
 Returns:
 
 	string: 32 random bytes, base64url encoded without padding
 	error: Random generation error if failed
 */
-func GenerateExchangeCode() (string, error) {
+func GenerateSecureToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("failed to generate exchange code: %w", err)
+		return "", fmt.Errorf("failed to generate secure token: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }

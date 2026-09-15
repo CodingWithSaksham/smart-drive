@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +39,14 @@ const (
 	oauthExchangeCodePrefix = "oauth_code:"
 	oauthExchangeCodeExpiry = 60 * time.Second
 )
+
+// oauthExchangePayload is what an exchange code resolves to in Redis. The
+// tokens never leave the server until the browser proves, via the binding, that
+// it is the one the code was issued to.
+type oauthExchangePayload struct {
+	BindingHash string               `json:"binding_hash"`
+	Tokens      *models.AuthResponse `json:"tokens"`
+}
 
 /*
 Create new auth service
@@ -358,23 +367,32 @@ func (s *AuthService) GoogleOAuthLogin(ctx context.Context, code string) (*model
 CreateOAuthExchangeCode mints a single-use code standing in for an OAuth token
 pair, so the callback redirect can carry the code instead of the tokens.
 
+The code travels in a URL and is therefore not by itself a credential. It is
+bound to binding, a secret the caller delivers out of band (in an HttpOnly
+cookie); only its hash is stored, and ExchangeOAuthCode will not release the
+tokens without it.
+
 Args:
 
 	ctx (context.Context): Request context
 	resp (*models.AuthResponse): Tokens to hold server-side
+	binding (string): Per-flow secret, delivered to the browser out of band
 
 Returns:
 
 	string: Single-use code to place in the redirect URL
 	error: Serialisation or storage error if failed
 */
-func (s *AuthService) CreateOAuthExchangeCode(ctx context.Context, resp *models.AuthResponse) (string, error) {
-	code, err := utils.GenerateExchangeCode()
+func (s *AuthService) CreateOAuthExchangeCode(ctx context.Context, resp *models.AuthResponse, binding string) (string, error) {
+	code, err := utils.GenerateSecureToken()
 	if err != nil {
 		return "", err
 	}
 
-	payload, err := json.Marshal(resp)
+	payload, err := json.Marshal(oauthExchangePayload{
+		BindingHash: utils.HashToken(binding),
+		Tokens:      resp,
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to encode oauth exchange payload: %w", err)
 	}
@@ -390,24 +408,28 @@ func (s *AuthService) CreateOAuthExchangeCode(ctx context.Context, resp *models.
 ExchangeOAuthCode trades a single-use code for the tokens it stood for.
 
 The read deletes the key in the same round trip (Redis GETDEL), so a replayed
-code finds nothing regardless of how many requests race it.
+code finds nothing regardless of how many requests race it. Consumption happens
+before the binding check on purpose: a caller who presents the wrong binding
+must not leave the code redeemable for someone who has it.
 
 Args:
 
 	ctx (context.Context): Request context
 	code (string): Single-use code from the callback redirect
+	binding (string): Per-flow secret presented by the browser
 
 Returns:
 
 	*models.AuthResponse: Tokens issued during the OAuth login
-	error: Error if the code is missing, unknown, expired, already used, or corrupt
+	error: Error if the code is missing, unknown, expired, already used, corrupt,
+	       or not bound to the presented binding
 */
-func (s *AuthService) ExchangeOAuthCode(ctx context.Context, code string) (*models.AuthResponse, error) {
+func (s *AuthService) ExchangeOAuthCode(ctx context.Context, code, binding string) (*models.AuthResponse, error) {
 	if code == "" {
 		return nil, fmt.Errorf("missing oauth exchange code")
 	}
 
-	payload, err := s.redisClient.GetDel(ctx, oauthExchangeCodePrefix+code).Bytes()
+	raw, err := s.redisClient.GetDel(ctx, oauthExchangeCodePrefix+code).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return nil, fmt.Errorf("invalid or expired oauth exchange code")
 	}
@@ -415,12 +437,17 @@ func (s *AuthService) ExchangeOAuthCode(ctx context.Context, code string) (*mode
 		return nil, fmt.Errorf("failed to read oauth exchange code: %w", err)
 	}
 
-	var resp models.AuthResponse
-	if err := json.Unmarshal(payload, &resp); err != nil {
+	var payload oauthExchangePayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("failed to decode oauth exchange payload: %w", err)
 	}
 
-	return &resp, nil
+	presentedHash := utils.HashToken(binding)
+	if subtle.ConstantTimeCompare([]byte(presentedHash), []byte(payload.BindingHash)) != 1 {
+		return nil, fmt.Errorf("oauth exchange code was not issued to this browser")
+	}
+
+	return payload.Tokens, nil
 }
 
 /*
