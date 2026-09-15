@@ -3,6 +3,7 @@ package handlers
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"strconv"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
@@ -45,7 +46,7 @@ GET /api/v1/auth/oauth/google
 
 Returns:
 
-	302: Redirect to Google's authorization page with CSRF state cookie set.
+	303: Redirect to Google's authorization page with CSRF state cookie set.
 */
 func (h *OAuthHandler) GoogleAuth(c fiber.Ctx) error {
 	state := generateState()
@@ -70,8 +71,8 @@ GET /api/v1/auth/oauth/google/callback?code=...&state=...
 
 Returns:
 
-	302: Redirect to frontend with access + refresh tokens in query params on success.
-	302: Redirect to frontend error page on invalid state, missing code, or OAuth failure.
+	303: Redirect to frontend with access + refresh tokens in query params on success.
+	303: Redirect to frontend error page on invalid state, missing code, or OAuth failure.
 */
 func (h *OAuthHandler) GoogleCallback(c fiber.Ctx) error {
 	code := c.Query("code")
@@ -100,7 +101,7 @@ func (h *OAuthHandler) GoogleCallback(c fiber.Ctx) error {
 	redirectURL := h.cfg.App.FrontendURL + "/auth/callback" +
 		"?access_token=" + authResp.AccessToken +
 		"&refresh_token=" + authResp.RefreshToken +
-		"&expires_in=" + string(rune(authResp.ExpiresIn))
+		"&expires_in=" + strconv.FormatInt(authResp.ExpiresIn, 10)
 
 	return c.Redirect().To(redirectURL)
 }
