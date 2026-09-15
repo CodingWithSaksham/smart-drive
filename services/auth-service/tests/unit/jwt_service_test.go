@@ -14,8 +14,8 @@ import (
 func setupJWTService(t *testing.T) *service.JWTService {
 	cfg := &config.Config{
 		JWT: config.JWTConfig{
-			PrivateKeyPath:     "../../keys/private.pem",
-			PublicKeyPath:      "../../keys/public.pem",
+			PrivateKeyPath:     "../fixtures/rsa/private.pem",
+			PublicKeyPath:      "../fixtures/rsa/public.pem",
 			AccessTokenExpiry:  15 * time.Minute,
 			RefreshTokenExpiry: 168 * time.Hour,
 		},
@@ -39,20 +39,20 @@ func TestNewJWTService(t *testing.T) {
 	}{
 		{
 			name:       "valid keys",
-			privateKey: "../../keys/private.pem",
-			publicKey:  "../../keys/public.pem",
+			privateKey: "../fixtures/rsa/private.pem",
+			publicKey:  "../fixtures/rsa/public.pem",
 			wantErr:    false,
 		},
 		{
 			name:       "invalid private key path",
-			privateKey: "../../keys/nonexistent.pem",
-			publicKey:  "../../keys/public.pem",
+			privateKey: "../fixtures/rsa/nonexistent.pem",
+			publicKey:  "../fixtures/rsa/public.pem",
 			wantErr:    true,
 		},
 		{
 			name:       "invalid public key path",
-			privateKey: "../../keys/private.pem",
-			publicKey:  "../../keys/nonexistent.pem",
+			privateKey: "../fixtures/rsa/private.pem",
+			publicKey:  "../fixtures/rsa/nonexistent.pem",
 			wantErr:    true,
 		},
 	}

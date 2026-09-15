@@ -188,8 +188,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	// Use the real RSA keys committed to the repo (keys/ directory).
 	cfg := &config.Config{
 		JWT: config.JWTConfig{
-			PrivateKeyPath:     "../../keys/private.pem",
-			PublicKeyPath:      "../../keys/public.pem",
+			PrivateKeyPath:     "../fixtures/rsa/private.pem",
+			PublicKeyPath:      "../fixtures/rsa/public.pem",
 			AccessTokenExpiry:  15 * time.Minute,
 			RefreshTokenExpiry: 7 * 24 * time.Hour,
 		},
