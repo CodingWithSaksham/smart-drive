@@ -68,6 +68,7 @@ type testEnv struct {
 	emailer *captureEmailSender
 	db      *gorm.DB
 	redis   *redis.Client
+	authSvc *service.AuthService
 }
 
 // testDBName is the database the integration suite owns. It is separate from the
@@ -184,8 +185,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("flush redis: %v", err)
 	}
 
-	// JWT service
-	// Use the real RSA keys committed to the repo (keys/ directory).
+	// JWT service, backed by the committed test keypair.
 	cfg := &config.Config{
 		JWT: config.JWTConfig{
 			PrivateKeyPath:     "../fixtures/rsa/private.pem",
@@ -261,7 +261,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		return authHandler.GetMe(c)
 	})
 
-	return &testEnv{app: app, emailer: emailer, db: db, redis: redisClient}
+	return &testEnv{app: app, emailer: emailer, db: db, redis: redisClient, authSvc: authSvc}
 }
 
 func post(t *testing.T, env *testEnv, path string, body any) *http.Response {

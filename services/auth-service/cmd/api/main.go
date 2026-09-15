@@ -98,6 +98,7 @@ func main() {
 
 	oauth.Get("/google", oauthHandler.GoogleAuth)
 	oauth.Get("/google/callback", oauthHandler.GoogleCallback)
+	oauth.Post("/exchange", oauthHandler.GoogleExchange)
 
 	port := cfg.Server.Port
 	log.Printf("Server starting on port %s", port)

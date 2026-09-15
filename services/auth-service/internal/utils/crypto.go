@@ -3,6 +3,7 @@ package utils
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -64,6 +65,22 @@ func GenerateOTP() (string, error) {
 		return "", fmt.Errorf("failed to generate OTP: %w", err)
 	}
 	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+/*
+Generate a high-entropy, URL-safe single-use code.
+
+Returns:
+
+	string: 32 random bytes, base64url encoded without padding
+	error: Random generation error if failed
+*/
+func GenerateExchangeCode() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate exchange code: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
 /*

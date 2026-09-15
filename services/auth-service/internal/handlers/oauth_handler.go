@@ -3,11 +3,13 @@ package handlers
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"strconv"
+	"net/url"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -69,9 +71,14 @@ GoogleCallback handles the redirect from Google after user authorization.
 
 GET /api/v1/auth/oauth/google/callback?code=...&state=...
 
+On success the frontend is handed a short-lived, single-use code which it trades
+for tokens via POST /api/v1/auth/oauth/exchange. Tokens are never placed in the
+URL, so they cannot leak through browser history, Referer headers, or access
+logs.
+
 Returns:
 
-	303: Redirect to frontend with access + refresh tokens in query params on success.
+	303: Redirect to frontend with a single-use exchange code on success.
 	303: Redirect to frontend error page on invalid state, missing code, or OAuth failure.
 */
 func (h *OAuthHandler) GoogleCallback(c fiber.Ctx) error {
@@ -98,12 +105,42 @@ func (h *OAuthHandler) GoogleCallback(c fiber.Ctx) error {
 		return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/error?reason=oauth_failed")
 	}
 
-	redirectURL := h.cfg.App.FrontendURL + "/auth/callback" +
-		"?access_token=" + authResp.AccessToken +
-		"&refresh_token=" + authResp.RefreshToken +
-		"&expires_in=" + strconv.FormatInt(authResp.ExpiresIn, 10)
+	exchangeCode, err := h.authService.CreateOAuthExchangeCode(c.Context(), authResp)
+	if err != nil {
+		return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/error?reason=oauth_failed")
+	}
 
-	return c.Redirect().To(redirectURL)
+	return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/callback?code=" + url.QueryEscape(exchangeCode))
+}
+
+/*
+GoogleExchange trades the single-use code from the OAuth callback redirect for
+the access and refresh tokens it stands for. Each code works exactly once.
+
+POST /api/v1/auth/oauth/exchange
+Body: {"code":"..."}
+
+Returns:
+
+	200: Access + refresh tokens
+	400: Missing or malformed request body
+	401: Code unknown, expired, or already used
+*/
+func (h *OAuthHandler) GoogleExchange(c fiber.Ctx) error {
+	var req models.OAuthExchangeRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return utils.ValidationError(c, "Invalid request body")
+	}
+	if req.Code == "" {
+		return utils.ValidationError(c, "code is required")
+	}
+
+	authResp, err := h.authService.ExchangeOAuthCode(c.Context(), req.Code)
+	if err != nil {
+		return utils.ErrorResponse(c, fiber.StatusUnauthorized, "invalid_code", "Invalid or expired code")
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
 }
 
 func generateState() string {

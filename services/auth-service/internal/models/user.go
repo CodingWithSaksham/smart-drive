@@ -55,6 +55,12 @@ type RefreshTokenRequest struct {
 	RefreshToken string `json:"refresh_token" validate:"required"`
 }
 
+// OAuthExchangeRequest carries the single-use code handed to the frontend in
+// the OAuth callback redirect, to be traded for the tokens it stands for.
+type OAuthExchangeRequest struct {
+	Code string `json:"code" validate:"required"`
+}
+
 type AuthResponse struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`

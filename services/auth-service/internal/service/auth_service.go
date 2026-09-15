@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -30,6 +31,12 @@ const (
 	otpExpiry        = 5 * time.Minute
 	maxOTPAttempts   = 3
 	otpAttemptWindow = 15 * time.Minute
+
+	// OAuth callbacks hand the frontend a single-use code instead of the token
+	// pair, so tokens never appear in a URL. The code lives just long enough
+	// for the browser to land on the callback page and POST it back.
+	oauthExchangeCodePrefix = "oauth_code:"
+	oauthExchangeCodeExpiry = 60 * time.Second
 )
 
 /*
@@ -345,6 +352,75 @@ func (s *AuthService) GoogleOAuthLogin(ctx context.Context, code string) (*model
 	}
 
 	return s.generateTokens(ctx, user)
+}
+
+/*
+CreateOAuthExchangeCode mints a single-use code standing in for an OAuth token
+pair, so the callback redirect can carry the code instead of the tokens.
+
+Args:
+
+	ctx (context.Context): Request context
+	resp (*models.AuthResponse): Tokens to hold server-side
+
+Returns:
+
+	string: Single-use code to place in the redirect URL
+	error: Serialisation or storage error if failed
+*/
+func (s *AuthService) CreateOAuthExchangeCode(ctx context.Context, resp *models.AuthResponse) (string, error) {
+	code, err := utils.GenerateExchangeCode()
+	if err != nil {
+		return "", err
+	}
+
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		return "", fmt.Errorf("failed to encode oauth exchange payload: %w", err)
+	}
+
+	if err := s.redisClient.Set(ctx, oauthExchangeCodePrefix+code, payload, oauthExchangeCodeExpiry).Err(); err != nil {
+		return "", fmt.Errorf("failed to store oauth exchange code: %w", err)
+	}
+
+	return code, nil
+}
+
+/*
+ExchangeOAuthCode trades a single-use code for the tokens it stood for.
+
+The read deletes the key in the same round trip (Redis GETDEL), so a replayed
+code finds nothing regardless of how many requests race it.
+
+Args:
+
+	ctx (context.Context): Request context
+	code (string): Single-use code from the callback redirect
+
+Returns:
+
+	*models.AuthResponse: Tokens issued during the OAuth login
+	error: Error if the code is missing, unknown, expired, already used, or corrupt
+*/
+func (s *AuthService) ExchangeOAuthCode(ctx context.Context, code string) (*models.AuthResponse, error) {
+	if code == "" {
+		return nil, fmt.Errorf("missing oauth exchange code")
+	}
+
+	payload, err := s.redisClient.GetDel(ctx, oauthExchangeCodePrefix+code).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, fmt.Errorf("invalid or expired oauth exchange code")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read oauth exchange code: %w", err)
+	}
+
+	var resp models.AuthResponse
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		return nil, fmt.Errorf("failed to decode oauth exchange payload: %w", err)
+	}
+
+	return &resp, nil
 }
 
 /*

@@ -2,14 +2,17 @@ package unit_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 )
@@ -158,22 +161,39 @@ func TestGoogleCallbackRedirect(t *testing.T) {
 		return req
 	}
 
-	t.Run("success redirects with a decimal expires_in", func(t *testing.T) {
+	t.Run("success redirects with only a single-use code", func(t *testing.T) {
 		t.Parallel()
 
 		svc := new(MockAuthService)
 		svc.On("GoogleOAuthLogin", "auth-code").Return(sampleAuthResp(), nil)
+		svc.On("CreateOAuthExchangeCode", mock.Anything).Return("single-use-code", nil)
 
 		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
 		resp := do(t, app, callbackReq("st4te", "st4te"))
 
 		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Location"), "code=single-use-code")
+	})
 
+	t.Run("success redirect carries no credentials", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("GoogleOAuthLogin", "auth-code").Return(sampleAuthResp(), nil)
+		svc.On("CreateOAuthExchangeCode", mock.Anything).Return("single-use-code", nil)
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "st4te"))
+
+		// The whole point of the exchange code: nothing sensitive reaches
+		// browser history, Referer headers, or access logs.
 		location := resp.Header.Get("Location")
-		// sampleAuthResp sets ExpiresIn to 900. Regression guard: this was
-		// previously rendered with string(rune(900)), one garbage codepoint.
-		assert.Contains(t, location, "expires_in=900", "redirect must carry a decimal expires_in")
-		assert.Contains(t, location, "access_token=header.payload.sig")
+		for _, forbidden := range []string{
+			"access_token", "refresh_token", "expires_in",
+			"header.payload.sig", "header.refresh.sig",
+		} {
+			assert.NotContains(t, location, forbidden, "callback URL must not carry %q", forbidden)
+		}
 	})
 
 	t.Run("mismatched state redirects to the error page", func(t *testing.T) {
@@ -184,5 +204,86 @@ func TestGoogleCallbackRedirect(t *testing.T) {
 
 		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
 		assert.Contains(t, resp.Header.Get("Location"), "reason=invalid_state")
+	})
+
+	t.Run("failure to mint a code redirects to the error page", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("GoogleOAuthLogin", "auth-code").Return(sampleAuthResp(), nil)
+		svc.On("CreateOAuthExchangeCode", mock.Anything).Return("", errors.New("redis unavailable"))
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "st4te"))
+
+		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Location"), "reason=oauth_failed")
+	})
+}
+
+// TestGoogleExchange covers trading the callback's single-use code for tokens.
+func TestGoogleExchange(t *testing.T) {
+	t.Parallel()
+
+	newOAuthHandler := func(svc *MockAuthService) *handlers.OAuthHandler {
+		cfg := &config.Config{App: config.AppConfig{FrontendURL: "http://frontend.test"}}
+		return handlers.NewOAuthHandler(svc, service.NewOAuthService(cfg), cfg)
+	}
+
+	exchangeReq := func(body string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/exchange", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+
+	t.Run("valid code returns tokens", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("ExchangeOAuthCode", "single-use-code").Return(sampleAuthResp(), nil)
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(svc).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":"single-use-code"}`))
+
+		assertStatus(t, http.StatusOK, resp.StatusCode)
+
+		var body map[string]any
+		readBody(t, resp, &body)
+		assert.Equal(t, "header.payload.sig", body["access_token"])
+		assert.Equal(t, "header.refresh.sig", body["refresh_token"])
+	})
+
+	t.Run("spent or unknown code is rejected", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("ExchangeOAuthCode", "spent").Return(nil, errors.New("invalid or expired oauth exchange code"))
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(svc).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":"spent"}`))
+
+		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
+
+		var body map[string]string
+		readBody(t, resp, &body)
+		assert.Equal(t, "invalid_code", body["error"])
+	})
+
+	t.Run("empty code is rejected without touching the store", func(t *testing.T) {
+		t.Parallel()
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(new(MockAuthService)).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":""}`))
+
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
+	})
+
+	t.Run("malformed body is rejected", func(t *testing.T) {
+		t.Parallel()
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(new(MockAuthService)).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":`))
+
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
 	})
 }

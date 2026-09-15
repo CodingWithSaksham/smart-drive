@@ -19,6 +19,8 @@ type AuthServiceInterface interface {
 	RefreshToken(ctx context.Context, refreshToken string) (*models.AuthResponse, error)
 	Logout(ctx context.Context, refreshToken string) error
 	GoogleOAuthLogin(ctx context.Context, code string) (*models.AuthResponse, error)
+	CreateOAuthExchangeCode(ctx context.Context, resp *models.AuthResponse) (string, error)
+	ExchangeOAuthCode(ctx context.Context, code string) (*models.AuthResponse, error)
 }
 
 // JWKSProvider is the minimal interface the JWKS handler depends on.
