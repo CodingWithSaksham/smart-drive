@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 # Install git for fetching dependencies if necessary, plus gcc/musl-dev so the
 # integration test runner can link the race detector (-race requires cgo).
