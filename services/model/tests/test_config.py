@@ -63,11 +63,14 @@ class TestConfigDefaults:
         cfg = Config()
         assert cfg.topic_index_dlq == "sd.image.index.dlq"
 
-    def test_default_redis_url(self):
+    def test_default_redis_url(self, monkeypatch):
+        # Ambient REDIS_URL (compose and CI both set it) would mask the default,
+        # which is the compose service name — not localhost.
+        monkeypatch.delenv("REDIS_URL", raising=False)
         from shared.config import Config
 
         cfg = Config()
-        assert cfg.redis_url == "redis://localhost:6379/0"
+        assert cfg.redis_url == "redis://redis:6379/0"
 
     def test_default_redis_embedding_ttl_is_zero(self):
         from shared.config import Config
@@ -259,9 +262,13 @@ class TestConfigSingleton:
         assert isinstance(cfg, Config)
 
     def test_cfg_is_frozen(self):
+        from pydantic import ValidationError
+
         from shared.config import cfg
 
-        with pytest.raises((AttributeError, TypeError)):
+        # A frozen pydantic model raises ValidationError, not the
+        # AttributeError a frozen dataclass would.
+        with pytest.raises(ValidationError):
             cfg.batch_size = 999  # type: ignore[misc]
 
     def test_cfg_singleton_consistent(self):

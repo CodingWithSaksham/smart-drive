@@ -7,6 +7,9 @@ class Config(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # `cfg` is a read-only singleton — nothing in the service assigns to it
+        # — so keep that an enforced invariant instead of a convention.
+        frozen=True,
     )
 
     # Kafka

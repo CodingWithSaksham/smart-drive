@@ -1,5 +1,6 @@
 .git
 .github
+.claude
 .pytest_cache
 .ruff_cache
 .env.example
