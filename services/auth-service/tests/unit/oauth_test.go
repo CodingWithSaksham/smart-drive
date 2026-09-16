@@ -1,0 +1,355 @@
+package unit_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
+)
+
+// stubGoogle stands in for Google's two endpoints that ExchangeGoogleCode talks
+// to: the OAuth2 token endpoint and the userinfo API. Tests override the
+// response fields to drive each branch.
+type stubGoogle struct {
+	server *httptest.Server
+
+	tokenStatus int
+	tokenBody   string
+
+	userinfoStatus int
+	userinfoBody   string
+
+	// Recorded by the userinfo handler.
+	gotUserInfoPath string
+	gotUserInfoAuth string
+}
+
+func newStubGoogle(t *testing.T) *stubGoogle {
+	t.Helper()
+
+	stub := &stubGoogle{
+		tokenStatus:    http.StatusOK,
+		tokenBody:      `{"access_token":"stub-token","token_type":"Bearer","expires_in":3600}`,
+		userinfoStatus: http.StatusOK,
+		userinfoBody:   `{"id":"google-123","email":"a@b.com","verified_email":true,"name":"Ada L","picture":"http://img/p.png"}`,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(stub.tokenStatus)
+		_, _ = w.Write([]byte(stub.tokenBody))
+	})
+	mux.HandleFunc("/userinfo/v2/me", func(w http.ResponseWriter, r *http.Request) {
+		stub.gotUserInfoPath = r.URL.Path
+		stub.gotUserInfoAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(stub.userinfoStatus)
+		_, _ = w.Write([]byte(stub.userinfoBody))
+	})
+
+	stub.server = httptest.NewServer(mux)
+	t.Cleanup(stub.server.Close)
+
+	return stub
+}
+
+// oauthService wires the service under test to this stub instead of Google.
+func (s *stubGoogle) oauthService() *service.OAuthService {
+	return service.NewOAuthService(&config.Config{}, service.WithGoogleOAuth(&oauth2.Config{
+		ClientID:     "stub-client",
+		ClientSecret: "stub-secret",
+		RedirectURL:  "http://localhost/callback",
+		Endpoint: oauth2.Endpoint{
+			TokenURL:  s.server.URL + "/token",
+			AuthStyle: oauth2.AuthStyleInParams,
+		},
+	}, s.server.URL))
+}
+
+func TestExchangeGoogleCode(t *testing.T) {
+	t.Run("maps userinfo onto GoogleUserInfo", func(t *testing.T) {
+		stub := newStubGoogle(t)
+
+		info, err := stub.oauthService().ExchangeGoogleCode(context.Background(), "auth-code")
+		require.NoError(t, err)
+
+		assert.Equal(t, "google-123", info.ID)
+		assert.Equal(t, "a@b.com", info.Email)
+		assert.Equal(t, "Ada L", info.Name)
+		assert.Equal(t, "http://img/p.png", info.Picture)
+		assert.True(t, info.VerifiedEmail)
+	})
+
+	t.Run("calls the userinfo API with the exchanged access token", func(t *testing.T) {
+		stub := newStubGoogle(t)
+
+		_, err := stub.oauthService().ExchangeGoogleCode(context.Background(), "auth-code")
+		require.NoError(t, err)
+
+		assert.Equal(t, "/userinfo/v2/me", stub.gotUserInfoPath)
+		assert.Equal(t, "Bearer stub-token", stub.gotUserInfoAuth)
+	})
+
+	t.Run("unverified email maps to false", func(t *testing.T) {
+		stub := newStubGoogle(t)
+		stub.userinfoBody = `{"id":"google-123","email":"a@b.com","verified_email":false}`
+
+		info, err := stub.oauthService().ExchangeGoogleCode(context.Background(), "auth-code")
+		require.NoError(t, err)
+
+		assert.False(t, info.VerifiedEmail)
+	})
+
+	t.Run("absent verified_email maps to false", func(t *testing.T) {
+		stub := newStubGoogle(t)
+		stub.userinfoBody = `{"id":"google-123","email":"a@b.com"}`
+
+		info, err := stub.oauthService().ExchangeGoogleCode(context.Background(), "auth-code")
+		require.NoError(t, err)
+
+		assert.False(t, info.VerifiedEmail)
+	})
+
+	t.Run("token exchange failure is wrapped and userinfo is skipped", func(t *testing.T) {
+		stub := newStubGoogle(t)
+		stub.tokenStatus = http.StatusBadRequest
+		stub.tokenBody = `{"error":"invalid_grant"}`
+
+		_, err := stub.oauthService().ExchangeGoogleCode(context.Background(), "bad-code")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to exchange code")
+		assert.Empty(t, stub.gotUserInfoPath, "userinfo must not be called when the exchange fails")
+	})
+
+	t.Run("userinfo failure is wrapped", func(t *testing.T) {
+		stub := newStubGoogle(t)
+		stub.userinfoStatus = http.StatusUnauthorized
+		stub.userinfoBody = `{"error":{"code":401,"message":"Invalid Credentials"}}`
+
+		_, err := stub.oauthService().ExchangeGoogleCode(context.Background(), "auth-code")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to get user info")
+	})
+}
+
+// TestGoogleCallbackRedirect covers the redirect the browser lands on after
+// Google sends the user back to us.
+func TestGoogleCallbackRedirect(t *testing.T) {
+	t.Parallel()
+
+	newOAuthHandler := func(svc *MockAuthService) *handlers.OAuthHandler {
+		cfg := &config.Config{App: config.AppConfig{FrontendURL: "http://frontend.test"}}
+		return handlers.NewOAuthHandler(svc, service.NewOAuthService(cfg), cfg)
+	}
+
+	// callbackReq builds the request Google would send, carrying the CSRF state
+	// cookie the handler set when the flow started.
+	callbackReq := func(queryState, cookieState string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/callback?code=auth-code&state="+queryState, nil)
+		req.AddCookie(&http.Cookie{Name: "oauth_state", Value: cookieState})
+		return req
+	}
+
+	t.Run("success redirects with only a single-use code", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("GoogleOAuthLogin", "auth-code").Return(sampleAuthResp(), nil)
+		svc.On("CreateOAuthExchangeCode", mock.Anything, mock.Anything).Return("single-use-code", nil)
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "st4te"))
+
+		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Location"), "code=single-use-code")
+	})
+
+	t.Run("success binds the code to an HttpOnly cookie", func(t *testing.T) {
+		t.Parallel()
+
+		var handedToService string
+		svc := new(MockAuthService)
+		svc.On("GoogleOAuthLogin", "auth-code").Return(sampleAuthResp(), nil)
+		svc.On("CreateOAuthExchangeCode", mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) { handedToService = args.String(1) }).
+			Return("single-use-code", nil)
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "st4te"))
+
+		var binding *http.Cookie
+		for _, ck := range resp.Cookies() {
+			if ck.Name == "oauth_binding" {
+				binding = ck
+			}
+		}
+		require.NotNil(t, binding, "expected an oauth_binding cookie")
+		assert.True(t, binding.HttpOnly, "binding must not be readable by page scripts")
+		assert.NotEmpty(t, binding.Value)
+		assert.Equal(t, handedToService, binding.Value,
+			"the cookie must carry the same binding the code was stored against")
+	})
+
+	t.Run("success redirect carries no credentials", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("GoogleOAuthLogin", "auth-code").Return(sampleAuthResp(), nil)
+		svc.On("CreateOAuthExchangeCode", mock.Anything, mock.Anything).Return("single-use-code", nil)
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "st4te"))
+
+		// The whole point of the exchange code: nothing sensitive reaches
+		// browser history, Referer headers, or access logs.
+		location := resp.Header.Get("Location")
+		for _, forbidden := range []string{
+			"access_token", "refresh_token", "expires_in",
+			"header.payload.sig", "header.refresh.sig",
+		} {
+			assert.NotContains(t, location, forbidden, "callback URL must not carry %q", forbidden)
+		}
+	})
+
+	t.Run("mismatched state redirects to the error page", func(t *testing.T) {
+		t.Parallel()
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(new(MockAuthService)).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "some-other-state"))
+
+		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Location"), "reason=invalid_state")
+	})
+
+	t.Run("failure to mint a code redirects to the error page", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("GoogleOAuthLogin", "auth-code").Return(sampleAuthResp(), nil)
+		svc.On("CreateOAuthExchangeCode", mock.Anything, mock.Anything).Return("", errors.New("redis unavailable"))
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "st4te"))
+
+		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Location"), "reason=oauth_failed")
+	})
+}
+
+// TestGoogleExchange covers trading the callback's single-use code for tokens.
+func TestGoogleExchange(t *testing.T) {
+	t.Parallel()
+
+	newOAuthHandler := func(svc *MockAuthService) *handlers.OAuthHandler {
+		cfg := &config.Config{App: config.AppConfig{FrontendURL: "http://frontend.test"}}
+		return handlers.NewOAuthHandler(svc, service.NewOAuthService(cfg), cfg)
+	}
+
+	// exchangeReq builds the POST the frontend makes, carrying the binding
+	// cookie the callback set. Pass an empty binding to omit the cookie.
+	exchangeReq := func(body, binding string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/exchange", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if binding != "" {
+			req.AddCookie(&http.Cookie{Name: "oauth_binding", Value: binding})
+		}
+		return req
+	}
+
+	t.Run("valid code plus matching binding returns tokens", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("ExchangeOAuthCode", "single-use-code", "binding-value").Return(sampleAuthResp(), nil)
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(svc).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":"single-use-code"}`, "binding-value"))
+
+		assertStatus(t, http.StatusOK, resp.StatusCode)
+
+		var body map[string]any
+		readBody(t, resp, &body)
+		assert.Equal(t, "header.payload.sig", body["access_token"])
+		assert.Equal(t, "header.refresh.sig", body["refresh_token"])
+	})
+
+	t.Run("binding cookie is cleared once spent", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("ExchangeOAuthCode", "single-use-code", "binding-value").Return(sampleAuthResp(), nil)
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(svc).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":"single-use-code"}`, "binding-value"))
+
+		for _, ck := range resp.Cookies() {
+			if ck.Name == "oauth_binding" {
+				assert.Negative(t, ck.MaxAge, "spent binding cookie must be expired")
+				return
+			}
+		}
+		t.Error("expected the binding cookie to be cleared")
+	})
+
+	t.Run("missing binding cookie is forwarded as empty, not skipped", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		// The service enforces the binding; the handler must not bypass the
+		// check when the cookie is absent.
+		svc.On("ExchangeOAuthCode", "single-use-code", "").
+			Return(nil, errors.New("oauth exchange code was not issued to this browser"))
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(svc).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":"single-use-code"}`, ""))
+
+		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
+		svc.AssertExpectations(t)
+	})
+
+	t.Run("spent or unknown code is rejected", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("ExchangeOAuthCode", "spent", "binding-value").
+			Return(nil, errors.New("invalid or expired oauth exchange code"))
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(svc).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":"spent"}`, "binding-value"))
+
+		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
+
+		var body map[string]string
+		readBody(t, resp, &body)
+		assert.Equal(t, "invalid_code", body["error"])
+	})
+
+	t.Run("empty code is rejected without touching the store", func(t *testing.T) {
+		t.Parallel()
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(new(MockAuthService)).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":""}`, "binding-value"))
+
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
+	})
+
+	t.Run("malformed body is rejected", func(t *testing.T) {
+		t.Parallel()
+
+		app := newApp(http.MethodPost, "/exchange", newOAuthHandler(new(MockAuthService)).GoogleExchange)
+		resp := do(t, app, exchangeReq(`{"code":`, "binding-value"))
+
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
+	})
+}

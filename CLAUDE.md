@@ -69,3 +69,10 @@ Redis doubles as the pipeline's storage (embeddings, FAISS blobs, image metadata
 ### Protobuf
 
 `buf.gen.yaml` at root generates from `api/proto/{auth,face}` into Go stubs under `services/<svc>/internal/gen/` and Python stubs via `services/model/scripts/compile_proto.sh`.
+
+### Git
+
+- **Commits are allowed in this repo.** You may run `git commit` (and `git add` to stage it) once the work is verified — tests run, output checked. This deliberately overrides the global `~/.claude/CLAUDE.md` "NEVER commit or push" rule, for this project only.
+- **Never add Claude/AI attribution.** No `Co-Authored-By:` trailer, no "Generated with Claude Code", no mention of Claude in the commit message, the PR body, or code comments. Commits must read as the user's own work.
+- **Never push.** `git push` and `git merge` stay off-limits — skip them and say what would have been run.
+- Match the existing commit style (conventional commits, `type(scope): summary` — commitizen runs in pre-commit).

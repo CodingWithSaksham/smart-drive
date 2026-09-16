@@ -2,18 +2,48 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	googleoauth2 "google.golang.org/api/oauth2/v2"
+	"google.golang.org/api/option"
 )
 
 type OAuthService struct {
 	googleConfig *oauth2.Config
+
+	// userInfoBasePath overrides the base URL of the Google userinfo API.
+	// Empty means the library default (https://www.googleapis.com/).
+	userInfoBasePath string
+}
+
+// OAuthOption customizes an OAuthService at construction time.
+type OAuthOption func(*OAuthService)
+
+/*
+WithGoogleOAuth overrides the endpoints the service talks to.
+
+Production builds the client config from application config and uses Google's
+own endpoints. Tests use this to point both the token exchange and the
+userinfo lookup at a stub server instead of the network.
+
+Args:
+
+	googleConfig (*oauth2.Config): OAuth2 client config, including the token endpoint
+	userInfoBasePath (string): Base URL of the userinfo API, empty for Google's default
+
+Returns:
+
+	OAuthOption: Option to pass to NewOAuthService
+*/
+func WithGoogleOAuth(googleConfig *oauth2.Config, userInfoBasePath string) OAuthOption {
+	return func(s *OAuthService) {
+		s.googleConfig = googleConfig
+		s.userInfoBasePath = userInfoBasePath
+	}
 }
 
 type GoogleUserInfo struct {
@@ -30,12 +60,13 @@ Create new OAuth service
 Args:
 
 	cfg (*config.Config): Application configuration
+	opts (...OAuthOption): Optional overrides, used by tests
 
 Returns:
 
 	*OAuthService: Initialized OAuth service
 */
-func NewOAuthService(cfg *config.Config) *OAuthService {
+func NewOAuthService(cfg *config.Config, opts ...OAuthOption) *OAuthService {
 	googleConfig := &oauth2.Config{
 		ClientID:     cfg.OAuth.GoogleClientID,
 		ClientSecret: cfg.OAuth.GoogleClientSecret,
@@ -47,9 +78,15 @@ func NewOAuthService(cfg *config.Config) *OAuthService {
 		Endpoint: google.Endpoint,
 	}
 
-	return &OAuthService{
+	s := &OAuthService{
 		googleConfig: googleConfig,
 	}
+
+	for _, opt := range opts {
+		opt(s)
+	}
+
+	return s
 }
 
 /*
@@ -86,22 +123,26 @@ func (s *OAuthService) ExchangeGoogleCode(ctx context.Context, code string) (*Go
 		return nil, fmt.Errorf("failed to exchange code: %w", err)
 	}
 
-	client := s.googleConfig.Client(ctx, token)
-	resp, err := client.Get("https://www.googleapis.com/oauth2/v2/userinfo")
+	opts := []option.ClientOption{option.WithHTTPClient(s.googleConfig.Client(ctx, token))}
+	if s.userInfoBasePath != "" {
+		opts = append(opts, option.WithEndpoint(s.userInfoBasePath))
+	}
+
+	service, err := googleoauth2.NewService(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create oauth2 service: %w", err)
+	}
+
+	userInfo, err := service.Userinfo.V2.Me.Get().Do()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get user info: %w", err)
 	}
-	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	var userInfo GoogleUserInfo
-	if err := json.Unmarshal(body, &userInfo); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal user info: %w", err)
-	}
-
-	return &userInfo, nil
+	return &GoogleUserInfo{
+		ID:            userInfo.Id,
+		Email:         userInfo.Email,
+		VerifiedEmail: userInfo.VerifiedEmail != nil && *userInfo.VerifiedEmail,
+		Name:          userInfo.Name,
+		Picture:       userInfo.Picture,
+	}, nil
 }

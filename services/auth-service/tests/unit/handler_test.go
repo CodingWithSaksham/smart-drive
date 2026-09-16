@@ -63,6 +63,17 @@ func (m *MockAuthService) GoogleOAuthLogin(_ context.Context, code string) (*mod
 	return resp, args.Error(1)
 }
 
+func (m *MockAuthService) CreateOAuthExchangeCode(_ context.Context, resp *models.AuthResponse, binding string) (string, error) {
+	args := m.Called(resp, binding)
+	return args.String(0), args.Error(1)
+}
+
+func (m *MockAuthService) ExchangeOAuthCode(_ context.Context, code, binding string) (*models.AuthResponse, error) {
+	args := m.Called(code, binding)
+	resp, _ := args.Get(0).(*models.AuthResponse)
+	return resp, args.Error(1)
+}
+
 var _ interfaces.AuthServiceInterface = (*MockAuthService)(nil)
 
 type MockUserCache struct {
