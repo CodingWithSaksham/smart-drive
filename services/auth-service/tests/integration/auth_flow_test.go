@@ -264,12 +264,28 @@ func newTestEnv(t *testing.T) *testEnv {
 	return &testEnv{app: app, emailer: emailer, db: db, redis: redisClient, authSvc: authSvc}
 }
 
-func post(t *testing.T, env *testEnv, path string, body any) *http.Response {
-	t.Helper()
+// requestTimeout caps a single virtual request. The cap turns a wedged request
+// into a failure; it does not assert latency. /register hashes the password
+// with bcrypt cost 12, which measures ~5s under -race on a fast box, and
+// TestConcurrentRegistrations fires ten of those at once on a CI runner with a
+// handful of vCPUs — 10s was tight enough to trip there, and a tripped request
+// used to deadlock the whole package (see postRaw).
+const requestTimeout = 120 * time.Second
+
+// postRaw is post without the t.Fatalf. A goroutine caller must report the
+// error through its own channel instead: t.Fatalf from a non-test goroutine
+// runs runtime.Goexit, which would kill the worker before it sent its result
+// and leave the collector waiting forever.
+func postRaw(env *testEnv, path string, body any) (*http.Response, error) {
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := env.app.Test(req, fiber.TestConfig{Timeout: 10 * time.Second})
+	return env.app.Test(req, fiber.TestConfig{Timeout: requestTimeout})
+}
+
+func post(t *testing.T, env *testEnv, path string, body any) *http.Response {
+	t.Helper()
+	resp, err := postRaw(env, path, body)
 	if err != nil {
 		t.Fatalf("POST %s: %v", path, err)
 	}
@@ -282,7 +298,7 @@ func get(t *testing.T, env *testEnv, path, bearerToken string) *http.Response {
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
-	resp, err := env.app.Test(req, fiber.TestConfig{Timeout: 10 * time.Second})
+	resp, err := env.app.Test(req, fiber.TestConfig{Timeout: requestTimeout})
 	if err != nil {
 		t.Fatalf("GET %s: %v", path, err)
 	}
@@ -982,24 +998,34 @@ func TestConcurrentRegistrations(t *testing.T) {
 	const workers = 10
 	results := make(chan int, workers)
 
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go func() {
-			resp := post(t, env, "/api/v1/auth/register", map[string]string{
+			// Every path must send exactly one value: a worker that returned
+			// without sending would block the collector below forever .
+			// t.Fatalf in a non-test goroutine runs runtime.Goexit, killing the worker before its send).
+			resp, err := postRaw(env, "/api/v1/auth/register", map[string]string{
 				"email": email, "password": "securepass1",
 			})
+			if err != nil {
+				results <- 0 // 0 is never a real status: the request never completed
+				return
+			}
 			results <- resp.StatusCode
 		}()
 	}
 
 	statuses := make(map[int]int)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		statuses[<-results]++
 	}
 
+	if n := statuses[0]; n > 0 {
+		t.Errorf("%d/%d registrations never completed (request timed out?)", n, workers)
+	}
 	if statuses[http.StatusOK] != 1 {
 		t.Errorf("exactly 1 registration must succeed; got %d successes (Postgres unique constraint)", statuses[http.StatusOK])
 	}
-	total := statuses[http.StatusConflict] + statuses[http.StatusInternalServerError]
+	total := statuses[0] + statuses[http.StatusConflict] + statuses[http.StatusInternalServerError]
 	if total != workers-1 {
 		t.Errorf("remaining %d must fail; got %d failures", workers-1, total)
 	}
