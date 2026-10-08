@@ -77,7 +77,8 @@ func main() {
 	app.Use(middleware.ConfigureCORS(cfg))
 
 	app.Get("/health", healthHandler.Check)
-	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
+	app.Get("/.well-known/jwks.json", handlers.GetSampleJWKS)
+	app.Get("/jwks", jwksHandler.GetJWKS)
 
 	api := app.Group("/api/v1")
 

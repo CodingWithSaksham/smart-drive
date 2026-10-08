@@ -1,0 +1,45 @@
+package middleware
+
+import (
+	"context"
+	"strings"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func JWT(store *JWKSStore) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		authorization := c.Get(fiber.HeaderAuthorization)
+		if !strings.HasPrefix(authorization, "Bearer ") {
+			return unauthorized(c, "missing bearer token")
+		}
+
+		rawToken := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
+		if strings.Count(rawToken, ".") != 2 {
+			return unauthorized(c, "token must be a signed JWS")
+		}
+
+		claims := &jwt.RegisteredClaims{}
+		token, err := jwt.ParseWithClaims(rawToken, claims, func(token *jwt.Token) (interface{}, error) {
+			if token.Method != jwt.SigningMethodRS256 {
+				return nil, jwt.ErrTokenSignatureInvalid
+			}
+			kid, _ := token.Header["kid"].(string)
+			return store.PublicKey(context.Background(), kid)
+		}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
+		if err != nil || !token.Valid {
+			return unauthorized(c, "invalid token")
+		}
+
+		c.Locals("claims", claims)
+		return c.Next()
+	}
+}
+
+func unauthorized(c fiber.Ctx, message string) error {
+	return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+		"error":   "unauthorized",
+		"message": message,
+	})
+}

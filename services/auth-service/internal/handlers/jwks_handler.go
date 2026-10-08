@@ -1,11 +1,19 @@
 package handlers
 
 import (
+	_ "embed"
+
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 
 	"github.com/gofiber/fiber/v3"
 )
+
+// jwksSample contains a public development key only. It must never be used as
+// a production signing key.
+//
+//go:embed jwks.sample.json
+var jwksSample []byte
 
 // JWKSProvider is the minimal interface the JWKS handler depends on.
 type JWKSProvider interface {
@@ -47,4 +55,10 @@ func (h *JWKSHandler) GetJWKS(c fiber.Ctx) error {
 		return utils.InternalError(c, "Failed to generate JWKS")
 	}
 	return utils.SuccessResponse(c, fiber.StatusOK, jwks)
+}
+
+// GetSampleJWKS serves the checked-in development JWKS document. Production
+// deployments should use GetJWKS so the response matches the configured key.
+func GetSampleJWKS(c fiber.Ctx) error {
+	return c.Type("json").Send(jwksSample)
 }
