@@ -10,6 +10,10 @@ dependencies = [
     "pydantic-settings>=2.15.0",
     "pyjwt>=2.15.1",
     "requests>=2.34.2",
+    "sqlalchemy[asyncio]>=2.0.25",
+    "alembic>=1.13.1",
+    "asyncpg>=0.29.0",
+    "pgvector>=0.2.4",
 ]
 
 [dependency-groups]

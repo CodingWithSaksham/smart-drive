@@ -19,6 +19,13 @@ class Config(BaseSettings):
 
     worker_processes: int = Field(default=1, ge=1)
     batch_size: int = Field(default=16, gt=0)
+    embedding_dim: int = Field(default=512, gt=0)
+
+    # AWS / SQS
+    aws_region: str = "us-east-1"
+    aws_endpoint_url: AnyHttpUrl | None = None
+    sqs_index_queue_url: AnyHttpUrl | str = ""
+    sqs_dlq_url: AnyHttpUrl | str = ""
 
     # Images
     max_image_size_mb: int = Field(default=20, gt=0)
