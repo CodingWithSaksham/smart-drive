@@ -3,10 +3,11 @@ package config
 import "os"
 
 type Config struct {
-	Port     string
-	JWKSURL  string
-	RedisURL string
-	RedisKey string
+	Port        string
+	DatabaseURL string
+	JWKSURL     string
+	RedisURL    string
+	RedisKey    string
 }
 
 func Load() Config {
@@ -32,9 +33,17 @@ func Load() Config {
 	}
 
 	return Config{
-		Port:     port,
-		JWKSURL:  jwksURL,
-		RedisURL: redisURL,
-		RedisKey: redisKey,
+		Port:        port,
+		DatabaseURL: envOrDefault("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/smartdrive?sslmode=disable"),
+		JWKSURL:     jwksURL,
+		RedisURL:    redisURL,
+		RedisKey:    redisKey,
 	}
+}
+
+func envOrDefault(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
 }
