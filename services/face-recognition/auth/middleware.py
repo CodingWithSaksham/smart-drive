@@ -17,6 +17,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(
         self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
+        from config import config
+        if not config.auth_enabled or request.url.path == "/health":
+            return await call_next(request)
+
         authorization = request.headers.get("Authorization")
 
         if not authorization:
