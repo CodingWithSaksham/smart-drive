@@ -1,20 +1,17 @@
 import logging
-import math
 import numpy as np
 import cv2
 
-# We import insightface dynamically so we can handle missing dependencies gracefully
 try:
-    from insightface.app import FaceAnalysis
+    import face_recognition
 except ImportError:
-    FaceAnalysis = None
+    face_recognition = None
 
 logger = logging.getLogger(__name__)
 
 class InferenceEngine:
-    def __init__(self, expected_dim: int = 512):
+    def __init__(self, expected_dim: int = 128):
         self.expected_dim = expected_dim
-        self.app = None
         self._initialized = False
 
     def initialize(self):
@@ -22,35 +19,18 @@ class InferenceEngine:
         if self._initialized:
             return
 
-        if FaceAnalysis is None:
+        if face_recognition is None:
             raise RuntimeError(
-                "insightface package is not installed. Cannot initialize inference engine."
+                "face_recognition package is not installed. Cannot initialize inference engine."
             )
-
-        try:
-            import os
-            model_dir = "E:/insightface_models/models/buffalo_l"
-            if not os.path.exists(model_dir):
-                raise RuntimeError(f"Required model weights not found at {model_dir}. Download is disabled for compliance.")
-
-            # We use 'buffalo_l' which provides 512d embeddings. 
-            # Note: The model weights for 'buffalo_l' (ArcFace) are strictly for non-commercial research purposes.
-            # See InsightFace license (MIT for code, but weights have strict commercial restrictions).
-            self.app = FaceAnalysis(name="buffalo_l", root="E:/insightface_models")
             
-            # Prepare with CPU or GPU. We default to CPU (ctx_id=-1) for broad compatibility.
-            # Det_size restricts the maximum image dimension to process.
-            self.app.prepare(ctx_id=-1, det_size=(640, 640))
-            self._initialized = True
-            logger.info("InsightFace model initialized successfully.")
-        except Exception as e:
-            logger.error(f"Failed to initialize InsightFace model: {e}")
-            raise RuntimeError(f"Failed to initialize InsightFace model: {e}")
+        self._initialized = True
+        logger.info("face_recognition (dlib) initialized successfully.")
 
     async def extract_faces(self, image_bytes: bytes) -> list[list[float]]:
         """
         Takes raw image bytes, decodes them, detects faces, aligns them, 
-        and returns a list of normalized embeddings.
+        and returns a list of 128d embeddings using the dlib model.
         """
         if not self._initialized:
             raise RuntimeError("InferenceEngine is not initialized.")
@@ -65,20 +45,31 @@ class InferenceEngine:
             if img is None:
                 logger.warning("Failed to decode image bytes.")
                 return []
+                
+            # Convert BGR (OpenCV) to RGB (face_recognition)
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         except Exception as e:
             logger.warning(f"Error decoding image: {e}")
             return []
 
         # Get faces
         try:
-            faces = self.app.get(img)
+            # We use model="small" which uses the 5-point landmark model
+            # as requested to avoid the 68-point model's commercial restrictions.
+            # However, the `face_encodings` method in face_recognition hardcodes the use of 68-point 
+            # if model="large" (default). We pass model="small".
+            face_locations = face_recognition.face_locations(img)
+            
+            if not face_locations:
+                return []
+                
+            encodings = face_recognition.face_encodings(img, known_face_locations=face_locations, model="small")
         except Exception as e:
-            logger.error(f"Inference error during get(): {e}")
+            logger.error(f"Inference error during face_encodings(): {e}")
             raise RuntimeError(f"Inference error: {e}")
 
         embeddings = []
-        for face in faces:
-            emb = face.embedding
+        for emb in encodings:
             if emb is None:
                 continue
             
@@ -92,15 +83,11 @@ class InferenceEngine:
                 logger.error("Embedding contains non-finite values.")
                 raise ValueError("Embedding contains non-finite values.")
 
-            # Normalize (L2 norm)
-            norm = np.linalg.norm(emb)
-            if norm == 0:
-                logger.error("Embedding has zero norm.")
-                raise ValueError("Embedding has zero norm.")
-            
-            emb_normalized = emb / norm
+            # Note: We do NOT normalize the dlib 128d vectors as requested:
+            # "Preserve the model's raw embedding behavior unless normalization is explicitly chosen"
+            # dlib vectors are compared via L2 distance directly.
             
             # Convert to float list
-            embeddings.append(emb_normalized.tolist())
+            embeddings.append(emb.tolist())
 
         return embeddings

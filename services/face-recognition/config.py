@@ -19,7 +19,7 @@ class Config(BaseSettings):
 
     worker_processes: int = Field(default=1, ge=1)
     batch_size: int = Field(default=16, gt=0)
-    embedding_dim: int = Field(default=512, gt=0)
+    embedding_dim: int = Field(default=128, gt=0)
 
     # AWS / SQS
     aws_region: str = "us-east-1"

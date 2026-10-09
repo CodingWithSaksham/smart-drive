@@ -10,9 +10,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 import pgvector.sqlalchemy
 
-# Model dimension is pending final team decision (InsightFace 512d vs dlib 128d)
-# Hardcoded to 512 as a placeholder. Must be finalized before production.
-PENDING_EMBEDDING_DIM = 512
+# Model dimension is finalized for dlib (128d)
+FINALIZED_EMBEDDING_DIM = 128
 
 # revision identifiers, used by Alembic.
 revision = '001'
@@ -35,7 +34,7 @@ def upgrade() -> None:
     
     op.create_table('user_profiles',
         sa.Column('user_id', sa.String(), nullable=False),
-        sa.Column('embedding', pgvector.sqlalchemy.Vector(PENDING_EMBEDDING_DIM), nullable=True),
+        sa.Column('embedding', pgvector.sqlalchemy.Vector(FINALIZED_EMBEDDING_DIM), nullable=True),
         sa.PrimaryKeyConstraint('user_id')
     )
 
@@ -44,7 +43,7 @@ def upgrade() -> None:
         sa.Column('event_id', sa.String(), nullable=False),
         sa.Column('image_id', sa.String(), nullable=False),
         sa.Column('face_index', sa.Integer(), nullable=False),
-        sa.Column('embedding', pgvector.sqlalchemy.Vector(PENDING_EMBEDDING_DIM), nullable=True),
+        sa.Column('embedding', pgvector.sqlalchemy.Vector(FINALIZED_EMBEDDING_DIM), nullable=True),
         sa.ForeignKeyConstraint(['event_id', 'image_id'], ['event_photos.event_id', 'event_photos.image_id'], ondelete='CASCADE'),
         sa.PrimaryKeyConstraint('id'),
         sa.UniqueConstraint('event_id', 'image_id', 'face_index', name='uq_event_image_face')
@@ -52,7 +51,7 @@ def upgrade() -> None:
 
     # Create HNSW index
     op.execute(
-        "CREATE INDEX idx_event_faces_embedding ON event_faces USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);"
+        "CREATE INDEX idx_event_faces_embedding ON event_faces USING hnsw (embedding vector_l2_ops) WITH (m = 16, ef_construction = 64);"
     )
 
 
