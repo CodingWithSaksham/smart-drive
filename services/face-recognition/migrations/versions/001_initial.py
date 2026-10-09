@@ -9,7 +9,10 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 import pgvector.sqlalchemy
-from config import config
+
+# Model dimension is pending final team decision (InsightFace 512d vs dlib 128d)
+# Hardcoded to 512 as a placeholder. Must be finalized before production.
+PENDING_EMBEDDING_DIM = 512
 
 # revision identifiers, used by Alembic.
 revision = '001'
@@ -32,7 +35,7 @@ def upgrade() -> None:
     
     op.create_table('user_profiles',
         sa.Column('user_id', sa.String(), nullable=False),
-        sa.Column('embedding', pgvector.sqlalchemy.Vector(config.embedding_dim), nullable=True),
+        sa.Column('embedding', pgvector.sqlalchemy.Vector(PENDING_EMBEDDING_DIM), nullable=True),
         sa.PrimaryKeyConstraint('user_id')
     )
 
@@ -41,7 +44,7 @@ def upgrade() -> None:
         sa.Column('event_id', sa.String(), nullable=False),
         sa.Column('image_id', sa.String(), nullable=False),
         sa.Column('face_index', sa.Integer(), nullable=False),
-        sa.Column('embedding', pgvector.sqlalchemy.Vector(config.embedding_dim), nullable=True),
+        sa.Column('embedding', pgvector.sqlalchemy.Vector(PENDING_EMBEDDING_DIM), nullable=True),
         sa.ForeignKeyConstraint(['event_id', 'image_id'], ['event_photos.event_id', 'event_photos.image_id'], ondelete='CASCADE'),
         sa.PrimaryKeyConstraint('id'),
         sa.UniqueConstraint('event_id', 'image_id', 'face_index', name='uq_event_image_face')

@@ -23,6 +23,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.16.10",
     "ty>=0.0.85",
+    "httpx>=0.25.0",
 ]
 
 [tool.uv]

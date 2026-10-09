@@ -1,4 +1,9 @@
+import os
 import pytest
+
+os.environ["JWKS_URL"] = "http://test/jwks"
+os.environ["JWKS_ISSUER"] = "http://test-issuer.com"
+
 from fastapi.testclient import TestClient
 from main import app
 from unittest.mock import patch

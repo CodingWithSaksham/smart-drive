@@ -39,7 +39,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        payload = authorize_user(token)
+        from auth.exceptions import UnauthorizedException
+        try:
+            payload = authorize_user(token)
+        except UnauthorizedException as e:
+            return JSONResponse(
+                status_code=e.status_code,
+                content={"detail": e.detail},
+                headers=e.headers,
+            )
 
         request.state.user = payload
 

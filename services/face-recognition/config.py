@@ -14,7 +14,7 @@ class Config(BaseSettings):
 
     # PostgreSQL
     postgres_dsn: PostgresDsn = PostgresDsn(
-        "postgresql://smartdrive:smartdrive@postgres:5432/smartdrive"
+        "postgresql+asyncpg://smartdrive:smartdrive@postgres:5432/smartdrive"
     )
 
     worker_processes: int = Field(default=1, ge=1)
