@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, Asyn
 from sqlalchemy import text
 
 from config import config
+from inference import InferenceEngine
+from storage import S3StorageAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -23,16 +25,12 @@ class IndexMessage(BaseModel):
 engine = create_async_engine(config.postgres_dsn.unicode_string(), pool_size=5, max_overflow=10)
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
-class StorageStub:
-    async def download_image(self, storage_reference: str) -> bytes:
-        return b"fake_image_bytes"
-
-class InferenceStub:
-    async def extract_faces(self, image_bytes: bytes) -> list[list[float]]:
-        return [[0.1] * 512]
-
-storage = StorageStub()
-inference = InferenceStub()
+# We inject the S3 adapter instead of a stub
+storage = S3StorageAdapter(max_size_bytes=config.max_image_size_mb * 1024 * 1024)
+inference = InferenceEngine()
+# We do not call inference.initialize() here globally to avoid crashing 
+# the test suite if weights/insightface are missing. It should be called 
+# at the application startup lifecycle event.
 
 async def process_single_message(msg_body: str, session: AsyncSession) -> None:
     # 1. Parse and validate

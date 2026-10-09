@@ -29,6 +29,7 @@ class Config(BaseSettings):
 
     # Images
     max_image_size_mb: int = Field(default=20, gt=0)
+    s3_allowed_buckets: list[str] = Field(default_factory=lambda: ["my-bucket", "bucket"])
 
     # Auth
     jwks_url: AnyHttpUrl

@@ -1,0 +1,70 @@
+name: Integration Tests
+
+on:
+  push:
+    branches:
+      - main
+      - fix-model
+  pull_request:
+
+jobs:
+  integration-tests:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: smartdrive
+          POSTGRES_PASSWORD: smartdrive
+          POSTGRES_DB: smartdrive
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      localstack:
+        image: localstack/localstack:3
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: sqs,s3
+          DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Run Alembic migrations
+        run: uv run alembic upgrade head
+        working-directory: services/face-recognition
+        env:
+          POSTGRES_DSN: postgresql+asyncpg://smartdrive:smartdrive@localhost:5432/smartdrive
+
+      - name: Run Integration Tests
+        working-directory: services/face-recognition
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ENDPOINT_URL: http://localhost:4566
+          POSTGRES_DSN: postgresql+asyncpg://smartdrive:smartdrive@localhost:5432/smartdrive
+          SQS_INDEX_QUEUE_URL: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/index-queue
+          # Ensure model initialization is safely stubbed or bypassed in integration tests
+        run: uv run pytest tests/integration/

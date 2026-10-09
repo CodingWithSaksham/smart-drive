@@ -58,8 +58,11 @@ async def test_database_failure_causes_rollback():
     mock_session = AsyncMock()
     mock_session.execute.side_effect = Exception("DB Connection Lost")
     
-    with pytest.raises(Exception, match="DB Connection Lost"):
-        await process_single_message(json.dumps(valid_payload), mock_session)
+    with patch("worker.storage.download_image", new_callable=AsyncMock) as mock_dl, \
+         patch("worker.inference.extract_faces", new_callable=AsyncMock) as mock_inf:
+        mock_inf.return_value = [[0.1]*512]
+        with pytest.raises(Exception, match="DB Connection Lost"):
+            await process_single_message(json.dumps(valid_payload), mock_session)
 
 class DummyCM:
     def __init__(self, obj=None):
