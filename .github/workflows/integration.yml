@@ -59,6 +59,13 @@ jobs:
           JWKS_URL: http://testserver
           JWKS_ISSUER: http://testserver
 
+      - name: Install C++ build toolchain for Dlib
+        run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+
+      - name: Run Unit Tests
+        working-directory: services/face-recognition
+        run: uv run pytest tests/ --ignore=tests/integration --ignore=tests/test_smoke_inference.py
+
       - name: Run Integration Tests
         working-directory: services/face-recognition
         env:
@@ -72,3 +79,10 @@ jobs:
           JWKS_ISSUER: http://testserver
           # Ensure model initialization is safely stubbed or bypassed in integration tests
         run: uv run pytest tests/integration/
+
+      - name: Run Real-Model Smoke Test
+        working-directory: services/face-recognition
+        env:
+          # A legally authorized sample face image path must be provided to run this step
+          TEST_FACE_IMAGE: tests/data/sample_face.jpg
+        run: uv run pytest tests/test_smoke_inference.py -v
