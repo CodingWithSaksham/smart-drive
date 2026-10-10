@@ -56,6 +56,8 @@ jobs:
         working-directory: services/face-recognition
         env:
           POSTGRES_DSN: postgresql+asyncpg://smartdrive:smartdrive@localhost:5432/smartdrive
+          JWKS_URL: http://testserver
+          JWKS_ISSUER: http://testserver
 
       - name: Run Integration Tests
         working-directory: services/face-recognition
@@ -66,5 +68,7 @@ jobs:
           AWS_ENDPOINT_URL: http://localhost:4566
           POSTGRES_DSN: postgresql+asyncpg://smartdrive:smartdrive@localhost:5432/smartdrive
           SQS_INDEX_QUEUE_URL: http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/index-queue
+          JWKS_URL: http://testserver
+          JWKS_ISSUER: http://testserver
           # Ensure model initialization is safely stubbed or bypassed in integration tests
         run: uv run pytest tests/integration/
