@@ -1,5 +1,5 @@
 [project]
-name = "face-recognition"
+name = "sat-drive-face-recognition"
 version = "0.1.0"
 description = "Face indexer for sat drive"
 readme = "README.md"
