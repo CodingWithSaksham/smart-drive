@@ -56,6 +56,12 @@ SCHEMA_VERSION: Final = "1.0"
 # passes it straight through — so it is checked for on its own.
 _URL_SCHEME = "://"
 
+# How much of a string `schema_version` a failure may quote back. The sender
+# chooses what sits in that field, so the echo is bounded: long enough that an
+# operator can recognise a version during a rolling deploy, short enough that
+# nothing can ride out through it.
+_MAX_VERSION_ECHO = 64
+
 _Model = TypeVar("_Model", bound=BaseModel)
 
 
@@ -65,7 +71,10 @@ class ContractError(Exception):
     ``code`` is the stable, machine-readable name a consumer records — it is
     what a terminal ``failed`` result carries in its ``error`` field — and the
     message is for a human and is never parsed. Neither carries the body: an
-    offending body can be base64 image bytes or a signed URL.
+    offending body can be base64 image bytes or a signed URL. The one caller
+    value that reaches a failure is a string ``schema_version``, and only its
+    first :data:`_MAX_VERSION_ECHO` characters; a ``schema_version`` of any
+    other shape is named by its type and never shown.
 
     ``permanent`` is a class attribute and it holds for the whole family. An
     unparseable body, a missing field, an unknown version and a location
@@ -195,15 +204,21 @@ def parse_result_message(body: str | bytes) -> ResultMessage:
 def _parse(model: type[_Model], body: str | bytes) -> _Model:
     """Decode ``body`` and validate it as ``model``, or refuse it permanently.
 
-    Nothing of the body is echoed into a failure. Pydantic's own rendering of a
-    validation error includes the input it refused, and an input here can be a
-    base64 photo or a signed URL; only which fields failed and how is kept, and
-    the underlying error is suppressed rather than chained so that a printed
-    traceback does not bring it back.
+    No value from the body reaches a failure, with the single bounded exception
+    of a string ``schema_version`` (see :func:`_version_text`). Pydantic's own
+    rendering of a validation error includes the input it refused, and an input
+    here can be a base64 photo or a signed URL; only which fields failed and how
+    is kept, and the underlying error is suppressed rather than chained so that a
+    printed traceback does not bring it back.
+
+    A body deep enough to exhaust the decoder's stack is refused here too: it is
+    as unparseable as a truncated one, and a ``RecursionError`` escaping to the
+    consumer would be classified as retryable and redelivered until the redrive
+    policy collected it.
     """
     try:
         payload = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         raise ContractError("the message body is not JSON") from None
 
     if not isinstance(payload, dict):
@@ -212,7 +227,8 @@ def _parse(model: type[_Model], body: str | bytes) -> _Model:
     version = payload.get("schema_version")
     if version != SCHEMA_VERSION:
         raise UnknownSchemaVersionError(
-            f"unsupported schema_version {version!r}: this service speaks {SCHEMA_VERSION!r}"
+            f"unsupported schema_version {_version_text(version)}: "
+            f"this service speaks {SCHEMA_VERSION!r}"
         )
 
     try:
@@ -223,12 +239,31 @@ def _parse(model: type[_Model], body: str | bytes) -> _Model:
         ) from None
 
 
+def _version_text(version: object) -> str:
+    """The declared version, as much of it as may safely be repeated.
+
+    A string is quoted, truncated to :data:`_MAX_VERSION_ECHO` characters: a
+    version is what an operator needs when a producer deploys a contract this
+    service cannot read, and a version is short — so a long value here is a
+    payload being smuggled through the field. Any other JSON shape is named by
+    its type and not shown at all, because the field's name says nothing about
+    what a sender put in it.
+    """
+    if version is None:
+        return "none"
+    if isinstance(version, str):
+        return repr(version[:_MAX_VERSION_ECHO])
+    return f"a JSON {type(version).__name__}"
+
+
 def _describe(exc: ValidationError) -> str:
     """Which fields failed and how — never what they held.
 
     The location and the message are all a caller acts on. ``input`` and ``ctx``
-    hold the offending value itself and are not read, so no part of the body
-    reaches the failure.
+    hold the offending value itself and are not read. Pydantic's messages are
+    templates over the failure rather than the value — the one character they
+    can quote is the one that stopped a UUID parsing, in the ``uuid_parsing``
+    message — so a body's photo, URL or vector does not come through here.
     """
     return "; ".join(
         f"{'.'.join(str(part) for part in error['loc']) or '<body>'}: {error['msg']}"

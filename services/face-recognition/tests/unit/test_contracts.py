@@ -50,7 +50,13 @@ _VALID = (
     "job_valid.json",
     "result_valid.json",
     "result_valid_no_matches.json",
+    "result_valid_nobody_matched.json",
 )
+
+# A failure is a sentence about the message, not a copy of it. The one caller
+# value that may be quoted back is a string `schema_version`, and only up to a
+# bounded length — anything longer than this means a value came out whole.
+_MAX_FAILURE_LENGTH = 256
 
 
 class _Refusal(NamedTuple):
@@ -103,18 +109,34 @@ _REFUSALS: dict[str, _Refusal] = {
         "2.0",
         "schema_version names a contract this service does not implement",
     ),
+    # The phrase each URL row must produce is the rejection's own wording, not
+    # the field's name: a merely missing `bucket` also names `bucket`.
     "job_signed_url_in_bucket.json": _Refusal(
         parse_job_message,
         ContractError,
-        "bucket",
+        "must be a bare value",
         "bucket is a bare name, not a URL; a URL living inside a legitimate field is "
         "what the unknown-field check cannot catch",
     ),
     "job_signed_url_in_object_key.json": _Refusal(
         parse_job_message,
         ContractError,
-        "object_key",
+        "must be a bare value",
         "object_key is a bare key, not a presigned URL carrying a signature and credentials",
+    ),
+    "job_version_is_an_object.json": _Refusal(
+        parse_job_message,
+        UnknownSchemaVersionError,
+        "a JSON dict",
+        "schema_version is an object carrying image bytes; a value of the wrong shape is "
+        "named by its type and never shown",
+    ),
+    "job_signed_url_in_schema_version.json": _Refusal(
+        parse_job_message,
+        UnknownSchemaVersionError,
+        "unsupported schema_version",
+        "schema_version is a presigned URL: a string is echoed, so it is bounded and "
+        "truncated rather than repeated whole",
     ),
     "job_base64_image.json": _Refusal(
         parse_job_message,
@@ -137,12 +159,17 @@ _REFUSALS: dict[str, _Refusal] = {
     ),
 }
 
-# Sensitive fixtures → the field whose value must never come back out of a
-# failure. The value is read from the fixture, so the test needs no copy of it.
+# Sensitive fixtures → the path to the caller's value in them, which must never
+# come back out of a failure. The value is read from the fixture, so no test
+# holds a copy of it. `schema_version` is on the list because the failure for an
+# unrecognised version is the one that quotes a caller value, and a field is
+# whatever the sender put there whatever its name suggests.
 _NEVER_ECHOED = {
     "job_base64_image.json": "image_base64",
     "job_signed_url_in_bucket.json": "bucket",
     "job_signed_url_in_object_key.json": "object_key",
+    "job_version_is_an_object.json": "schema_version.image_base64",
+    "job_signed_url_in_schema_version.json": "schema_version",
 }
 
 
@@ -154,6 +181,15 @@ def _read(name: str) -> str:
 def _load(name: str) -> Any:
     """The fixture parsed — not always an object, which is one fixture's point."""
     return json.loads(_read(name))
+
+
+def _secret(name: str) -> str:
+    """The caller's value in ``name``'s fixture, found by the path in the table."""
+    node = _load(name)
+    for step in _NEVER_ECHOED[name].split("."):
+        node = node[step]
+    assert isinstance(node, str), f"{name}'s secret has to be a string to be searched for"
+    return node
 
 
 def _field_names(model: type[BaseModel]) -> set[str]:
@@ -227,16 +263,24 @@ def test_the_valid_result_fixture_parses_and_answers_the_job() -> None:
     assert result.matches[0].distance < result.matches[1].distance
 
 
-def test_a_completed_result_with_no_matches_is_valid() -> None:
+@pytest.mark.parametrize(
+    ("name", "faces_detected"),
+    [
+        pytest.param("result_valid_no_matches.json", 0, id="no-faces"),
+        pytest.param("result_valid_nobody_matched.json", 2, id="faces-nobody-matched"),
+    ],
+)
+def test_a_completed_result_with_no_matches_is_valid(name: str, faces_detected: int) -> None:
     """Zero faces and zero matches is a normal outcome, not an error.
 
-    Events has to tell it apart from "still pending", which is why this message
-    is published at all instead of being skipped.
+    Both shapes are results: a photo with no faces in it at all, and a photo
+    whose faces matched nobody. Events has to tell them apart from "still
+    pending", which is why this message is published at all rather than skipped.
     """
-    result = parse_result_message(_read("result_valid_no_matches.json"))
+    result = parse_result_message(_read(name))
 
     assert result.status == "completed"
-    assert result.faces_detected == 0
+    assert result.faces_detected == faces_detected
     assert result.matches == []
     assert result.error is None
 
@@ -352,21 +396,67 @@ def test_the_score_is_a_distance_and_never_a_confidence() -> None:
 def test_a_refusal_never_echoes_the_offending_value(name: str) -> None:
     """A body can hold a photo or a signed URL; the failure must not carry it back.
 
-    Pydantic echoes the input it refused in its own rendering of an error, so
-    the model layer's error is described and dropped rather than passed on —
-    otherwise a base64 photo, or a URL with its signature and credentials, ends
-    up wherever the consumer logs the failure. Suppressing the context keeps it
-    out of a printed exception chain as well.
+    Pydantic echoes the input it refused in its own rendering of an error, and
+    the version branch is handed whatever the sender put under that key, so
+    neither may repeat a value: a base64 photo, or a URL with its signature and
+    credentials, otherwise ends up wherever the consumer logs the failure. The
+    length bound is the half that catches a *partial* echo — a failure is a
+    sentence about the message, and a bounded quote of a short version is the
+    only caller value this module ever repeats.
     """
-    body = _read(name)
-    secret = _load(name)[_NEVER_ECHOED[name]]
-
     with pytest.raises(ContractError) as raised:
-        parse_job_message(body)
+        parse_job_message(_read(name))
 
-    assert secret not in str(raised.value)
+    text = str(raised.value)
+    secret = _secret(name)
+    assert secret not in text
     assert secret not in repr(raised.value)
+    assert len(text) < _MAX_FAILURE_LENGTH
+
+
+def test_a_validation_failure_suppresses_the_pydantic_error() -> None:
+    """The wrap is `from None`, so the pydantic error is not left in the chain.
+
+    Pydantic's own rendering echoes the input it refused, so an error that
+    chained it would print a base64 photo out of a `logging.exception`.
+    """
+    with pytest.raises(ContractError) as raised:
+        parse_job_message(_read("job_base64_image.json"))
+
+    assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__ is True
+
+
+def test_a_long_version_is_truncated_rather_than_copied_into_the_failure() -> None:
+    """A version is worth quoting; a payload under that key is not.
+
+    The sender decides what sits in `schema_version`, so the quote is bounded:
+    an operator sees enough of a wrong version to recognise it, and a body
+    cannot ride into a log line through this field.
+    """
+    version = "https://s3.us-west-004.backblazeb2.com/x?X-Amz-Signature=" + "6b1f" * 50_000
+    payload = _load("job_valid.json") | {"schema_version": version}
+
+    with pytest.raises(UnknownSchemaVersionError) as raised:
+        parse_job_message(json.dumps(payload))
+
+    text = str(raised.value)
+    assert version not in text
+    assert "https://s3.us-west-004" in text, "a string version keeps a usable echo"
+    assert len(text) < _MAX_FAILURE_LENGTH
+
+
+def test_a_pathologically_nested_body_is_refused_like_any_other() -> None:
+    """Deep nesting exhausts the decoder's stack, and that is still a refusal.
+
+    A consumer classifies by catching `ContractError`; a `RecursionError` that
+    escaped here would be retried instead, until the redrive policy collected
+    the message.
+    """
+    with pytest.raises(ContractError) as raised:
+        parse_job_message("[" * 200_000 + "]" * 200_000)
+
+    assert raised.value.permanent is True
 
 
 def test_a_body_that_is_not_json_is_refused_without_being_echoed() -> None:

@@ -100,10 +100,11 @@ makes the list readable as a ranking. Which `error` code pairs with the
 `failed` status is the producer's obligation for the same reason; the model
 does not cross-check the two fields.
 
-**A result is published for every terminal outcome.** A photo with no faces and
-a photo whose faces match nobody both produce `completed` with an empty `matches`
-list — that is how Events tells "processed, nothing found" apart from "still
-pending". Only a permanent failure produces `failed`.
+**A result is published for every terminal outcome.** A photo with no faces
+(`result_valid_no_matches.json`) and a photo whose faces match nobody
+(`result_valid_nobody_matched.json`) both produce `completed` with an empty
+`matches` list — that is how Events tells "processed, nothing found" apart from
+"still pending". Only a permanent failure produces `failed`.
 
 `status` never takes a third value. The database's own row state
 (`database.models.JobStatus`) has a `processing` member, which describes a job
@@ -145,9 +146,13 @@ Enforced by `schemas/messages.py` for both directions:
   looks legitimate *inside* a legitimate field, so the unknown-field check passes
   it straight through; this is the guard that refuses it. It is a separate check
   from the one above, and both are needed.
-- A failure carries neither the body nor any part of it: an error names the
-  field that failed and why, never the value it held, which is what keeps a
-  base64 photo or a signed URL out of whatever logs a failure.
+- A failure carries neither the body nor the value behind it: an error names the
+  field that failed and why, and the underlying validation error — which does
+  echo the input it refused — is described and dropped rather than chained.
+  The one caller value that reaches a failure is `schema_version`: a *string* is
+  quoted up to 64 characters, and any other JSON shape is named only by its type
+  (`a JSON dict`). That bound is what keeps a base64 photo or a signed URL out of
+  whatever logs a failure, including when either is smuggled through that field.
 
 ### Unknown version
 
@@ -157,6 +162,11 @@ of its own rather than the base `ContractError` because a message from a future
 or foreign contract is not corrupt, and a consumer may want to count it apart.
 It is **not** retried: redelivering it cannot teach this deployment a version it
 does not have.
+
+That failure quotes the version it received, up to 64 characters when it is a
+string — a wrong version is exactly what an operator needs to see, and a version
+is short — and names only the JSON type when it is not (`a JSON dict`), since a
+field's name says nothing about what a sender put in it.
 
 ## Invalid examples
 
@@ -171,15 +181,18 @@ demonstrates. All of these are refused.
 | `job_missing_bucket.json` | No `bucket`; the location is two separate required fields. |
 | `job_missing_object_key.json` | No `object_key`; the location is two separate required fields. |
 | `job_unknown_version.json` | `schema_version` is `"2.0"`, a contract this service does not implement. |
+| `job_version_is_an_object.json` | `schema_version` is an object — carrying image bytes — rather than a version string. |
+| `job_signed_url_in_schema_version.json` | `schema_version` is a presigned URL rather than a version string. |
 | `job_signed_url_in_bucket.json` | `bucket` holds an `https://` URL instead of a bare bucket name. |
 | `job_signed_url_in_object_key.json` | `object_key` holds a presigned URL, signature and credentials included. |
 | `job_base64_image.json` | The body carries the photo itself, base64, in an extra `image_base64` field. |
 | `job_not_an_object.json` | Valid JSON, but an array: this contract is one message, not a batch. |
 | `result_processing_status.json` | `status` is `"processing"`, which is a database row state and never a message state. |
 
-Valid examples are `job_valid.json`, `result_valid.json` and
-`result_valid_no_matches.json` — the last being the `completed` result with an
-empty `matches` list.
+Valid examples are `job_valid.json`, `result_valid.json`,
+`result_valid_no_matches.json` and `result_valid_nobody_matched.json` — the last
+two being the `completed` result with an empty `matches` list, once with no faces
+found and once with faces that matched nobody.
 
 ## Failure classification
 
