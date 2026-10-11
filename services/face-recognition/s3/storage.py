@@ -143,7 +143,7 @@ _KNOWN_ERROR_CODES = _NOT_FOUND_CODES | _ACCESS_DENIED_CODES | _TRANSIENT_CODES
 # underneath it. The base class is wider than that list on purpose — it also holds
 # failures that are not transport-shaped, ParamValidationError and
 # NoCredentialsError among them — and naming it costs nothing: everything raised
-# inside the request block that the base does not cover lands on the same
+# inside the request block that no earlier clause classifies lands on the same
 # TransientStorageError by way of the catch-all at the end of download_image. The
 # reference is parsed before that block and is typed where it is refused, so the
 # catch-all never has to cover it. CancelledError is deliberately absent: it is
