@@ -1,0 +1,449 @@
+"""Unit tests for the inference boundary in ``indexer/inference``.
+
+``face_recognition`` is replaced in ``sys.modules`` before the engine imports it,
+so nothing here needs a dlib build or a photograph: the stub decides what the
+library returns, which is the only way to reach the failure paths — a vector of
+the wrong size, a non-finite one, a library that raises mid-call.
+
+That the failures raise at all is the point of most of these tests. The engine
+this replaces logged a wrong or non-finite vector and returned it anyway, and let
+an encoding exception escape as ``UnboundLocalError``, so a bad vector reached
+the index and read downstream as "no match".
+
+The names here are a contract: the signup path, the pipeline and the readiness
+endpoint are written against ``FaceEngine``, ``DetectedFace`` and
+``InferenceError``.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from indexer.inference import DetectedFace, FaceEngine, InferenceEngine, InferenceError
+
+pytestmark = pytest.mark.unit
+
+_DIM = 128
+_BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
+_OTHER_BOX = (100, 190, 180, 120)
+_SERVICE_ROOT = Path(__file__).parents[1]
+
+
+def _image(*, blue: int = 10, green: int = 50, red: int = 200) -> np.ndarray:
+    """A solid BGR image, as OpenCV decodes one. Channel means drive the colour check."""
+    image = np.zeros((120, 100, 3), dtype=np.uint8)
+    image[:, :, 0], image[:, :, 1], image[:, :, 2] = blue, green, red
+    return image
+
+
+def _vector(*, seed: int = 0, dim: int = _DIM) -> np.ndarray:
+    """A raw vector shaped like dlib's output: float64, unnormalised."""
+    return np.random.RandomState(seed).randn(dim).astype(np.float64)
+
+
+def _normalised(vector: np.ndarray) -> np.ndarray:
+    return (vector / np.linalg.norm(vector)).astype(np.float32)
+
+
+def _arrange(fr: SimpleNamespace, *, locations=(), encodings=()) -> None:
+    fr.face_locations.return_value = list(locations)
+    fr.face_encodings.return_value = list(encodings)
+
+
+@pytest.fixture
+def fr(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A stubbed ``face_recognition`` module, in place before the engine imports it."""
+    stub = SimpleNamespace(
+        face_locations=MagicMock(return_value=[]),
+        face_encodings=MagicMock(return_value=[]),
+    )
+    monkeypatch.setitem(sys.modules, "face_recognition", stub)
+    return stub
+
+
+@pytest.fixture
+def engine(fr: SimpleNamespace) -> InferenceEngine:
+    """An initialised engine, with the warm-up's library calls cleared."""
+    instance = InferenceEngine()
+    instance.initialize()
+    fr.face_locations.reset_mock()
+    fr.face_encodings.reset_mock()
+    return instance
+
+
+# ── The contract ──────────────────────────────────────────────────────────────
+
+
+class _StandInEngine:
+    """What the pipeline and readiness tests replace the engine with.
+
+    A plain boolean, not a property: the protocol has to accept both.
+    """
+
+    def __init__(self) -> None:
+        self.is_initialized = False
+
+    def initialize(self) -> None:
+        self.is_initialized = True
+
+    def detect(self, image: np.ndarray) -> list[DetectedFace]:
+        return []
+
+    def embed(self, image: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
+        return np.zeros(_DIM, dtype=np.float32)
+
+
+def test_the_dlib_engine_satisfies_the_protocol(engine: InferenceEngine) -> None:
+    assert isinstance(engine, FaceEngine)
+
+
+def test_a_stand_in_engine_satisfies_the_protocol() -> None:
+    assert isinstance(_StandInEngine(), FaceEngine)
+
+
+def test_detected_face_carries_a_stable_index_a_box_and_a_score() -> None:
+    embedding = _vector()
+    face = DetectedFace(index=2, bbox=_BOX, embedding=embedding, confidence=1.0)
+
+    assert face.index == 2
+    assert face.bbox == _BOX
+    assert face.embedding is embedding
+    assert face.confidence == 1.0
+
+
+def test_detected_face_cannot_be_mutated() -> None:
+    face = DetectedFace(index=0, bbox=_BOX, embedding=_vector(), confidence=1.0)
+
+    with pytest.raises(FrozenInstanceError):
+        face.index = 1  # ty: ignore[invalid-assignment]
+
+
+def test_importing_the_module_does_not_load_the_model() -> None:
+    """dlib is imported by ``initialize``, so an import stays cheap and side-effect free."""
+    code = "import sys, indexer.inference; print('face_recognition' in sys.modules)"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=_SERVICE_ROOT,
+        check=True,
+    )
+
+    assert result.stdout.strip() == "False"
+
+
+# ── initialize ────────────────────────────────────────────────────────────────
+
+
+def test_the_engine_starts_uninitialised(fr: SimpleNamespace) -> None:
+    assert InferenceEngine().is_initialized is False
+
+
+def test_initialize_loads_the_model_and_reports_it(fr: SimpleNamespace) -> None:
+    instance = InferenceEngine()
+    instance.initialize()
+
+    assert instance.is_initialized is True
+
+
+def test_initialize_warms_the_model(fr: SimpleNamespace) -> None:
+    """One detection runs at startup, so a model that loads but cannot run fails now."""
+    InferenceEngine().initialize()
+
+    assert fr.face_locations.call_count == 1
+
+
+def test_initialize_is_idempotent(fr: SimpleNamespace) -> None:
+    instance = InferenceEngine()
+    instance.initialize()
+    instance.initialize()
+
+    assert instance.is_initialized is True
+    assert fr.face_locations.call_count == 1
+
+
+def test_constructing_the_engine_touches_the_model_not_at_all(fr: SimpleNamespace) -> None:
+    InferenceEngine()
+
+    assert fr.face_locations.call_count == 0
+    assert fr.face_encodings.call_count == 0
+
+
+def test_initialize_raises_when_the_library_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "face_recognition", None)  # importing this raises
+
+    with pytest.raises(InferenceError, match="could not be loaded"):
+        InferenceEngine().initialize()
+
+
+def test_initialize_raises_when_the_model_cannot_run(fr: SimpleNamespace) -> None:
+    fr.face_locations.side_effect = RuntimeError("dlib is broken")
+
+    with pytest.raises(InferenceError, match="could not be loaded"):
+        InferenceEngine().initialize()
+
+
+def test_a_failed_initialize_leaves_the_engine_unusable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "face_recognition", None)
+    instance = InferenceEngine()
+
+    with pytest.raises(InferenceError):
+        instance.initialize()
+
+    assert instance.is_initialized is False
+    with pytest.raises(InferenceError, match="not initialized"):
+        instance.detect(_image())
+
+
+# ── detect ────────────────────────────────────────────────────────────────────
+
+
+def test_detect_before_initialize_raises(fr: SimpleNamespace) -> None:
+    with pytest.raises(InferenceError, match="not initialized"):
+        InferenceEngine().detect(_image())
+
+
+def test_detect_returns_nothing_when_there_is_no_face(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    """Zero faces is a valid outcome — no match, not a failure."""
+    _arrange(fr, locations=[])
+
+    assert engine.detect(_image()) == []
+    fr.face_encodings.assert_not_called()
+
+
+def test_detect_returns_one_face_per_detection(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(
+        fr,
+        locations=[_BOX, _OTHER_BOX, (200, 260, 280, 210)],
+        encodings=[_vector(seed=1), _vector(seed=2), _vector(seed=3)],
+    )
+
+    faces = engine.detect(_image())
+
+    assert [face.index for face in faces] == [0, 1, 2]
+    assert [face.bbox for face in faces] == [_BOX, _OTHER_BOX, (200, 260, 280, 210)]
+    assert all(face.confidence > 0 for face in faces)
+
+
+def test_detect_keeps_each_embedding_with_its_own_face(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    first, second = _vector(seed=1), _vector(seed=2)
+    _arrange(fr, locations=[_BOX, _OTHER_BOX], encodings=[first, second])
+
+    faces = engine.detect(_image())
+
+    assert np.allclose(faces[0].embedding, _normalised(first), atol=1e-6)
+    assert np.allclose(faces[1].embedding, _normalised(second), atol=1e-6)
+    assert not np.allclose(faces[0].embedding, faces[1].embedding)
+
+
+def test_detect_returns_normalised_float32_embeddings(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(fr, locations=[_BOX], encodings=[_vector() * 1000])  # far from unit length
+
+    embedding = engine.detect(_image())[0].embedding
+
+    assert embedding.shape == (_DIM,)
+    assert embedding.dtype == np.float32
+    assert abs(float(np.linalg.norm(embedding)) - 1.0) < 1e-5
+
+
+def test_detect_raises_on_a_wrong_dimension_embedding(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    """Regression: the old engine logged the mismatch and returned the vector anyway."""
+    _arrange(fr, locations=[_BOX], encodings=[_vector(dim=512)])
+
+    with pytest.raises(InferenceError, match="128-D"):
+        engine.detect(_image())
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf], ids=["nan", "inf", "-inf"])
+def test_detect_raises_on_a_non_finite_embedding(
+    engine: InferenceEngine, fr: SimpleNamespace, bad: float
+) -> None:
+    """Regression: the old engine logged this and returned the vector anyway."""
+    vector = _vector()
+    vector[0] = bad
+    _arrange(fr, locations=[_BOX], encodings=[vector])
+
+    with pytest.raises(InferenceError, match="non-finite"):
+        engine.detect(_image())
+
+
+def test_detect_raises_when_the_detector_fails(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    fr.face_locations.side_effect = RuntimeError("dlib exploded")
+
+    with pytest.raises(InferenceError, match="detection failed"):
+        engine.detect(_image())
+
+
+def test_detect_raises_when_the_encoder_fails(engine: InferenceEngine, fr: SimpleNamespace) -> None:
+    """Regression: this used to escape as ``UnboundLocalError`` — ``encodings`` was
+    bound inside the ``try`` and read after the ``except``."""
+    _arrange(fr, locations=[_BOX])
+    fr.face_encodings.side_effect = RuntimeError("dlib exploded")
+
+    with pytest.raises(InferenceError, match="encoding failed"):
+        engine.detect(_image())
+
+
+def test_detect_raises_when_a_face_has_no_embedding(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    """Two boxes, one vector: the second face must not inherit the first's embedding."""
+    _arrange(fr, locations=[_BOX, _OTHER_BOX], encodings=[_vector()])
+
+    with pytest.raises(InferenceError, match="2 faces but the encoder produced 1"):
+        engine.detect(_image())
+
+
+def test_detect_rejects_an_image_that_is_not_hxwxc(engine: InferenceEngine) -> None:
+    with pytest.raises(InferenceError, match="HxWx3"):
+        engine.detect(np.zeros((120, 100), dtype=np.uint8))
+
+
+def test_detect_hands_the_library_rgb(engine: InferenceEngine, fr: SimpleNamespace) -> None:
+    """OpenCV decodes to BGR; the model was trained on RGB."""
+    _arrange(fr, locations=[])
+
+    engine.detect(_image(blue=200, green=50, red=10))
+
+    passed = fr.face_locations.call_args[0][0]
+    assert int(passed[:, :, 0].mean()) < 50  # blue was channel 0, and is now last
+
+
+def test_detect_leaves_an_rgb_image_alone(engine: InferenceEngine, fr: SimpleNamespace) -> None:
+    _arrange(fr, locations=[])
+
+    engine.detect(_image(blue=10, green=50, red=200))
+
+    passed = fr.face_locations.call_args[0][0]
+    assert int(passed[:, :, 2].mean()) > 150  # red is still channel 2
+
+
+def test_detect_uses_the_configured_detector(fr: SimpleNamespace) -> None:
+    instance = InferenceEngine(detection_model="cnn")
+    instance.initialize()
+    _arrange(fr, locations=[])
+    fr.face_locations.reset_mock()
+
+    instance.detect(_image())
+
+    assert fr.face_locations.call_args.kwargs["model"] == "cnn"
+
+
+def test_detect_uses_the_configured_jitter_count(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(fr, locations=[_BOX], encodings=[_vector()])
+
+    engine.detect(_image())
+
+    assert fr.face_encodings.call_args.kwargs["num_jitters"] == 1
+
+
+def test_detect_uses_a_custom_embedding_dimension(fr: SimpleNamespace) -> None:
+    instance = InferenceEngine(embedding_dim=512)
+    instance.initialize()
+    _arrange(fr, locations=[_BOX], encodings=[_vector(dim=512)])
+
+    assert instance.detect(_image())[0].embedding.shape == (512,)
+
+
+def test_failure_messages_never_carry_the_embedding(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    """Embeddings must not leak into logs or error messages."""
+    _arrange(fr, locations=[_BOX], encodings=[np.full(512, 12345.0)])
+
+    with pytest.raises(InferenceError) as excinfo:
+        engine.detect(_image())
+
+    assert "12345" not in str(excinfo.value)
+    assert "(512,)" in str(excinfo.value)  # the shape is named, the values are not
+
+
+# ── embed ─────────────────────────────────────────────────────────────────────
+
+
+def test_embed_before_initialize_raises(fr: SimpleNamespace) -> None:
+    with pytest.raises(InferenceError, match="not initialized"):
+        InferenceEngine().embed(_image(), _BOX)
+
+
+def test_embed_returns_a_normalised_float32_vector(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(fr, encodings=[_vector() * 1000])
+
+    embedding = engine.embed(_image(), _BOX)
+
+    assert embedding.shape == (_DIM,)
+    assert embedding.dtype == np.float32
+    assert abs(float(np.linalg.norm(embedding)) - 1.0) < 1e-5
+
+
+def test_embed_asks_the_library_for_exactly_the_given_box(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(fr, encodings=[_vector()])
+    image = _image()
+
+    engine.embed(image, _BOX)
+
+    assert fr.face_encodings.call_args.kwargs["known_face_locations"] == [_BOX]
+    assert fr.face_encodings.call_args[0][0].shape == image.shape
+    assert fr.face_locations.call_count == 0  # a box is given, so nothing is searched for
+
+
+def test_embed_raises_on_a_wrong_dimension_embedding(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(fr, encodings=[_vector(dim=512)])
+
+    with pytest.raises(InferenceError, match="128-D"):
+        engine.embed(_image(), _BOX)
+
+
+def test_embed_raises_on_a_non_finite_embedding(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    vector = _vector()
+    vector[-1] = np.nan
+    _arrange(fr, encodings=[vector])
+
+    with pytest.raises(InferenceError, match="non-finite"):
+        engine.embed(_image(), _BOX)
+
+
+def test_embed_raises_when_the_encoder_produces_nothing(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(fr, encodings=[])
+
+    with pytest.raises(InferenceError, match="expected one embedding"):
+        engine.embed(_image(), _BOX)
+
+
+def test_embed_raises_when_the_encoder_fails(engine: InferenceEngine, fr: SimpleNamespace) -> None:
+    fr.face_encodings.side_effect = RuntimeError("dlib exploded")
+
+    with pytest.raises(InferenceError, match="encoding failed"):
+        engine.embed(_image(), _BOX)
