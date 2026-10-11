@@ -76,7 +76,16 @@ def upgrade() -> None:
         sa.Column("job_key", sa.Text(), nullable=False),
         sa.Column("event_id", sa.Text(), nullable=False),
         sa.Column("photo_id", sa.Text(), nullable=False),
-        sa.Column("status", sa.Text(), nullable=False),  # processing | completed | failed
+        # The values are literals, not `JobStatus` imported from the models:
+        # this revision is a frozen snapshot of the schema, and a revision that
+        # reads live application code changes meaning the next time the model
+        # does. Lowercase because the model's `values_callable` stores the
+        # members' values rather than their names.
+        sa.Column(
+            "status",
+            sa.Enum("processing", "completed", "failed", name="job_status"),
+            nullable=False,
+        ),
         # SQS message id of the published result; NULL until the match completes.
         sa.Column("result_id", sa.Text(), nullable=True),
         sa.Column(
@@ -94,4 +103,7 @@ def downgrade() -> None:
     op.drop_index("ix_user_face_embeddings_hnsw", table_name="user_face_embeddings")
     op.drop_table("user_face_embeddings")
     op.drop_table("processed_jobs")
+    # `drop_table` does not drop the type that column created, and one left
+    # behind makes the next `upgrade` fail on "type job_status already exists".
+    op.execute("DROP TYPE IF EXISTS job_status")
     op.execute("DROP EXTENSION IF EXISTS vector;")
