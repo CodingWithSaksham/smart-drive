@@ -109,10 +109,30 @@ def _published(publisher: StubPublisher) -> dict[str, Any]:
 
 
 def _assert_absent(body: str, *secrets: str) -> None:
-    """None of ``secrets`` appears in the published body."""
+    """None of ``secrets`` occurs in the published body's strings, decoded.
+
+    The search reads the body through ``json.loads`` rather than scanning the
+    serialised text, because JSON escaping defeats a literal search: a secret
+    carrying a quote, a backslash or a control character is written in another
+    spelling, so ``secret in body`` would be false while the value sits in the
+    payload whole. Decoding compares the needle against what a consumer actually
+    reads.
+    """
+    decoded = json.loads(body)
     for secret in secrets:
         assert secret, "an empty secret would pass vacuously"
-        assert secret not in body, f"the payload carried {secret!r}"
+        assert not _occurs(decoded, secret), f"the payload carried {secret!r}"
+
+
+def _occurs(node: Any, needle: str) -> bool:
+    """Whether ``needle`` occurs in any string of the decoded JSON ``node``."""
+    if isinstance(node, str):
+        return needle in node
+    if isinstance(node, dict):
+        return any(_occurs(key, needle) or _occurs(value, needle) for key, value in node.items())
+    if isinstance(node, list):
+        return any(_occurs(item, needle) for item in node)
+    return False
 
 
 # ── Every terminal outcome publishes ─────────────────────────────────────────
@@ -217,6 +237,39 @@ async def test_a_failure_publishes_the_code_the_caller_handed_it(
     assert payload["matches"] == []
 
 
+async def test_an_empty_code_is_still_a_failure(job: JobMessage, publisher: StubPublisher) -> None:
+    """``error`` is compared against ``None``, not against truth.
+
+    An empty string is a code the caller handed over — a broken or trimmed one,
+    but the classification said "failed", and a status derived from ``if error``
+    would publish ``completed`` beside it. The contract pairs the two fields,
+    with ``error`` null exactly when the status is ``completed``, so the sentinel
+    is what the status hangs on.
+    """
+    await publish_result(job, error="", publisher=publisher)
+
+    payload = _published(publisher)
+    assert payload["status"] == "failed"
+    assert payload["error"] == ""
+
+
+async def test_a_result_without_a_count_reports_zero(
+    job: JobMessage, publisher: StubPublisher
+) -> None:
+    """A caller that counted nothing omits the count, and zero is what is published.
+
+    This is the shape a failure before detection takes — the code alone — and
+    the default is the contract's own word for "nobody found", not a number this
+    stage derives from the job: any other default would report a face count
+    nobody observed.
+    """
+    await publish_result(job, error="invalid_image", publisher=publisher)
+
+    payload = _published(publisher)
+    assert payload["faces_detected"] == 0
+    assert payload["status"] == "failed"
+
+
 async def test_an_exception_is_not_a_code_and_cannot_be_published_as_one(
     job: JobMessage, publisher: StubPublisher
 ) -> None:
@@ -315,7 +368,46 @@ async def test_the_matches_are_published_in_the_order_they_were_handed(
     assert [entry["user_id"] for entry in published] == [str(_OTHER_USER), str(_USER)]
 
 
+async def test_a_distance_is_published_with_its_full_precision(
+    job: JobMessage, publisher: StubPublisher
+) -> None:
+    """The distance goes on the wire as it arrived — not rounded, not reformatted.
+
+    A distance is a ranking, so rounding it moves matches past each other by an
+    amount the caller never decided; the value is the index's own comparison and
+    this stage is not a place that alters it. The value below has more precision
+    than any rounding would keep, which is what makes the pass-through visible.
+    """
+    distance = 0.12345678901234568
+
+    await publish_result(
+        job,
+        faces_detected=1,
+        matches=[Match(user_id=_USER, distance=distance)],
+        publisher=publisher,
+    )
+
+    assert _published(publisher)["matches"][0]["distance"] == distance
+
+
 # ── What may never go on the wire ────────────────────────────────────────────
+
+
+def test_the_leak_search_is_not_defeated_by_json_escaping() -> None:
+    """A needle the wire escapes is still found, because the search reads the payload.
+
+    A literal search of the serialised text is defeated by JSON escaping: a
+    secret carrying a quote, a backslash or a control character is written in
+    another spelling, so ``secret in body`` is false while ``json.loads(body)``
+    holds the value whole — the assertion would pass on a genuine leak. The body
+    here is the spelling escaping produces; the search must still see the needle
+    a consumer would read.
+    """
+    needle = 'p"a\\s\ns'
+    body = json.dumps({"job_key": needle})
+
+    with pytest.raises(AssertionError):
+        _assert_absent(body, needle)
 
 
 class _JobWithMoreThanTheContract(JobMessage):
