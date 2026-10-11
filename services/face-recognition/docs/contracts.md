@@ -211,20 +211,29 @@ found and once with faces that matched nobody.
 
 ## Failure classification
 
-The consumer has to split every failure into **permanent** (publish a terminal
-`failed` result, then delete the message — do not retry) and **transient**
-(leave it, let SQS redeliver).
+`indexer/sqs.py` splits every failure of a **parsed** job into **permanent** —
+publish a terminal `failed` result carrying the failure's code, then delete the
+message, do not retry — and **transient**, which publishes nothing and leaves the
+message for SQS to redeliver.
 
-Every failure this contract raises is **permanent**: an unparseable body, a
-missing field, an unknown version and a location carrying a URL will not succeed
-on a retry. `ContractError.permanent` is `True` and its subclasses inherit it, so
-the consumer classifies by the type it caught (`isinstance(error, ContractError)`)
-and needs no lookup table. `ContractError.code` is the machine-readable name a
-`failed` result carries in its `error` field — `invalid_message` for the base,
+A message that **never parsed** is a third case, and neither half of that rule
+applies to it. A result carries `job_key`, `event_id` and `photo_id` as required
+fields, and a body that failed validation holds none of them, so there is nothing
+to correlate a result with and nobody to tell: no result is published, the
+message is not deleted, and the failure's bounded `code` is logged and counted
+while the message stays for redrive. An unparseable body, a missing field, an
+unknown version and a location carrying a URL are all permanent — none will
+succeed on a retry — and all take that path. `ContractError.code` is the name
+they are counted and logged under: `invalid_message` for the base,
 `unknown_schema_version` for an unrecognised version.
 
 The transient side of the taxonomy — a network error, B2 returning 5xx, a
 database that is down — belongs to the storage and inference layers, which raise
-their own types under their own rules. Combining the two taxonomies is the
-consumer's job and is not built yet; the queue's `maxReceiveCount` and redrive
-policy are deployment-owned and are not part of this contract.
+their own types under their own rules; two failures on the matching path carry
+neither a code nor a polarity and are classified explicitly by the consumer
+(`InferenceError` transient, `IncompatibleVectorError` permanent). The queue's
+`maxReceiveCount` and redrive policy are deployment-owned and are not part of
+this contract — but they are what the consumer reads to learn which delivery is
+the last one, and on that delivery a transient failure is published as terminal
+so Events is not left waiting for a result that SQS will never let through
+again.
