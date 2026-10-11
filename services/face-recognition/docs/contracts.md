@@ -216,6 +216,12 @@ publish a terminal `failed` result carrying the failure's code, then delete the
 message, do not retry — and **transient**, which publishes nothing and leaves the
 message for SQS to redeliver.
 
+One delivery is excepted from the delete in **either** polarity: the one whose
+`ApproximateReceiveCount` has reached the redrive policy's `maxReceiveCount`.
+Redrive will not repeat it, so the message is left for the DLQ rather than
+acknowledged and the delivery is counted as a DLQ event — for a permanent failure
+as much as for a transient failure that has run out of attempts.
+
 A message that **never parsed** is a third case, and neither half of that rule
 applies to it. A result carries `job_key`, `event_id` and `photo_id` as required
 fields, and a body that failed validation holds none of them, so there is nothing

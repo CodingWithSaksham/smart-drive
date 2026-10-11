@@ -102,8 +102,8 @@ class ProcessedJob(Base):
         nullable=False,
     )
     # SQS message ID of the published result — a completed or a failed one, since
-    # both are published. NULL until one has been sent, and until then the row is
-    # not terminal.
+    # both are published. NULL when nothing has been sent yet, and also when the
+    # queue answered without an id, so NULL does not imply the row is not terminal.
     result_id: Mapped[str | None] = Column(Text, nullable=True)
     received_at: Mapped[datetime] = Column(
         DateTime(timezone=True),

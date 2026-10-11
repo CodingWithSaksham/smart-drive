@@ -72,8 +72,8 @@ wait and the visibility timeout all come from ``config``.
 
 The counters on :class:`JobConsumer` are what an operator watches until the
 observability task exports them as metrics: messages received, results published,
-duplicates acknowledged, jobs deferred for redelivery, jobs refused outright, and
-deliveries that reached their last attempt.
+duplicates acknowledged, jobs deferred for redelivery, jobs refused outright,
+deliveries that reached their last attempt, and job keys a second photo reused.
 """
 
 from __future__ import annotations
