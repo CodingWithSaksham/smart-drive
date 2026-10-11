@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from auth.exceptions import UnauthorizedException
 from config import Config
+from indexer.inference import InferenceEngine
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -42,6 +43,16 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
         yield session
 
 
+def get_face_engine(request: Request) -> InferenceEngine:
+    """The process-wide engine the lifespan built and initialized.
+
+    One engine per process: loading dlib's detector and weights costs far more
+    than a request, and a model loaded per request would be a new copy of the
+    same bytes each time.
+    """
+    return request.app.state.face_engine
+
+
 def get_current_user_id(request: Request) -> str:
     """The authenticated user's id: the verified token's ``sub`` claim.
 
@@ -58,4 +69,5 @@ def get_current_user_id(request: Request) -> str:
 ConfigDep = Annotated[Config, Depends(get_config)]
 CurrentUserIdDep = Annotated[str, Depends(get_current_user_id)]
 EngineDep = Annotated[AsyncEngine, Depends(get_engine)]
+FaceEngineDep = Annotated[InferenceEngine, Depends(get_face_engine)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]

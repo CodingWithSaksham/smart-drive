@@ -2,7 +2,8 @@
 
 They exist so no route reaches for a module-level engine: each reads
 ``request.app.state``, which the lifespan fills in and a test can replace per
-app. No connection is opened here — an engine is lazy until it is queried.
+app. No connection is opened here — an engine is lazy until it is queried, and
+a face engine loads its model only when ``initialize`` is called.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from starlette.requests import Request
 
-from api.deps import get_engine, get_session
+from api.deps import get_engine, get_face_engine, get_session
+from indexer.inference import InferenceEngine
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -35,6 +37,7 @@ async def app() -> AsyncIterator[FastAPI]:
     app = FastAPI()
     app.state.engine = create_async_engine(DSN)
     app.state.session_factory = async_sessionmaker(app.state.engine)
+    app.state.face_engine = InferenceEngine()
     try:
         yield app
     finally:
@@ -59,6 +62,13 @@ def test_get_engine_returns_the_applications_engine(app: FastAPI) -> None:
     engine: AsyncEngine = get_engine(request_for(app))
 
     assert engine is app.state.engine
+
+
+def test_get_face_engine_returns_the_applications_engine(app: FastAPI) -> None:
+    """One engine per process, not one per request: the model is the expensive part."""
+    engine: InferenceEngine = get_face_engine(request_for(app))
+
+    assert engine is app.state.face_engine
 
 
 async def test_get_session_yields_a_session_from_the_applications_factory(app: FastAPI) -> None:
