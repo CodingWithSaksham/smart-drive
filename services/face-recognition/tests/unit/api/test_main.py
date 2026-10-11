@@ -65,6 +65,7 @@ _ERROR_CODES = (
     "image_too_large",
     "image_too_many_pixels",
     "unreadable_image",
+    "unknown_image_size",
     "no_face_detected",
     "multiple_faces_detected",
     "inference_failed",
@@ -462,8 +463,17 @@ def _over_the_pixel_limit(engine: StubEngine, repository: StubRepository, app: F
     return _png_bytes(_rgb(size=16))
 
 
-def _not_an_image(engine: StubEngine, repository: StubRepository, app: FastAPI) -> bytes:
+def _an_unmeasurable_image(engine: StubEngine, repository: StubRepository, app: FastAPI) -> bytes:
+    """Bytes whose size no header parser can establish — refused, not decoded."""
     return b"this is not an image"
+
+
+def _a_body_the_decoder_cannot_read(
+    engine: StubEngine, repository: StubRepository, app: FastAPI
+) -> bytes:
+    """A PNG truncated inside its data stream: the size is known, the data is not."""
+    data = _png_bytes(_rgb())
+    return data[: len(data) // 2]
 
 
 def _no_face(engine: StubEngine, repository: StubRepository, app: FastAPI) -> bytes:
@@ -510,7 +520,8 @@ def _an_unmapped_failure(engine: StubEngine, repository: StubRepository, app: Fa
     [
         pytest.param(_over_the_size_limit, 413, "image_too_large", id="over-size-limit"),
         pytest.param(_over_the_pixel_limit, 413, "image_too_many_pixels", id="over-pixel-limit"),
-        pytest.param(_not_an_image, 400, "unreadable_image", id="not-an-image"),
+        pytest.param(_an_unmeasurable_image, 400, "unknown_image_size", id="unmeasurable"),
+        pytest.param(_a_body_the_decoder_cannot_read, 400, "unreadable_image", id="unreadable"),
         pytest.param(_no_face, 422, "no_face_detected", id="no-face"),
         pytest.param(_several_faces, 422, "multiple_faces_detected", id="several-faces"),
         pytest.param(_a_broken_engine, 503, "inference_failed", id="inference-failed"),

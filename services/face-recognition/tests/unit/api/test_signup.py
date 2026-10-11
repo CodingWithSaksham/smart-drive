@@ -39,6 +39,7 @@ from api.exceptions import (
     NoFaceDetectedError,
     PersistenceFailedError,
     SignupError,
+    UnknownImageSizeError,
     UnreadableImageError,
 )
 from config import Config, config
@@ -256,11 +257,12 @@ async def test_an_upload_at_the_size_limit_is_not_rejected_as_too_large(
     """The limit is a bound, not a threshold: the limit itself is allowed through.
 
     The bytes here are not an image, so the failure that comes back is the
-    decode's — which is exactly what says the size check let them past.
+    decode's — the size that could not be established — which is exactly what
+    says the byte check let them past.
     """
     settings = config.model_copy(update={"max_image_size_mb": 1})
 
-    with pytest.raises(UnreadableImageError):
+    with pytest.raises(UnknownImageSizeError):
         await _register(
             _upload(b"\x00" * _BYTES_PER_MB),
             engine=engine,
@@ -348,11 +350,37 @@ async def test_an_oversize_header_is_refused_before_the_image_is_decoded(
 
 
 @pytest.mark.parametrize("data", [b"this is not an image", b"", b"\x89PNG truncated"])
-async def test_bytes_that_are_not_a_decodable_image_are_rejected_with_their_own_code(
+async def test_bytes_whose_size_cannot_be_established_are_rejected_with_their_own_code(
     data: bytes, engine: StubEngine, repository: StubRepository, session: AsyncMock
 ) -> None:
-    with pytest.raises(UnreadableImageError) as caught:
+    """The pixel cap could not answer for these, so they are refused, not decoded.
+
+    They decode to nothing anyway, but that is not the reason for the refusal and
+    not what the client is told: the size could not be established, so nothing
+    bounded the raster they would have become. The distinction matters on a
+    format cv2 *does* decode and Pillow does not, where passing the file down
+    would allocate an unbounded bitmap.
+    """
+    with pytest.raises(UnknownImageSizeError) as caught:
         await _register(_upload(data), engine=engine, session=session)
+
+    assert caught.value.code == "unknown_image_size"
+    assert engine.images == []
+    assert repository.calls == []
+
+
+async def test_a_body_the_decoder_cannot_read_is_rejected_as_unreadable(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """The header parsed, so the size was established — the data does not decode.
+
+    A PNG truncated inside its data stream is the separation between this failure
+    and the one above: the pixel cap answered, so the upload is refused for what
+    it holds rather than for what could not be measured.
+    """
+    data = _png_bytes(_rgb())
+    with pytest.raises(UnreadableImageError) as caught:
+        await _register(_upload(data[: len(data) // 2]), engine=engine, session=session)
 
     assert caught.value.code == "unreadable_image"
     assert engine.images == []
@@ -445,7 +473,9 @@ def _over_the_size_limit(
     )
 
 
-def _not_an_image(engine: StubEngine, repository: StubRepository) -> tuple[Config, UploadFile]:
+def _an_unmeasurable_image(
+    engine: StubEngine, repository: StubRepository
+) -> tuple[Config, UploadFile]:
     return config, _upload(b"this is not an image")
 
 
@@ -485,7 +515,7 @@ def _a_broken_database(engine: StubEngine, repository: StubRepository) -> tuple[
     "prepare",
     [
         pytest.param(_over_the_size_limit, id="over-size-limit"),
-        pytest.param(_not_an_image, id="not-an-image"),
+        pytest.param(_an_unmeasurable_image, id="unmeasurable-image"),
         pytest.param(_over_the_pixel_limit, id="over-pixel-limit"),
         pytest.param(_no_face, id="no-face"),
         pytest.param(_several_faces, id="several-faces"),
@@ -795,6 +825,7 @@ def test_every_failure_carries_a_distinct_machine_readable_code() -> None:
         ImageTooLargeError.code,
         ImageTooManyPixelsError.code,
         UnreadableImageError.code,
+        UnknownImageSizeError.code,
         NoFaceDetectedError.code,
         MultipleFacesDetectedError.code,
         InvalidEmbeddingError.code,
@@ -806,6 +837,7 @@ def test_every_failure_carries_a_distinct_machine_readable_code() -> None:
         "image_too_large",
         "image_too_many_pixels",
         "unreadable_image",
+        "unknown_image_size",
         "no_face_detected",
         "multiple_faces_detected",
         "invalid_embedding",
@@ -818,6 +850,7 @@ def test_every_failure_carries_a_distinct_machine_readable_code() -> None:
             ImageTooLargeError,
             ImageTooManyPixelsError,
             UnreadableImageError,
+            UnknownImageSizeError,
             NoFaceDetectedError,
             MultipleFacesDetectedError,
             InvalidEmbeddingError,

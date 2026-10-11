@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import builtins
 import gc
-import io
+import inspect
 import traceback
 import weakref
 from dataclasses import dataclass, field
@@ -36,6 +36,7 @@ from indexer.pipeline import (
     InvalidEmbeddingError,
     InvalidImageError,
     PipelineError,
+    UnknownImageSizeError,
     detect_faces,
 )
 
@@ -72,12 +73,22 @@ def _png_bytes(image: np.ndarray) -> bytes:
     return buffer.tobytes()
 
 
-def _rgba_png_bytes(image: np.ndarray) -> bytes:
-    """``image`` (RGB) as a four-channel PNG, the way a phone photo often is."""
-    rgba = np.dstack([image, np.full(image.shape[:2], 255, dtype=np.uint8)])
-    buffer = io.BytesIO()
-    Image.fromarray(rgba, mode="RGBA").save(buffer, format="PNG")
-    return buffer.getvalue()
+def _hdr_bytes(image: np.ndarray) -> bytes:
+    """``image`` as Radiance HDR — a format Pillow cannot identify.
+
+    cv2 both writes and reads ``.hdr`` and Pillow has no reader for it, so this
+    is the shape of a file the pixel cap cannot answer for: the shared decode
+    refuses it rather than handing cv2 something nothing has bounded.
+    """
+    encoded, buffer = cv2.imencode(".hdr", image.astype(np.float32) / 255.0)
+    assert encoded, "the fixture image must encode"
+    return buffer.tobytes()
+
+
+def _half_png_bytes() -> bytes:
+    """A PNG truncated inside its data stream: the header parses, the image does not."""
+    data = _png_bytes(_rgb())
+    return data[: len(data) // 2]
 
 
 def _vector(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> np.ndarray:
@@ -155,6 +166,25 @@ def disk_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return recorded
 
 
+@pytest.fixture
+def decode_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Every ``cv2.imdecode`` call, recorded — the refusal-order assertions read this.
+
+    "The decoder never ran" is what "no raster was allocated" means: the raster
+    is built inside ``imdecode``, so a refusal that happens after this list has
+    an entry in it happened after the bitmap existed.
+    """
+    calls: list[int] = []
+    real_imdecode = cv2.imdecode
+
+    def spy(buffer: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+        calls.append(buffer.size)
+        return real_imdecode(buffer, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "imdecode", spy)
+    return calls
+
+
 # ── The failure taxonomy ──────────────────────────────────────────────────────
 
 
@@ -162,6 +192,7 @@ def disk_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     ("error", "code"),
     [
         (InvalidImageError, "invalid_image"),
+        (UnknownImageSizeError, "unknown_image_size"),
         (ImageTooManyPixelsError, "image_too_many_pixels"),
         (InvalidEmbeddingError, "invalid_embedding"),
     ],
@@ -169,11 +200,12 @@ def disk_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 def test_every_failure_is_typed_permanent_and_named(error: type[PipelineError], code: str) -> None:
     """The consumer classifies by the type it caught and records the code.
 
-    All three are deterministic — bytes that will not decode, a header past the
-    cap and a vector the index cannot hold answer the same way on a redelivery —
-    so a retry buys nothing and the message is deleted instead. The one failure
-    that is not this family's to report is the engine's own, and the module
-    documents the polarity the consumer applies to it.
+    All four are deterministic — bytes that will not decode, a size that cannot
+    be established, a header past the cap and a vector the index cannot hold all
+    answer the same way on a redelivery — so a retry buys nothing and the
+    message is deleted instead. The one failure that is not this family's to
+    report is the engine's own, and the module documents the polarity the
+    consumer applies to it.
     """
     assert issubclass(error, PipelineError)
     assert PipelineError.permanent is True
@@ -184,11 +216,12 @@ def test_every_failure_is_typed_permanent_and_named(error: type[PipelineError], 
 def test_the_failure_codes_are_distinct() -> None:
     codes = {
         InvalidImageError.code,
+        UnknownImageSizeError.code,
         ImageTooManyPixelsError.code,
         InvalidEmbeddingError.code,
     }
 
-    assert len(codes) == 3
+    assert len(codes) == 4
 
 
 # ── Detection and per-face embedding ──────────────────────────────────────────
@@ -208,6 +241,7 @@ def test_one_face_produces_one_embedding(engine: StubEngine, settings: Config) -
     faces = detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
     assert faces == [face]
+    assert faces[0] is face  # the engine's own object, not a copy of it
     assert faces[0].index == face.index
     assert faces[0].bbox == face.bbox
     assert np.array_equal(faces[0].embedding, face.embedding)
@@ -344,6 +378,37 @@ def test_one_face_without_a_usable_vector_fails_the_whole_job(
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
 
+def test_a_vector_supplied_as_a_plain_list_is_checked_by_value(
+    engine: StubEngine, settings: Config
+) -> None:
+    """The boundary is the vector's values, not the object holding them.
+
+    ``DetectedFace.embedding`` is declared as an array, and the engine returns
+    one; this stage reads the numbers, so a vector that arrives as a plain list
+    passes the same check and comes back as it arrived — the converted copy is
+    the check's, not the answer's. Re-establishing the engine's type here would
+    be machinery for an engine that has already broken its own declared
+    contract, and that is not this stage's to repair.
+    """
+    vector = [float(value) for value in _vector(seed=1)]
+    supplied = DetectedFace(index=0, bbox=_BOX, embedding=cast("np.ndarray", vector))
+    engine.faces = [supplied]
+
+    faces = detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
+
+    assert faces[0] is supplied
+    assert faces[0].embedding is vector
+
+
+def test_engine_and_settings_are_keyword_only() -> None:
+    """Two values worth naming at every call site, and a name is what the caller reads."""
+    parameters = inspect.signature(detect_faces).parameters
+
+    assert parameters["image_bytes"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert parameters["engine"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["settings"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
 def test_an_inference_failure_propagates_as_the_engines_own_error(
     engine: StubEngine, settings: Config
 ) -> None:
@@ -371,19 +436,74 @@ def test_an_inference_failure_propagates_as_the_engines_own_error(
     [b"this is not an image", b"", b"\x89PNG truncated"],
     ids=["not-an-image", "empty", "truncated-png"],
 )
-def test_bytes_that_are_not_a_decodable_image_are_refused(
+def test_bytes_whose_size_cannot_be_established_are_refused(
     data: bytes, engine: StubEngine, settings: Config
 ) -> None:
-    """A decode failure is this layer's to report, and the engine never sees it.
+    """No parser can bound these, so they are refused before a decoder sees them.
 
-    ``cv2.imdecode`` answers ``None`` for bytes it cannot read and raises for an
-    empty buffer, so both are checks here rather than one being a crash.
+    Measured, not assumed: cv2 decodes none of them either — it raises for the
+    empty buffer and answers ``None`` for the other two — but here the refusal
+    happens before ``imdecode`` could have allocated a raster nothing had
+    bounded, which is the ordering the cap exists to hold.
+    """
+    with pytest.raises(UnknownImageSizeError) as caught:
+        detect_faces(data, engine=engine, settings=settings)
+
+    assert caught.value.code == "unknown_image_size"
+    assert caught.value.permanent is True
+    assert engine.images == []
+
+
+def test_a_format_pillow_cannot_identify_is_refused_before_the_decoder_runs(
+    decode_spy: list[int], engine: StubEngine, settings: Config
+) -> None:
+    """The hole this refusal closes: a file cv2 decodes and nothing else can bound.
+
+    Radiance HDR is the measured case — ``cv2.imdecode`` turns it into a full
+    raster and ``PIL.Image.open`` cannot identify it. Passing it down to the
+    decoder is what would make the pixel cap answer only *after* the bitmap
+    existed, which is the one thing the ordering is for.
+    """
+    data = _hdr_bytes(_rgb())
+    assert cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) is not None
+    decode_spy.clear()
+
+    with pytest.raises(UnknownImageSizeError) as caught:
+        detect_faces(data, engine=engine, settings=settings)
+
+    assert caught.value.code == "unknown_image_size"
+    assert decode_spy == []
+    assert engine.images == []
+
+
+def test_a_body_the_decoder_cannot_read_is_an_invalid_image(
+    engine: StubEngine, settings: Config
+) -> None:
+    """The size was established — the data does not decode, which is its own failure.
+
+    A truncated PNG whose header parses is what separates this from the refusal
+    above: the cap answered, so the file is refused for what it holds rather
+    than for what could not be measured.
     """
     with pytest.raises(InvalidImageError) as caught:
-        detect_faces(data, engine=engine, settings=settings)
+        detect_faces(_half_png_bytes(), engine=engine, settings=settings)
 
     assert caught.value.code == "invalid_image"
     assert caught.value.permanent is True
+    assert engine.images == []
+
+
+def test_a_decompression_bomb_header_is_refused_as_too_many_pixels(
+    monkeypatch: pytest.MonkeyPatch, engine: StubEngine, settings: Config
+) -> None:
+    """Pillow's own bomb refusal is this stage's too-many-pixels failure, not its
+    "unknown size" one: the file has a size, and that size is the problem."""
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 4)  # the 16x16 fixture is 256 pixels
+
+    with pytest.raises(ImageTooManyPixelsError) as caught:
+        detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
+
+    assert caught.value.code == "image_too_many_pixels"
     assert engine.images == []
 
 
@@ -484,23 +604,8 @@ def test_the_engine_receives_the_decoded_image_as_rgb(engine: StubEngine, settin
     assert received[0, 0].tolist() == [200, 20, 30]
 
 
-def test_a_four_channel_image_reaches_the_engine_as_three_channels(
-    engine: StubEngine, settings: Config
-) -> None:
-    """An image with an alpha channel is still the ``HxWx3`` the engine requires.
-
-    ``IMREAD_COLOR`` is what fixes the shape — a file with four channels decodes
-    to a four-channel array under ``IMREAD_UNCHANGED`` — and the engine refuses
-    anything that is not ``HxWx3``.
-    """
-    image = _rgb(red=200, green=20, blue=30)
-
-    detect_faces(_rgba_png_bytes(image), engine=engine, settings=settings)
-
-    assert len(engine.images) == 1
-    assert engine.images[0].shape == (_SIDE, _SIDE, 3)
-    assert engine.images[0][0, 0].tolist() == [200, 20, 30]
-
+# The four-channel case — an alpha PNG must still arrive as HxWx3 — is asserted
+# where the shape is fixed now: ``tests/unit/imaging/test_decode.py``.
 
 # ── Nothing persisted, nothing held ───────────────────────────────────────────
 
@@ -526,14 +631,13 @@ def test_nothing_is_written_to_disk_when_the_stage_fails(
     assert disk_writes == []
 
 
-def test_the_returned_faces_carry_no_pixels_and_the_raster_is_released(
-    engine: StubEngine, settings: Config
-) -> None:
+def test_the_returned_faces_carry_no_pixels(engine: StubEngine, settings: Config) -> None:
     """The answer is a box and a vector per face — never a crop, never the raster.
 
-    A crop or a cached bitmap would keep the decoded image alive; nothing that
-    outlives the call may hold one, so the raster is gone once the stage has
-    returned.
+    Nothing reachable from the result holds the decoded image, which is what the
+    reference checks once the stub's own record is dropped. It does not pin the
+    *release* — a frame that returned is destroyed anyway, and the raise path
+    below is the one that binds — it pins what the answer is made of.
     """
     engine.faces = [_face(seed=1)]
 
@@ -545,6 +649,7 @@ def test_the_returned_faces_carry_no_pixels_and_the_raster_is_released(
 
     assert reference() is None
     assert faces[0].embedding.shape == (EMBEDDING_DIM,)
+    assert faces[0].bbox == _BOX
 
 
 def test_the_raster_is_released_when_the_stage_raises(engine: StubEngine, settings: Config) -> None:

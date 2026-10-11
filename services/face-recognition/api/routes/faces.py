@@ -32,6 +32,7 @@ from api.exceptions import (
     NoFaceDetectedError,
     PersistenceFailedError,
     SignupError,
+    UnknownImageSizeError,
     UnreadableImageError,
 )
 from api.schemas.faces import ErrorResponse, RegistrationResponse
@@ -46,11 +47,15 @@ router = APIRouter(prefix="/faces", tags=["faces"])
 # what it resembles. `inference_failed` is 503 and not a 4xx: the engine failing
 # is a server-side condition the same request may well survive on a retry. The
 # two face-count refusals are 422 because the image is valid and decodable — it
-# simply does not hold exactly one face.
+# simply does not hold exactly one face. The two unreadable-upload failures are
+# both 400 and both listed: they are different answers to a client — the bytes
+# do not decode, versus nothing could establish how large the image is — and an
+# entry is what keeps the second from arriving as the catch-all's 500.
 _STATUS_BY_ERROR: dict[type[SignupError], int] = {
     ImageTooLargeError: status.HTTP_413_CONTENT_TOO_LARGE,
     ImageTooManyPixelsError: status.HTTP_413_CONTENT_TOO_LARGE,
     UnreadableImageError: status.HTTP_400_BAD_REQUEST,
+    UnknownImageSizeError: status.HTTP_400_BAD_REQUEST,
     NoFaceDetectedError: status.HTTP_422_UNPROCESSABLE_CONTENT,
     MultipleFacesDetectedError: status.HTTP_422_UNPROCESSABLE_CONTENT,
     InferenceFailedError: status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -90,7 +95,9 @@ second row.
 
 Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
 
-* `400` `unreadable_image` — the upload is not an image this service can decode
+* `400` `unreadable_image` / `unknown_image_size` — the upload is not an image
+  this service can decode, or its size could not be established, so the pixel
+  limit could not be applied before a decoder would have allocated the raster
 * `401` — no token, an expired one, a refresh token, or one whose `sub` names no
   user this service can write against; refused by the auth gate, or by the
   identity it leaves behind, before the upload is looked at. Every 401 carries
@@ -114,7 +121,11 @@ Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
     summary="Register the authenticated user's face",
     description=_DESCRIPTION,
     responses={
-        400: {"model": ErrorResponse, "description": "The upload is not a decodable image."},
+        400: {
+            "model": ErrorResponse,
+            "description": "The upload is not a decodable image, or its size could not be "
+            "established and so could not be bounded before decoding.",
+        },
         401: {
             "description": "No token, an expired or invalid one, a refresh token, or one whose "
             "`sub` names no user this service can write against — refused by the auth gate or "

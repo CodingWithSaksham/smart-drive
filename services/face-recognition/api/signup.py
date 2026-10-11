@@ -22,14 +22,11 @@ reads it, so it is the thing that releases it.
 
 from __future__ import annotations
 
-import io
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import cv2
 import numpy as np
-from PIL import Image, UnidentifiedImageError
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.exceptions import (
@@ -40,9 +37,11 @@ from api.exceptions import (
     MultipleFacesDetectedError,
     NoFaceDetectedError,
     PersistenceFailedError,
+    UnknownImageSizeError,
     UnreadableImageError,
 )
 from database.repositories import upsert_embedding
+from imaging.decode import TooManyPixels, UndecodableImage, UnknownImageSize, decode_rgb
 from indexer.inference import EMBEDDING_DIM, InferenceError
 
 if TYPE_CHECKING:
@@ -88,11 +87,14 @@ async def register_face(
     """Register ``user_id``'s face from ``upload`` and return what was stored.
 
     The upload must hold exactly one detectable face. It is read no further than
-    the configured size limit, decoded to RGB — the engine's only colour order —
-    checked against the pixel cap, and passed to ``engine.detect``; the one
-    vector that comes back is validated and written through ``upsert_embedding``,
-    which commits its own write. This flow returns only after that write has
-    returned, so a returned :class:`RegistrationResult` means a durable row.
+    the configured size limit and decoded to RGB — the engine's only colour
+    order — by the shared decode in :mod:`imaging.decode`, which refuses anything
+    whose size cannot be bounded before a raster is allocated and checks the
+    pixel cap again on the decoder's answer. The decoded image goes to
+    ``engine.detect``, and the one vector that comes back is validated and
+    written through ``upsert_embedding``, which commits its own write. This flow
+    returns only after that write has returned, so a returned
+    :class:`RegistrationResult` means a durable row.
 
     Every failure raises a :class:`SignupError`; the upload is closed on the way
     out either way. ``settings`` is passed in rather than read from the module
@@ -133,69 +135,30 @@ async def _read_within_limit(upload: UploadFile, settings: Config) -> bytes:
     return data
 
 
-def _check_declared_pixels(data: bytes, settings: Config) -> None:
-    """Refuse an image whose header already declares too many pixels to decode.
-
-    ``PIL.Image.open`` parses the header and stops: it answers the declared size
-    without allocating the raster, so this is the check that makes the pixel cap
-    a refusal rather than a measurement. The byte cap bounds the file, not what
-    it expands to, and a small, highly compressed file is exactly the shape a
-    decompression bomb has.
-
-    The decoded shape is checked again after the decode, because this header is
-    attacker-controlled input and the decoder's answer is the one that cannot be
-    lied about. A file Pillow will not open is left to cv2, which is the
-    authority on what "not an image" means — an unrecognised format is not this
-    check's failure to report.
-    """
-    try:
-        with Image.open(io.BytesIO(data)) as image:
-            width, height = image.size
-    except Image.DecompressionBombError as exc:
-        raise ImageTooManyPixelsError(
-            f"the image declares more pixels than the {settings.max_image_pixels} limit"
-        ) from exc
-    except (UnidentifiedImageError, OSError, ValueError):
-        return
-
-    if width * height > settings.max_image_pixels:
-        raise ImageTooManyPixelsError(
-            f"the image declares {width}x{height} pixels, "
-            f"over the {settings.max_image_pixels} limit"
-        )
-
-
 def _decode_rgb(data: bytes, settings: Config) -> np.ndarray:
-    """The upload decoded to ``HxWx3`` RGB, the only colour order the engine takes.
+    """The upload decoded to ``HxWx3`` RGB — the shared decode, in this layer's words.
 
-    The declared size is checked first, so an oversize image is refused before a
-    decoder allocates its raster; the decoded shape is checked again, since the
-    header is attacker-controlled and the decode is not.
+    The decode itself, and the order that makes the pixel cap a refusal rather
+    than a measurement, live in :mod:`imaging.decode`, which the event-photo
+    pipeline calls too: a file whose size cannot be established is refused there
+    before any decoder allocates a raster, and the decode's answer is checked
+    against the cap again because the header is attacker-controlled and the
+    decode is not.
 
-    ``cv2.imdecode`` answers ``None`` for bytes it cannot read instead of
-    raising, so "not an image" is a check. ``IMREAD_COLOR`` fixes the shape —
-    a grayscale or four-channel file becomes the three-channel image the engine
-    requires — and the BGR it hands back is converted here, unconditionally. The
-    engine does not convert and cannot tell that a swap happened, so a guess
-    here would change the embedding without saying so.
+    What belongs here is the translation. The shared module speaks no code and
+    no status — those are this layer's — so each of its failures becomes the
+    signup failure the route maps to a response, with the upload's own wording.
+    The pixel-cap messages are the shared module's, because they name the
+    dimensions that made the refusal.
     """
-    _check_declared_pixels(data, settings)
-
     try:
-        decoded = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-    except cv2.error as exc:
+        return decode_rgb(data, max_image_pixels=settings.max_image_pixels)
+    except UndecodableImage as exc:
         raise UnreadableImageError("the uploaded file is not a decodable image") from exc
-
-    if decoded is None or decoded.size == 0:
-        raise UnreadableImageError("the uploaded file is not a decodable image")
-
-    height, width = decoded.shape[:2]
-    if height * width > settings.max_image_pixels:
-        raise ImageTooManyPixelsError(
-            f"the image is {width}x{height} pixels, over the {settings.max_image_pixels} limit"
-        )
-
-    return cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
+    except UnknownImageSize as exc:
+        raise UnknownImageSizeError("the uploaded image's size could not be established") from exc
+    except TooManyPixels as exc:
+        raise ImageTooManyPixelsError(str(exc)) from exc
 
 
 def _one_face(engine: InferenceEngine, image: np.ndarray) -> DetectedFace:

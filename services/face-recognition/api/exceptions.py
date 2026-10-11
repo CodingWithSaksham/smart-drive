@@ -33,9 +33,26 @@ class ImageTooManyPixelsError(SignupError):
 
 
 class UnreadableImageError(SignupError):
-    """The bytes are not an image this service can decode."""
+    """The bytes are not an image this service can decode.
+
+    The size was established and the data does not decode: truncated, corrupt, or
+    in a format the decoder has no codec for.
+    """
 
     code = "unreadable_image"
+
+
+class UnknownImageSizeError(SignupError):
+    """The upload's size could not be established, so its pixels cannot be bounded.
+
+    Deliberately not ``UnreadableImageError``: the file may be a decodable image
+    in a format the header parser does not read, and telling the client it is
+    undecodable would be a claim this service cannot make. What it can say is
+    that a decoder would allocate a raster nothing had bounded first, which is
+    why the upload was refused without being decoded.
+    """
+
+    code = "unknown_image_size"
 
 
 class NoFaceDetectedError(SignupError):
