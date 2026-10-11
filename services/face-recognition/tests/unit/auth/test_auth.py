@@ -21,7 +21,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 # Runtime import on purpose: FastAPI resolves route annotations when it builds
 # the app, so a type-checking-only import leaves the parameter unresolved (422).
@@ -133,7 +133,9 @@ def _build_app(server: _JwksServer, jwks_http: httpx.AsyncClient) -> FastAPI:
 
     @app.get("/me")
     async def me(user_id: CurrentUserIdDep) -> dict[str, str]:
-        return {"user_id": user_id}
+        # The provider hands over a UUID (R42); this probe renders it as a
+        # client would see it, which for a canonical id is the claim's own text.
+        return {"user_id": str(user_id)}
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -142,7 +144,14 @@ def _build_app(server: _JwksServer, jwks_http: httpx.AsyncClient) -> FastAPI:
     # A path that merely *starts with* an unauthenticated one.
     @app.get("/health/deep")
     async def health_deep(user_id: CurrentUserIdDep) -> dict[str, str]:
-        return {"user_id": user_id}
+        return {"user_id": str(user_id)}
+
+    # What the middleware itself left behind, read without a provider in the
+    # way: the only place "the gate was bypassed" is still observable now that
+    # a user-scoped dependency refuses an empty id rather than passing it on.
+    @app.get("/whoami")
+    async def whoami(request: Request) -> dict[str, str]:
+        return {"user_id": getattr(request.state, "user_id", "")}
 
     return app
 
@@ -434,7 +443,7 @@ async def test_the_provider_is_substitutable_without_touching_module_state(rsa_k
 
     @app.get("/me")
     async def me(user_id: CurrentUserIdDep) -> dict[str, str]:
-        return {"user_id": user_id}
+        return {"user_id": str(user_id)}
 
     app.add_middleware(AuthMiddleware)
     transport = httpx.ASGITransport(app=app)
@@ -449,14 +458,23 @@ async def test_the_provider_is_substitutable_without_touching_module_state(rsa_k
 # ── The bypass ────────────────────────────────────────────────────────────────
 
 
-async def test_auth_disabled_bypasses_verification(client):
+async def test_auth_disabled_bypasses_verification_and_yields_no_identity(client):
+    """The bypass skips the token check; it does not invent a user to serve.
+
+    Nothing is verified, so no header is needed and the JWKS is never fetched —
+    the middleware's own record says so. What it leaves on the request is no
+    identity at all, so a route that needs one is refused rather than served
+    under a fabricated id (R42).
+    """
     app, http, server = client
     app.state.config = config.model_copy(update={"auth_enabled": False})
 
-    response = await http.get("/me")  # no Authorization header at all
+    passed_the_gate = await http.get("/whoami")  # no Authorization header at all
+    needs_an_identity = await http.get("/me")
 
-    assert response.status_code == 200
-    assert response.json() == {"user_id": ""}
+    assert passed_the_gate.status_code == 200
+    assert passed_the_gate.json() == {"user_id": ""}
+    assert needs_an_identity.status_code == 401
     assert server.fetches == 0  # the bypass never reaches the JWKS
 
 
@@ -501,7 +519,7 @@ async def test_the_user_id_dependency_fails_closed_without_the_middleware():
 
     @app.get("/me")
     async def me(user_id: CurrentUserIdDep) -> dict[str, str]:
-        return {"user_id": user_id}
+        return {"user_id": str(user_id)}
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:

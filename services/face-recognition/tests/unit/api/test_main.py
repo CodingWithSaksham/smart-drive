@@ -21,6 +21,7 @@ import os
 import time
 import traceback
 import uuid
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 import cv2
@@ -302,11 +303,12 @@ def _post(
     image: bytes | None = None,
     token: str | None = None,
     form: dict[str, str] | None = None,
+    query: dict[str, str] | None = None,
 ) -> httpx.Response:
     """One registration request, carrying the parts the caller asked for."""
     files = {_FIELD: ("face.png", image, "image/png")} if image is not None else None
     headers = {"Authorization": f"Bearer {token}"} if token is not None else None
-    return client.post(_PATH, files=files, data=form, headers=headers)
+    return client.post(_PATH, params=query, files=files, data=form, headers=headers)
 
 
 # ── The success path ──────────────────────────────────────────────────────────
@@ -343,7 +345,12 @@ def test_a_valid_image_and_token_registers_the_face_and_answers_201(
 def test_the_user_id_comes_from_the_token_and_not_from_the_request(
     client: TestClient, engine: StubEngine, rsa_keys
 ) -> None:
-    """This service never creates an Auth user, and no request may name one."""
+    """This service never creates an Auth user, and no request may name one.
+
+    The id is offered twice on the first request — a form field and a query
+    parameter — and neither is consulted: the token's ``sub`` is what is
+    registered, and a second token follows its own subject.
+    """
     engine.faces = [_face(seed=1)]
 
     first = _post(
@@ -351,6 +358,7 @@ def test_the_user_id_comes_from_the_token_and_not_from_the_request(
         image=_png_bytes(_rgb()),
         token=_token(rsa_keys[0], sub=_SUB),
         form={"user_id": _OTHER_SUB},
+        query={"user_id": _OTHER_SUB},
     )
     second = _post(client, image=_png_bytes(_rgb()), token=_token(rsa_keys[0], sub=_OTHER_SUB))
 
@@ -389,7 +397,7 @@ def test_a_request_without_a_token_is_401_and_never_reaches_the_route(
 
     assert response.status_code == 401
     assert response.headers["www-authenticate"].startswith("Bearer")
-    assert set(response.json()).isdisjoint(_SUCCESS_FIELDS)
+    assert set(response.json()) == {"detail"}  # the gate's body, not the route's
     assert engine.images == []  # the gate ran before the route did
 
 
@@ -400,7 +408,44 @@ def test_a_refresh_token_is_401_and_never_reaches_the_route(
     response = _post(client, image=_png_bytes(_rgb()), token=_token(rsa_keys[0], type_="refresh"))
 
     assert response.status_code == 401
-    assert set(response.json()).isdisjoint(_SUCCESS_FIELDS)
+    assert set(response.json()) == {"detail"}
+    assert engine.images == []
+
+
+def test_a_token_whose_subject_is_not_a_user_id_is_refused(
+    client: TestClient, engine: StubEngine, rsa_keys
+) -> None:
+    """A correctly signed token that names no user this service can write against.
+
+    Refused with the gate's own 401 rather than a 500 from an id that will not
+    parse, and refused before the route: there is no id to register under.
+    """
+    response = _post(
+        client, image=_png_bytes(_rgb()), token=_token(rsa_keys[0], sub="not-a-user-id")
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"].startswith("Bearer")
+    assert set(response.json()) == {"detail"}  # the same shape the gate uses
+    assert engine.images == []
+
+
+def test_the_dev_bypass_leaves_no_identity_and_the_request_is_refused(
+    client: TestClient, app: FastAPI, engine: StubEngine
+) -> None:
+    """``AUTH_ENABLED=false`` skips verification; it does not invent a user.
+
+    The bypass leaves the request without an identity, so the endpoint is
+    refused rather than writing an embedding under a fabricated user id — a 401
+    with the gate's own shape, not a 500 from a missing one.
+    """
+    app.state.config = config.model_copy(update={"auth_enabled": False})
+
+    response = _post(client, image=_png_bytes(_rgb()))  # no token, and none needed
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"].startswith("Bearer")
+    assert set(response.json()) == {"detail"}  # the same shape the gate uses
     assert engine.images == []
 
 
@@ -536,9 +581,21 @@ def closes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[UploadFile, str]]:
 
 
 def _assert_only_the_flow_closed(closes: list[tuple[UploadFile, str]]) -> None:
-    callers = {caller for _, caller in closes}
-    assert "signup.py" in callers  # the flow owns the upload
-    assert "faces.py" not in callers  # and the route does not close it after it
+    """Exactly two closes, and exactly one of them is this service's own.
+
+    Stated as a count per caller rather than as "not from the route", because a
+    negative assertion passes for every file it does not name: a second close
+    added to the flow, or one added in a new helper, would slip through both the
+    exclusion and the count of what *is* named. The one close this service makes
+    must be ``api/signup.py``'s — the upload's owner — and the only other closer
+    is ``starlette/datastructures.py``, where ``FormData.close`` runs off the
+    request's exit stack (FastAPI's `async_exit_stack` middleware).
+
+    The caller name comes from ``traceback.extract_stack()[-2]``, so moving the
+    flow's close into a helper makes this fail on the missing ``signup.py``
+    instead of quietly weakening — which is the point of naming it positively.
+    """
+    assert Counter(caller for _, caller in closes) == {"signup.py": 1, "datastructures.py": 1}
 
 
 def test_the_flow_closes_the_upload_and_the_route_does_not_close_it_again(

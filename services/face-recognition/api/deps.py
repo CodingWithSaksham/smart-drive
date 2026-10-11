@@ -9,6 +9,7 @@ thing it provides.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated
+from uuid import UUID
 
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -53,21 +54,31 @@ def get_face_engine(request: Request) -> InferenceEngine:
     return request.app.state.face_engine
 
 
-def get_current_user_id(request: Request) -> str:
-    """The authenticated user's id: the verified token's ``sub`` claim.
+def get_current_user_id(request: Request) -> UUID:
+    """The authenticated user's id: the verified token's ``sub`` claim, as a UUID.
 
-    Empty when verification was bypassed (``AUTH_ENABLED=false``), and a 401
-    when the middleware never ran for the request — a route cannot be reached
-    without the gate by mounting order alone.
+    A 401 when there is no identity to hand over — the middleware never ran for
+    this request, the gate was bypassed, or the token's ``sub`` is not something
+    this service can write against. Verification being skipped
+    (``AUTH_ENABLED=false``) leaves the request without a user rather than with a
+    fabricated one, so a route that needs an id is refused there too: the
+    alternative is an embedding stored under a made-up user.
+
+    The parse lives here rather than in each route because this is where a
+    ``sub`` becomes an identity — past this point nothing has to think about
+    what a token's subject might be.
     """
     user_id = getattr(request.state, "user_id", None)
-    if user_id is None:
+    if not user_id:
         raise UnauthorizedException("Not authenticated")
-    return user_id
+    try:
+        return UUID(user_id)
+    except ValueError as exc:
+        raise UnauthorizedException("The token carries no user id") from exc
 
 
 ConfigDep = Annotated[Config, Depends(get_config)]
-CurrentUserIdDep = Annotated[str, Depends(get_current_user_id)]
+CurrentUserIdDep = Annotated[UUID, Depends(get_current_user_id)]
 EngineDep = Annotated[AsyncEngine, Depends(get_engine)]
 FaceEngineDep = Annotated[InferenceEngine, Depends(get_face_engine)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]

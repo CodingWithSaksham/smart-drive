@@ -15,7 +15,11 @@ Failures are mapped by type, never by parsing a message: the class a
 from __future__ import annotations
 
 from typing import Annotated
-from uuid import UUID
+
+# Runtime import on purpose: pydantic resolves the response model's annotations
+# when the class is created, so this name in a type-checking block would leave
+# `user_id` unresolved.
+from uuid import UUID  # noqa: TC003
 
 from fastapi import APIRouter, File, UploadFile, status
 from fastapi.responses import JSONResponse
@@ -101,7 +105,8 @@ face engine is reached.
 An `Authorization: Bearer <access token>` header is required. The user id comes
 from the verified token's `sub` claim: this service never creates an Auth user,
 and a `user_id` in the body or the query string is ignored. A refresh token is
-refused.
+refused, and so is a correctly signed token whose `sub` carries no user id this
+service can write against.
 
 A successful registration answers **201** with the user id and the identity of
 the vector now stored: `user_id`, `model_name`, `model_version` and
@@ -117,7 +122,11 @@ second row.
 Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
 
 * `400` `unreadable_image` — the upload is not an image this service can decode
-* `401` — no token, an expired one, or a refresh token; refused by the auth gate
+* `401` — no token, an expired one, a refresh token, or one whose `sub` names no
+  user this service can write against; refused by the auth gate, or by the
+  identity it leaves behind, before the upload is looked at. Every 401 carries
+  FastAPI's own `{{"detail": ...}}` body rather than the `code` above, because
+  none of them is raised here
 * `413` `image_too_large` / `image_too_many_pixels` — over the byte or pixel limit
 * `422` `no_face_detected` / `multiple_faces_detected` — a decodable image that
   does not hold exactly one face. That status is also what the framework answers
@@ -137,7 +146,11 @@ Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
     description=_DESCRIPTION,
     responses={
         400: {"model": ErrorResponse, "description": "The upload is not a decodable image."},
-        401: {"description": "Missing, expired or invalid token, refused by the auth gate."},
+        401: {
+            "description": "No token, an expired or invalid one, a refresh token, or one whose "
+            "`sub` names no user this service can write against — refused by the auth gate or "
+            "by the identity it leaves behind, with FastAPI's `detail` body.",
+        },
         413: {
             "model": ErrorResponse,
             "description": "The image is over the configured byte or pixel limit.",
@@ -149,8 +162,9 @@ Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
         },
         500: {
             "model": ErrorResponse,
-            "description": "The embedding could not be stored, or the engine produced "
-            "a vector the index cannot hold.",
+            "description": "`invalid_embedding` — the engine produced a vector the index "
+            "cannot hold; `persistence_failed` — the embedding could not be stored; or "
+            "`registration_failed` — a failure with no status of its own.",
         },
         503: {
             "model": ErrorResponse,
@@ -177,9 +191,7 @@ async def register(
     try:
         registration = await register_face(
             image,
-            # The token carries the id as a string; the column, the flow's
-            # result and this response hold a UUID.
-            user_id=UUID(user_id),
+            user_id=user_id,
             engine=engine,
             session=session,
             settings=settings,
