@@ -1,0 +1,1390 @@
+"""Unit tests for the queue consumer in ``indexer/sqs``.
+
+Three boundaries are doubled here, and each stands for a different question.
+The **SQS client** is a fake that records every call, so the tests can read the
+order of operations — the whole point of the module is that a message is deleted
+only once its result is on the queue. The **ledger** is an in-memory
+``processed_jobs`` with the same rules as the SQL, so idempotency and staleness
+are exercised as behaviour rather than asserted as a call. The **pipeline**
+(storage, detection, matching) is stubbed, because nothing here is about dlib or
+B2: what is under test is what the consumer decides about a message that
+succeeded, failed permanently, failed transiently, was never parseable, or had
+already been done.
+
+The failures are the subject of most of these tests, and the polarity of each one
+is the difference between a photo that is retried and a photo that is silently
+dropped. Both directions are asserted: a permanent failure publishes a terminal
+result and is then acknowledged, a transient one does neither — and the two
+failures that carry no ``code`` of their own (R50) are pinned on both sides.
+
+The result bodies are asserted through the contract's own parser: what leaves the
+consumer has to be a message Events can read.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
+from uuid import UUID
+
+import numpy as np
+import pytest
+from botocore.exceptions import ClientError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from config import Config
+from database.models import JobStatus
+from database.repositories import IncompatibleVectorError
+from indexer import sqs as indexer_sqs
+from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceError
+from indexer.pipeline import DecoderOutOfMemoryError, InvalidImageError
+from indexer.sqs import JobConsumer
+from s3.storage import AccessDenied, ObjectNotFound, TransientStorageError
+from schemas.messages import SCHEMA_VERSION, JobMessage, Match, parse_result_message
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+pytestmark = pytest.mark.unit
+
+# ── The job fixture ───────────────────────────────────────────────────────────
+
+_EVENT_ID = "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"
+_PHOTO_ID = "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d"
+_JOB_KEY = f"evt:{_EVENT_ID}/photo:{_PHOTO_ID}"
+_BUCKET = "smartdrive-event-photos"
+
+
+def _job(**overrides: Any) -> JobMessage:
+    """A valid job message; the tests that vary a field name it."""
+    values: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "job_key": _JOB_KEY,
+        "event_id": _EVENT_ID,
+        "photo_id": _PHOTO_ID,
+        "bucket": _BUCKET,
+        "object_key": f"events/{_EVENT_ID}/{_PHOTO_ID}.jpg",
+        "enqueued_at": 1730000000,
+    }
+    values.update(overrides)
+    return JobMessage(**values)
+
+
+def _body(**overrides: Any) -> str:
+    """The body a producer would put on the queue for :func:`_job`."""
+    return _job(**overrides).model_dump_json()
+
+
+def _message(
+    body: str | None = None, *, receipt: str = "rh-1", receive_count: int = 1
+) -> dict[str, Any]:
+    """One SQS message as ``receive_message`` hands it over."""
+    message: dict[str, Any] = {
+        "MessageId": f"sender-{receipt}",
+        "ReceiptHandle": receipt,
+        "Attributes": {"ApproximateReceiveCount": str(receive_count)},
+    }
+    if body is not None:
+        message["Body"] = body
+    return message
+
+
+def _redrive_policy(max_receive_count: int) -> str:
+    """A RedrivePolicy as the queue's own attribute holds it: max count as a string."""
+    return json.dumps(
+        {
+            "deadLetterTargetArn": "arn:aws:sqs:us-east-1:000000000000:jobs-dlq",
+            "maxReceiveCount": str(max_receive_count),
+        }
+    )
+
+
+_USER = UUID("3d1c9f7a-4b2e-4c8d-9f1a-6e5b2c7d8a90")
+
+
+def _face(index: int = 0) -> DetectedFace:
+    return DetectedFace(
+        index=index,
+        bbox=(0, 10, 20, 30),
+        embedding=np.zeros(EMBEDDING_DIM, dtype=np.float32),
+    )
+
+
+def _fail_at(
+    seam: str, storage: StubStorage, detector: StubDetector, matcher: StubMatcher, failure: Any
+) -> None:
+    """Make the named stage raise ``failure`` — the pipeline's three halves."""
+    {"storage": storage, "detector": detector, "matcher": matcher}[seam].failure = failure
+
+
+# ── Doubles ───────────────────────────────────────────────────────────────────
+
+
+class FakeSqsClient:
+    """The SQS seam: scripted receipts and a log of every call it was given.
+
+    ``calls`` is the ordered log — ``receive``, ``send``, ``delete``,
+    ``attributes`` — because the consumer's central rule is about the *order* of
+    two of them. ``sent`` keeps the bodies, and the message id it answers with is
+    derived from the body, so a test can tell which result a row recorded.
+    """
+
+    def __init__(self) -> None:
+        self.received: list[dict[str, Any]] = []
+        self.batches: list[list[dict[str, Any]]] = []
+        self.sent: list[tuple[str, str]] = []
+        self.deleted: list[str] = []
+        self.calls: list[str] = []
+        self.attributes_asked = 0
+        self.redrive_policy: str | None = None
+        self.send_failure: BaseException | None = None
+        self._next_message_id = 0
+
+    def script(self, *batches: list[dict[str, Any]]) -> None:
+        """The batches the next receives answer with, in order."""
+        self.batches.extend(batches)
+
+    async def receive_message(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("receive")
+        self.received.append(kwargs)
+        # A real receive is a network round trip and always suspends; without
+        # this the poll loop would run a coroutine that never yields and no
+        # timer — a test's `wait_for`, or a shutdown's `stop` — could fire.
+        await asyncio.sleep(0)
+        if not self.batches:
+            return {}
+        return {"Messages": self.batches.pop(0)}
+
+    async def send_message(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("send")
+        if self.send_failure is not None:
+            raise self.send_failure
+        self._next_message_id += 1
+        body = str(kwargs["MessageBody"])
+        message_id = f"msg-{json.loads(body)['photo_id']}-{self._next_message_id}"
+        self.sent.append((message_id, body))
+        return {"MessageId": message_id}
+
+    async def delete_message(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("delete")
+        self.deleted.append(str(kwargs["ReceiptHandle"]))
+        return {}
+
+    async def get_queue_attributes(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("attributes")
+        self.attributes_asked += 1
+        if self.redrive_policy is None:
+            return {"Attributes": {}}
+        return {"Attributes": {"RedrivePolicy": self.redrive_policy}}
+
+
+@dataclass
+class LedgerRow:
+    """One ``processed_jobs`` row, as the fake ledger holds it."""
+
+    status: JobStatus = JobStatus.PROCESSING
+    received_at: float = field(default_factory=time.monotonic)
+    result_id: str | None = None
+
+
+class FakeLedger:
+    """``processed_jobs`` in memory, with the rules the SQL applies.
+
+    The rules, not the calls: a claim succeeds when the key is unknown or when
+    the row has been ``processing`` for longer than the window it is handed, and
+    a terminal row is never re-claimed. What the SQL does with the same rules is
+    the integration suite's subject.
+    """
+
+    def __init__(self, log: list[str]) -> None:
+        self.rows: dict[str, LedgerRow] = {}
+        self.claims: list[tuple[str, str, str, float]] = []
+        self.completed: list[tuple[str, str | None]] = []
+        self.failed: list[tuple[str, str | None]] = []
+        self._log = log
+
+    def seed(self, job_key: str, status: JobStatus, *, age_seconds: float = 0.0) -> None:
+        """A row that already exists when the message arrives."""
+        self.rows[job_key] = LedgerRow(status=status, received_at=time.monotonic() - age_seconds)
+
+    async def claim_job(
+        self,
+        session: AsyncSession,
+        job_key: str,
+        event_id: str,
+        photo_id: str,
+        *,
+        stale_after_seconds: float,
+    ) -> bool:
+        self._log.append(f"claim:{job_key}")
+        self.claims.append((job_key, event_id, photo_id, stale_after_seconds))
+        row = self.rows.get(job_key)
+        if row is None:
+            self.rows[job_key] = LedgerRow()
+            return True
+        if row.status is not JobStatus.PROCESSING:
+            return False
+        if time.monotonic() - row.received_at <= stale_after_seconds:
+            return False
+        self.rows[job_key] = LedgerRow()
+        return True
+
+    async def job_status(self, session: AsyncSession, job_key: str) -> JobStatus | None:
+        row = self.rows.get(job_key)
+        return None if row is None else row.status
+
+    async def mark_job_completed(
+        self, session: AsyncSession, job_key: str, *, result_id: str | None
+    ) -> None:
+        self._log.append(f"completed:{job_key}")
+        self.completed.append((job_key, result_id))
+        self.rows[job_key] = LedgerRow(status=JobStatus.COMPLETED, result_id=result_id)
+
+    async def mark_job_failed(
+        self, session: AsyncSession, job_key: str, *, result_id: str | None
+    ) -> None:
+        self._log.append(f"failed:{job_key}")
+        self.failed.append((job_key, result_id))
+        self.rows[job_key] = LedgerRow(status=JobStatus.FAILED, result_id=result_id)
+
+
+class StubStorage:
+    """The retrieval seam: the object's bytes, or the failure under test."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.references: list[str] = []
+        self.image = b"\xff\xd8\xff\xe0the bytes of a photo"
+        self.failure: BaseException | None = None
+        self.concurrency: ConcurrencyProbe | None = None
+        self.delay = 0.0
+        self._log = log
+
+    async def download_image(self, storage_reference: str) -> bytes:
+        self._log.append(f"download:{storage_reference}")
+        self.references.append(storage_reference)
+        if self.concurrency is not None:
+            self.concurrency.enter()
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.failure is not None:
+                raise self.failure
+            return self.image
+        finally:
+            if self.concurrency is not None:
+                self.concurrency.leave()
+
+
+class ConcurrencyProbe:
+    """How many jobs were inside a section at once, and the most that ever were.
+
+    A lock rather than a bare counter because the section is entered from more
+    than one coroutine at a time.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+
+    def enter(self) -> None:
+        with self._lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+
+    def leave(self) -> None:
+        with self._lock:
+            self.active -= 1
+
+
+class StubDetector:
+    """Stands in for ``detect_faces``.
+
+    Synchronous on purpose: the real stage is a blocking dlib call, and the
+    consumer's job is to push it off the event loop — a coroutine stub could not
+    show whether that happened.
+    """
+
+    def __init__(self, *, faces: list[DetectedFace] | None = None) -> None:
+        self.faces = [_face(0)] if faces is None else faces
+        self.delay = 0.0
+        self.failure: BaseException | None = None
+        self.calls: list[tuple[bytes, Any, Any]] = []
+        self.threads: list[int] = []
+
+    def __call__(self, image_bytes: bytes, *, engine: Any, settings: Any) -> list[DetectedFace]:
+        self.calls.append((image_bytes, engine, settings))
+        self.threads.append(threading.get_ident())
+        if self.delay:
+            time.sleep(self.delay)
+        if self.failure is not None:
+            raise self.failure
+        return list(self.faces)
+
+
+class StubMatcher:
+    """Stands in for ``match_faces``: the matches, or the failure under test."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, Any]] = []
+        self.matches: list[Any] = []
+        self.failure: BaseException | None = None
+
+    async def __call__(self, session: AsyncSession, faces: Any, *, settings: Any) -> list[Any]:
+        self.calls.append((faces, settings))
+        if self.failure is not None:
+            raise self.failure
+        return list(self.matches)
+
+
+class StubSessionFactory:
+    """Sessions for the ledger and the matcher — both of which are stubbed too."""
+
+    def __init__(self) -> None:
+        self.opened = 0
+        self.entered = 0
+
+    def __call__(self) -> Any:
+        self.opened += 1
+        return self._session()
+
+    @contextlib.asynccontextmanager
+    async def _session(self) -> AsyncIterator[AsyncSession]:
+        self.entered += 1
+        yield AsyncMock(spec=AsyncSession)
+
+
+def _only_result(client: FakeSqsClient) -> dict[str, Any]:
+    """The single result body the client was handed, read through the contract."""
+    assert len(client.sent) == 1, f"expected exactly one result, saw {len(client.sent)}"
+    return json.loads(parse_result_message(client.sent[0][1]).model_dump_json())
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def settings() -> Config:
+    """Configuration whose values are all distinct from the code's defaults.
+
+    Every value the consumer reads is set somewhere a literal would not be: a
+    module that had hard-coded a batch size, a wait, a visibility timeout or a
+    concurrency would fail the assertions below rather than pass on a default.
+    """
+    return Config(
+        sqs_job_queue_url="http://localhost:4566/000000000000/jobs-under-test",
+        sqs_results_queue_url="http://localhost:4566/000000000000/results-under-test",
+        sqs_max_messages=3,
+        sqs_wait_time_seconds=7,
+        sqs_visibility_timeout_seconds=11,
+        worker_concurrency=2,
+        match_max_distance=0.6,
+        match_neighbours=5,
+        b2_bucket=_BUCKET,
+        s3_allowed_buckets=[_BUCKET],
+        jwks_url="http://test/jwks",
+    )
+
+
+@pytest.fixture
+def log() -> list[str]:
+    """The order the two doubled sides of a job were touched in, together."""
+    return []
+
+
+@pytest.fixture
+def client() -> FakeSqsClient:
+    return FakeSqsClient()
+
+
+@pytest.fixture
+def ledger(monkeypatch: pytest.MonkeyPatch, log: list[str]) -> FakeLedger:
+    """The ledger, installed in place of the repository functions it stands for."""
+    stub = FakeLedger(log)
+    for name in ("claim_job", "job_status", "mark_job_completed", "mark_job_failed"):
+        monkeypatch.setattr(indexer_sqs, name, getattr(stub, name))
+    return stub
+
+
+@pytest.fixture
+def storage(log: list[str]) -> StubStorage:
+    return StubStorage(log)
+
+
+@pytest.fixture
+def detector(monkeypatch: pytest.MonkeyPatch) -> StubDetector:
+    stub = StubDetector()
+    monkeypatch.setattr(indexer_sqs, "detect_faces", stub)
+    return stub
+
+
+@pytest.fixture
+def matcher(monkeypatch: pytest.MonkeyPatch) -> StubMatcher:
+    stub = StubMatcher()
+    monkeypatch.setattr(indexer_sqs, "match_faces", stub)
+    return stub
+
+
+@pytest.fixture
+def sessions() -> StubSessionFactory:
+    return StubSessionFactory()
+
+
+@pytest.fixture
+def engine() -> object:
+    """The engine the consumer hands to the detection stage — opaque here."""
+    return object()
+
+
+@pytest.fixture
+def consumer(
+    client: FakeSqsClient,
+    settings: Config,
+    storage: StubStorage,
+    engine: object,
+    sessions: StubSessionFactory,
+    detector: StubDetector,
+    matcher: StubMatcher,
+) -> JobConsumer:
+    """The consumer under test, wired to the doubles.
+
+    The pipeline stubs are requested here rather than by each test: every test
+    in this module is about the consumer's decisions, and a test that forgot to
+    ask for one of them would quietly run the real stage over the stub's bytes —
+    failing for a reason that has nothing to do with what it asserts.
+    """
+    return JobConsumer(
+        client=client,
+        settings=settings,
+        storage=storage,
+        engine=engine,
+        session_factory=sessions,
+    )
+
+
+# ── The polling call ──────────────────────────────────────────────────────────
+
+
+async def test_the_receive_call_takes_every_number_from_configuration(
+    consumer: JobConsumer, client: FakeSqsClient, settings: Config
+) -> None:
+    """Batch size, long-poll wait and visibility timeout are the deployment's.
+
+    All three are asserted against values that are not the settings' defaults, so
+    a literal in the module — 10, 20, 60 — fails here. The queue is the
+    configured one too: a consumer that polled the results queue would publish
+    into the queue it reads.
+    """
+    client.script([])
+
+    await consumer.poll_once()
+
+    (received,) = client.received
+    assert received["QueueUrl"] == str(settings.sqs_job_queue_url)
+    assert received["MaxNumberOfMessages"] == 3
+    assert received["WaitTimeSeconds"] == 7
+    assert received["VisibilityTimeout"] == 11
+    # Without this the receive count is absent and the DLQ rule cannot run.
+    assert received["AttributeNames"] == ["ApproximateReceiveCount"]
+
+
+async def test_the_consumer_polls_until_it_is_stopped(
+    consumer: JobConsumer, client: FakeSqsClient
+) -> None:
+    """``run`` keeps polling an empty queue and returns once ``stop`` is called.
+
+    The loop is what the entrypoint drives; the flag is how a SIGTERM reaches it
+    without cancelling a job that is mid-flight.
+    """
+    client.script([])
+
+    async def stop_soon() -> None:
+        await asyncio.sleep(0.01)
+        consumer.stop()
+
+    await asyncio.wait_for(asyncio.gather(consumer.run(), stop_soon()), timeout=2.0)
+
+    assert len(client.received) >= 1
+
+
+# ── The acknowledgement order ─────────────────────────────────────────────────
+
+
+async def test_the_message_is_deleted_only_after_the_result_is_published(
+    consumer: JobConsumer, client: FakeSqsClient
+) -> None:
+    """Publish first, acknowledge second — the order is the whole guarantee.
+
+    A message deleted before its result reached the queue is a photo nobody will
+    ever be told about; the reverse — a published result whose delete failed —
+    costs one duplicate delivery, which ``processed_jobs`` absorbs.
+    """
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert client.calls.index("send") < client.calls.index("delete")
+    assert client.deleted == ["rh-1"]
+
+
+async def test_a_failed_delete_costs_a_redelivery_and_not_a_lost_job(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """A delete that raises does not stop the loop and does not undo the result.
+
+    The message comes back, the ledger says the job is done, and the duplicate
+    delivery is acknowledged then — which is the window ``processed_jobs`` was
+    built for.
+    """
+    client.script([_message(_body())])
+
+    async def refuse_delete(**kwargs: Any) -> dict[str, Any]:
+        raise ClientError(
+            {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "DeleteMessage"
+        )
+
+    client.delete_message = refuse_delete  # type: ignore[method-assign]
+
+    await consumer.poll_once()
+
+    assert ledger.completed == [(_JOB_KEY, client.sent[0][0])]
+    assert client.deleted == []
+    assert consumer.counters.retried == 1
+
+
+async def test_a_publish_failure_leaves_the_message_for_redelivery(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """A result that never reached the queue is not acknowledged.
+
+    The send fails, so nothing is deleted and nothing is recorded as done: the
+    job has neither a result nor a row saying it has one, and SQS redelivers it.
+    """
+    client.script([_message(_body())])
+    client.send_failure = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "SendMessage"
+    )
+
+    await consumer.poll_once()
+
+    assert client.deleted == []
+    assert ledger.completed == []
+    assert ledger.failed == []
+    assert consumer.counters.published == 0
+    assert consumer.counters.retried == 1
+
+
+async def test_a_result_too_large_for_the_queue_is_never_retried_for_its_own_sake(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """A body SQS can never accept is permanent, and it cannot be announced either.
+
+    The correlation strings are echoed into the result unbounded, so a job_key
+    near SQS's 256 KiB cap produces a body past it. The send is refused before it
+    leaves — retrying cannot shrink the body — and the terminal result that would
+    report the failure carries the same oversized strings, so this job's outcome
+    cannot go to Events at all: the message is left for redrive to land in the
+    DLQ, where a person can see it.
+    """
+    client.script([_message(_body(job_key="k" * 262_000))])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert ledger.failed == []
+    assert consumer.counters.refused == 1
+    assert consumer.counters.published == 0
+
+
+# ── Permanent and transient failures ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("failure", "code", "seam", "faces_detected"),
+    [
+        pytest.param(
+            ObjectNotFound("gone"), "object_not_found", "storage", 0, id="object-not-found"
+        ),
+        pytest.param(AccessDenied("no"), "access_denied", "storage", 0, id="access-denied"),
+        pytest.param(
+            InvalidImageError("not a photo"), "invalid_image", "detector", 0, id="invalid-image"
+        ),
+        pytest.param(
+            IncompatibleVectorError("another model"),
+            "incompatible_vector",
+            "matcher",
+            1,
+            id="incompatible-index",
+        ),
+    ],
+)
+async def test_a_permanent_failure_publishes_a_terminal_result_and_is_acknowledged(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    storage: StubStorage,
+    detector: StubDetector,
+    matcher: StubMatcher,
+    ledger: FakeLedger,
+    failure: BaseException,
+    code: str,
+    seam: str,
+    faces_detected: int,
+) -> None:
+    """The failure's own code reaches Events, and only then is the message deleted.
+
+    ``IncompatibleVectorError`` is here with the pipeline's own failures because
+    it is permanent for the same reason (R50): no redelivery changes which
+    vectors are stored. It carries neither ``code`` nor ``permanent``, so this arm
+    is what turns it into a code — an handler that only read ``exc.code`` would
+    lose the job to an ``AttributeError`` instead.
+    """
+    _fail_at(seam, storage, detector, matcher, failure)
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    result = _only_result(client)
+    assert result["status"] == "failed"
+    assert result["error"] == code
+    assert result["job_key"] == _JOB_KEY
+    # A failure in retrieval or detection counted nobody; one in matching ran
+    # after the detector had answered, and the count it knew is published.
+    assert result["faces_detected"] == faces_detected
+    assert result["matches"] == []
+    assert client.deleted == ["rh-1"]
+    assert ledger.failed == [(_JOB_KEY, client.sent[0][0])]
+    assert consumer.counters.published == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "seam"),
+    [
+        pytest.param(TransientStorageError("b2 said 503"), "storage", id="transient-storage"),
+        pytest.param(DecoderOutOfMemoryError("no room"), "detector", id="decoder-out-of-memory"),
+        pytest.param(InferenceError("dlib failed"), "detector", id="inference"),
+        pytest.param(SQLAlchemyError("the database is gone"), "matcher", id="database"),
+        pytest.param(RuntimeError("something nobody typed"), "matcher", id="unclassified"),
+    ],
+)
+async def test_a_transient_failure_publishes_nothing_and_is_left_for_redelivery(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    storage: StubStorage,
+    detector: StubDetector,
+    matcher: StubMatcher,
+    ledger: FakeLedger,
+    failure: BaseException,
+    seam: str,
+) -> None:
+    """Nothing is sent, nothing is deleted, and nothing is recorded as done.
+
+    ``InferenceError`` is the arm R50 asks for: it carries no ``code`` and no
+    ``permanent``, and it is transient because inference fails for reasons about
+    the worker rather than about the photo. The unclassified failure takes the
+    same stance the storage adapter documents — a permanent mark would discard
+    the photo silently, while a retry that cannot succeed ends in the DLQ where a
+    person sees it.
+    """
+    _fail_at(seam, storage, detector, matcher, failure)
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert ledger.failed == []
+    assert ledger.completed == []
+    assert consumer.counters.retried == 1
+
+
+async def test_a_failure_after_detection_reports_the_faces_it_counted(
+    consumer: JobConsumer, client: FakeSqsClient, detector: StubDetector, matcher: StubMatcher
+) -> None:
+    """A job that failed during matching still says how many faces were found.
+
+    The count is the caller's to pass — the contract does not cross-check it
+    against the matches — so a terminal result assembled without it would report
+    zero beside a photo the detector did read.
+    """
+    detector.faces = [_face(0), _face(1)]
+    matcher.failure = IncompatibleVectorError("another model")
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    result = _only_result(client)
+    assert result["status"] == "failed"
+    assert result["faces_detected"] == 2
+
+
+# ── Messages that never became jobs ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        pytest.param("not json at all", "invalid_message", id="not-json"),
+        pytest.param("[]", "invalid_message", id="not-an-object"),
+        pytest.param(
+            json.dumps({**_job().model_dump(), "schema_version": "2.0"}),
+            "unknown_schema_version",
+            id="unknown-version",
+        ),
+        pytest.param(
+            json.dumps(
+                {**_job().model_dump(), "bucket": "https://b2.example.com/?X-Amz-Signature=dead"}
+            ),
+            "invalid_message",
+            id="signed-url-in-the-location",
+        ),
+    ],
+)
+async def test_a_body_that_is_not_a_job_is_neither_published_nor_deleted(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    detector: StubDetector,
+    caplog: pytest.LogCaptureFixture,
+    body: str,
+    code: str,
+) -> None:
+    """There is nobody to tell and nothing to correlate, so the message goes to the DLQ.
+
+    A result carries ``job_key``, ``event_id`` and ``photo_id`` as required
+    fields, and an unparsed body holds none of them — so the choice is not
+    "publish or retry" but "leave it for redrive and log a bounded reason". The
+    log carries the failure's ``code``, which is what an operator counts; for an
+    unknown version the failure's own bounded version echo is what separates "we
+    do not speak your version" from "your body is garbage".
+    """
+    client.script([_message(body)])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert ledger.claims == []
+    assert detector.calls == []
+    assert consumer.counters.refused == 1
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert code in text
+
+
+async def test_an_unknown_version_is_logged_with_the_version_it_carried(
+    consumer: JobConsumer, client: FakeSqsClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The version echo is the whole point of that failure's type.
+
+    An operator reading "we do not speak your version" during a rolling deploy
+    needs the version the producer sent, and the failure quotes it only when it is
+    version-shaped and only up to its own cap.
+    """
+    client.script([_message(json.dumps({**_job().model_dump(), "schema_version": "3.1.4"}))])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "3.1.4" in text
+    assert "unknown_schema_version" in text
+
+
+async def test_a_refused_body_never_reaches_a_log_line(
+    consumer: JobConsumer, client: FakeSqsClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The reason is logged; the body is not, and neither is anything in it.
+
+    A producer's body can hold a base64 photo or a signed URL, and pydantic's
+    stock rendering of a validation failure echoes the input it refused. The
+    refusal is logged by the code the contract gave it, so no part of the body
+    can arrive at a log through this path.
+    """
+    signed_url = "https://b2.example.com/p.jpg?X-Amz-Signature=deadbeefcafebabe"
+    client.script([_message(json.dumps({"schema_version": "1.0", "object_key": signed_url}))])
+
+    with caplog.at_level(logging.DEBUG):
+        await consumer.poll_once()
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "X-Amz-Signature" not in text
+    assert "deadbeefcafebabe" not in text
+    assert "invalid_message" in text
+
+
+@pytest.mark.parametrize(
+    ("seam", "type_name", "code"),
+    [
+        pytest.param("failure", "ObjectNotFound", "object_not_found", id="a-terminal-failure"),
+        pytest.param(
+            "transient", "TransientStorageError", "transient_storage_error", id="a-retried-failure"
+        ),
+        pytest.param("send", "ClientError", "results_queue_error", id="a-publish-failure"),
+    ],
+)
+async def test_a_failure_is_logged_by_type_and_code_and_never_by_its_message(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    storage: StubStorage,
+    caplog: pytest.LogCaptureFixture,
+    seam: str,
+    type_name: str,
+    code: str,
+) -> None:
+    """A caller's exception is named, never printed — on every path that logs one.
+
+    The message of a failure raised underneath this service is caller text of any
+    shape: a library's error can quote a URL, and pydantic's stock rendering of a
+    validation failure echoes the input it refused. So each of the three places
+    that reports a failure — a terminal one, one being retried, one the results
+    queue refused — carries the type and the code, and a sentinel carried by the
+    exception must not appear anywhere in the log.
+    """
+    signed_url = "https://b2.example.com/p.jpg?X-Amz-Signature=feedfacecafe"
+    if seam == "failure":
+        storage.failure = ObjectNotFound(f"the object {signed_url} is not there")
+    elif seam == "transient":
+        storage.failure = TransientStorageError(f"storage said {signed_url} is unavailable")
+    else:
+        client.send_failure = ClientError(
+            {"Error": {"Code": "ServiceUnavailable", "Message": signed_url}}, "SendMessage"
+        )
+    client.script([_message(_body())])
+
+    with caplog.at_level(logging.DEBUG):
+        await consumer.poll_once()
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert type_name in text
+    assert code in text
+    assert "X-Amz-Signature" not in text
+    assert "feedfacecafe" not in text
+
+
+async def test_a_logged_job_key_is_bounded(
+    consumer: JobConsumer, client: FakeSqsClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The correlation key is caller text with no length bound, so a log line cuts it.
+
+    It is repeated because an operator needs to find the job; it is bounded
+    because a producer's key is as long as the producer likes, and a log line is
+    not where a 200 KiB string should land.
+    """
+    long_key = "evt:" + "e" * 300 + "/photo:x"
+    client.script([_message(_body(job_key=long_key))])
+    client.send_failure = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "SendMessage"
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        await consumer.poll_once()
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert long_key not in text
+    assert "evt:" in text
+
+
+# ── Idempotency ───────────────────────────────────────────────────────────────
+
+
+async def test_a_duplicate_delivery_of_a_completed_job_is_acknowledged_without_reprocessing(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    storage: StubStorage,
+    detector: StubDetector,
+    ledger: FakeLedger,
+) -> None:
+    """The row already says the job is done, so this delivery is only an ack.
+
+    This is the crash window between publishing a result and deleting its
+    message: SQS redelivers, the ledger answers ``completed``, and a second
+    result — which Events would have to tolerate anyway — is not sent the second
+    time.
+    """
+    ledger.seed(_JOB_KEY, JobStatus.COMPLETED)
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert storage.references == []
+    assert detector.calls == []
+    assert client.deleted == ["rh-1"]
+    assert consumer.counters.duplicates == 1
+
+
+async def test_a_duplicate_delivery_of_a_failed_job_is_acknowledged_the_same_way(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """A terminal failure is as final as a success: the code already went to Events.
+
+    Retrying it would publish a second ``failed`` result for a job whose
+    classification was permanent, which is the one thing a retry cannot change.
+    """
+    ledger.seed(_JOB_KEY, JobStatus.FAILED)
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == ["rh-1"]
+    assert consumer.counters.duplicates == 1
+
+
+async def test_a_job_still_in_flight_elsewhere_is_left_on_the_queue(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage, ledger: FakeLedger
+) -> None:
+    """Another worker holds the claim, so this delivery is not an acknowledgement.
+
+    Deleting it would drop the job if that worker died; leaving it costs one
+    redelivery, and by then the row will be terminal or stale. The row here was
+    claimed seconds ago, well inside the configured window.
+    """
+    ledger.seed(_JOB_KEY, JobStatus.PROCESSING, age_seconds=1.0)
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert client.deleted == []
+    assert client.sent == []
+    assert storage.references == []
+    assert ledger.claims == [(_JOB_KEY, _EVENT_ID, _PHOTO_ID, 11.0)]
+
+
+async def test_an_in_flight_row_older_than_the_visibility_window_is_reprocessed(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """A claim older than the processing window no longer represents a live job.
+
+    The visibility timeout is the deployment's own statement of how long a job
+    may take: once SQS has redelivered the message, the row left behind is
+    evidence of a worker that is gone, and the delivery in hand is the one that
+    has to finish the job.
+    """
+    ledger.seed(_JOB_KEY, JobStatus.PROCESSING, age_seconds=3600.0)
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert ledger.claims == [(_JOB_KEY, _EVENT_ID, _PHOTO_ID, 11.0)]
+    assert len(client.sent) == 1
+    assert client.deleted == ["rh-1"]
+
+
+async def test_the_claim_is_taken_before_the_photo_is_fetched(
+    consumer: JobConsumer, client: FakeSqsClient, log: list[str], ledger: FakeLedger
+) -> None:
+    """The ledger is written first, so two deliveries cannot both do the work.
+
+    Order matters: a download before the claim would let a duplicate delivery
+    start the expensive half before being recognised as one.
+    """
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert log.index(f"claim:{_JOB_KEY}") < log.index(
+        f"download:s3://{_BUCKET}/events/{_EVENT_ID}/{_PHOTO_ID}.jpg"
+    )
+
+
+# ── The last delivery before the dead-letter queue ────────────────────────────
+
+
+async def test_the_last_delivery_makes_a_transient_failure_terminal(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage, ledger: FakeLedger
+) -> None:
+    """On the delivery that redrive will not repeat, Events is told the job failed.
+
+    The message is *not* deleted: redrive still carries the payload to the DLQ so
+    an operator keeps the evidence, which is why the rule is "never delete before
+    publishing" rather than "always delete after publishing". The terminal result
+    carries the transient failure's own code — the reason the job never succeeded
+    is what Events is being told.
+    """
+    client.redrive_policy = _redrive_policy(2)
+    storage.failure = TransientStorageError("b2 said 503")
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    result = _only_result(client)
+    assert result["status"] == "failed"
+    assert result["error"] == "transient_storage_error"
+    assert client.deleted == []
+    assert ledger.failed == [(_JOB_KEY, client.sent[0][0])]
+    assert consumer.counters.dlq_events == 1
+
+
+async def test_a_delivery_short_of_the_last_one_stays_transient(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage
+) -> None:
+    """The redrive policy has deliveries left, so the job is simply retried.
+
+    Publishing a terminal result now would tell Events a job failed that SQS is
+    about to try again.
+    """
+    client.redrive_policy = _redrive_policy(3)
+    storage.failure = TransientStorageError("b2 said 503")
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    assert client.attributes_asked == 1
+    assert consumer.counters.retried == 1
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.dlq_events == 0
+
+
+async def test_a_queue_without_a_redrive_policy_has_no_last_delivery(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage
+) -> None:
+    """No DLQ configured means no delivery is special, whatever its receive count.
+
+    Without a redrive policy the message is redelivered until retention expires,
+    so there is no last attempt to announce a failure on and a retry is still a
+    retry.
+    """
+    client.redrive_policy = None
+    storage.failure = TransientStorageError("b2 said 503")
+    client.script([_message(_body(), receive_count=50)])
+
+    await consumer.poll_once()
+
+    assert storage.references, "the job ran: this is about the outcome, not about skipping it"
+    assert consumer.counters.retried == 1
+    assert client.sent == []
+    assert consumer.counters.dlq_events == 0
+
+
+async def test_a_redrive_policy_that_cannot_be_read_is_not_guessed_at(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage
+) -> None:
+    """A policy this module cannot parse is treated as no policy, never as a count of one.
+
+    Guessing the terminal count downward would publish a terminal result on a
+    delivery redrive was still going to repeat.
+    """
+    client.redrive_policy = "not json at all"
+    storage.failure = TransientStorageError("b2 said 503")
+    client.script([_message(_body(), receive_count=9)])
+
+    await consumer.poll_once()
+
+    assert client.attributes_asked == 1, "the policy was read — and then refused"
+    assert consumer.counters.retried == 1
+    assert client.sent == []
+    assert consumer.counters.dlq_events == 0
+
+
+async def test_an_unparseable_body_at_its_last_delivery_is_counted_as_a_dlq_event(
+    consumer: JobConsumer, client: FakeSqsClient
+) -> None:
+    """Nothing is published for it either way, but the DLQ event is what an alarm reads."""
+    client.redrive_policy = _redrive_policy(2)
+    client.script([_message("not json at all", receive_count=2)])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.dlq_events == 1
+
+
+async def test_a_delivery_with_no_receive_count_is_not_treated_as_the_last_one(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage
+) -> None:
+    """An absent count is unknown, and unknown is not the last delivery.
+
+    The attribute is asked for on every receive, but a response that omits it —
+    a proxy, a stub, a client that stopped requesting it — must not be read as
+    "this is the final attempt": guessing upward would publish a terminal result
+    for a job redrive was still going to retry. The queue's policy allows exactly
+    one delivery here, so a missing count read as ``1`` would escalate on a
+    delivery nobody said was the last.
+    """
+    client.redrive_policy = _redrive_policy(1)
+    storage.failure = TransientStorageError("b2 said 503")
+    message = _message(_body())
+    del message["Attributes"]
+    client.script([message])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert consumer.counters.retried == 1
+    assert consumer.counters.dlq_events == 0
+
+
+async def test_a_publish_failure_on_the_last_delivery_is_a_dlq_event(
+    consumer: JobConsumer, client: FakeSqsClient
+) -> None:
+    """The results queue is the last delivery's other failure, and it is counted too.
+
+    Nothing can be published — the channel that would carry the terminal result
+    is the one that just failed — so the message is left, redrive collects it,
+    and the DLQ event is the only thing that tells an operator.
+    """
+    client.redrive_policy = _redrive_policy(2)
+    client.send_failure = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "SendMessage"
+    )
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.dlq_events == 1
+
+
+async def test_the_redrive_policy_is_read_once_and_not_per_message(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage
+) -> None:
+    """The queue's policy is a deployment fact, so it is fetched once and kept.
+
+    One call per message would be one API request per job for a value that only
+    changes when someone reconfigures the queue.
+    """
+    client.redrive_policy = _redrive_policy(2)
+    storage.failure = TransientStorageError("b2 said 503")
+    client.script(
+        [_message(_body(), receipt="rh-1")],
+        [_message(_body(), receipt="rh-2")],
+        [_message(_body(), receipt="rh-3")],
+    )
+
+    await consumer.poll_once()
+    await consumer.poll_once()
+    await consumer.poll_once()
+
+    assert client.attributes_asked == 1
+
+
+# ── The success path ──────────────────────────────────────────────────────────
+
+
+async def test_a_completed_job_publishes_the_count_the_matches_and_its_own_result_id(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    storage: StubStorage,
+    detector: StubDetector,
+    matcher: StubMatcher,
+    sessions: StubSessionFactory,
+    engine: object,
+    settings: Config,
+    ledger: FakeLedger,
+) -> None:
+    """The success path hands over what the stages found, and records where it went.
+
+    ``faces_detected`` is passed rather than left to its default: the contract
+    does not cross-check it against ``matches``, so a call that forgot it would
+    publish zero beside real matches and nothing would notice. The photo is
+    fetched from the bucket the message names, the detection runs against the
+    injected engine and settings, and the row keeps the id SQS gave the result.
+    """
+    detector.faces = [_face(0), _face(1), _face(2)]
+    matcher.matches = [Match(user_id=_USER, distance=0.19)]
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert storage.references == [f"s3://{_BUCKET}/events/{_EVENT_ID}/{_PHOTO_ID}.jpg"]
+    assert detector.calls == [(storage.image, engine, settings)]
+    assert matcher.calls == [(detector.faces, settings)]
+    assert sessions.opened == 1
+
+    result = _only_result(client)
+    assert result["status"] == "completed"
+    assert result["faces_detected"] == 3
+    assert result["matches"] == [{"user_id": str(_USER), "distance": 0.19}]
+    assert result["error"] is None
+    assert result["job_key"] == _JOB_KEY
+    assert result["event_id"] == _EVENT_ID
+    assert result["photo_id"] == _PHOTO_ID
+    assert client.deleted == ["rh-1"]
+    assert ledger.completed == [(_JOB_KEY, client.sent[0][0])]
+    assert consumer.counters.published == 1
+
+
+async def test_a_photo_with_no_faces_still_publishes_a_completed_result(
+    consumer: JobConsumer, client: FakeSqsClient, detector: StubDetector, matcher: StubMatcher
+) -> None:
+    """Zero faces is an answer, and it is published — not skipped.
+
+    A result that is never sent reads to Events as "still pending", which is the
+    one thing the contract's publish-for-every-terminal-outcome rule exists to
+    prevent.
+    """
+    detector.faces = []
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    result = _only_result(client)
+    assert result["status"] == "completed"
+    assert result["faces_detected"] == 0
+    assert result["matches"] == []
+    assert matcher.calls and matcher.calls[0][0] == []
+
+
+async def test_the_published_result_parses_back_through_the_contract(
+    consumer: JobConsumer, client: FakeSqsClient
+) -> None:
+    """What leaves the consumer is what Events' reader accepts, field for field."""
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    (_, body) = client.sent[0]
+    result = parse_result_message(body)
+    assert result.job_key == _JOB_KEY
+    assert result.event_id == _EVENT_ID
+    assert result.photo_id == _PHOTO_ID
+    assert result.schema_version == SCHEMA_VERSION
+
+
+# ── Concurrency and the event loop ────────────────────────────────────────────
+
+
+async def test_worker_concurrency_bounds_simultaneous_jobs(
+    consumer: JobConsumer, client: FakeSqsClient, storage: StubStorage, settings: Config
+) -> None:
+    """No more jobs run at once than the deployment allows.
+
+    The batch is larger than the bound and the storage stub would happily overlap,
+    so an unbounded implementation reaches 5 here; the semaphore holds it at 2.
+    The probe is entered in the retrieval stub, which runs before detection and
+    matching — a bound that wrapped only the detection would let every download
+    start at once.
+    """
+    probe = ConcurrencyProbe()
+    storage.concurrency = probe
+    storage.delay = 0.05
+    client.script([_message(_body(photo_id=f"photo-{i}"), receipt=f"rh-{i}") for i in range(5)])
+
+    await consumer.poll_once()
+
+    assert settings.worker_concurrency == 2
+    assert probe.peak == 2
+
+
+async def test_detection_runs_off_the_event_loop(
+    consumer: JobConsumer, client: FakeSqsClient, detector: StubDetector
+) -> None:
+    """The blocking dlib call is pushed to a thread, so the consumer keeps polling.
+
+    The stub is synchronous and records the thread it ran on; the loop's own
+    thread is recorded here. If the stage ran inline they would be the same
+    thread, and a batch of slow jobs would stop the consumer from receiving at
+    all.
+    """
+    detector.delay = 0.02
+    client.script([_message(_body())])
+    loop_thread = threading.get_ident()
+
+    await consumer.poll_once()
+
+    assert detector.threads
+    assert all(ident != loop_thread for ident in detector.threads)
+
+
+def test_each_job_is_published_through_its_own_publisher_object(consumer: JobConsumer) -> None:
+    """Two jobs get two publishers — the object is where a result id is held.
+
+    This is asserted on the objects rather than on an interleaving because the
+    interleaving is not observable: a send's assignment and the read that
+    follows it happen in one step of the event loop, so even a single shared
+    adapter would answer correctly today, and no double can force another job's
+    send between them. What *is* observable, and what actually removes the
+    dependence on that subtlety, is that the adapter belongs to one job: a
+    shared one would make the row's id a function of timing rather than of the
+    publish it belongs to.
+    """
+    assert consumer._new_publisher() is not consumer._new_publisher()
+
+
+async def test_two_concurrent_jobs_each_record_their_own_result_id(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """Each job's row keeps the id of the result that job published.
+
+    The message id :class:`FakeSqsClient` answers with is derived from the body,
+    so a row that recorded any other job's id fails here — which is what a single
+    publisher object, shared between jobs and stashing the last id it saw, would
+    produce.
+    """
+    client.script(
+        [
+            _message(_body(photo_id="photo-a", job_key="evt:e1/photo:photo-a"), receipt="rh-a"),
+            _message(_body(photo_id="photo-b", job_key="evt:e2/photo:photo-b"), receipt="rh-b"),
+        ]
+    )
+
+    await consumer.poll_once()
+
+    recorded = dict(ledger.completed)
+    assert set(recorded) == {"evt:e1/photo:photo-a", "evt:e2/photo:photo-b"}
+    assert recorded["evt:e1/photo:photo-a"].startswith("msg-photo-a-")
+    assert recorded["evt:e2/photo:photo-b"].startswith("msg-photo-b-")
+
+
+# ── The loop's own robustness ─────────────────────────────────────────────────
+
+
+async def test_a_failure_the_handler_did_not_expect_does_not_stop_the_consumer(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One unclassifiable failure must not take the queue consumer down with it.
+
+    The ledger is down here, which is a real failure raised from outside the
+    pipeline's own try block; the loop finishes the batch and the next poll still
+    works. Nothing is published and nothing is deleted, so the job survives to be
+    retried.
+    """
+    client.script([_message(_body())])
+
+    async def refuse(*args: Any, **kwargs: Any) -> bool:
+        raise SQLAlchemyError("the connection was lost")
+
+    # Patched where the consumer looks it up: the fixture installed the fake's
+    # bound method as the module attribute, so replacing the attribute on the
+    # fake would leave the consumer calling the method it captured.
+    monkeypatch.setattr(indexer_sqs, "claim_job", refuse)
+
+    received = await consumer.poll_once()
+
+    assert received == 1
+    assert client.deleted == []
+    assert client.sent == []
+    assert consumer.counters.retried == 1
+
+
+async def test_a_message_with_no_body_is_refused_rather_than_raised_on(
+    consumer: JobConsumer, client: FakeSqsClient
+) -> None:
+    """A message dict without a body is unparseable, not a crash.
+
+    It cannot be a job, so it takes the same path as a body that is not JSON:
+    nothing published, nothing deleted, one bounded log line.
+    """
+    client.script([_message(None)])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.refused == 1
