@@ -6,7 +6,7 @@ only engine behind this boundary. It is imported inside
 engine loads no weights and starts nothing: the application lifespan builds one
 engine per process and hands it out through a provider.
 
-Two rules hold all the way through:
+Three rules hold all the way through:
 
 * Every failure raises :class:`InferenceError` — a model that will not load, a
   library that raises, a vector of the wrong size, or one holding NaN. Nothing is
@@ -14,12 +14,16 @@ Two rules hold all the way through:
   nobody", which is the one outcome that must not happen by accident.
 * No image, crop or embedding is logged, put in an error message, or kept on the
   instance.
+* Images arrive decoded, as ``HxWx3`` **RGB**. The engine does not guess a
+  channel order: a blue-dominant RGB photo and a BGR one are indistinguishable
+  by inspection, and guessing wrongly changes both the detection and the
+  embedding without saying so. Converting is the decode site's job.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 import numpy as np
@@ -55,7 +59,9 @@ class DetectedFace:
 
     index: int
     bbox: BBox
-    embedding: np.ndarray  # float32, L2-normalised
+    # Excluded from equality: the generated __eq__ would compare the array with
+    # `==`, whose result is not a bool, so `face_a == face_b` would raise.
+    embedding: np.ndarray = field(compare=False)  # float32, L2-normalised
     confidence: float  # 1.0: dlib's HOG detector exposes no score
 
 
@@ -137,16 +143,18 @@ class InferenceEngine:
     def detect(self, image: np.ndarray) -> list[DetectedFace]:
         """Detect every face in a decoded image and embed each one.
 
-        ``image`` is an ``HxWx3`` array, BGR as OpenCV decodes it (RGB is
-        tolerated by the channel check in :func:`_as_rgb`). Faces keep the order
-        the detector returned them in, and each is embedded independently, so one
-        face's failure never leaves another face's vector behind.
+        ``image`` must be ``HxWx3`` RGB — the model's own colour order. Anything
+        that is not exactly that raises ``InferenceError``; a BGR array is not
+        detected as such and is not converted, so it must not be passed here.
+        Faces keep the order the detector returned them in, and each is embedded
+        independently, so one face's failure never leaves another face's vector
+        behind.
         """
         face_recognition = self._require_initialized()
-        rgb = _as_rgb(image)
+        image = _require_rgb_image(image)
 
         try:
-            locations = face_recognition.face_locations(rgb, model=self._detection_model)
+            locations = face_recognition.face_locations(image, model=self._detection_model)
         except Exception as exc:
             raise InferenceError(f"face detection failed: {exc}") from exc
 
@@ -155,7 +163,7 @@ class InferenceEngine:
 
         try:
             encodings = face_recognition.face_encodings(
-                rgb,
+                image,
                 known_face_locations=locations,
                 num_jitters=self._num_jitters,
                 model=_ENCODING_MODEL,
@@ -186,14 +194,16 @@ class InferenceEngine:
     def embed(self, image: np.ndarray, bbox: BBox) -> np.ndarray:
         """Embed the single face inside a known box.
 
-        The signup path knows where its face is, so nothing is searched for here.
+        ``image`` carries the same requirement as in :meth:`detect`: ``HxWx3``,
+        RGB, already decoded. The signup path knows where its face is, so nothing
+        is searched for here.
         """
         face_recognition = self._require_initialized()
-        rgb = _as_rgb(image)
+        image = _require_rgb_image(image)
 
         try:
             encodings = face_recognition.face_encodings(
-                rgb,
+                image,
                 known_face_locations=[bbox],
                 num_jitters=self._num_jitters,
                 model=_ENCODING_MODEL,
@@ -213,28 +223,32 @@ class InferenceEngine:
         return self._face_recognition
 
 
-def _as_rgb(image: np.ndarray) -> np.ndarray:
-    """The array the model wants: RGB, ``HxWx3``.
+def _require_rgb_image(image: Any) -> np.ndarray:
+    """The decoded image, checked for shape and taken as RGB.
 
-    OpenCV decodes to BGR and the pretrained model was trained on RGB, so the
-    channel order is guessed from the channel means — the heuristic this service
-    has always used. An RGB image whose blue channel dominates would be misread;
-    that is the cost of guessing here instead of tagging the array where it is
-    decoded.
+    Only ``HxWx3`` can be verified; the colour order cannot — which is exactly why
+    nothing here guesses it. A blue-dominant RGB photo and a BGR one are
+    indistinguishable to any inspection, so swapping on a guess would silently
+    corrupt the embedding of whichever case the guess gets wrong. Whoever decodes
+    the bytes converts to RGB and passes RGB in.
     """
-    if image.ndim != 3 or image.shape[2] != 3:
-        raise InferenceError(f"expected an HxWx3 image, got shape {image.shape}")
-    if float(image[:, :, 0].mean()) > float(image[:, :, 2].mean()):
-        return image[:, :, ::-1].copy()
-    return image
+    try:
+        array = np.asarray(image)
+    except (TypeError, ValueError) as exc:
+        raise InferenceError(f"image is not an array: {type(image).__name__}") from exc
+
+    if array.ndim != 3 or array.shape[2] != 3:
+        raise InferenceError(f"expected an HxWx3 image, got shape {array.shape}")
+
+    return array
 
 
 def _checked_vector(embedding: Any, dim: int) -> np.ndarray:
     """The library's vector, validated, L2-normalised and cast to float32.
 
-    A wrong-sized or non-finite vector is a failure of the job, never something
-    to log and drop: silently skipping it would leave a face in the photo that
-    the index never heard about.
+    A wrong-sized, non-finite or zero vector is a failure of the job, never
+    something to log and drop: silently skipping it would leave a face in the
+    photo that the index never heard about.
     """
     try:
         vector = np.asarray(embedding, dtype=np.float64)
@@ -249,4 +263,11 @@ def _checked_vector(embedding: Any, dim: int) -> np.ndarray:
     if not np.isfinite(vector).all():
         raise InferenceError("the model returned a non-finite embedding")
 
-    return (vector / (np.linalg.norm(vector) + 1e-9)).astype(np.float32)
+    # The norm is checked, not just finiteness: dividing an all-zero vector by
+    # the epsilon would hand the index a vector with no direction, and cosine
+    # distance against it is undefined.
+    norm = float(np.linalg.norm(vector))
+    if norm == 0.0:
+        raise InferenceError("the model returned a zero-norm embedding")
+
+    return (vector / norm).astype(np.float32)

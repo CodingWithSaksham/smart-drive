@@ -38,7 +38,7 @@ _SERVICE_ROOT = Path(__file__).parents[1]
 
 
 def _image(*, blue: int = 10, green: int = 50, red: int = 200) -> np.ndarray:
-    """A solid BGR image, as OpenCV decodes one. Channel means drive the colour check."""
+    """A solid ``HxWx3`` array — RGB, the engine's only accepted colour order."""
     image = np.zeros((120, 100, 3), dtype=np.uint8)
     image[:, :, 0], image[:, :, 1], image[:, :, 2] = blue, green, red
     return image
@@ -124,6 +124,31 @@ def test_detected_face_cannot_be_mutated() -> None:
 
     with pytest.raises(FrozenInstanceError):
         face.index = 1  # ty: ignore[invalid-assignment]
+
+
+def test_detected_faces_compare_without_comparing_the_embedding() -> None:
+    """Two faces are the same face when they are the same face in the photo.
+
+    Regression: with the generated equality, comparing values whose arrays differ
+    raised "truth value of an array is ambiguous" instead of answering.
+    """
+    same_face = DetectedFace(index=0, bbox=_BOX, embedding=_vector(seed=1), confidence=1.0)
+    different_embedding = DetectedFace(
+        index=0, bbox=_BOX, embedding=_vector(seed=2), confidence=1.0
+    )
+    other_face = DetectedFace(index=1, bbox=_BOX, embedding=_vector(seed=1), confidence=1.0)
+
+    assert same_face == different_embedding
+    assert same_face != other_face
+
+
+def test_detected_faces_compare_against_equal_vectors_field_by_field() -> None:
+    vector = _vector()
+    left = DetectedFace(index=0, bbox=_BOX, embedding=vector, confidence=1.0)
+    right = DetectedFace(index=0, bbox=_BOX, embedding=vector.copy(), confidence=1.0)
+
+    assert left == right
+    assert np.array_equal(left.embedding, right.embedding)
 
 
 def test_importing_the_module_does_not_load_the_model() -> None:
@@ -285,6 +310,14 @@ def test_detect_raises_on_a_non_finite_embedding(
         engine.detect(_image())
 
 
+def test_detect_raises_on_a_zero_embedding(engine: InferenceEngine, fr: SimpleNamespace) -> None:
+    """Cosine distance against a zero vector is undefined, so it is not a vector."""
+    _arrange(fr, locations=[_BOX], encodings=[np.zeros(_DIM)])
+
+    with pytest.raises(InferenceError, match="zero-norm"):
+        engine.detect(_image())
+
+
 def test_detect_raises_when_the_detector_fails(
     engine: InferenceEngine, fr: SimpleNamespace
 ) -> None:
@@ -319,23 +352,41 @@ def test_detect_rejects_an_image_that_is_not_hxwxc(engine: InferenceEngine) -> N
         engine.detect(np.zeros((120, 100), dtype=np.uint8))
 
 
-def test_detect_hands_the_library_rgb(engine: InferenceEngine, fr: SimpleNamespace) -> None:
-    """OpenCV decodes to BGR; the model was trained on RGB."""
-    _arrange(fr, locations=[])
+@pytest.mark.parametrize(
+    "not_an_image",
+    [None, 7, "an image", [[1, 2, 3]], [[1, 2], [3]]],
+    ids=["none", "int", "str", "one_row", "ragged"],
+)
+def test_detect_raises_on_something_that_is_not_an_image(
+    engine: InferenceEngine, not_an_image: object
+) -> None:
+    """A caller bug still has to arrive as ``InferenceError``, not ``AttributeError``."""
+    with pytest.raises(InferenceError):
+        engine.detect(not_an_image)  # ty: ignore[invalid-argument-type]
 
-    engine.detect(_image(blue=200, green=50, red=10))
+
+@pytest.mark.parametrize(
+    ("blue", "red"),
+    [(200, 10), (10, 200)],  # blue-dominant, red-dominant
+    ids=["blue_dominant", "red_dominant"],
+)
+def test_detect_never_reorders_the_channels(
+    engine: InferenceEngine, fr: SimpleNamespace, blue: int, red: int
+) -> None:
+    """No colour guess: whatever order arrives is the order the model sees.
+
+    The heuristic this replaced swapped channels for blue-dominant content only,
+    so a red-dominant BGR photo — the common portrait case — reached the model
+    with red and blue exchanged, changing both the detection and the embedding.
+    """
+    _arrange(fr, locations=[])
+    image = _image(blue=blue, green=50, red=red)
+
+    engine.detect(image)
 
     passed = fr.face_locations.call_args[0][0]
-    assert int(passed[:, :, 0].mean()) < 50  # blue was channel 0, and is now last
-
-
-def test_detect_leaves_an_rgb_image_alone(engine: InferenceEngine, fr: SimpleNamespace) -> None:
-    _arrange(fr, locations=[])
-
-    engine.detect(_image(blue=10, green=50, red=200))
-
-    passed = fr.face_locations.call_args[0][0]
-    assert int(passed[:, :, 2].mean()) > 150  # red is still channel 2
+    assert passed is image
+    assert [int(passed[:, :, channel].mean()) for channel in range(3)] == [blue, 50, red]
 
 
 def test_detect_uses_the_configured_detector(fr: SimpleNamespace) -> None:
@@ -409,7 +460,7 @@ def test_embed_asks_the_library_for_exactly_the_given_box(
     engine.embed(image, _BOX)
 
     assert fr.face_encodings.call_args.kwargs["known_face_locations"] == [_BOX]
-    assert fr.face_encodings.call_args[0][0].shape == image.shape
+    assert fr.face_encodings.call_args[0][0] is image  # RGB in, RGB out, no reorder
     assert fr.face_locations.call_count == 0  # a box is given, so nothing is searched for
 
 
@@ -431,6 +482,23 @@ def test_embed_raises_on_a_non_finite_embedding(
 
     with pytest.raises(InferenceError, match="non-finite"):
         engine.embed(_image(), _BOX)
+
+
+def test_embed_raises_on_a_zero_embedding(engine: InferenceEngine, fr: SimpleNamespace) -> None:
+    """Cosine distance against a zero vector is undefined, so it cannot be stored."""
+    _arrange(fr, encodings=[np.zeros(_DIM)])
+
+    with pytest.raises(InferenceError, match="zero-norm"):
+        engine.embed(_image(), _BOX)
+
+
+def test_embed_raises_on_something_that_is_not_an_image(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    _arrange(fr, encodings=[_vector()])
+
+    with pytest.raises(InferenceError, match="HxWx3"):
+        engine.embed([1, 2, 3], _BOX)  # ty: ignore[invalid-argument-type]
 
 
 def test_embed_raises_when_the_encoder_produces_nothing(
