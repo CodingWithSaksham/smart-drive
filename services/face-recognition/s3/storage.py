@@ -1,11 +1,12 @@
 """Download images from S3-compatible object storage (production: Backblaze B2)."""
 
 import logging
+from typing import ClassVar
 from urllib.parse import urlparse
 
 import aiobotocore.session
 from aiobotocore.config import AioConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from config import config
 
@@ -17,6 +18,199 @@ _S3_CLIENT_CONFIG = AioConfig(s3={"addressing_style": "path"}, signature_version
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
 
 
+class StorageError(Exception):
+    """Base of every failure this adapter reports.
+
+    ``code`` is the stable, machine-readable name a consumer records, and the
+    message is written here rather than assembled from anything a caller or a
+    server sent — a reference can carry a credential in its userinfo and an S3
+    error can quote the request it refused, so neither reaches either one.
+
+    ``permanent`` is a class attribute and it holds for the whole family: what a
+    retrieval failure means for a retry policy is fixed by the failure, not by
+    the call. A missing object, a refused bucket, an object past the size guard
+    and an unparseable reference will all fail exactly the same way when the
+    message is delivered again, so a consumer classifies by the type it caught
+    and deletes the message instead of retrying it. The one failure that *is*
+    worth another delivery is :class:`TransientStorageError`, which says so by
+    overriding this.
+    """
+
+    code: ClassVar[str] = "storage_error"
+    permanent: ClassVar[bool] = True
+
+
+class ObjectNotFound(StorageError):  # noqa: N818 — the family is named for the failure
+    """The object is not in the bucket: deleted, or never written."""
+
+    code = "object_not_found"
+
+
+class AccessDenied(StorageError):  # noqa: N818 — the family is named for the failure
+    """Storage refused the request for the credentials the client carries.
+
+    Nothing content-shaped: signing failures come here too, and a retry would
+    sign the same request with the same key.
+    """
+
+    code = "access_denied"
+
+
+class BucketNotAllowed(StorageError):  # noqa: N818 — the family is named for the failure
+    """The reference names a bucket outside ``s3_allowed_buckets``.
+
+    A security control rather than a convenience: the allow-list is what keeps
+    a message from aiming the fetch at storage this service does not own.
+    """
+
+    code = "bucket_not_allowed"
+
+
+class ObjectTooLarge(StorageError):  # noqa: N818 — the family is named for the failure
+    """The object is past ``max_size_bytes``, from head_object or from the stream.
+
+    Both halves of the guard report the same failure: the size head_object
+    reports is a claim, and an object that lies about being small is the same
+    refusal as one that admits it is large.
+    """
+
+    code = "object_too_large"
+
+
+class InvalidReference(StorageError):  # noqa: N818 — the family is named for the failure
+    """The reference is not a usable ``s3://bucket/key``."""
+
+    code = "invalid_reference"
+
+
+class TransientStorageError(StorageError):
+    """The request did not complete: a 5xx, a connection reset, a timeout.
+
+    The only retryable member of the family. The message is left on the queue
+    and redelivered, and the redrive policy bounds the retries — which is why an
+    unrecognised transport failure is classified here rather than dropped: a
+    permanent mark would discard the photo silently, while a retry that cannot
+    succeed ends up in the DLQ where someone can see it.
+    """
+
+    code = "transient_storage_error"
+    permanent = False
+
+
+# The codes storage answers with when an object is not there, when it will not
+# let us have it, and when it is asking us to come back. Matched on their own so
+# the classification does not depend on the status being present or well typed.
+_NOT_FOUND_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
+_ACCESS_DENIED_CODES = frozenset(
+    {
+        "403",
+        "AccessDenied",
+        "AccessDeniedException",
+        "AccountProblem",
+        "AllAccessDisabled",
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "UnauthorizedAccess",
+    }
+)
+_TRANSIENT_CODES = frozenset(
+    {
+        "500",
+        "502",
+        "503",
+        "504",
+        "InternalError",
+        "InternalServerError",
+        "RequestTimeout",
+        "RequestTimeoutException",
+        "ServiceUnavailable",
+        "SlowDown",
+    }
+)
+
+# The only codes that may be quoted into a log record. A code is server text —
+# of any shape and any length — so an unrecognised one is named and not shown,
+# the same way the queue contracts treat a version that is not a version.
+_KNOWN_ERROR_CODES = _NOT_FOUND_CODES | _ACCESS_DENIED_CODES | _TRANSIENT_CODES
+
+# What a request that never completed surfaces as: aiobotocore translates the
+# aiohttp and socket failures into BotoCoreError subclasses (EndpointConnectionError,
+# ConnectionClosedError, ReadTimeoutError, ResponseStreamingError, SSLError) before
+# they reach this module, and the builtin pair covers a reset or a timeout raised
+# underneath it. CancelledError is deliberately absent: it is not a failure, and
+# it is not caught by these.
+_TRANSIENT_TRANSPORT_ERRORS = (BotoCoreError, ConnectionError, TimeoutError)
+
+
+def _parse_reference(storage_reference: str) -> tuple[str, str]:
+    """The bucket and key a reference names, or a permanent refusal.
+
+    A reference is caller text and may carry a credential: ``s3://KEY:SECRET@bucket/key``
+    parses with the pair in its netloc, so nothing from the reference is echoed
+    into the failure or the log record — the reason is named and the value is not.
+    The allow-list is checked against the whole netloc, so a reference with
+    userinfo in it is refused here rather than having a part of it read as a
+    bucket.
+    """
+    if not storage_reference.startswith("s3://"):
+        logger.error("Unsupported storage reference format. Only s3:// is supported.")
+        raise InvalidReference("Unsupported storage reference format.")
+
+    parsed = urlparse(storage_reference)
+    bucket = parsed.netloc
+    # Only the first slash separates the bucket from the key; the key itself
+    # is taken literally (like the AWS CLI), so no percent-decoding.
+    key = parsed.path.removeprefix("/")
+
+    if not bucket or not key:
+        logger.error("The storage reference names no bucket, or no key.")
+        raise InvalidReference("Invalid S3 URI.")
+
+    if bucket not in config.s3_allowed_buckets:
+        logger.error("Unauthorized bucket access attempt.")
+        raise BucketNotAllowed("Unauthorized bucket.")
+
+    return bucket, key
+
+
+def _code_text(code: str | None) -> str:
+    """The response's error code, quoted only when it is one this module knows."""
+    return code if code in _KNOWN_ERROR_CODES else "<unrecognised>"
+
+
+def _classify(exc: ClientError) -> StorageError:
+    """The failure a service-side error means, and the polarity a consumer acts on.
+
+    Read from the response rather than from the exception's text. ``str(ClientError)``
+    interpolates the server's own message, and the message for a signing failure
+    is the string that was signed — credential scope included — so the code and
+    the status are the only things taken, and both are used at their own weight:
+    a code this module knows decides, a status decides when the code does not.
+    A refusal that is neither recognised nor a 5xx stays permanent, because the
+    same request answered by the same service will be answered the same way.
+    """
+    response = exc.response if isinstance(exc.response, dict) else {}
+    error = response.get("Error")
+    metadata = response.get("ResponseMetadata")
+
+    code = error.get("Code") if isinstance(error, dict) else None
+    code = code if isinstance(code, str) else None
+    status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
+    status = status if isinstance(status, int) else None
+
+    logger.warning(
+        "Object storage answered with an error (code=%s, http_status=%s)", _code_text(code), status
+    )
+
+    if code in _NOT_FOUND_CODES or status == 404:
+        return ObjectNotFound("Image not found in storage.")
+    if code in _ACCESS_DENIED_CODES or status == 403:
+        return AccessDenied("Storage denied access to the object.")
+    if code in _TRANSIENT_CODES or (status is not None and status >= 500):
+        return TransientStorageError("Object storage is temporarily unavailable.")
+    return StorageError("Storage refused the request.")
+
+
 class S3Storage:
     """Downloads images from S3-compatible storage. Only supports s3:// URIs."""
 
@@ -25,22 +219,15 @@ class S3Storage:
         self._session = aiobotocore.session.get_session()
 
     async def download_image(self, storage_reference: str) -> bytes:
-        if not storage_reference.startswith("s3://"):
-            logger.error("Unsupported storage reference format. Only s3:// is supported.")
-            raise ValueError("Unsupported storage reference format.")
+        """The object's bytes, or the failure that says what to do about it.
 
-        parsed = urlparse(storage_reference)
-        bucket = parsed.netloc
-        # Only the first slash separates the bucket from the key; the key itself
-        # is taken literally (like the AWS CLI), so no percent-decoding.
-        key = parsed.path.removeprefix("/")
-
-        if not bucket or not key:
-            raise ValueError("Invalid S3 URI.")
-
-        if bucket not in config.s3_allowed_buckets:
-            logger.error("Unauthorized bucket access attempt: %s", bucket)
-            raise ValueError(f"Unauthorized bucket: {bucket}")
+        Raises :class:`StorageError` — see the family for which failures are
+        worth another delivery. The reraises below use ``from None`` rather than
+        chaining: a botocore error renders the request it failed, so a chained
+        traceback is one more way for a credential to reach a log, and the
+        classification is already the part a reader acts on.
+        """
+        bucket, key = _parse_reference(storage_reference)
 
         try:
             # A fresh client per call: aiobotocore's client context manager is
@@ -63,9 +250,12 @@ class S3Storage:
                 size = head.get("ContentLength", 0)
                 if size > self.max_size_bytes:
                     logger.error("Image size %s exceeds maximum %s", size, self.max_size_bytes)
-                    raise ValueError(f"Image too large: {size} bytes")
+                    raise ObjectTooLarge(f"Image too large: {size} bytes")
 
                 response = await client.get_object(Bucket=bucket, Key=key)
+                # The context manager is the release, on the way out of the
+                # block and on the way out of a raise from inside it, so a body
+                # is never left holding its connection.
                 async with response["Body"] as stream:
                     # read() returns only what the transport has buffered, so
                     # loop until EOF; cap the total so a lying ContentLength
@@ -78,13 +268,17 @@ class S3Storage:
                                 "Image stream exceeded maximum size of %s bytes during download",
                                 self.max_size_bytes,
                             )
-                            raise ValueError("Image stream too large")
+                            raise ObjectTooLarge("Image stream too large")
                     return bytes(image_bytes)
 
-        except ClientError as e:
-            error_code = e.response.get("Error", {}).get("Code")
-            if error_code in ("404", "NoSuchKey"):
-                logger.error("Image object not found in storage.")
-                raise FileNotFoundError("Image not found in storage.") from e
-            logger.error("S3 ClientError: %s", e)
-            raise
+        except ClientError as exc:
+            raise _classify(exc) from None
+        except _TRANSIENT_TRANSPORT_ERRORS as exc:
+            # The type is logged and the exception is not: a botocore connection
+            # error renders the endpoint URL, and a streaming one wraps whatever
+            # the transport raised underneath it.
+            logger.warning(
+                "Object storage request failed (%s): classified as transient",
+                type(exc).__name__,
+            )
+            raise TransientStorageError("Object storage request failed.") from None

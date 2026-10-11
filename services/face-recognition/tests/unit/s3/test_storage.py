@@ -1,12 +1,58 @@
+"""Retrieval from B2: the failure taxonomy, the release guarantee and the hygiene.
+
+Every failure the adapter raises is typed, so the SQS consumer classifies it by
+the type it caught instead of by a lookup table: a permanent failure publishes a
+terminal ``failed`` result and deletes the message, a transient one leaves the
+message for redelivery. The polarity is a ``ClassVar`` on each class, mirroring
+the queue contract in ``schemas/messages.py``.
+
+Two guarantees are asserted here beyond the classification. The response body
+is released on every path, success and failure alike. And nothing a failure
+renders — neither its message nor a log record — carries a credential: not the
+access key signed into a request, not a secret inside a reference's userinfo,
+and not the server text of a botocore error, which for a signing failure quotes
+the string it signed.
+
+aiobotocore is stubbed throughout, so these exercise this module's decisions
+rather than a network.
+"""
+
+import builtins
+import logging
+import traceback
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+)
 
-from s3.storage import S3Storage
+import s3.storage
+from s3.storage import (
+    AccessDenied,
+    BucketNotAllowed,
+    InvalidReference,
+    ObjectNotFound,
+    ObjectTooLarge,
+    S3Storage,
+    StorageError,
+    TransientStorageError,
+)
 
 pytestmark = pytest.mark.unit
+
+# A credential, in the two shapes it can reach a log record or a failure message
+# from here: quoted inside a reference, and quoted by the server. S3's
+# `SignatureDoesNotMatch` really does echo the string it signed, and the string
+# it signs carries the credential scope; the access key id is in it.
+_ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"
+_SECRET_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"  # noqa: S105
+_SIGNED_URL = f"https://{_ACCESS_KEY}:{_SECRET_KEY}@s3.us-west-004.backblazeb2.com"
 
 
 def _body(*chunks: bytes) -> AsyncMock:
@@ -49,6 +95,71 @@ def s3_mocks():
 @pytest.fixture
 def storage(s3_mocks):
     return S3Storage(max_size_bytes=100)
+
+
+@pytest.fixture
+def disk_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every attempt to put something on disk, recorded rather than prevented.
+
+    Only the write modes are recorded, so pytest's own reads of a source file —
+    a traceback, a rewritten module — still go through untouched.
+    """
+    recorded: list[str] = []
+    real_open = builtins.open
+
+    def open_spy(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if set(mode) & set("wax+"):
+            recorded.append(f"open({file!r}, mode={mode!r})")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", open_spy)
+    return recorded
+
+
+def _client_error(
+    code: str | None = None,
+    *,
+    status: int | None = None,
+    message: str = "the request failed",
+) -> ClientError:
+    """A botocore ClientError shaped the way the SDK builds one."""
+    error: dict[str, Any] = {"Message": message}
+    if code is not None:
+        error["Code"] = code
+    response: dict[str, Any] = {"Error": error}
+    if status is not None:
+        response["ResponseMetadata"] = {"HTTPStatusCode": status}
+    return ClientError(response, "HeadObject")
+
+
+def _assert_not_logged(caplog: pytest.LogCaptureFixture, *needles: str) -> None:
+    """Nothing in the captured records carries a needle, in either of its shapes.
+
+    ``getMessage`` is the line a handler writes; the raw ``msg`` and ``args``
+    are checked too, because a needle can sit in an argument that the message's
+    format string never renders.
+    """
+    for record in caplog.records:
+        rendered = (record.getMessage(), repr(record.msg), repr(record.args))
+        for needle in needles:
+            assert all(needle not in text for text in rendered), (
+                f"a log record carries a credential: {needle!r} in {record.name}"
+            )
+
+
+def _assert_not_in_traceback(error: BaseException, *needles: str) -> None:
+    """Nothing a crash handler would print carries a needle.
+
+    The chain is part of what gets printed: a failure raised ``from`` the SDK's
+    own exception renders that exception underneath it, and botocore's
+    connection errors render the endpoint URL.
+    """
+    rendered = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    for needle in needles:
+        assert needle not in rendered, f"a traceback carries a credential: {needle!r}"
+
+
+# --- success path, and the behaviour that was already correct -----------------
 
 
 async def test_download_image_success(storage, s3_mocks):
@@ -101,16 +212,6 @@ async def test_client_is_configured_for_backblaze_b2(storage, s3_mocks):
     assert kwargs["config"].s3 == {"addressing_style": "path"}
 
 
-async def test_download_image_invalid_scheme(storage):
-    with pytest.raises(ValueError, match="Unsupported storage reference format"):
-        await storage.download_image("http://example.com/image.jpg")
-
-
-async def test_download_image_missing_key(storage):
-    with pytest.raises(ValueError, match="Invalid S3 URI"):
-        await storage.download_image("s3://my-bucket")
-
-
 async def test_download_image_preserves_leading_slash_in_key(storage, s3_mocks):
     # In s3://bucket//key only the first slash separates bucket from key, so the
     # key here is "/nested/image.jpg" — lstrip("/") would have requested the wrong object.
@@ -124,30 +225,358 @@ async def test_download_image_preserves_leading_slash_in_key(storage, s3_mocks):
     )
 
 
-async def test_download_image_oversized_head(storage, s3_mocks):
-    s3_mocks.client.head_object.return_value = {"ContentLength": 150}
-    with pytest.raises(ValueError, match="too large"):
-        await storage.download_image("s3://my-bucket/large.jpg")
+# --- one class per trigger, each with the polarity the consumer acts on -------
 
 
 @pytest.mark.parametrize("error_code", ["404", "NoSuchKey"])
-async def test_download_image_not_found(storage, s3_mocks, error_code):
-    s3_mocks.client.head_object.side_effect = ClientError(
-        {"Error": {"Code": error_code, "Message": "Not Found"}}, "HeadObject"
-    )
-    with pytest.raises(FileNotFoundError, match="not found in storage"):
+async def test_a_missing_object_is_permanent(storage, s3_mocks, error_code):
+    s3_mocks.client.head_object.side_effect = _client_error(error_code, status=404)
+
+    with pytest.raises(ObjectNotFound) as raised:
+        await storage.download_image("s3://my-bucket/missing.jpg")
+
+    assert raised.value.permanent is True
+    assert ObjectNotFound.code == "object_not_found"
+
+
+async def test_a_404_status_without_a_code_is_permanent(storage, s3_mocks):
+    """The status is the more robust of the two signals, so it stands alone."""
+    s3_mocks.client.head_object.side_effect = _client_error(status=404)
+
+    with pytest.raises(ObjectNotFound):
         await storage.download_image("s3://my-bucket/missing.jpg")
 
 
-async def test_download_image_unauthorized_bucket(storage):
-    with pytest.raises(ValueError, match="Unauthorized bucket"):
+@pytest.mark.parametrize(
+    "error_code", ["403", "AccessDenied", "SignatureDoesNotMatch", "InvalidAccessKeyId"]
+)
+async def test_access_denied_is_permanent(storage, s3_mocks, error_code):
+    s3_mocks.client.head_object.side_effect = _client_error(error_code, status=403)
+
+    with pytest.raises(AccessDenied) as raised:
+        await storage.download_image("s3://my-bucket/private.jpg")
+
+    assert raised.value.permanent is True
+    assert AccessDenied.code == "access_denied"
+
+
+async def test_a_refusal_the_adapter_does_not_recognise_is_still_permanent(storage, s3_mocks):
+    """An unrecognised 4xx will answer the same way next time: it is not worth a retry.
+
+    The base class carries the polarity for exactly this case, so the consumer
+    never has to handle a bare exception it cannot classify.
+    """
+    s3_mocks.client.head_object.side_effect = _client_error(
+        "InvalidRequest", status=400, message="bad request"
+    )
+
+    with pytest.raises(StorageError) as raised:
+        await storage.download_image("s3://my-bucket/odd.jpg")
+
+    assert type(raised.value) is StorageError
+    assert raised.value.permanent is True
+    assert raised.value.code == "storage_error"
+
+
+async def test_a_bucket_outside_the_allow_list_is_permanent(storage, s3_mocks):
+    with pytest.raises(BucketNotAllowed) as raised:
         await storage.download_image("s3://evil-bucket/image.jpg")
 
+    assert raised.value.permanent is True
+    assert BucketNotAllowed.code == "bucket_not_allowed"
+    s3_mocks.session.create_client.assert_not_called()
 
-async def test_download_image_unbounded_read_protection(storage, s3_mocks):
-    # Head returns a valid size, but the stream turns out larger than the cap.
+
+async def test_an_oversized_object_is_permanent_and_never_fetched(storage, s3_mocks):
+    """The guard reads head_object, so the body is never requested at all.
+
+    The body is configured even though the guard means it is never reached: an
+    unconfigured mock makes ``read`` return a truthy non-bytes object forever, so
+    a regression that drops the guard would spin here rather than fail. Measured —
+    with the guard replaced by ``if False:`` this test hangs instead of going red,
+    which is a CI timeout misread as infrastructure rather than a regression.
+    """
+    s3_mocks.client.head_object.return_value = {"ContentLength": 150}
+    s3_mocks.client.get_object.return_value = {"Body": _body(b"image_data")}
+
+    with pytest.raises(ObjectTooLarge) as raised:
+        await storage.download_image("s3://my-bucket/large.jpg")
+
+    assert raised.value.permanent is True
+    assert ObjectTooLarge.code == "object_too_large"
+    s3_mocks.client.get_object.assert_not_awaited()
+
+
+async def test_a_stream_past_the_cap_is_permanent_and_stops_reading(storage, s3_mocks):
+    """head_object can lie about the size; the read is what makes the cap bind."""
+    body = _body(b"x" * 150)
     s3_mocks.client.head_object.return_value = {"ContentLength": 50}
-    s3_mocks.client.get_object.return_value = {"Body": _body(b"x" * 150)}
+    s3_mocks.client.get_object.return_value = {"Body": body}
 
-    with pytest.raises(ValueError, match="Image stream too large"):
-        await storage.download_image("s3://my-bucket/my-image.jpg")
+    with pytest.raises(ObjectTooLarge):
+        await storage.download_image("s3://my-bucket/lying.jpg")
+
+    assert body.read.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("reference", "reason"),
+    [
+        ("http://example.com/image.jpg", "not s3"),
+        ("s3://my-bucket", "no key"),
+        ("s3:///image.jpg", "no bucket"),
+        ("", "empty"),
+    ],
+)
+async def test_a_malformed_reference_is_permanent(storage, s3_mocks, reference, reason):
+    with pytest.raises(InvalidReference) as raised:
+        await storage.download_image(reference)
+
+    assert raised.value.permanent is True
+    assert InvalidReference.code == "invalid_reference"
+    # A reference this module cannot parse never reaches the network.
+    s3_mocks.session.create_client.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error_code", "status"),
+    [
+        ("InternalError", 500),
+        ("ServiceUnavailable", 503),
+        ("SlowDown", 503),
+        ("RequestTimeout", 400),
+        (None, 503),  # a bare 5xx with nothing else in the response
+    ],
+)
+async def test_a_server_failure_is_transient(storage, s3_mocks, error_code, status):
+    """The one class the consumer must retry, so it must not be permanent."""
+    s3_mocks.client.head_object.side_effect = _client_error(error_code, status=status)
+
+    with pytest.raises(TransientStorageError) as raised:
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert raised.value.permanent is False
+    assert TransientStorageError.code == "transient_storage_error"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        EndpointConnectionError(endpoint_url="https://s3.us-west-004.backblazeb2.com"),
+        ReadTimeoutError(endpoint_url="https://s3.us-west-004.backblazeb2.com"),
+        ResponseStreamingError(error=OSError("connection reset by peer")),
+        ConnectionResetError("connection reset by peer"),
+        TimeoutError("the request timed out"),
+    ],
+    ids=["endpoint", "read-timeout", "streaming", "reset", "timeout"],
+)
+async def test_a_connection_failure_is_transient(storage, s3_mocks, failure):
+    s3_mocks.client.head_object.side_effect = failure
+
+    with pytest.raises(TransientStorageError) as raised:
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert raised.value.permanent is False
+
+
+async def test_a_stream_that_breaks_mid_body_is_transient(storage, s3_mocks):
+    body = _body()
+    body.read.side_effect = ResponseStreamingError(error=OSError("connection reset by peer"))
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    s3_mocks.client.get_object.return_value = {"Body": body}
+
+    with pytest.raises(TransientStorageError):
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+
+def test_every_failure_class_is_a_storage_error_with_its_own_code_and_polarity():
+    """The table the consumer classifies against: one code per failure, and one
+    of them — the transport failure — is the retryable half."""
+    taxonomy = [
+        ObjectNotFound,
+        AccessDenied,
+        BucketNotAllowed,
+        ObjectTooLarge,
+        InvalidReference,
+        TransientStorageError,
+    ]
+
+    assert [error.code for error in taxonomy] == [
+        "object_not_found",
+        "access_denied",
+        "bucket_not_allowed",
+        "object_too_large",
+        "invalid_reference",
+        "transient_storage_error",
+    ]
+    assert all(issubclass(error, StorageError) for error in taxonomy)
+    assert [error.permanent for error in taxonomy] == [True, True, True, True, True, False]
+    assert StorageError.permanent is True
+    assert len({error.code for error in taxonomy}) == len(taxonomy)
+
+
+# --- the body is released on every path ---------------------------------------
+
+
+async def test_the_body_is_released_on_the_success_path(storage, s3_mocks):
+    body = _body(b"image_data")
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    s3_mocks.client.get_object.return_value = {"Body": body}
+
+    await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert body.__aexit__.await_count == 1
+
+
+async def test_the_body_is_released_when_the_stream_cap_trips(storage, s3_mocks):
+    body = _body(b"x" * 150)
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    s3_mocks.client.get_object.return_value = {"Body": body}
+
+    with pytest.raises(ObjectTooLarge):
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert body.__aexit__.await_count == 1
+
+
+async def test_the_body_is_released_when_the_stream_breaks(storage, s3_mocks):
+    body = _body()
+    body.read.side_effect = ResponseStreamingError(error=OSError("connection reset by peer"))
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    s3_mocks.client.get_object.return_value = {"Body": body}
+
+    with pytest.raises(TransientStorageError):
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert body.__aexit__.await_count == 1
+
+
+# --- credentials never reach a message or a log record ------------------------
+
+
+async def test_a_client_error_message_and_headers_never_reach_a_log_or_the_failure(
+    storage, s3_mocks, caplog
+):
+    """The adversarial shape: the credential is in the error the SDK hands over.
+
+    A rendered ClientError puts the server's own message into the record, and a
+    signing failure's message is the signed string — credential scope included.
+    """
+    s3_mocks.client.head_object.side_effect = ClientError(
+        {
+            "Error": {
+                "Code": "SignatureDoesNotMatch",
+                "Message": (
+                    "The request signature we calculated does not match the signature you "
+                    f"provided. StringToSign: AWS4-HMAC-SHA256 ...Credential={_ACCESS_KEY}"
+                    "/20261011/us-west-004/s3/aws4_request..."
+                ),
+            },
+            "ResponseMetadata": {
+                "HTTPStatusCode": 403,
+                "HTTPHeaders": {"authorization": f"AWS4-HMAC-SHA256 Credential={_ACCESS_KEY}/..."},
+            },
+        },
+        "HeadObject",
+    )
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(AccessDenied) as raised:
+        await storage.download_image("s3://my-bucket/private.jpg")
+
+    assert caplog.records  # positive control: the failure does log something
+    assert _ACCESS_KEY not in str(raised.value)
+    _assert_not_in_traceback(raised.value, _ACCESS_KEY, _SECRET_KEY)
+    _assert_not_logged(caplog, _ACCESS_KEY)
+
+
+async def test_an_unknown_error_code_is_not_quoted_in_the_log(storage, s3_mocks, caplog):
+    """Only a code this module recognises is echoed; anything else is named.
+
+    The code is server text, so a response can put anything at all there — the
+    credential below is the extreme, and it must not survive into a record.
+    """
+    credential_shaped_code = f"{_ACCESS_KEY}:{_SECRET_KEY}"
+    s3_mocks.client.head_object.side_effect = _client_error(credential_shaped_code, status=400)
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(StorageError):
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert caplog.records
+    _assert_not_logged(caplog, _ACCESS_KEY, _SECRET_KEY)
+
+
+async def test_a_known_error_code_is_still_named_in_the_log(storage, s3_mocks, caplog):
+    """The hygiene above must not be bought by logging nothing at all."""
+    s3_mocks.client.head_object.side_effect = _client_error("SlowDown", status=503)
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(TransientStorageError):
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert "SlowDown" in caplog.text
+
+
+async def test_a_reference_carrying_credentials_never_reaches_a_log_or_the_failure(storage, caplog):
+    """The other place a credential can arrive: pasted into the reference.
+
+    ``s3://KEY:SECRET@bucket/key`` parses with the pair in its netloc, so an
+    error that quotes the bucket quotes the credential with it.
+    """
+    reference = f"s3://{_ACCESS_KEY}:{_SECRET_KEY}@evil-bucket/photo.jpg"
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(BucketNotAllowed) as raised:
+        await storage.download_image(reference)
+
+    assert caplog.records
+    assert _ACCESS_KEY not in str(raised.value)
+    assert _SECRET_KEY not in str(raised.value)
+    _assert_not_in_traceback(raised.value, _ACCESS_KEY, _SECRET_KEY)
+    _assert_not_logged(caplog, _ACCESS_KEY, _SECRET_KEY)
+
+
+async def test_a_connection_failure_never_carries_its_endpoint_into_a_log(
+    storage, s3_mocks, caplog
+):
+    """botocore renders the endpoint URL into a connection error, so a chained
+    traceback or a logged exception object would carry whatever is in it."""
+    s3_mocks.client.head_object.side_effect = EndpointConnectionError(endpoint_url=_SIGNED_URL)
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(TransientStorageError) as raised:
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert caplog.records
+    assert _ACCESS_KEY not in str(raised.value)
+    _assert_not_in_traceback(raised.value, _ACCESS_KEY, _SECRET_KEY)
+    _assert_not_logged(caplog, _ACCESS_KEY, _SECRET_KEY)
+
+
+# --- nothing is persisted ------------------------------------------------------
+
+
+async def test_a_download_writes_nothing_to_disk_and_asks_storage_for_no_write(
+    storage, s3_mocks, disk_writes
+):
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    s3_mocks.client.get_object.return_value = {"Body": _body(b"image_data")}
+
+    await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert disk_writes == []
+    for operation in ("put_object", "delete_object", "copy_object", "upload_fileobj"):
+        assert not getattr(s3_mocks.client, operation).await_count
+
+
+def test_the_adapter_holds_no_reference_to_the_database_layer():
+    """Retrieval cannot persist: the module cannot reach a session or a repository.
+
+    This is the database half of "a download writes nothing". The adapter holds
+    the S3 client and nothing else, so the guarantee is structural rather than a
+    promise about today's code path — a database import is the only way a write
+    could arrive here, and its absence is what this pins.
+    """
+    names = set(vars(s3.storage))
+    assert {"S3Storage", "aiobotocore"} <= names  # positive control
+    assert not [
+        name
+        for name in names
+        if any(word in name.lower() for word in ("database", "repository", "sqlalchemy", "engine"))
+    ]
