@@ -7,9 +7,11 @@ registrations cannot both insert.
 
 ``nearest_users`` answers the matcher's question for one face: the ``k`` users
 closest to it, nearest first, each with a cosine distance and never with a
-vector. Rows from another ``model_name`` or ``model_version`` are not comparable
-and so are not candidates; when the table holds embeddings but none for the
-requested pair, that is :class:`IncompatibleVectorError` rather than an empty
+vector. Only rows from the same ``model_name``, ``model_version`` **and**
+``preprocessing_version`` are comparable and so are candidates — what produced
+the vector is the triple, and a preprocessing change moves the vectors as surely
+as a model change does. When the table holds embeddings but none for the
+requested triple, that is :class:`IncompatibleVectorError` rather than an empty
 answer — "the data is incompatible" and "nobody has registered yet" must not be
 the same event.
 
@@ -30,6 +32,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from uuid import UUID
 
+    import numpy as np
+    from numpy.typing import NDArray
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -46,7 +50,7 @@ class IncompatibleVectorError(Exception):
 async def upsert_embedding(
     session: AsyncSession,
     user_id: UUID,
-    embedding: Sequence[float],
+    embedding: Sequence[float] | NDArray[np.floating],
     *,
     model_name: str,
     model_version: str,
@@ -54,10 +58,10 @@ async def upsert_embedding(
 ) -> None:
     """Store ``user_id``'s embedding, replacing whatever was stored before.
 
-    ``embedding`` is a sequence of 128 floats (numpy arrays are accepted as
-    well); the column and its CHECK constraint refuse any other length. The
-    identity columns are written on every registration, so they always describe
-    the vector actually stored.
+    ``embedding`` is 128 floats, as a sequence or a numpy array — the dlib
+    encoder hands its encoding over as one; the column and its CHECK constraint
+    refuse any other length. The identity columns are written on every
+    registration, so they always describe the vector actually stored.
 
     The write is committed before returning: a caller that reports a successful
     registration has a durable row, not one waiting on a commit it does not own.
@@ -86,23 +90,26 @@ async def upsert_embedding(
 
 async def nearest_users(
     session: AsyncSession,
-    embedding: Sequence[float],
+    embedding: Sequence[float] | NDArray[np.floating],
     *,
     model_name: str,
     model_version: str,
+    preprocessing_version: str,
     k: int,
     max_distance: float,
 ) -> list[tuple[UUID, float]]:
     """The users nearest to ``embedding``, as ``(user_id, distance)``, nearest first.
 
     ``distance`` is cosine distance in ``[0, 2]``, computed by PostgreSQL over
-    the HNSW index; only rows produced by the given ``model_name`` and
-    ``model_version`` are considered. Rows farther than ``max_distance`` are
-    dropped, so the result may hold fewer than ``k`` entries or none — a valid
-    answer, and the reason the vectors themselves are never selected.
+    the HNSW index; only rows produced by the given ``model_name``,
+    ``model_version`` and ``preprocessing_version`` are considered, so a vector
+    is never ranked against one that a different pipeline produced. Rows farther
+    than ``max_distance`` are dropped, so the result may hold fewer than ``k``
+    entries or none — a valid answer, and the reason the vectors themselves are
+    never selected.
 
     Raises :class:`IncompatibleVectorError` when rows exist but none match the
-    requested model and version.
+    requested identity.
     """
     distance = UserFaceEmbedding.embedding.cosine_distance(embedding)
     statement = (
@@ -110,17 +117,21 @@ async def nearest_users(
         .where(
             UserFaceEmbedding.model_name == model_name,
             UserFaceEmbedding.model_version == model_version,
+            UserFaceEmbedding.preprocessing_version == preprocessing_version,
         )
         .order_by(distance)
         .limit(k)
     )
     rows = (await session.execute(statement)).all()
 
-    # Nothing matched the model pair. That is only "no data yet" if the table is
-    # empty; a populated table means the stored embeddings are incompatible.
+    # Nothing matched the identity triple. That is only "no data yet" if the
+    # table is empty; a populated table means the stored embeddings are
+    # incompatible.
     if not rows and await session.scalar(select(exists().select_from(UserFaceEmbedding))):
         raise IncompatibleVectorError(
-            f"no stored embeddings for model_name={model_name!r} model_version={model_version!r}"
+            f"no stored embeddings for model_name={model_name!r} "
+            f"model_version={model_version!r} "
+            f"preprocessing_version={preprocessing_version!r}"
         )
 
     return [(row.user_id, row.distance) for row in rows if row.distance <= max_distance]

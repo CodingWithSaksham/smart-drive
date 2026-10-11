@@ -7,7 +7,6 @@ app. No connection is opened here — an engine is lazy until it is queried.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from starlette.requests import Request
 
 from api.deps import get_engine, get_session
 
@@ -41,9 +41,18 @@ async def app() -> AsyncIterator[FastAPI]:
         await app.state.engine.dispose()
 
 
-def request_for(app: FastAPI) -> SimpleNamespace:
-    """As much of a Request as these providers look at: they read ``app.state``."""
-    return SimpleNamespace(app=app)
+def request_for(app: FastAPI) -> Request:
+    """A real Request over a minimal scope: the providers read ``request.app``."""
+    return Request(
+        {
+            "type": "http",
+            "app": app,
+            "method": "GET",
+            "path": "/",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
 
 
 def test_get_engine_returns_the_applications_engine(app: FastAPI) -> None:
@@ -58,4 +67,7 @@ async def test_get_session_yields_a_session_from_the_applications_factory(app: F
     session: AsyncSession = await anext(dependency)
 
     assert isinstance(session, AsyncSession)
-    await dependency.aclose()
+    # The request is over. Exhausting the generator runs the provider's own
+    # cleanup — the session's context manager — and returns.
+    with pytest.raises(StopAsyncIteration):
+        await anext(dependency)

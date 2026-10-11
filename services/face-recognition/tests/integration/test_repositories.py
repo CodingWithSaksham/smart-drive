@@ -121,12 +121,13 @@ async def register(
 
 
 async def matches(session: AsyncSession, *, k: int = 10, max_distance: float = 2.0) -> list:
-    """The search the matcher runs, against the model the tests register under."""
+    """The search the matcher runs, for the identity the tests register under."""
     return await nearest_users(
         session,
         QUERY,
         model_name=MODEL_NAME,
         model_version=MODEL_VERSION,
+        preprocessing_version=PREPROCESSING_VERSION,
         k=k,
         max_distance=max_distance,
     )
@@ -313,11 +314,31 @@ async def test_rows_of_another_model_version_are_excluded(session: AsyncSession)
     assert [user_id for user_id, _ in found] == [ours]
 
 
+async def test_rows_of_another_preprocessing_version_are_excluded(session: AsyncSession) -> None:
+    """A preprocessing change moves the vectors, so those rows are not candidates."""
+    ours, theirs = uuid4(), uuid4()
+    await register(session, ours, FOUR_FIFTHS)
+    await register(session, theirs, IDENTICAL, preprocessing_version="2.0")
+
+    found = await matches(session)
+
+    assert [user_id for user_id, _ in found] == [ours]
+
+
 async def test_a_table_without_the_requested_version_raises(session: AsyncSession) -> None:
     """Stored vectors from another encoding are an error, not an empty answer."""
     await register(session, uuid4(), IDENTICAL, model_version="2.0")
 
-    with pytest.raises(IncompatibleVectorError):
+    with pytest.raises(IncompatibleVectorError, match=r"model_version='1\.0'"):
+        await matches(session)
+
+
+async def test_a_table_without_the_requested_preprocessing_version_raises(
+    session: AsyncSession,
+) -> None:
+    await register(session, uuid4(), IDENTICAL, preprocessing_version="2.0")
+
+    with pytest.raises(IncompatibleVectorError, match=r"preprocessing_version='1\.0'"):
         await matches(session)
 
 
