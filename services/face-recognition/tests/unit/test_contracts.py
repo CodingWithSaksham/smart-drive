@@ -415,15 +415,19 @@ def test_a_non_finite_distance_is_refused(value: float) -> None:
         Match(user_id=UUID(int=1), distance=value)
 
 
-def test_a_null_distance_in_a_body_is_refused_like_any_other_bad_field() -> None:
-    """The shape a non-finite distance serialised to — ``null`` — is not a number.
+@pytest.mark.parametrize("value", [None, nan, inf], ids=["null", "NaN", "Infinity"])
+def test_a_distance_that_is_not_a_number_is_refused_in_a_body(value: Any) -> None:
+    """The three spellings a distance without a number reaches a body in, all refused.
 
-    This is the receiving half of the same rule: a producer that had let a NaN
-    through would have published exactly this body, and the consumer must refuse
-    it rather than read ``null`` as a distance.
+    This is the receiving half of the rule above. ``null`` is what pydantic
+    serialised a NaN to — the body a producer that had let one through would
+    have published — while ``NaN`` and ``Infinity`` are what Python's decoder
+    accepts as numbers although JSON defines neither, so a body written by hand
+    or by another producer can carry them. All three are refused rather than
+    read as a distance, which is what a consumer ranks by.
     """
     payload = _load("result_valid.json")
-    payload["matches"][0]["distance"] = None
+    payload["matches"][0]["distance"] = value
 
     with pytest.raises(ContractError) as raised:
         parse_result_message(json.dumps(payload))
