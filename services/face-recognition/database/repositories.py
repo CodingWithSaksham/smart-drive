@@ -17,8 +17,9 @@ the same event.
 
 The rest of the module is the queue consumer's ledger, over ``processed_jobs``:
 ``claim_job`` takes a job key or reports that someone else holds it,
-``job_status`` reads what became of one, and ``mark_job_completed`` /
-``mark_job_failed`` write the terminal state. The claim is the one that has to be
+``existing_job`` reads the row one already has — its state and the two
+identities a reused key is told apart from a duplicate by — and
+``mark_job_completed`` / ``mark_job_failed`` write the terminal state. The claim is the one that has to be
 atomic — a duplicate delivery must not start a second run of a job already in
 flight — so it is a single ``ON CONFLICT DO UPDATE`` with its condition in the
 statement, the same shape as the registration above. A row that has been
@@ -211,15 +212,18 @@ async def claim_job(
     return claimed is not None
 
 
-async def job_status(session: AsyncSession, job_key: str) -> JobStatus | None:
-    """What became of ``job_key``, or ``None`` when the ledger has never seen it.
+async def existing_job(session: AsyncSession, job_key: str) -> ProcessedJob | None:
+    """The job already recorded under ``job_key``, or ``None`` if the ledger has none.
 
-    The three answers a worker needs are the enum's three members: ``processing``
-    is a job in flight, ``completed`` and ``failed`` are terminal — a result has
-    been published for both, so a delivery that finds one here is a duplicate to
-    acknowledge rather than a job to run again.
+    The row rather than its status, because a delivery that finds one has two
+    questions and not one: what became of the job — ``processing`` is in flight,
+    ``completed`` and ``failed`` are terminal, and a result has been published
+    for both — and *which* job it was. The key is the producer's, so a second
+    photo can arrive under a key the first already used, and ``event_id`` and
+    ``photo_id`` are what tell a reused key from a duplicate delivery of the
+    same job. Only the caller knows what to do about the difference.
     """
-    return await session.scalar(select(ProcessedJob.status).where(ProcessedJob.job_key == job_key))
+    return await session.scalar(select(ProcessedJob).where(ProcessedJob.job_key == job_key))
 
 
 async def mark_job_completed(session: AsyncSession, job_key: str, *, result_id: str | None) -> None:

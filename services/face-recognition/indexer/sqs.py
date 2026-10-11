@@ -91,7 +91,7 @@ from database.models import JobStatus
 from database.repositories import (
     IncompatibleVectorError,
     claim_job,
-    job_status,
+    existing_job,
     mark_job_completed,
     mark_job_failed,
 )
@@ -228,9 +228,10 @@ class SqsResultPublisher:
 class ConsumerCounters:
     """What happened to the messages this consumer took off the queue.
 
-    Six outcomes, and they are meant to be read together: a rise in ``retried``
-    with a flat ``dlq_events`` is a service having a bad minute, while a rise in
-    ``refused`` is a producer sending something this deployment cannot read. One
+    Seven outcomes, and they are meant to be read together: a rise in ``retried``
+    with a flat ``dlq_events`` is a service having a bad minute, a rise in
+    ``refused`` is a producer sending something this deployment cannot read, and
+    a rise in ``reused_keys`` is a producer using one key for two photos. One
     thing that happens to a message is deliberately not here — a delivery that
     found another worker's claim is left on the queue and logged, not counted,
     because nothing about the job has been decided by it.
@@ -241,6 +242,7 @@ class ConsumerCounters:
     duplicates: int = 0
     retried: int = 0
     refused: int = 0
+    reused_keys: int = 0
     dlq_events: int = 0
 
 
@@ -335,17 +337,26 @@ class JobConsumer:
         anticipate is classified as transient like any other — nothing is
         published, nothing is deleted, and the message is redelivered. Only
         ``CancelledError`` escapes, because a shutdown is not a job failure.
+
+        Everything that runs *after* a result has been published absorbs its own
+        failure: the terminal mark and the delete each catch what they raise.
+        That is what makes this clause's DLQ event honest — a failure arriving
+        here happened before anything was announced for the job, so a delivery at
+        the redrive limit is one redrive will collect with nobody told.
         """
         async with self._jobs:
             try:
                 await self._process(message)
             except Exception as exc:
+                failure = classify_failure(exc)
                 self.counters.retried += 1
                 logger.warning(
-                    "A job could not be handled at all (type=%s): "
+                    "A job could not be handled at all (type=%s, code=%s): "
                     "the message is left for redelivery",
                     type(exc).__name__,
+                    failure.code,
                 )
+                await self._note_if_last_delivery(message, failure.code)
 
     async def _process(self, message: Mapping[str, Any]) -> None:
         """From a queue message to whatever it deserves: a result, or redelivery."""
@@ -395,16 +406,25 @@ class JobConsumer:
     ) -> None:
         """A job this consumer did not get to claim: acknowledge it, or leave it be.
 
-        A terminal row means a result has already been published for this job,
+        A terminal row *for this job* means a result has already been published,
         so the delivery is acknowledged without running anything — that is the
         crash window between publish and delete, and the reason a duplicate
         delivery does not produce a second result. A row that is still
         ``processing`` means another worker holds the job; nothing is deleted,
         because deleting it would drop the job if that worker died, and the
         delivery will come back to find the row terminal or stale.
+
+        A terminal row for a *different* job is neither of those. The ledger is
+        keyed by ``job_key``, which the producer owns — the contract records the
+        ``evt:<event_id>/photo:<photo_id>`` convention and does not enforce it —
+        so two photos can arrive under one key, and the second would otherwise be
+        acknowledged as a duplicate of a job that is not its own: deleted with no
+        result published and nothing left for redrive to collect. The row carries
+        both identities, so the two are told apart and the second is left where
+        an operator can see it, at the cost of comparing two strings.
         """
-        status = await job_status(session, job.job_key)
-        if status is None or status is JobStatus.PROCESSING:
+        record = await existing_job(session, job.job_key)
+        if record is None or record.status is JobStatus.PROCESSING:
             logger.info(
                 "A job is already in flight; the delivery is left to redelivery (job_key=%s)",
                 _bounded(job.job_key),
@@ -414,11 +434,25 @@ class JobConsumer:
             # alarm exists for, and the only place it is visible from.
             await self._note_if_last_delivery(message, "job_in_flight", job_key=job.job_key)
             return
+        if (record.event_id, record.photo_id) != (job.event_id, job.photo_id):
+            self.counters.reused_keys += 1
+            logger.error(
+                "A job_key was reused for another photo (code=%s, job_key=%s, "
+                "recorded=%s/%s, arriving=%s/%s): left for redrive",
+                "reused_job_key",
+                _bounded(job.job_key),
+                _bounded(record.event_id),
+                _bounded(record.photo_id),
+                _bounded(job.event_id),
+                _bounded(job.photo_id),
+            )
+            await self._note_if_last_delivery(message, "reused_job_key", job_key=job.job_key)
+            return
         self.counters.duplicates += 1
         logger.info(
             "A finished job was delivered again (job_key=%s, status=%s): acknowledged",
             _bounded(job.job_key),
-            status,
+            record.status,
         )
         await self._delete(message)
 
@@ -450,10 +484,13 @@ class JobConsumer:
         except Exception as exc:
             await self._settle_publish_failure(message, job, exc)
             return
-
-        await mark_job_completed(session, job.job_key, result_id=publisher.message_id)
-        await self._delete(message)
         self.counters.published += 1
+
+        if not await self._record_terminal(
+            session, job, status=JobStatus.COMPLETED, result_id=publisher.message_id
+        ):
+            return
+        await self._delete(message)
 
     async def _settle_failure(
         self,
@@ -517,15 +554,56 @@ class JobConsumer:
             # and the message goes to the DLQ rather than disappearing.
             await self._settle_publish_failure(message, job, publish_exc)
             return
-
-        await mark_job_failed(session, job.job_key, result_id=publisher.message_id)
         self.counters.published += 1
+
+        if not await self._record_terminal(
+            session, job, status=JobStatus.FAILED, result_id=publisher.message_id
+        ):
+            return
         if last_delivery:
             # Terminal for Events, but the message stays: redrive moves it to the
             # DLQ, and an operator keeps the payload that caused this.
             self._note_dlq_event(message, failure.code, job_key=job.job_key)
             return
         await self._delete(message)
+
+    async def _record_terminal(
+        self,
+        session: AsyncSession,
+        job: JobMessage,
+        *,
+        status: JobStatus,
+        result_id: str | None,
+    ) -> bool:
+        """Write the row that says this job is finished, or leave the message for redelivery.
+
+        A result has already been published by the time this runs, so a ledger
+        that will not take the write is not a reason to acknowledge the message:
+        it stays, comes back after the visibility timeout, finds its claim stale
+        and runs again — publishing a second result for a job Events has already
+        heard about. That is the residual window of publish-then-mark under an
+        at-least-once queue, and it is why the contract says Events must tolerate
+        duplicate results; what this method guarantees is only that a failure
+        here is reported rather than raised, so it cannot reach the handler's
+        catch-all and be mistaken for a delivery nothing was announced for.
+        """
+        try:
+            if status is JobStatus.COMPLETED:
+                await mark_job_completed(session, job.job_key, result_id=result_id)
+            else:
+                await mark_job_failed(session, job.job_key, result_id=result_id)
+        except Exception as exc:
+            self.counters.retried += 1
+            logger.warning(
+                "The ledger would not take a finished job (job_key=%s, status=%s, type=%s, "
+                "code=%s): the message is left for redelivery",
+                _bounded(job.job_key),
+                status,
+                type(exc).__name__,
+                classify_failure(exc).code,
+            )
+            return False
+        return True
 
     async def _settle_publish_failure(
         self, message: Mapping[str, Any], job: JobMessage, exc: BaseException
@@ -562,10 +640,28 @@ class JobConsumer:
         return SqsResultPublisher(client=self._client, queue_url=self._results_queue_url)
 
     async def _delete(self, message: Mapping[str, Any]) -> None:
-        """Acknowledge one message. Only ever called once its result is published."""
-        await self._client.delete_message(
-            QueueUrl=self._queue_url, ReceiptHandle=message["ReceiptHandle"]
-        )
+        """Acknowledge one message, or report that the queue would not take it.
+
+        Only ever called once the job is settled, so a refusal costs one
+        redelivery and nothing else: the ledger already says the job is done, and
+        the next delivery is recognised as a duplicate and acknowledged. It is
+        counted as deferred for redelivery, which is what leaving it
+        unacknowledged means, and it does *not* reach the handler's catch-all —
+        the job's result is published, so a delivery at the redrive limit that
+        ends in the DLQ is not one nobody was told about.
+        """
+        try:
+            await self._client.delete_message(
+                QueueUrl=self._queue_url, ReceiptHandle=message["ReceiptHandle"]
+            )
+        except Exception as exc:
+            self.counters.retried += 1
+            logger.warning(
+                "A message could not be acknowledged (type=%s, code=%s): it will be "
+                "redelivered and recognised as a duplicate",
+                type(exc).__name__,
+                classify_failure(exc).code,
+            )
 
     async def _is_last_delivery(self, message: Mapping[str, Any]) -> bool:
         """Whether this delivery is the one redrive will not repeat.
