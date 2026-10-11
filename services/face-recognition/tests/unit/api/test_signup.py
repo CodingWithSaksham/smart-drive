@@ -723,11 +723,12 @@ def _assert_not_logged(caplog: pytest.LogCaptureFixture, *needles: object) -> No
 
     A vector reaches one through numpy's own rendering — ``"%s"`` and an
     f-string both call ``str``, ``"%r"`` calls ``repr`` — so those two forms are
-    checked as well as the plain list. They are computed from the **float64**
-    vector: the flow widens the engine's float32 through
-    ``np.asarray(..., dtype=np.float64)`` before it holds one, and numpy renders
-    the two dtypes differently, so checking the float32 form alone would miss
-    the line the flow can actually emit.
+    checked as well as the plain list, under **both** dtypes the flow holds a
+    vector in. The flow widens the engine's float32 through
+    ``np.asarray(..., dtype=np.float64)`` before it stores one, but the raw
+    float32 stays reachable as ``face.embedding`` for as long as ``_register``
+    runs, and numpy renders the two dtypes differently, so neither dtype's
+    rendering implies the other's.
     """
     messages = [record.getMessage() for record in caplog.records]
     for needle in needles:
@@ -736,7 +737,14 @@ def _assert_not_logged(caplog: pytest.LogCaptureFixture, *needles: object) -> No
             rendered = [repr(raw), raw.hex(), str(list(raw)), str(list(raw[:32]))]
         else:
             vector = np.asarray(needle, dtype=np.float64)
-            rendered = [repr(vector), str(vector), str(vector.tolist())]
+            engine_vector = np.asarray(needle, dtype=np.float32)
+            rendered = [
+                repr(vector),
+                str(vector),
+                str(vector.tolist()),
+                repr(engine_vector),
+                str(engine_vector),
+            ]
         for text in rendered:
             assert all(text not in message for message in messages), (
                 f"a log record carries data it must not: {text[:60]!r}"
