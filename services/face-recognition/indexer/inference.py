@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
@@ -62,38 +62,10 @@ class DetectedFace:
     # Excluded from equality: the generated __eq__ would compare the array with
     # `==`, whose result is not a bool, so `face_a == face_b` would raise.
     embedding: np.ndarray = field(compare=False)  # float32, L2-normalised
-    confidence: float  # 1.0: dlib's HOG detector exposes no score
-
-
-@runtime_checkable
-class FaceEngine(Protocol):
-    """What the signup path, the pipeline and the readiness check may assume.
-
-    Instances are injected — built in the lifespan, reached through a provider —
-    and tests substitute a stand-in that satisfies this protocol.
-    """
-
-    @property
-    def is_initialized(self) -> bool:
-        """Whether the model is loaded. Never runs inference, so a readiness check
-        can read it on every probe."""
-        ...
-
-    def initialize(self) -> None:
-        """Load and warm the model. Idempotent; raises ``InferenceError`` if it cannot load."""
-        ...
-
-    def detect(self, image: np.ndarray) -> list[DetectedFace]:
-        """One ``DetectedFace`` per face, in the detector's order; ``[]`` if there are none."""
-        ...
-
-    def embed(self, image: np.ndarray, bbox: BBox) -> np.ndarray:
-        """The L2-normalised embedding of the face at ``bbox``."""
-        ...
 
 
 class InferenceEngine:
-    """dlib's ``face_recognition`` behind :class:`FaceEngine`.
+    """The dlib engine behind this service's inference boundary.
 
     One instance per process, built by the lifespan; constructing it loads
     nothing.
@@ -186,7 +158,6 @@ class InferenceEngine:
                     index=index,
                     bbox=(int(top), int(right), int(bottom), int(left)),
                     embedding=_checked_vector(encoding, self._embedding_dim),
-                    confidence=1.0,  # dlib's HOG detector exposes no score
                 )
             )
         return faces

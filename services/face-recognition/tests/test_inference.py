@@ -11,7 +11,7 @@ an encoding exception escape as ``UnboundLocalError``, so a bad vector reached
 the index and read downstream as "no match".
 
 The names here are a contract: the signup path, the pipeline and the readiness
-endpoint are written against ``FaceEngine``, ``DetectedFace`` and
+endpoint are written against ``InferenceEngine``, ``DetectedFace`` and
 ``InferenceError``.
 """
 
@@ -27,7 +27,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from indexer.inference import DetectedFace, FaceEngine, InferenceEngine, InferenceError
+from indexer.inference import DetectedFace, InferenceEngine, InferenceError
 
 pytestmark = pytest.mark.unit
 
@@ -79,48 +79,20 @@ def engine(fr: SimpleNamespace) -> InferenceEngine:
     return instance
 
 
-# ── The contract ──────────────────────────────────────────────────────────────
+# ── DetectedFace ──────────────────────────────────────────────────────────────
 
 
-class _StandInEngine:
-    """What the pipeline and readiness tests replace the engine with.
-
-    A plain boolean, not a property: the protocol has to accept both.
-    """
-
-    def __init__(self) -> None:
-        self.is_initialized = False
-
-    def initialize(self) -> None:
-        self.is_initialized = True
-
-    def detect(self, image: np.ndarray) -> list[DetectedFace]:
-        return []
-
-    def embed(self, image: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
-        return np.zeros(_DIM, dtype=np.float32)
-
-
-def test_the_dlib_engine_satisfies_the_protocol(engine: InferenceEngine) -> None:
-    assert isinstance(engine, FaceEngine)
-
-
-def test_a_stand_in_engine_satisfies_the_protocol() -> None:
-    assert isinstance(_StandInEngine(), FaceEngine)
-
-
-def test_detected_face_carries_a_stable_index_a_box_and_a_score() -> None:
+def test_detected_face_carries_its_index_box_and_embedding() -> None:
     embedding = _vector()
-    face = DetectedFace(index=2, bbox=_BOX, embedding=embedding, confidence=1.0)
+    face = DetectedFace(index=2, bbox=_BOX, embedding=embedding)
 
     assert face.index == 2
     assert face.bbox == _BOX
     assert face.embedding is embedding
-    assert face.confidence == 1.0
 
 
 def test_detected_face_cannot_be_mutated() -> None:
-    face = DetectedFace(index=0, bbox=_BOX, embedding=_vector(), confidence=1.0)
+    face = DetectedFace(index=0, bbox=_BOX, embedding=_vector())
 
     with pytest.raises(FrozenInstanceError):
         face.index = 1  # ty: ignore[invalid-assignment]
@@ -132,11 +104,9 @@ def test_detected_faces_compare_without_comparing_the_embedding() -> None:
     Regression: with the generated equality, comparing values whose arrays differ
     raised "truth value of an array is ambiguous" instead of answering.
     """
-    same_face = DetectedFace(index=0, bbox=_BOX, embedding=_vector(seed=1), confidence=1.0)
-    different_embedding = DetectedFace(
-        index=0, bbox=_BOX, embedding=_vector(seed=2), confidence=1.0
-    )
-    other_face = DetectedFace(index=1, bbox=_BOX, embedding=_vector(seed=1), confidence=1.0)
+    same_face = DetectedFace(index=0, bbox=_BOX, embedding=_vector(seed=1))
+    different_embedding = DetectedFace(index=0, bbox=_BOX, embedding=_vector(seed=2))
+    other_face = DetectedFace(index=1, bbox=_BOX, embedding=_vector(seed=1))
 
     assert same_face == different_embedding
     assert same_face != other_face
@@ -144,8 +114,8 @@ def test_detected_faces_compare_without_comparing_the_embedding() -> None:
 
 def test_detected_faces_compare_against_equal_vectors_field_by_field() -> None:
     vector = _vector()
-    left = DetectedFace(index=0, bbox=_BOX, embedding=vector, confidence=1.0)
-    right = DetectedFace(index=0, bbox=_BOX, embedding=vector.copy(), confidence=1.0)
+    left = DetectedFace(index=0, bbox=_BOX, embedding=vector)
+    right = DetectedFace(index=0, bbox=_BOX, embedding=vector.copy())
 
     assert left == right
     assert np.array_equal(left.embedding, right.embedding)
@@ -259,7 +229,6 @@ def test_detect_returns_one_face_per_detection(
 
     assert [face.index for face in faces] == [0, 1, 2]
     assert [face.bbox for face in faces] == [_BOX, _OTHER_BOX, (200, 260, 280, 210)]
-    assert all(face.confidence > 0 for face in faces)
 
 
 def test_detect_keeps_each_embedding_with_its_own_face(
