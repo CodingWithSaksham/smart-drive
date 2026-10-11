@@ -16,14 +16,8 @@ from __future__ import annotations
 
 from typing import Annotated
 
-# Runtime import on purpose: pydantic resolves the response model's annotations
-# when the class is created, so this name in a type-checking block would leave
-# `user_id` unresolved.
-from uuid import UUID  # noqa: TC003
-
 from fastapi import APIRouter, File, UploadFile, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
 
 # Imported at runtime on purpose: FastAPI resolves a route's annotations when it
 # builds the app, so these aliases in a type-checking block would leave every
@@ -40,36 +34,11 @@ from api.exceptions import (
     SignupError,
     UnreadableImageError,
 )
+from api.schemas.faces import ErrorResponse, RegistrationResponse
 from api.signup import register_face
 from config import config
 
 router = APIRouter(prefix="/faces", tags=["faces"])
-
-
-class RegistrationResponse(BaseModel):
-    """What a successful registration stored — and nothing else.
-
-    Deliberately not the photo, a crop of it or the embedding: the vector stays
-    in the index, and what leaves this service is the user id plus the identity
-    of what was stored under it, so a client can tell when a change to the model
-    or the preprocessing means it should register again. There is no timestamp
-    (ruling R39): the row has one, issue #4 asks for the identity and the user
-    id, and nothing reads a registration time.
-    """
-
-    user_id: UUID = Field(description="The registered user, from the token's `sub` claim")
-    model_name: str = Field(description="The face model that produced the stored embedding")
-    model_version: str = Field(description="The version of that model")
-    preprocessing_version: str = Field(
-        description="The preprocessing the stored vector was produced under"
-    )
-
-
-class ErrorResponse(BaseModel):
-    """A refusal: the code a client switches on, and the reason for a human."""
-
-    code: str = Field(description="Machine-readable failure code, stable per failure type")
-    detail: str = Field(description="Human-readable explanation, never image bytes or a vector")
 
 
 # The status each failure type means. Keyed by the exact class, so a failure
