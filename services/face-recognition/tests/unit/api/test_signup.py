@@ -287,6 +287,66 @@ async def test_an_image_over_the_pixel_limit_is_rejected(
     assert repository.calls == []
 
 
+async def test_an_image_at_the_pixel_limit_is_not_rejected(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """The cap is a bound, not a threshold: exactly at it is allowed through.
+
+    The same semantics as the byte limit, and the reason both sides are asserted
+    here: a ``>=`` slip would refuse a photo at exactly the configured size, and
+    only the at-the-cap half notices.
+    """
+    image = _png_bytes(_rgb(size=16))  # 16 x 16 = 256 pixels
+    engine.faces = [_face(seed=1)]
+
+    at_the_cap = config.model_copy(update={"max_image_pixels": 256})
+    result = await _register(_upload(image), engine=engine, session=session, settings=at_the_cap)
+    assert result.user_id == _USER_ID
+
+    repository.calls.clear()
+    one_pixel_over = config.model_copy(update={"max_image_pixels": 255})
+    with pytest.raises(ImageTooManyPixelsError):
+        await _register(_upload(image), engine=engine, session=session, settings=one_pixel_over)
+
+
+async def test_an_oversize_header_is_refused_before_the_image_is_decoded(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: StubEngine,
+    repository: StubRepository,
+    session: AsyncMock,
+) -> None:
+    """The cap is applied to the declared size, before a decoder allocates a raster.
+
+    The byte limit bounds the file, not what it expands to, so a small, heavily
+    compressed image is refused on its header rather than after cv2 has already
+    built the bitmap the cap exists to prevent. Decoding is spied on to make
+    that ordering observable — the raster is allocated by the decoder, so
+    "``imdecode`` never ran" is what "no raster was allocated" means here.
+    """
+    decoded: list[bytes] = []
+    real_imdecode = cv2.imdecode
+
+    def imdecode_spy(buffer: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+        decoded.append(buffer.tobytes())
+        return real_imdecode(buffer, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "imdecode", imdecode_spy)
+    settings = config.model_copy(update={"max_image_pixels": 100})
+
+    with pytest.raises(ImageTooManyPixelsError) as caught:
+        await _register(
+            _upload(_png_bytes(_rgb(size=16))),
+            engine=engine,
+            session=session,
+            settings=settings,
+        )
+
+    assert caught.value.code == "image_too_many_pixels"
+    assert decoded == []
+    assert engine.images == []
+    assert repository.calls == []
+
+
 @pytest.mark.parametrize("data", [b"this is not an image", b"", b"\x89PNG truncated"])
 async def test_bytes_that_are_not_a_decodable_image_are_rejected_with_their_own_code(
     data: bytes, engine: StubEngine, repository: StubRepository, session: AsyncMock
@@ -540,7 +600,27 @@ async def test_a_vector_the_index_cannot_hold_is_rejected_before_persistence(
     assert repository.calls == []
 
 
-async def test_a_second_registration_replaces_the_first_rather_than_duplicating_it(
+async def test_a_zero_norm_vector_is_rejected_before_persistence(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """A zero vector has no direction, so a cosine distance against it is undefined.
+
+    The engine refuses one at its own boundary, but this flow does not own the
+    engine it is handed — the same reason a wrong shape and a NaN are checked
+    here rather than assumed away.
+    """
+    engine.faces = [
+        DetectedFace(index=0, bbox=_BOX, embedding=np.zeros(EMBEDDING_DIM, dtype=np.float32))
+    ]
+
+    with pytest.raises(InvalidEmbeddingError) as caught:
+        await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
+
+    assert caught.value.code == "invalid_embedding"
+    assert repository.calls == []
+
+
+async def test_a_second_registration_writes_again_under_the_same_key(
     engine: StubEngine, repository: StubRepository, session: AsyncMock
 ) -> None:
     """Both writes go to the same primary key; the repository replaces on conflict.
@@ -638,10 +718,16 @@ async def test_nothing_is_written_to_disk_when_a_registration_is_rejected(
 def _assert_not_logged(caplog: pytest.LogCaptureFixture, *needles: object) -> None:
     """Nothing in the captured records carries a needle, in any of its shapes.
 
-    Bytes reach a log line by accident in one of four ways: interpolated into a
-    message (``b'\\x89PNG...'``), hex-encoded, as a list of integers, or as a
-    numpy array. All four are checked, because a check on the raw bytes alone
-    passes while a log line holds the image in another form.
+    Bytes reach a log line by accident as an interpolated ``b'\\x89PNG...'``, as
+    hex, or as a list of integers.
+
+    A vector reaches one through numpy's own rendering — ``"%s"`` and an
+    f-string both call ``str``, ``"%r"`` calls ``repr`` — so those two forms are
+    checked as well as the plain list. They are computed from the **float64**
+    vector: the flow widens the engine's float32 through
+    ``np.asarray(..., dtype=np.float64)`` before it holds one, and numpy renders
+    the two dtypes differently, so checking the float32 form alone would miss
+    the line the flow can actually emit.
     """
     messages = [record.getMessage() for record in caplog.records]
     for needle in needles:
@@ -649,8 +735,8 @@ def _assert_not_logged(caplog: pytest.LogCaptureFixture, *needles: object) -> No
             raw = bytes(needle)
             rendered = [repr(raw), raw.hex(), str(list(raw)), str(list(raw[:32]))]
         else:
-            array = np.asarray(needle)
-            rendered = [repr(array), str(array.tolist())]
+            vector = np.asarray(needle, dtype=np.float64)
+            rendered = [repr(vector), str(vector), str(vector.tolist())]
         for text in rendered:
             assert all(text not in message for message in messages), (
                 f"a log record carries data it must not: {text[:60]!r}"
@@ -670,6 +756,10 @@ async def test_no_image_bytes_or_embedding_reach_the_log_when_a_registration_suc
     with caplog.at_level(logging.DEBUG):
         await _register(_upload(data), engine=engine, session=session)
 
+    # A positive control: the assertions below pass trivially over an empty
+    # record list, and a success logs the one line this flow emits. The failure
+    # paths are different — they log nothing at all, by design.
+    assert caplog.records
     _assert_not_logged(caplog, data, face.embedding)
 
 

@@ -22,12 +22,14 @@ reads it, so it is the thing that releases it.
 
 from __future__ import annotations
 
+import io
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.exceptions import (
@@ -131,8 +133,44 @@ async def _read_within_limit(upload: UploadFile, settings: Config) -> bytes:
     return data
 
 
+def _check_declared_pixels(data: bytes, settings: Config) -> None:
+    """Refuse an image whose header already declares too many pixels to decode.
+
+    ``PIL.Image.open`` parses the header and stops: it answers the declared size
+    without allocating the raster, so this is the check that makes the pixel cap
+    a refusal rather than a measurement. The byte cap bounds the file, not what
+    it expands to, and a small, highly compressed file is exactly the shape a
+    decompression bomb has.
+
+    The decoded shape is checked again after the decode, because this header is
+    attacker-controlled input and the decoder's answer is the one that cannot be
+    lied about. A file Pillow will not open is left to cv2, which is the
+    authority on what "not an image" means — an unrecognised format is not this
+    check's failure to report.
+    """
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+    except Image.DecompressionBombError as exc:
+        raise ImageTooManyPixelsError(
+            f"the image declares more pixels than the {settings.max_image_pixels} limit"
+        ) from exc
+    except (UnidentifiedImageError, OSError, ValueError):
+        return
+
+    if width * height > settings.max_image_pixels:
+        raise ImageTooManyPixelsError(
+            f"the image declares {width}x{height} pixels, "
+            f"over the {settings.max_image_pixels} limit"
+        )
+
+
 def _decode_rgb(data: bytes, settings: Config) -> np.ndarray:
     """The upload decoded to ``HxWx3`` RGB, the only colour order the engine takes.
+
+    The declared size is checked first, so an oversize image is refused before a
+    decoder allocates its raster; the decoded shape is checked again, since the
+    header is attacker-controlled and the decode is not.
 
     ``cv2.imdecode`` answers ``None`` for bytes it cannot read instead of
     raising, so "not an image" is a check. ``IMREAD_COLOR`` fixes the shape —
@@ -141,6 +179,8 @@ def _decode_rgb(data: bytes, settings: Config) -> np.ndarray:
     engine does not convert and cannot tell that a swap happened, so a guess
     here would change the embedding without saying so.
     """
+    _check_declared_pixels(data, settings)
+
     try:
         decoded = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
     except cv2.error as exc:
@@ -183,7 +223,9 @@ def _checked_embedding(embedding: Any) -> np.ndarray:
     """The detected vector, checked for the shape and values the index stores.
 
     The engine validates its own output, but this flow does not own the engine
-    it is handed. A vector the column cannot hold must fail here, as a rejected
+    it is handed — and everything the engine's own guard refuses is a vector the
+    index must not hold either. A vector the column cannot hold, one that is not
+    a number, or one with no direction must fail here, as a rejected
     registration, rather than after a round trip that leaves the caller with no
     idea what was stored.
     """
@@ -200,6 +242,12 @@ def _checked_embedding(embedding: Any) -> np.ndarray:
         )
     if not np.isfinite(vector).all():
         raise InvalidEmbeddingError("the engine returned a non-finite embedding")
+    # A zero vector has no direction, so cosine distance against it is
+    # undefined: the index must never hold one. The engine refuses it at its own
+    # boundary for the same reason; this flow cannot assume it was the engine's
+    # guard that ran.
+    if not vector.any():
+        raise InvalidEmbeddingError("the engine returned a zero-norm embedding")
 
     return vector
 
