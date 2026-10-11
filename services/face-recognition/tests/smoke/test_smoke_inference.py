@@ -26,7 +26,7 @@ from indexer.inference import EMBEDDING_DIM, InferenceEngine
 
 pytestmark = pytest.mark.smoke
 
-FIXTURE = Path(__file__).parent / "data" / "sample_face.jpg"
+FIXTURE = Path(__file__).parent.parent / "data" / "sample_face.jpg"
 
 
 @pytest.fixture(scope="module")

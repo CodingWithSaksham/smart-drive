@@ -34,7 +34,7 @@ pytestmark = pytest.mark.unit
 _DIM = 128
 _BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
 _OTHER_BOX = (100, 190, 180, 120)
-_SERVICE_ROOT = Path(__file__).parents[1]
+_SERVICE_ROOT = Path(__file__).parents[3]
 
 
 def _image(*, blue: int = 10, green: int = 50, red: int = 200) -> np.ndarray:
