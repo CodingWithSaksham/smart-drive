@@ -1,18 +1,18 @@
 import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
 
 from aiobotocore.session import get_session
-from pydantic import BaseModel, HttpUrl, ValidationError
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from config import config
 from inference import InferenceEngine
 from storage import S3StorageAdapter
 
 logger = logging.getLogger(__name__)
+
 
 class IndexMessage(BaseModel):
     schema_version: str
@@ -22,15 +22,17 @@ class IndexMessage(BaseModel):
     storage_reference: str
     upload_timestamp: int
 
+
 engine = create_async_engine(config.postgres_dsn.unicode_string(), pool_size=5, max_overflow=10)
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 # We inject the S3 adapter instead of a stub
 storage = S3StorageAdapter(max_size_bytes=config.max_image_size_mb * 1024 * 1024)
 inference = InferenceEngine()
-# We do not call inference.initialize() here globally to avoid crashing 
-# the test suite if weights/insightface are missing. It should be called 
+# We do not call inference.initialize() here globally to avoid crashing
+# the test suite if weights/insightface are missing. It should be called
 # at the application startup lifecycle event.
+
 
 async def process_single_message(msg_body: str, session: AsyncSession) -> None:
     # 1. Parse and validate
@@ -67,14 +69,14 @@ async def process_single_message(msg_body: str, session: AsyncSession) -> None:
             "event_id": event.event_id,
             "image_id": event.image_id,
             "url": event.storage_reference,
-            "taken_at": event.upload_timestamp
-        }
+            "taken_at": event.upload_timestamp,
+        },
     )
 
     # Delete old faces to prevent ghosts on reprocessing
     await session.execute(
         text("DELETE FROM event_faces WHERE event_id = :event_id AND image_id = :image_id"),
-        {"event_id": event.event_id, "image_id": event.image_id}
+        {"event_id": event.event_id, "image_id": event.image_id},
     )
 
     # Insert new faces
@@ -89,16 +91,17 @@ async def process_single_message(msg_body: str, session: AsyncSession) -> None:
                 "event_id": event.event_id,
                 "image_id": event.image_id,
                 "face_index": i,
-                "embedding": emb_str
-            }
+                "embedding": emb_str,
+            },
         )
 
-async def consume_queue(stop_event: asyncio.Event = None, wait_time: int = 20) -> None:
+
+async def consume_queue(stop_event: asyncio.Event, wait_time: int = 20) -> None:
     session_factory = get_session()
     async with session_factory.create_client(
-        'sqs',
+        "sqs",
         region_name=config.aws_region,
-        endpoint_url=str(config.aws_endpoint_url) if config.aws_endpoint_url else None
+        endpoint_url=str(config.aws_endpoint_url) if config.aws_endpoint_url else None,
     ) as sqs:
         queue_url = str(config.sqs_index_queue_url)
         while True:
@@ -109,29 +112,27 @@ async def consume_queue(stop_event: asyncio.Event = None, wait_time: int = 20) -
                     QueueUrl=queue_url,
                     MaxNumberOfMessages=1,
                     WaitTimeSeconds=wait_time,
-                    VisibilityTimeout=60
+                    VisibilityTimeout=60,
                 )
-                
-                if 'Messages' in response:
-                    for msg in response['Messages']:
-                        receipt_handle = msg['ReceiptHandle']
-                        msg_body = msg['Body']
-                        
+
+                if "Messages" in response:
+                    for msg in response["Messages"]:
+                        receipt_handle = msg["ReceiptHandle"]
+                        msg_body = msg["Body"]
+
                         try:
                             # DB transaction bounds
-                            async with AsyncSessionLocal() as db_session:
-                                async with db_session.begin():
-                                    await process_single_message(msg_body, db_session)
-                                # Commit happens here implicitly if no exception
-                                
+                            async with AsyncSessionLocal() as db_session, db_session.begin():
+                                await process_single_message(msg_body, db_session)
+                            # Commit happens here implicitly if no exception
+
                             # 5. Delete on success only AFTER commit
                             await sqs.delete_message(
-                                QueueUrl=queue_url,
-                                ReceiptHandle=receipt_handle
+                                QueueUrl=queue_url, ReceiptHandle=receipt_handle
                             )
                         except ValueError as e:
                             logger.error(f"Message format error: {e}")
-                            # SQS will retry until DLQ. We don't delete on validation failure 
+                            # SQS will retry until DLQ. We don't delete on validation failure
                             # to allow manual inspection or schema upgrades.
                         except Exception as e:
                             logger.error(f"Processing error: {e}")

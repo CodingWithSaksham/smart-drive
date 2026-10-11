@@ -1,4 +1,4 @@
-from pydantic import AnyHttpUrl, Field, PostgresDsn
+from pydantic import AnyHttpUrl, Field, PostgresDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,12 +24,24 @@ class Config(BaseSettings):
     # AWS / SQS
     aws_region: str = "us-east-1"
     aws_endpoint_url: AnyHttpUrl | None = None
-    sqs_index_queue_url: AnyHttpUrl | str = ""
-    sqs_dlq_url: AnyHttpUrl | str = ""
+    sqs_index_queue_url: AnyHttpUrl
+    sqs_dlq_url: AnyHttpUrl
+
+    # Object storage (S3-compatible). Production uses Backblaze B2:
+    #   S3_ENDPOINT_URL=https://s3.<bucket-region>.backblazeb2.com
+    #   S3_REGION=<bucket-region>  (e.g. us-west-004, not us-east-1)
+    #   S3_ACCESS_KEY_ID=<application keyID>
+    #   S3_SECRET_ACCESS_KEY=<application key>
+    # Anything left unset falls back to aiobotocore's standard AWS_* env vars
+    # and credential chain (which is how tests reach LocalStack).
+    s3_endpoint_url: AnyHttpUrl | None = None
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: SecretStr | None = None
 
     # Images
     max_image_size_mb: int = Field(default=20, gt=0)
-    s3_allowed_buckets: list[str] = Field(default_factory=lambda: ["my-bucket", "bucket"])
+    s3_allowed_buckets: list[str]
 
     # Auth
     jwks_url: AnyHttpUrl
