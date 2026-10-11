@@ -17,8 +17,10 @@ aiobotocore is stubbed throughout, so these exercise this module's decisions
 rather than a network.
 """
 
+import asyncio
 import builtins
 import logging
+import pathlib
 import traceback
 from types import SimpleNamespace
 from typing import Any
@@ -26,11 +28,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from botocore.exceptions import (
+    BotoCoreError,
     ClientError,
     EndpointConnectionError,
     ReadTimeoutError,
     ResponseStreamingError,
 )
+from botocore.parsers import ResponseParserError
 
 import s3.storage
 from s3.storage import (
@@ -102,17 +106,39 @@ def disk_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Every attempt to put something on disk, recorded rather than prevented.
 
     Only the write modes are recorded, so pytest's own reads of a source file —
-    a traceback, a rewritten module — still go through untouched.
+    a traceback, a rewritten module — still go through untouched. ``builtins.open``
+    alone is not enough: ``pathlib`` is the idiomatic way a future change would
+    write, and it never routes through the name ``open`` — ``Path.write_text``,
+    ``Path.write_bytes`` and ``Path.open`` are spied on separately.
     """
     recorded: list[str] = []
     real_open = builtins.open
+    real_path_open = pathlib.Path.open
+    real_write_text = pathlib.Path.write_text
+    real_write_bytes = pathlib.Path.write_bytes
 
     def open_spy(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         if set(mode) & set("wax+"):
             recorded.append(f"open({file!r}, mode={mode!r})")
         return real_open(file, mode, *args, **kwargs)
 
+    def path_open_spy(self: pathlib.Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if set(mode) & set("wax+"):
+            recorded.append(f"Path.open({str(self)!r}, mode={mode!r})")
+        return real_path_open(self, mode, *args, **kwargs)
+
+    def write_text_spy(self: pathlib.Path, data: str, *args: Any, **kwargs: Any) -> int:
+        recorded.append(f"Path.write_text({str(self)!r})")
+        return real_write_text(self, data, *args, **kwargs)
+
+    def write_bytes_spy(self: pathlib.Path, data: bytes, *args: Any, **kwargs: Any) -> int:
+        recorded.append(f"Path.write_bytes({str(self)!r})")
+        return real_write_bytes(self, data, *args, **kwargs)
+
     monkeypatch.setattr(builtins, "open", open_spy)
+    monkeypatch.setattr(pathlib.Path, "open", path_open_spy)
+    monkeypatch.setattr(pathlib.Path, "write_text", write_text_spy)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", write_bytes_spy)
     return recorded
 
 
@@ -389,6 +415,60 @@ async def test_a_stream_that_breaks_mid_body_is_transient(storage, s3_mocks):
         await storage.download_image("s3://my-bucket/image.jpg")
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError("invalid literal for int() with base 10: 'not-a-size'"),
+        ResponseParserError("unable to parse the response"),
+    ],
+    ids=["value-error", "parser-error"],
+)
+async def test_a_response_that_cannot_be_parsed_is_transient(storage, s3_mocks, failure):
+    """botocore parses a response outside aiobotocore's own error handling, so a
+    malformed one surfaces as a plain ``ValueError`` — or botocore's own
+    ``ResponseParserError``, which is not a ``BotoCoreError`` either.
+
+    Neither reaches the two clauses that existed before this one, so without it
+    this failure left the adapter untyped and unclassifiable, and a consumer
+    that classifies by type had nothing to catch. It is worth another delivery:
+    a permanent mark would discard the photo silently, while a retry that cannot
+    succeed ends up in the DLQ where someone can see it.
+    """
+    s3_mocks.client.head_object.side_effect = failure
+
+    with pytest.raises(TransientStorageError) as raised:
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert type(raised.value) is TransientStorageError
+    assert raised.value.permanent is False
+    assert raised.value.__cause__ is None
+
+
+def test_a_parse_failure_is_not_a_boto_error_and_cancellation_is_not_an_exception():
+    """The two facts the clause above rests on, pinned against the installed SDK.
+
+    ``ResponseParserError`` derives from ``Exception`` directly, and
+    ``CancelledError`` derives from ``BaseException`` — which is why a clause
+    catching ``Exception`` covers the first and cannot swallow the second.
+    """
+    assert not issubclass(ResponseParserError, BotoCoreError)
+    assert not issubclass(ValueError, BotoCoreError)
+    assert not issubclass(asyncio.CancelledError, Exception)
+
+
+async def test_a_cancelled_download_is_not_swallowed_by_the_catch_all(storage, s3_mocks):
+    """Cancellation is not a failure and must not be reported as one.
+
+    ``asyncio.CancelledError`` is a ``BaseException``, so the clause that types
+    everything else cannot reach it: a consumer cancelled mid-download keeps its
+    cancellation instead of having it turned into a redelivery.
+    """
+    s3_mocks.client.head_object.side_effect = asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+
 def test_every_failure_class_is_a_storage_error_with_its_own_code_and_polarity():
     """The table the consumer classifies against: one code per failure, and one
     of them — the transport failure — is the retryable half."""
@@ -549,7 +629,50 @@ async def test_a_connection_failure_never_carries_its_endpoint_into_a_log(
     _assert_not_logged(caplog, _ACCESS_KEY, _SECRET_KEY)
 
 
+async def test_a_failure_the_adapter_cannot_name_logs_its_type_and_not_its_message(
+    storage, s3_mocks, caplog
+):
+    """The catch-all names the type and never the exception.
+
+    A parse failure's text is response content of any shape, so the same rule
+    the transport clause follows applies here: the type is the part a reader
+    acts on, and the exception object itself carries the rest.
+    """
+    s3_mocks.client.head_object.side_effect = ValueError(f"could not parse {_ACCESS_KEY}")
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(TransientStorageError) as raised:
+        await storage.download_image("s3://my-bucket/image.jpg")
+
+    assert "ValueError" in caplog.text
+    assert _ACCESS_KEY not in str(raised.value)
+    _assert_not_in_traceback(raised.value, _ACCESS_KEY)
+    _assert_not_logged(caplog, _ACCESS_KEY)
+
+
 # --- nothing is persisted ------------------------------------------------------
+
+
+def test_the_disk_spy_sees_the_pathlib_idiom(disk_writes, tmp_path):
+    """Positive control: a spy is only evidence if it catches the write it misses.
+
+    ``Path.write_text``, ``Path.write_bytes`` and ``Path.open`` do not go through
+    the name ``open``, so a spy that patched only ``builtins.open`` would report
+    "nothing written" while a file lands on disk. Reads stay unrecorded.
+    """
+    (tmp_path / "text.txt").write_text("x")
+    (tmp_path / "bytes.bin").write_bytes(b"x")
+    with (tmp_path / "stream.txt").open("w") as handle:
+        handle.write("x")
+    after_writes = list(disk_writes)
+
+    (tmp_path / "text.txt").read_text()
+    with (tmp_path / "text.txt").open("rb") as handle:
+        handle.read()
+
+    assert any("Path.write_text" in record for record in after_writes)
+    assert any("Path.write_bytes" in record for record in after_writes)
+    assert any(record.startswith("Path.open(") for record in after_writes)
+    assert disk_writes == after_writes  # reads are not recorded
 
 
 async def test_a_download_writes_nothing_to_disk_and_asks_storage_for_no_write(
@@ -566,12 +689,14 @@ async def test_a_download_writes_nothing_to_disk_and_asks_storage_for_no_write(
 
 
 def test_the_adapter_holds_no_reference_to_the_database_layer():
-    """Retrieval cannot persist: the module cannot reach a session or a repository.
+    """The module scope holds no name that reaches the database layer.
 
-    This is the database half of "a download writes nothing". The adapter holds
-    the S3 client and nothing else, so the guarantee is structural rather than a
-    promise about today's code path — a database import is the only way a write
-    could arrive here, and its absence is what this pins.
+    This is the database half of "a download writes nothing", and it checks
+    exactly one thing: the names the module binds, under the spellings it would
+    bind them with. It is not a proof — a function-local
+    ``from database.session import get_session`` would satisfy it — but it does
+    pin the import shape that matters, where a session arrives at import time
+    and can be reached from anywhere in the module.
     """
     names = set(vars(s3.storage))
     assert {"S3Storage", "aiobotocore"} <= names  # positive control

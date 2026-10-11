@@ -24,7 +24,10 @@ class StorageError(Exception):
     ``code`` is the stable, machine-readable name a consumer records, and the
     message is written here rather than assembled from anything a caller or a
     server sent — a reference can carry a credential in its userinfo and an S3
-    error can quote the request it refused, so neither reaches either one.
+    error can quote the request it refused, so neither reaches either one. The
+    risk this rules out is arbitrary content, and a value this module's own
+    parser produced carries none: :class:`ObjectTooLarge` interpolates the
+    integer ``ContentLength``, a number rather than text of a server's choosing.
 
     ``permanent`` is a class attribute and it holds for the whole family: what a
     retrieval failure means for a retry policy is fixed by the failure, not by
@@ -137,8 +140,12 @@ _KNOWN_ERROR_CODES = _NOT_FOUND_CODES | _ACCESS_DENIED_CODES | _TRANSIENT_CODES
 # aiohttp and socket failures into BotoCoreError subclasses (EndpointConnectionError,
 # ConnectionClosedError, ReadTimeoutError, ResponseStreamingError, SSLError) before
 # they reach this module, and the builtin pair covers a reset or a timeout raised
-# underneath it. CancelledError is deliberately absent: it is not a failure, and
-# it is not caught by these.
+# underneath it. The base class is wider than that list on purpose — it also holds
+# failures that are not transport-shaped, ParamValidationError and
+# NoCredentialsError among them — and naming it costs nothing: everything the base
+# does not cover lands on the same TransientStorageError by way of the catch-all
+# at the end of download_image. CancelledError is deliberately absent: it is not a
+# failure, and it derives from BaseException, so nothing here catches it.
 _TRANSIENT_TRANSPORT_ERRORS = (BotoCoreError, ConnectionError, TimeoutError)
 
 
@@ -277,6 +284,26 @@ class S3Storage:
             # The type is logged and the exception is not: a botocore connection
             # error renders the endpoint URL, and a streaming one wraps whatever
             # the transport raised underneath it.
+            logger.warning(
+                "Object storage request failed (%s): classified as transient",
+                type(exc).__name__,
+            )
+            raise TransientStorageError("Object storage request failed.") from None
+        except StorageError:
+            # Raised by the guards above, inside this block. The catch-all below
+            # is for failures this module did not author, so one it did keeps the
+            # polarity it was given.
+            raise
+        except Exception as exc:
+            # A response botocore cannot parse lands here: parsing runs outside
+            # aiobotocore's own error handling, so it surfaces as a plain
+            # ValueError or a ResponseParserError, and neither is a BotoCoreError.
+            # Transient is the stance the clause above already takes, for the same
+            # reason: a permanent mark would discard the photo silently, while a
+            # retry that cannot succeed ends up in the DLQ where someone can see
+            # it. The type name is logged and the exception is not — a parse
+            # failure's text is response content of any shape. Cancellation is
+            # untouched: CancelledError derives from BaseException, not Exception.
             logger.warning(
                 "Object storage request failed (%s): classified as transient",
                 type(exc).__name__,
