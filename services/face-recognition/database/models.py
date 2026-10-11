@@ -29,8 +29,8 @@ from sqlalchemy.orm import declarative_base
 Base = declarative_base()
 
 # dlib's encoder returns 128-dimensional vectors, and revision 001 fixes the
-# column at that size. Not `config.embedding_dim`: this is the shape of the
-# stored schema, and a runtime setting must not be able to describe it
+# column at that size. This constant is the shape of the stored schema, so it is
+# frozen here rather than configured: no setting may describe the column
 # differently from the migration that built it.
 EMBEDDING_DIM = 128
 

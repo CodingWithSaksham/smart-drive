@@ -84,10 +84,6 @@ def test_match_settings_are_read_from_the_environment(monkeypatch: pytest.Monkey
     assert cfg.match_neighbours == 7
 
 
-def test_embedding_dim_defaults_to_128() -> None:
-    assert build_config().embedding_dim == 128
-
-
 @pytest.mark.parametrize(
     ("field", "expected"),
     [("max_image_size_mb", 20), ("max_image_pixels", 50_000_000)],
@@ -121,7 +117,7 @@ def test_config_is_frozen() -> None:
     cfg = build_config()
 
     with pytest.raises(ValidationError):
-        cfg.embedding_dim = 256
+        cfg.worker_concurrency = 8
 
 
 def test_worker_and_model_settings_have_defaults() -> None:

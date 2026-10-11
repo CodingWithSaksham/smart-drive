@@ -8,17 +8,38 @@ thing it provides.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, Request
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from auth.exceptions import UnauthorizedException
 from config import Config
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
 def get_config(request: Request) -> Config:
     """The configuration this app was started with."""
     return request.app.state.config
+
+
+def get_engine(request: Request) -> AsyncEngine:
+    """The process-wide async engine the lifespan built onto ``app.state``."""
+    return request.app.state.engine
+
+
+async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
+    """A session for this request, closed when the request ends.
+
+    Nothing is committed on the way out: a write commits itself (see
+    ``database.repositories``), so a handler that reports success has a durable
+    row rather than a pending one, and a handler that raises leaves nothing
+    half-applied.
+    """
+    async with request.app.state.session_factory() as session:
+        yield session
 
 
 def get_current_user_id(request: Request) -> str:
@@ -36,3 +57,5 @@ def get_current_user_id(request: Request) -> str:
 
 ConfigDep = Annotated[Config, Depends(get_config)]
 CurrentUserIdDep = Annotated[str, Depends(get_current_user_id)]
+EngineDep = Annotated[AsyncEngine, Depends(get_engine)]
+SessionDep = Annotated[AsyncSession, Depends(get_session)]

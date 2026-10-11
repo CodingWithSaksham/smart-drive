@@ -39,7 +39,6 @@ class Config(BaseSettings):
     postgres_dsn: PostgresDsn = PostgresDsn(
         "postgresql+psycopg://smartdrive:smartdrive@postgres:5432/smartdrive"
     )
-    embedding_dim: int = Field(default=128, gt=0)
 
     # Worker
     worker_concurrency: int = Field(default=4, ge=1)
