@@ -346,11 +346,17 @@ class StubMatcher:
 
 
 class StubSessionFactory:
-    """Sessions for the ledger and the matcher — both of which are stubbed too."""
+    """Sessions for the ledger and the matcher — both of which are stubbed too.
+
+    The sessions it hands out are kept, so a test can read what was done to one:
+    a database failure leaves the session's transaction aborted, and the rollback
+    that clears it is observable only on the object itself.
+    """
 
     def __init__(self) -> None:
         self.opened = 0
         self.entered = 0
+        self.handed_out: list[AsyncMock] = []
 
     def __call__(self) -> Any:
         self.opened += 1
@@ -359,7 +365,9 @@ class StubSessionFactory:
     @contextlib.asynccontextmanager
     async def _session(self) -> AsyncIterator[AsyncSession]:
         self.entered += 1
-        yield AsyncMock(spec=AsyncSession)
+        session = AsyncMock(spec=AsyncSession)
+        self.handed_out.append(session)
+        yield session
 
 
 def _only_result(client: FakeSqsClient) -> dict[str, Any]:
@@ -958,6 +966,55 @@ async def test_a_job_still_in_flight_elsewhere_is_left_on_the_queue(
     assert client.sent == []
     assert storage.references == []
     assert ledger.claims == [(_JOB_KEY, _EVENT_ID, _PHOTO_ID, 11.0)]
+
+
+async def test_a_skipped_in_flight_delivery_at_the_redrive_limit_is_a_dlq_event(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """The delivery another worker's claim turns away is counted when it is the last.
+
+    Nothing is published for it — the job is someone else's to finish — and
+    nothing is deleted either, so if redrive has no deliveries left the message
+    goes to the DLQ with nobody told. That is the outcome the DLQ alarm watches
+    for, and a skip is the one path to it with no failure to report.
+    """
+    ledger.seed(_JOB_KEY, JobStatus.PROCESSING)
+    client.redrive_policy = _redrive_policy(2)
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.dlq_events == 1
+    assert consumer.counters.duplicates == 0
+
+
+async def test_a_database_failure_rolls_the_session_back_before_the_terminal_write(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    matcher: StubMatcher,
+    sessions: StubSessionFactory,
+    ledger: FakeLedger,
+) -> None:
+    """A failure that aborted the transaction is cleared before the ledger is written.
+
+    PostgreSQL refuses every statement after one fails until the transaction is
+    rolled back, and the terminal mark is a statement: without the rollback the
+    row would keep its ``processing`` claim while Events had already been told
+    the job failed. The rollback is the difference, and it is asserted where it
+    happens — on the session the ledger was handed.
+    """
+    matcher.failure = SQLAlchemyError("the connection was lost")
+    client.redrive_policy = _redrive_policy(2)
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    (session,) = sessions.handed_out
+    assert session.rollback.await_count == 1
+    assert ledger.failed == [(_JOB_KEY, client.sent[0][0])]
+    assert consumer.counters.dlq_events == 1
 
 
 async def test_an_in_flight_row_older_than_the_visibility_window_is_reprocessed(

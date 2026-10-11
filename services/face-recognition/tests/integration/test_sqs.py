@@ -326,6 +326,27 @@ async def _poll_until_delivered(
             await asyncio.sleep(0.25)
 
 
+async def _poll_until_published(
+    sqs: Any, queues: Queues, consumer: JobConsumer, *, timeout: float = 10.0
+) -> dict[str, Any] | None:
+    """Poll until a result reaches the results queue, or give up.
+
+    A redelivery can land on a claim that is still fresh — SQS expires a
+    visibility timeout on its own schedule, and the boundary between "the worker
+    is gone" and "the worker is still running" is a second wide — and that
+    delivery is left on the queue and comes back on the next timer. So the retry
+    tests wait for the *outcome* rather than for one particular delivery.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        await consumer.poll_once()
+        messages = await _drain(sqs, queues.results)
+        if messages:
+            return messages[0]
+        await asyncio.sleep(0.25)
+    return None
+
+
 async def _await_dead_letter(
     sqs: Any, queues: Queues, *, timeout: float = 12.0
 ) -> dict[str, Any] | None:
@@ -637,15 +658,55 @@ async def test_a_redelivered_job_is_retried_and_can_succeed(
     assert await consumer.poll_once() == 1
 
     storage.failure = None
-    await _poll_until_delivered(consumer, 2)
+    published = await _poll_until_published(sqs, queues, consumer)
 
-    assert consumer.counters.received == 2
-    published = await _await_message(sqs, queues.results)
-    assert published is not None
+    assert published is not None, "the retry never published a result"
     assert parse_result_message(published["Body"]).status == "completed"
     assert await _depth(sqs, queues.jobs) == (0, 0)
     assert consumer.counters.published == 1
     assert consumer.counters.retried == 1
+    assert consumer.counters.received >= 2, "the job was never redelivered"
+
+
+async def test_a_database_failure_on_the_last_delivery_still_settles_the_ledger(
+    sqs: Any,
+    queues: Queues,
+    consumer: JobConsumer,
+    session_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure that aborted the transaction does not cost the ledger its last write.
+
+    PostgreSQL refuses every statement after one fails until the transaction is
+    rolled back, and the terminal mark is a statement: without the rollback the
+    row would keep its ``processing`` claim while Events had already been told
+    the job failed, and the DLQ event would go uncounted. The failure here is a
+    real statement against a table that does not exist, so the transaction really
+    is aborted rather than merely reported as failed.
+    """
+
+    async def aborted(session: Any, faces: Any, *, settings: Any) -> list[Any]:
+        await session.execute(text("SELECT * FROM a_table_that_does_not_exist"))
+        return []
+
+    monkeypatch.setattr(indexer_sqs, "match_faces", aborted)
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 1
+    assert consumer.counters.retried == 1, "a database failure is transient"
+
+    await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
+
+    published = await _await_message(sqs, queues.results)
+    assert published is not None, "the last delivery published no terminal result"
+    result = parse_result_message(published["Body"])
+    assert result.status == "failed"
+    assert result.error == "database_error"
+    assert consumer.counters.dlq_events == 1
+
+    row = await _row(session_factory)
+    assert row.status is JobStatus.FAILED
+    assert row.result_id == published["MessageId"]
 
 
 async def test_a_second_delivery_of_a_finished_job_is_acknowledged_without_a_second_result(
