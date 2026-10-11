@@ -21,18 +21,27 @@ classes describe the schema; ``migrations/versions/001_initial.py`` is what
 creates it.
 """
 
-from pgvector.sqlalchemy import Vector
-from sqlalchemy import CheckConstraint, Column, DateTime, Index, Text, func
-from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import declarative_base
+from datetime import datetime
+from enum import StrEnum
+from uuid import UUID
 
-Base = declarative_base()
+from pgvector.sqlalchemy import VECTOR
+from sqlalchemy import CheckConstraint, DateTime, Enum, Index, Text, func
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped
+from sqlalchemy.orm import mapped_column as Column  # noqa
 
-# dlib's encoder returns 128-dimensional vectors, and revision 001 fixes the
-# column at that size. This constant is the shape of the stored schema, so it is
-# frozen here rather than configured: no setting may describe the column
-# differently from the migration that built it.
 EMBEDDING_DIM = 128
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class JobStatus(StrEnum):
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
 
 
 class UserFaceEmbedding(Base):
@@ -40,17 +49,33 @@ class UserFaceEmbedding(Base):
 
     __tablename__ = "user_face_embeddings"
 
-    user_id = Column(UUID(as_uuid=True), primary_key=True)
-    embedding = Column(Vector(EMBEDDING_DIM), nullable=False)
-    model_name = Column(Text, nullable=False)
-    model_version = Column(Text, nullable=False)
-    preprocessing_version = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    user_id: Mapped[UUID] = Column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+    )
+    embedding: Mapped[list[float]] = Column(
+        VECTOR(EMBEDDING_DIM),
+        nullable=False,
+    )
+    model_name: Mapped[str] = Column(Text, nullable=False)
+    model_version: Mapped[str] = Column(Text, nullable=False)
+    preprocessing_version: Mapped[str] = Column(Text, nullable=False)
+    created_at: Mapped[datetime] = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
 
     __table_args__ = (
-        CheckConstraint(f"vector_dims(embedding) = {EMBEDDING_DIM}", name="ck_embedding_dim"),
-        # Cosine distance, one index: it is the metric the matcher queries with.
+        CheckConstraint(
+            f"vector_dims(embedding) = {EMBEDDING_DIM}",
+            name="ck_embedding_dim",
+        ),
         Index(
             "ix_user_face_embeddings_hnsw",
             "embedding",
@@ -65,11 +90,25 @@ class ProcessedJob(Base):
 
     __tablename__ = "processed_jobs"
 
-    job_key = Column(Text, primary_key=True)
-    event_id = Column(Text, nullable=False)
-    photo_id = Column(Text, nullable=False)
-    status = Column(Text, nullable=False)  # processing | completed | failed
-    # SQS message id of the published result; NULL until the match completes.
-    result_id = Column(Text, nullable=True)
-    received_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-    completed_at = Column(DateTime(timezone=True), nullable=True)
+    job_key: Mapped[str] = Column(Text, primary_key=True)
+    event_id: Mapped[str] = Column(Text, nullable=False)
+    photo_id: Mapped[str] = Column(Text, nullable=False)
+    status: Mapped[JobStatus] = Column(
+        Enum(
+            JobStatus,
+            name="job_status",
+            values_callable=lambda enum: [member.value for member in enum],
+        ),
+        nullable=False,
+    )
+    # SQS message ID of the published result; NULL until the match completes.
+    result_id: Mapped[str | None] = Column(Text, nullable=True)
+    received_at: Mapped[datetime] = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    completed_at: Mapped[datetime | None] = Column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
