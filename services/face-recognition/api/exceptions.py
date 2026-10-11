@@ -35,10 +35,11 @@ class ImageTooManyPixelsError(SignupError):
 class UnreadableImageError(SignupError):
     """The bytes are not a usable image.
 
-    The header parser identified the format and found the file broken — a cut
-    JPEG, a corrupt stream — or the size was established and the decoder refused
-    the data. Either way the upload itself is the problem, which is what the
-    client acts on.
+    The header parser identified the format and refused to state a size — a cut
+    JPEG, or a variant it does not support — or the size was established and the
+    decoder refused the data. Either way this service will not read the upload,
+    which is what the client acts on: the file has to change. Which decoder
+    might have read it is not a claim this is making.
     """
 
     code = "unreadable_image"

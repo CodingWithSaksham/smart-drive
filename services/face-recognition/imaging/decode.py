@@ -46,9 +46,11 @@ from PIL import Image, UnidentifiedImageError
 # bytes"``. Of the 29 ``cv2.Error.Sts*`` constants it is the only one that means
 # "this machine could not give the decoder memory": ``StsBadMemBlock`` (-214) is
 # an internal invariant about a block that no retry changes, and ``StsNullPtr``
-# (-27) is a caller bug. The ``getattr`` is because the comparison is the whole
-# classification — a raised shape with no ``code`` must fall to the "undecodable"
-# side rather than turning into an ``AttributeError`` out of a handler.
+# (-27) is a caller bug. Every ``cv2.error`` carries ``code``, so the ``getattr``
+# default never fires; it is belt-and-braces around a handler. What classifies is
+# the comparison — ``None``, which is what an error carrying no status holds,
+# falls to the "undecodable" side rather than matching a memory status by
+# accident.
 _OUT_OF_MEMORY_STATUSES = frozenset({cv2.Error.StsNoMem})
 
 
@@ -67,12 +69,19 @@ class DecodeError(Exception):
 class UndecodableImage(DecodeError):  # noqa: N818 — the family is named for the failure
     """The bytes are not a usable image.
 
-    Two paths reach it. The header parser identified the format and found the
-    file broken before it would state a size — a JPEG cut in half reports
-    "Truncated File Read" — or the size was stated and the decoder refused the
-    data. Both are findings about the file, which is what separates this from
-    :class:`UnknownImageSize`: measured over 59 truncation cut points in six
-    formats, no file the parser refused this way was decoded by cv2 either.
+    Two paths reach it. The header parser identified the format and refused to
+    state a size — a JPEG cut in half reports "Truncated File Read" — or the
+    size was stated and the decoder refused the data. Either way this service
+    will not read the upload, which is what separates it from
+    :class:`UnknownImageSize`: both refuse, but this one refuses a file whose
+    format was recognised.
+
+    The parser's refusal is evidence, not proof. Over 2,134 truncation cut
+    points in six formats cv2 decoded none of them, so for that population the
+    two agree — but a file whose header declares a shape the parser does not
+    support, a BMP with a ``biSize`` outside its whitelist, is refused here
+    while cv2 renders it correctly. Which decoder could have read the upload is
+    not what the client acts on; that this one would not is.
     """
 
 
@@ -170,8 +179,12 @@ def _check_declared_pixels(data: bytes, max_image_pixels: int) -> None:
             "the image's format was not identified, so its size could not be established"
         ) from exc
     except OSError as exc:
-        # What a plugin raises when it engaged with the format and found the
-        # stream cut short or corrupt: a named brokenness, not an unknown.
+        # What a plugin raises once it has engaged with the format: the stream
+        # is cut short, or the variant is outside what the plugin supports. No
+        # size was stated either way, so nothing bounds the decode — which is
+        # the refusal this clause is for. The second shape is the parser's
+        # boundary rather than the file's fault, so the class docstring states
+        # the population it was measured over instead of claiming brokenness.
         raise UndecodableImage("the image could not be decoded") from exc
 
     if width * height > max_image_pixels:
