@@ -25,9 +25,11 @@ The portrait is a work of the United States federal government: NASA produced
 it through its own photographer and publishes it through the NASA Image and
 Video Library. Under [17 U.S.C. § 105](https://www.law.cornell.edu/uscode/text/17/105),
 copyright protection is unavailable for works of the US federal government, so
-the image is in the public domain worldwide. Wikimedia Commons records it under
-the `{{PD-USGov-NASA}}` template, which is the licence this file is relied on
-under.
+the image is in the public domain **in the United States**. That is the
+jurisdiction this file is relied on under: section 105 is a US statute and does
+not by itself settle the position elsewhere, and NASA notes that its works may
+be protected by copyright in other countries. Wikimedia Commons records the file
+under the `{{PD-USGov-NASA}}` template, whose rationale is the US one.
 
 ### What was downloaded
 
