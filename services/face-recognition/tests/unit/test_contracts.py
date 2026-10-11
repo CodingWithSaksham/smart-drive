@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
+from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
@@ -409,8 +410,8 @@ def test_a_refusal_never_echoes_the_offending_value(name: str) -> None:
     neither may repeat a value: a base64 photo, or a URL with its signature and
     credentials, otherwise ends up wherever the consumer logs the failure. The
     length bound is the half that catches a *partial* echo — a failure is a
-    sentence about the message, and a bounded quote of a short version is the
-    only caller value this module ever repeats.
+    sentence about the message, and the only caller text it repeats is a bounded
+    field name and a version-shaped version.
     """
     with pytest.raises(ContractError) as raised:
         parse_job_message(_read(name))
@@ -520,7 +521,12 @@ def test_an_extra_field_cannot_smuggle_a_payload_through_its_name(
 
 
 def test_many_extra_fields_cannot_add_up_to_a_body() -> None:
-    """Each reported name is bounded, and so is the sentence that lists them."""
+    """Each reported name is bounded, and so is how many of them are listed.
+
+    The count is the observable: fifty bad keys are reported as three and a
+    number, so the sentence cannot be swollen one name at a time — and the
+    number is what says the rest were seen rather than missed.
+    """
     payload = _load("result_valid.json") | {f"{'K' * 3_000}{index}": 1 for index in range(50)}
 
     with pytest.raises(ContractError) as raised:
@@ -529,6 +535,33 @@ def test_many_extra_fields_cannot_add_up_to_a_body() -> None:
     text = str(raised.value)
     assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
     assert "K" * 3_000 not in text
+    assert "and 47 more" in text
+
+
+def test_a_long_sentence_is_cut_at_its_own_bound() -> None:
+    """The sentence has a bound of its own, and the cut is marked.
+
+    Three malformed ids deep enough in `matches` to give long paths produce a
+    sentence past the bound with every *name* in it well under its own — so a
+    marked cut here can only be the sentence's bound biting, and without it the
+    last entry would be reported whole.
+    """
+    payload = _load("result_valid.json")
+    payload["matches"] = [
+        {
+            "user_id": "not-a-uuid" if index in (999, 1000, 1001) else str(UUID(int=index)),
+            "distance": 0.1,
+        }
+        for index in range(1002)
+    ]
+
+    with pytest.raises(ContractError) as raised:
+        parse_result_message(json.dumps(payload))
+
+    text = str(raised.value)
+    assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
+    assert "matches.1001.user_id" in text, "the third failing path is listed"
+    assert text.endswith("..."), "the sentence is cut once, mid-message, and marked"
 
 
 def test_an_extra_field_is_named_when_the_name_is_a_name() -> None:

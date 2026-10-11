@@ -151,10 +151,12 @@ Enforced by `schemas/messages.py` for both directions:
   echo the input it refused — is described and dropped rather than chained.
   Caller text reaches a failure in exactly two places, both bounded. A **field
   name** is cut at 32 characters and the whole sentence at 256, so a key cannot
-  carry a payload in a field's place; a **`schema_version`** is quoted only when
+  carry a payload in a field's place — a name is still repeated, up to those 32
+  characters, because naming the offending field is the point of an
+  unknown-field refusal. A **`schema_version`** is quoted only when
   it is version-shaped (`1.0`, `v3.1`, `1.2.0-rc1`) and named otherwise (`a JSON
-  dict`, `a string that is not a version`), so a URL is never repeated — however
-  short it is, and whatever its first characters hold.
+  dict`, `a string that is not a version`), so a URL under *that* key is never
+  repeated — however short it is, and whatever its first characters hold.
 
 ### Unknown version
 
@@ -166,11 +168,13 @@ It is **not** retried: redelivering it cannot teach this deployment a version it
 does not have.
 
 That failure quotes the version it received when it is version-shaped — a wrong
-version is exactly what an operator needs to see during a rolling deploy — and
-names only the shape otherwise (`a JSON dict`, `a string that is not a version`),
-since a field's name says nothing about what a sender put in it. A length cap
-alone would not do: a URL carries credentials in its first few characters, so
-nothing that is not a version is repeated at all.
+version is exactly what an operator needs to see during a rolling deploy — up to
+64 characters of it, which is only there so an absurd number cannot make the
+failure long. Anything else is named and not shown (`a JSON dict`, `a string that
+is not a version`), since a field's name says nothing about what a sender put in
+it. A length cap alone would not do: a URL carries credentials in its first few
+characters and a signature can sit early in a query, so nothing that is not a
+version is repeated at all.
 
 ## Invalid examples
 
