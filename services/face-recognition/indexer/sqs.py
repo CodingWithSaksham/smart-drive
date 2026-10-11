@@ -304,6 +304,15 @@ class JobConsumer:
         unit of work — can drive the consumer without a clock. A receive failure
         propagates: a worker that cannot reach its queue is not working, and
         spinning on it quietly would hide that.
+
+        The batch is received whole and then run under ``worker_concurrency``, so
+        with a batch larger than that bound its later messages wait for a slot
+        with their visibility already running. That is safe — a message waiting
+        here is not claimed, so a redelivery of it is simply handled by whichever
+        worker claims it first — but it costs delivery attempts: the deployment
+        should keep ``sqs_visibility_timeout_seconds`` above the time a whole
+        batch takes, or a message can spend every delivery it is allowed without
+        a worker ever starting it.
         """
         response = await self._client.receive_message(
             QueueUrl=self._queue_url,
@@ -400,6 +409,10 @@ class JobConsumer:
                 "A job is already in flight; the delivery is left to redelivery (job_key=%s)",
                 _bounded(job.job_key),
             )
+            # Nothing is published for this message either, so if this was the
+            # last delivery it is bound for the DLQ unannounced — the outcome the
+            # alarm exists for, and the only place it is visible from.
+            await self._note_if_last_delivery(message, "job_in_flight", job_key=job.job_key)
             return
         self.counters.duplicates += 1
         logger.info(
@@ -471,6 +484,13 @@ class JobConsumer:
                 failure.code,
             )
             return
+
+        # A database failure is one of the failures that reaches here, and the
+        # transaction it aborted is this session's: PostgreSQL refuses every
+        # statement after one fails until the transaction is rolled back, and the
+        # mark below is a statement. The claim was committed before the pipeline
+        # ran, so rolling back discards nothing.
+        await session.rollback()
 
         # The type and the code, never the exception: a failure raised underneath
         # this service carries caller text of any shape, and printing it is how a
