@@ -50,7 +50,7 @@ from config import Config, config
 from database.models import JobStatus, ProcessedJob
 from database.repositories import (
     claim_job,
-    job_status,
+    existing_job,
     mark_job_completed,
     mark_job_failed,
 )
@@ -280,16 +280,12 @@ async def _depth(sqs: Any, queue: str) -> tuple[int, int]:
 async def _drain(sqs: Any, queue: str) -> list[dict[str, Any]]:
     """Everything currently visible on ``queue``, read and taken off it.
 
-    The receive count comes with it: one test asserts how many times SQS
-    delivered a message before redrive collected it, and that number is only in
-    the message's attributes.
+    No attributes are asked for: what the assertions read off these messages is
+    their body and their id. A DLQ copy's receive count starts fresh anyway, so
+    it would say nothing about how many times the source queue delivered the
+    message.
     """
-    response = await sqs.receive_message(
-        QueueUrl=queue,
-        MaxNumberOfMessages=10,
-        WaitTimeSeconds=0,
-        AttributeNames=["ApproximateReceiveCount"],
-    )
+    response = await sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0)
     return response.get("Messages", [])
 
 
@@ -529,16 +525,22 @@ async def test_a_terminal_row_is_never_claimed_again(
     assert row.completed_at is not None
 
 
-async def test_job_status_reports_each_state_and_nothing_for_an_unknown_key(
+async def test_existing_job_reports_each_state_and_nothing_for_an_unknown_key(
     session: AsyncSession,
 ) -> None:
-    assert await job_status(session, _JOB_KEY) is None
+    """The read carries the identities too, which is what a reused key is caught by."""
+    assert await existing_job(session, _JOB_KEY) is None
 
     await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
-    assert await job_status(session, _JOB_KEY) is JobStatus.PROCESSING
+    claimed = await existing_job(session, _JOB_KEY)
+    assert claimed is not None
+    assert claimed.status is JobStatus.PROCESSING
+    assert (claimed.event_id, claimed.photo_id) == (_EVENT_ID, _PHOTO_ID)
 
     await mark_job_failed(session, _JOB_KEY, result_id="msg-1")
-    assert await job_status(session, _JOB_KEY) is JobStatus.FAILED
+    failed = await existing_job(session, _JOB_KEY)
+    assert failed is not None
+    assert failed.status is JobStatus.FAILED
 
 
 async def test_the_ledger_is_durable_across_sessions(
@@ -548,7 +550,7 @@ async def test_the_ledger_is_durable_across_sessions(
     assert await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
 
     async with create_session_factory(engine)() as other:
-        assert await job_status(other, _JOB_KEY) is JobStatus.PROCESSING
+        assert (await existing_job(other, _JOB_KEY)).status is JobStatus.PROCESSING
         assert not await claim_job(other, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
 
 
@@ -730,6 +732,69 @@ async def test_a_second_delivery_of_a_finished_job_is_acknowledged_without_a_sec
     assert len(await _drain(sqs, queues.results)) == 1
 
 
+async def test_a_database_outage_costs_the_message_the_dlq_and_an_alarm_line(
+    sqs: Any, queues: Queues, settings: Config, storage: StubStorage, detector: StubDetector
+) -> None:
+    """A worker whose database is gone publishes nothing, and the DLQ event is the trace.
+
+    This is the case that counter exists for. ``claim_job`` raises on every
+    delivery, so no result is ever published and no ledger row is written; the
+    message climbs the redrive policy's deliveries and is collected, with the
+    log line and the count as the only sign that a photo went unannounced. The
+    database here is a port nothing listens on, so the failure is a real
+    connection error rather than a double.
+    """
+    unreachable = create_engine("postgresql+psycopg://smartdrive:smartdrive@localhost:1/smartdrive")
+    consumer = JobConsumer(
+        client=sqs,
+        settings=settings,
+        storage=storage,
+        engine=object(),
+        session_factory=create_session_factory(unreachable),
+    )
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
+
+    assert consumer.counters.published == 0
+    assert consumer.counters.retried == _MAX_RECEIVE_COUNT
+    assert consumer.counters.dlq_events == 1
+
+    arrived = await _await_dead_letter(sqs, queues)
+    assert arrived is not None, "the message never reached the dead-letter queue"
+    assert await _drain(sqs, queues.results) == []
+    await unreachable.dispose()
+
+
+async def test_a_job_key_reused_for_another_photo_is_left_on_the_queue(
+    sqs: Any, queues: Queues, consumer: JobConsumer
+) -> None:
+    """Two photos under one key: the second is neither run nor deleted.
+
+    The ledger is keyed by the producer's ``job_key`` alone, so the second photo
+    arrives at a claim that is already taken and then, once the first is
+    terminal, at a row that says "done". Acknowledging it there would delete a
+    message whose photo no result was ever published about — the silent loss the
+    whole ledger exists to prevent — so the row's own identities are compared and
+    a key reused for a different photo is left for redrive, where the DLQ and its
+    alarm can see it.
+    """
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+    assert await consumer.poll_once() == 1
+
+    other = _job_body(photo_id="11111111-2222-4333-8444-555555555555")
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=other)
+    await _poll_until_delivered(consumer, 2)
+
+    assert consumer.counters.reused_keys == 1
+    assert consumer.counters.duplicates == 0
+    assert consumer.counters.published == 1
+    assert len(await _drain(sqs, queues.results)) == 1
+    # The second message is not deleted: it is still on the queue, waiting to be
+    # delivered again (or collected, if this was its last attempt).
+    assert (await _depth(sqs, queues.jobs))[1] == 1
+
+
 async def test_two_deliveries_of_one_job_in_a_batch_produce_one_result(
     sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage
 ) -> None:
@@ -781,11 +846,13 @@ async def test_an_unparseable_message_is_left_for_redrive_reaches_the_dlq(
     assert arrived is not None, "the message never reached the dead-letter queue"
     assert arrived["Body"] == "not json at all"
     assert arrived["MessageId"] == sent["MessageId"], "redrive carried a different message"
-    # SQS handed it to the consumer exactly maxReceiveCount times, and the last
-    # of those was the one with no delivery after it — the rule the consumer's
-    # "last delivery" escalation rests on. The DLQ's own copy starts a fresh
-    # count, so this is the number that means anything.
-    assert consumer.counters.received == _MAX_RECEIVE_COUNT
+    # The redrive rule, measured on the queues rather than on a counter: the
+    # source queue gave the message up to the DLQ and holds nothing, and the one
+    # the DLQ has is the message this test sent. How many deliveries it took is
+    # SQS's business — the DLQ copy's own receive count starts fresh, so it
+    # cannot testify to it — and the delivery *at* the maximum is what the
+    # escalation test measures, by publishing where a lower one would not.
+    assert await _depth(sqs, queues.jobs) == (0, 0)
     assert await _drain(sqs, queues.results) == []
 
 
@@ -805,8 +872,10 @@ async def test_the_last_delivery_publishes_a_terminal_result_but_does_not_delete
     assert await consumer.poll_once() == 1
     assert await _drain(sqs, queues.results) == []
 
-    await _poll_until_delivered(consumer, 2)
-    assert consumer.counters.received == 2, "the second delivery never arrived"
+    # The first delivery was short of the maximum and was retried; the second is
+    # the one redrive will not repeat, and it is the one that publishes.
+    assert consumer.counters.retried == 1
+    await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
 
     published = await _await_message(sqs, queues.results)
     assert published is not None, "the last delivery published no terminal result"
@@ -835,6 +904,14 @@ async def test_a_job_whose_result_is_too_large_goes_to_the_dlq_unpublished(
     body, so it is permanent — and the terminal result that would report it
     carries the same matches, so nothing can be announced either. The message is
     left for redrive, which is the only place this job's outcome can be seen.
+
+    The matches are the lever, not the ``job_key``: a key long enough to push the
+    result past the cap pushes the job message past it first, because both carry
+    the same key and the job body is the *larger* of the two for this fixture's
+    shape (by 77 bytes, measured — it carries the object location, which the
+    result does not), so the message could never be sent at all. LocalStack
+    enforces the cap on the raw body, so the premise can be asserted here rather
+    than taken on trust.
     """
     matcher.matches = [Match(user_id=uuid4(), distance=0.1) for _ in range(_MATCHES_PAST_THE_CAP)]
     body = _job_body()

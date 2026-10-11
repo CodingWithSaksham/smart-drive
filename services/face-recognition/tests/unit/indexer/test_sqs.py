@@ -191,6 +191,8 @@ class LedgerRow:
     """One ``processed_jobs`` row, as the fake ledger holds it."""
 
     status: JobStatus = JobStatus.PROCESSING
+    event_id: str = _EVENT_ID
+    photo_id: str = _PHOTO_ID
     received_at: float = field(default_factory=time.monotonic)
     result_id: str | None = None
 
@@ -211,9 +213,27 @@ class FakeLedger:
         self.failed: list[tuple[str, str | None]] = []
         self._log = log
 
-    def seed(self, job_key: str, status: JobStatus, *, age_seconds: float = 0.0) -> None:
-        """A row that already exists when the message arrives."""
-        self.rows[job_key] = LedgerRow(status=status, received_at=time.monotonic() - age_seconds)
+    def seed(
+        self,
+        job_key: str,
+        status: JobStatus,
+        *,
+        age_seconds: float = 0.0,
+        event_id: str = _EVENT_ID,
+        photo_id: str = _PHOTO_ID,
+    ) -> None:
+        """A row that already exists when the message arrives.
+
+        The identities default to the fixture job's; the pair is what tells a
+        duplicate delivery from a key reused for another photo, so a test about
+        the second names its own.
+        """
+        self.rows[job_key] = LedgerRow(
+            status=status,
+            event_id=event_id,
+            photo_id=photo_id,
+            received_at=time.monotonic() - age_seconds,
+        )
 
     async def claim_job(
         self,
@@ -237,9 +257,8 @@ class FakeLedger:
         self.rows[job_key] = LedgerRow()
         return True
 
-    async def job_status(self, session: AsyncSession, job_key: str) -> JobStatus | None:
-        row = self.rows.get(job_key)
-        return None if row is None else row.status
+    async def existing_job(self, session: AsyncSession, job_key: str) -> LedgerRow | None:
+        return self.rows.get(job_key)
 
     async def mark_job_completed(
         self, session: AsyncSession, job_key: str, *, result_id: str | None
@@ -417,7 +436,7 @@ def client() -> FakeSqsClient:
 def ledger(monkeypatch: pytest.MonkeyPatch, log: list[str]) -> FakeLedger:
     """The ledger, installed in place of the repository functions it stands for."""
     stub = FakeLedger(log)
-    for name in ("claim_job", "job_status", "mark_job_completed", "mark_job_failed"):
+    for name in ("claim_job", "existing_job", "mark_job_completed", "mark_job_failed"):
         monkeypatch.setattr(indexer_sqs, name, getattr(stub, name))
     return stub
 
@@ -507,20 +526,24 @@ async def test_the_receive_call_takes_every_number_from_configuration(
 async def test_the_consumer_polls_until_it_is_stopped(
     consumer: JobConsumer, client: FakeSqsClient
 ) -> None:
-    """``run`` keeps polling an empty queue and returns once ``stop`` is called.
+    """``run`` keeps polling — an empty queue does not end it — until ``stop`` is called.
 
-    The loop is what the entrypoint drives; the flag is how a SIGTERM reaches it
-    without cancelling a job that is mid-flight.
+    The loop is what the entrypoint drives, and the flag is how a SIGTERM reaches
+    it without cancelling a job that is mid-flight. Both halves are pinned: the
+    stop is only requested once several polls have happened, so a loop that
+    returned after one would never let it be requested and the test would time
+    out; and the count is asserted after the fact.
     """
     client.script([])
 
-    async def stop_soon() -> None:
-        await asyncio.sleep(0.01)
+    async def stop_after_three_polls() -> None:
+        while len(client.received) < 3:
+            await asyncio.sleep(0)
         consumer.stop()
 
-    await asyncio.wait_for(asyncio.gather(consumer.run(), stop_soon()), timeout=2.0)
+    await asyncio.wait_for(asyncio.gather(consumer.run(), stop_after_three_polls()), timeout=2.0)
 
-    assert len(client.received) >= 1
+    assert len(client.received) >= 3
 
 
 # ── The acknowledgement order ─────────────────────────────────────────────────
@@ -1371,15 +1394,26 @@ def test_each_job_is_published_through_its_own_publisher_object(consumer: JobCon
     assert consumer._new_publisher() is not consumer._new_publisher()
 
 
+def _sent_message_id(client: FakeSqsClient, photo_id: str) -> str:
+    """The id SQS answered with for the result whose body carries ``photo_id``."""
+    matching = [
+        message_id for message_id, body in client.sent if json.loads(body)["photo_id"] == photo_id
+    ]
+    assert len(matching) == 1, f"expected one result for {photo_id}, saw {len(matching)}"
+    return matching[0]
+
+
 async def test_two_concurrent_jobs_each_record_their_own_result_id(
     consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
 ) -> None:
     """Each job's row keeps the id of the result that job published.
 
-    The message id :class:`FakeSqsClient` answers with is derived from the body,
-    so a row that recorded any other job's id fails here — which is what a single
-    publisher object, shared between jobs and stashing the last id it saw, would
-    produce.
+    Measured against the exact id the send answered with, not against a shape the
+    body implies: the assertion that the id belongs to *this* job's result is the
+    point, and a prefix both results share would satisfy a weaker one. That the
+    two jobs publish through different objects is a separate claim, asserted on
+    the objects in the test above — a shared adapter would answer correctly under
+    this interleaving, so nothing here can be made to fail on it.
     """
     client.script(
         [
@@ -1392,11 +1426,155 @@ async def test_two_concurrent_jobs_each_record_their_own_result_id(
 
     recorded = dict(ledger.completed)
     assert set(recorded) == {"evt:e1/photo:photo-a", "evt:e2/photo:photo-b"}
-    assert recorded["evt:e1/photo:photo-a"].startswith("msg-photo-a-")
-    assert recorded["evt:e2/photo:photo-b"].startswith("msg-photo-b-")
+    assert recorded["evt:e1/photo:photo-a"] == _sent_message_id(client, "photo-a")
+    assert recorded["evt:e2/photo:photo-b"] == _sent_message_id(client, "photo-b")
+    assert recorded["evt:e1/photo:photo-a"] != recorded["evt:e2/photo:photo-b"]
 
 
 # ── The loop's own robustness ─────────────────────────────────────────────────
+
+
+async def test_a_failure_before_anything_is_published_is_a_dlq_event_on_the_last_delivery(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delivery the handler could not even claim is counted when it is the last one.
+
+    The ledger being unreachable is the case that matters: a database outage
+    makes ``claim_job`` raise for every message, so nothing is ever published and
+    every message climbs towards the DLQ. On the delivery redrive will not
+    repeat, this is the only place that outcome is visible — nothing was
+    published for it, so no other counter moves and no result carries the news.
+    """
+
+    async def refuse(*args: Any, **kwargs: Any) -> bool:
+        raise SQLAlchemyError("the connection was lost")
+
+    monkeypatch.setattr(indexer_sqs, "claim_job", refuse)
+    client.redrive_policy = _redrive_policy(2)
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.retried == 1
+    assert consumer.counters.dlq_events == 1
+
+
+async def test_a_failed_delete_of_a_settled_job_is_not_a_dlq_event(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """The other direction: a delete that fails leaves a job Events already heard about.
+
+    The message does end up on the DLQ if the delete keeps failing — but the job
+    was settled and its result published, so a DLQ event would be a false alarm
+    for the one thing that counter exists to say: that a photo reached the DLQ
+    with nobody told. The delete absorbs its own refusal, so it cannot reach the
+    handler's catch-all and be counted as one.
+    """
+    ledger.seed(_JOB_KEY, JobStatus.COMPLETED)
+    client.redrive_policy = _redrive_policy(2)
+
+    async def refuse_delete(**kwargs: Any) -> dict[str, Any]:
+        raise ClientError(
+            {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "DeleteMessage"
+        )
+
+    client.delete_message = refuse_delete  # type: ignore[method-assign]
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    assert client.deleted == []
+    assert consumer.counters.duplicates == 1
+    assert consumer.counters.retried == 1
+    assert consumer.counters.dlq_events == 0
+
+
+async def test_a_ledger_that_will_not_take_the_row_leaves_the_message(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The terminal write failing must not cost an acknowledgement.
+
+    The result has been published by then, so deleting the message would lose the
+    job the row never recorded as done — the redelivery is what runs it again,
+    and a second result is the price of publish-then-mark under an at-least-once
+    queue. What this module owes in that window is a report rather than a raise:
+    the failure is absorbed where it happens, so it cannot reach the handler's
+    catch-all and be mistaken for a delivery nothing was announced for.
+    """
+
+    async def refuse(*args: Any, **kwargs: Any) -> None:
+        raise SQLAlchemyError("the connection was lost")
+
+    monkeypatch.setattr(indexer_sqs, "mark_job_completed", refuse)
+    client.redrive_policy = _redrive_policy(2)
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    assert len(client.sent) == 1, "the result still goes out"
+    assert consumer.counters.published == 1
+    assert client.deleted == [], "the message must stay: the row says nothing"
+    assert consumer.counters.retried == 1
+    assert consumer.counters.dlq_events == 0, (
+        "Events was told — this is not an unannounced DLQ event"
+    )
+
+
+async def test_a_job_key_reused_for_another_photo_is_not_acknowledged(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger
+) -> None:
+    """A second photo under a used key is neither run nor deleted.
+
+    The ledger is keyed by the producer's ``job_key``, and two photos can arrive
+    under one key. Acknowledging the second as a duplicate of the first would
+    delete a photo nothing was ever published about — the silent loss this
+    consumer exists to prevent — so the row's own identities are compared, the
+    difference is logged with both of them, and the message is left for redrive
+    to carry to the DLQ where it can be seen.
+    """
+    ledger.seed(_JOB_KEY, JobStatus.COMPLETED, photo_id="another-photo-id")
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.duplicates == 0
+    assert consumer.counters.reused_keys == 1
+
+
+async def test_a_reused_key_is_logged_with_both_identities_bounded(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The collision is reported with what it takes to find both photos.
+
+    An operator needs the key and the two identity pairs to see which photos
+    collided; all of them are caller text with no length bound, so each is cut
+    before it is repeated.
+    """
+    arriving_event = "e" * 300
+    ledger.seed(_JOB_KEY, JobStatus.COMPLETED, photo_id="recorded-photo")
+    client.script([_message(_body(event_id=arriving_event))])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "reused_job_key" in text
+    assert "recorded-photo" in text
+    assert arriving_event not in text
+    assert "eee..." in text
 
 
 async def test_a_failure_the_handler_did_not_expect_does_not_stop_the_consumer(
