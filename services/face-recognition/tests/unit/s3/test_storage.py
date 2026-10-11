@@ -109,7 +109,9 @@ def disk_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     a traceback, a rewritten module — still go through untouched. ``builtins.open``
     alone is not enough: ``pathlib`` is the idiomatic way a future change would
     write, and it never routes through the name ``open`` — ``Path.write_text``,
-    ``Path.write_bytes`` and ``Path.open`` are spied on separately.
+    ``Path.write_bytes`` and ``Path.open`` are spied on separately. What no set
+    of these primitives closes: ``io.open``, ``os.open`` and a write made by a
+    subprocess each reach the disk without passing through any of them.
     """
     recorded: list[str] = []
     real_open = builtins.open
@@ -351,6 +353,7 @@ async def test_a_stream_past_the_cap_is_permanent_and_stops_reading(storage, s3_
         ("http://example.com/image.jpg", "not s3"),
         ("s3://my-bucket", "no key"),
         ("s3:///image.jpg", "no bucket"),
+        ("s3://[unbalanced/image.jpg", "unbalanced bracket"),
         ("", "empty"),
     ],
 )
@@ -613,6 +616,35 @@ async def test_a_reference_carrying_credentials_never_reaches_a_log_or_the_failu
     _assert_not_logged(caplog, _ACCESS_KEY, _SECRET_KEY)
 
 
+async def test_an_unparseable_reference_carrying_credentials_never_reaches_a_log_or_the_failure(
+    storage, caplog
+):
+    """The parser's own refusal can quote what it refused.
+
+    ``urlparse`` raises a ``ValueError`` for a netloc it cannot read, and one of
+    its messages quotes the netloc verbatim — which is where a reference's
+    userinfo lives. The clause that catches it drops the exception rather than
+    chaining it, so neither the failure nor the traceback carries one.
+
+    The needle is the access key alone: the secret key in this file contains
+    slashes, which end the netloc before the character that makes it unreadable
+    is reached.
+    """
+    # chr(0x2100) NFKC-normalises to "a/c", which is what makes the netloc
+    # unreadable to urlparse.
+    reference = f"s3://{_ACCESS_KEY}@{chr(0x2100)}ucket/photo.jpg"
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(InvalidReference) as raised:
+        await storage.download_image(reference)
+
+    assert caplog.records
+    assert raised.value.permanent is True
+    assert raised.value.__cause__ is None
+    assert _ACCESS_KEY not in str(raised.value)
+    _assert_not_in_traceback(raised.value, _ACCESS_KEY)
+    _assert_not_logged(caplog, _ACCESS_KEY)
+
+
 async def test_a_connection_failure_never_carries_its_endpoint_into_a_log(
     storage, s3_mocks, caplog
 ):
@@ -694,9 +726,10 @@ def test_the_adapter_holds_no_reference_to_the_database_layer():
     This is the database half of "a download writes nothing", and it checks
     exactly one thing: the names the module binds, under the spellings it would
     bind them with. It is not a proof — a function-local
-    ``from database.session import get_session`` would satisfy it — but it does
-    pin the import shape that matters, where a session arrives at import time
-    and can be reached from anywhere in the module.
+    ``from database.session import get_session`` would satisfy it, and so does a
+    module-scope ``from database.session import create_session_factory``, whose
+    bound name is the symbol and not the path. What it catches is an import
+    whose bound name carries one of the words below.
     """
     names = set(vars(s3.storage))
     assert {"S3Storage", "aiobotocore"} <= names  # positive control

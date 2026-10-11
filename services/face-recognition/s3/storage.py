@@ -142,10 +142,12 @@ _KNOWN_ERROR_CODES = _NOT_FOUND_CODES | _ACCESS_DENIED_CODES | _TRANSIENT_CODES
 # they reach this module, and the builtin pair covers a reset or a timeout raised
 # underneath it. The base class is wider than that list on purpose — it also holds
 # failures that are not transport-shaped, ParamValidationError and
-# NoCredentialsError among them — and naming it costs nothing: everything the base
-# does not cover lands on the same TransientStorageError by way of the catch-all
-# at the end of download_image. CancelledError is deliberately absent: it is not a
-# failure, and it derives from BaseException, so nothing here catches it.
+# NoCredentialsError among them — and naming it costs nothing: everything raised
+# inside the request block that the base does not cover lands on the same
+# TransientStorageError by way of the catch-all at the end of download_image. The
+# reference is parsed before that block and is typed where it is refused, so the
+# catch-all never has to cover it. CancelledError is deliberately absent: it is
+# not a failure, and it derives from BaseException, so nothing here catches it.
 _TRANSIENT_TRANSPORT_ERRORS = (BotoCoreError, ConnectionError, TimeoutError)
 
 
@@ -157,13 +159,25 @@ def _parse_reference(storage_reference: str) -> tuple[str, str]:
     into the failure or the log record — the reason is named and the value is not.
     The allow-list is checked against the whole netloc, so a reference with
     userinfo in it is refused here rather than having a part of it read as a
-    bucket.
+    bucket. A reference ``urlparse`` refuses to split — an unbalanced bracket in
+    the netloc is one — is refused here too, and its exception is dropped rather
+    than chained for the same reason: one of its messages quotes the netloc
+    verbatim.
     """
     if not storage_reference.startswith("s3://"):
         logger.error("Unsupported storage reference format. Only s3:// is supported.")
         raise InvalidReference("Unsupported storage reference format.")
 
-    parsed = urlparse(storage_reference)
+    try:
+        parsed = urlparse(storage_reference)
+    except ValueError:
+        # The parser's own refusal is this module's class of failure: text that
+        # will not parse now will not parse on a redelivery either, so it is
+        # permanent like the shape checks. from None because the message can
+        # quote what it refused — the NFKC check prints the netloc, and the
+        # netloc is where a reference's userinfo lives.
+        logger.error("The storage reference could not be parsed.")
+        raise InvalidReference("Unparseable storage reference.") from None
     bucket = parsed.netloc
     # Only the first slash separates the bucket from the key; the key itself
     # is taken literally (like the AWS CLI), so no percent-decoding.
@@ -228,11 +242,12 @@ class S3Storage:
     async def download_image(self, storage_reference: str) -> bytes:
         """The object's bytes, or the failure that says what to do about it.
 
-        Raises :class:`StorageError` — see the family for which failures are
-        worth another delivery. The reraises below use ``from None`` rather than
-        chaining: a botocore error renders the request it failed, so a chained
-        traceback is one more way for a credential to reach a log, and the
-        classification is already the part a reader acts on.
+        Raises :class:`StorageError` for a reference of the declared type (a
+        ``str``) — see the family for which failures are worth another delivery.
+        The reraises below use ``from None`` rather than chaining: a botocore
+        error renders the request it failed, so a chained traceback is one more
+        way for a credential to reach a log, and the classification is already
+        the part a reader acts on.
         """
         bucket, key = _parse_reference(storage_reference)
 
