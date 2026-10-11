@@ -32,8 +32,11 @@ _TEST_ENV = {
     "B2_ACCESS_KEY_ID": "test-key-id",
     "B2_SECRET_ACCESS_KEY": "test-application-key",
     "S3_ALLOWED_BUCKETS": '["my-bucket"]',
-    # Auth
+    # Auth. AUTH_ENABLED is pinned to the value the service ships with: it is a
+    # dev bypass a developer may well have exported while running the service,
+    # and every token test asserts on a verifier that is switched on.
     "JWKS_URL": "http://test/jwks",
+    "AUTH_ENABLED": "true",
 }
 
 os.environ.update(_TEST_ENV)
