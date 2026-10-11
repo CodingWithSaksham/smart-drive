@@ -1,0 +1,816 @@
+"""The queue consumer against a real SQS (LocalStack) and a real PostgreSQL.
+
+Two things only a running pair of services can answer, and they are the two the
+consumer's promises rest on.
+
+**The queue behaviours.** A message is really deleted, really made invisible for
+the configured visibility timeout, and really carried to a dead-letter queue once
+its receive count passes the redrive policy's maximum. That last one is
+measured rather than assumed: SQS delivers a message ``maxReceiveCount`` times —
+the last of those with ``ApproximateReceiveCount`` equal to the maximum — and
+moves it instead of the next attempt, which is the rule the consumer's "last
+delivery" test depends on.
+
+**The ledger's SQL.** ``claim_job`` is one statement, and the property that makes
+it worth having — two deliveries cannot both claim the job, a claim older than
+the window can be taken again, a terminal row never can — is a property of
+PostgreSQL's ``ON CONFLICT`` and its row locks, not of Python. The vectors'
+neighbours have their own module; this one only needs the job ledger, so
+``processed_jobs`` is what it reads back.
+
+Everything else is doubled, on purpose: dlib is not loaded and object storage is
+a stub, because neither is what is under test here. The matching stage is real —
+it runs off the schema the migration built — so the consumer's sessions,
+session factory and repository calls are exercised as they are in production.
+
+The queues are created by the tests, one set per test and deleted afterwards, so
+nothing depends on what a previous run left behind; ``tests/conftest.py`` pins
+the connection settings before any of this is imported.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+import aiobotocore.session
+import numpy as np
+import pytest
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from sqlalchemy import create_engine as create_sync_engine
+from sqlalchemy import func, select, text
+
+from config import Config, config
+from database.models import JobStatus, ProcessedJob
+from database.repositories import (
+    claim_job,
+    job_status,
+    mark_job_completed,
+    mark_job_failed,
+)
+from database.session import create_engine, create_session_factory
+from indexer import sqs as indexer_sqs
+from indexer.inference import EMBEDDING_DIM, DetectedFace
+from indexer.sqs import MAX_MESSAGE_BYTES, JobConsumer
+from s3.storage import ObjectNotFound, TransientStorageError
+from schemas.messages import SCHEMA_VERSION, JobMessage, Match, ResultMessage, parse_result_message
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+pytestmark = pytest.mark.integration
+
+SERVICE_ROOT = Path(__file__).resolve().parents[2]
+
+# LocalStack's endpoint and the path-style queue root. The credentials are
+# sentinels: LocalStack accepts anything, and reading the developer's real ones
+# would make this suite depend on what their shell happens to hold.
+_ENDPOINT = "http://localhost:4566"
+_QUEUE_ROOT = f"{_ENDPOINT}/000000000000"
+_AWS_KWARGS = {
+    "region_name": "us-east-1",
+    "endpoint_url": _ENDPOINT,
+    "aws_access_key_id": "test",
+    "aws_secret_access_key": "test",
+}
+
+_EVENT_ID = "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"
+_PHOTO_ID = "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d"
+_JOB_KEY = f"evt:{_EVENT_ID}/photo:{_PHOTO_ID}"
+_BUCKET = "smartdrive-event-photos"
+
+# The visibility timeout the tests run with. Short because it is also the
+# window after which a claim is presumed abandoned, so a redelivery can be
+# provoked in about a second instead of a minute.
+_VISIBILITY_SECONDS = 1
+_MAX_RECEIVE_COUNT = 2
+
+# Enough matches for a result body to pass SQS's 256 KiB cap while the job
+# message that produced it stays well inside it. The premise is asserted in the
+# test, so this number cannot quietly stop demonstrating anything.
+_MATCHES_PAST_THE_CAP = 4_500
+
+
+def _job_body(**overrides: Any) -> str:
+    values: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "job_key": _JOB_KEY,
+        "event_id": _EVENT_ID,
+        "photo_id": _PHOTO_ID,
+        "bucket": _BUCKET,
+        "object_key": f"events/{_EVENT_ID}/{_PHOTO_ID}.jpg",
+        "enqueued_at": 1730000000,
+    }
+    values.update(overrides)
+    return JobMessage(**values).model_dump_json()
+
+
+@dataclass(frozen=True)
+class Queues:
+    """The three queues one test runs against."""
+
+    jobs: str
+    results: str
+    dead_letters: str
+
+
+class StubStorage:
+    """Object storage, doubled: the bytes, or the failure under test."""
+
+    def __init__(self) -> None:
+        self.image = b"\xff\xd8\xff\xe0the bytes of a photo"
+        self.failure: BaseException | None = None
+        self.references: list[str] = []
+
+    async def download_image(self, storage_reference: str) -> bytes:
+        self.references.append(storage_reference)
+        if self.failure is not None:
+            raise self.failure
+        return self.image
+
+
+class StubMatcher:
+    """Matching, doubled for the one test that needs a result past SQS's cap."""
+
+    def __init__(self) -> None:
+        self.matches: list[Match] = []
+
+    async def __call__(self, session: Any, faces: Any, *, settings: Any) -> list[Match]:
+        return list(self.matches)
+
+
+class StubDetector:
+    """Detection, doubled: a synchronous call, as dlib's would be.
+
+    The faces are real :class:`DetectedFace` objects with real vectors, because
+    matching is *not* doubled here: the matcher reads each face's ``embedding``
+    and queries the index with it, so a placeholder would fail in the matcher
+    rather than exercise it.
+    """
+
+    def __init__(self, faces: int = 1) -> None:
+        self.faces = faces
+
+    def __call__(self, image_bytes: bytes, *, engine: Any, settings: Any) -> list[DetectedFace]:
+        return [
+            DetectedFace(
+                index=index,
+                bbox=(0, 10, 20, 30),
+                embedding=np.ones(EMBEDDING_DIM, dtype=np.float32),
+            )
+            for index in range(self.faces)
+        ]
+
+
+# ── The database the ledger lives in ──────────────────────────────────────────
+
+
+@pytest.fixture(scope="module", autouse=True)
+def migrated() -> None:
+    """Build the schema from an empty database, as the other integration modules do."""
+    engine = create_sync_engine(str(config.postgres_dsn))
+    with engine.begin() as connection:
+        connection.execute(text("DROP SCHEMA public CASCADE"))
+        connection.execute(text("CREATE SCHEMA public"))
+    engine.dispose()
+
+    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
+    command.upgrade(alembic_config, "head")
+
+
+@pytest.fixture
+async def engine() -> AsyncIterator[AsyncEngine]:
+    """An engine per test: a psycopg connection belongs to the loop that made it."""
+    engine = create_engine(str(config.postgres_dsn))
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+async def empty_schema(engine: AsyncEngine) -> None:
+    """Every test starts with an empty ledger, whichever fixture it happens to use.
+
+    Both tables are emptied. A ``processed_jobs`` row left by an earlier test is
+    a job this one's delivery would meet as a duplicate and acknowledge instead
+    of running; an embedding left by another module would make the matcher's
+    index "incompatible" rather than empty. Either way the test would be
+    asserting about someone else's data.
+    """
+    async with create_session_factory(engine)() as session:
+        await session.execute(text("TRUNCATE processed_jobs, user_face_embeddings"))
+        await session.commit()
+
+
+@pytest.fixture
+async def session(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    """A session on the emptied schema, so each test states the rows it needs."""
+    async with create_session_factory(engine)() as session:
+        yield session
+
+
+# ── The queues ────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+async def sqs() -> AsyncIterator[Any]:
+    """A client onto LocalStack, closed when the test ends."""
+    session = aiobotocore.session.get_session()
+    async with session.create_client("sqs", **_AWS_KWARGS) as client:
+        yield client
+
+
+async def _create_queue(sqs: Any, name: str, *, attributes: dict[str, str] | None = None) -> str:
+    return (await sqs.create_queue(QueueName=name, Attributes=attributes or {}))["QueueUrl"]
+
+
+@pytest.fixture
+async def queues(sqs: Any) -> AsyncIterator[Queues]:
+    """A job queue with a DLQ, and a results queue, created for this test alone.
+
+    Unique names and a teardown delete: the LocalStack volume survives between
+    runs, and a queue left behind with different attributes would make this
+    suite depend on what a previous one configured.
+    """
+    name = f"sqs-consumer-{uuid4().hex[:12]}"
+    dead_letters = await _create_queue(sqs, f"{name}-dlq")
+    arn = (await sqs.get_queue_attributes(QueueUrl=dead_letters, AttributeNames=["QueueArn"]))[
+        "Attributes"
+    ]["QueueArn"]
+    policy = json.dumps({"deadLetterTargetArn": arn, "maxReceiveCount": str(_MAX_RECEIVE_COUNT)})
+    jobs = await _create_queue(
+        sqs,
+        name,
+        attributes={
+            "VisibilityTimeout": str(_VISIBILITY_SECONDS),
+            "RedrivePolicy": policy,
+        },
+    )
+    results = await _create_queue(sqs, f"{name}-results")
+
+    yield Queues(jobs=jobs, results=results, dead_letters=dead_letters)
+
+    for url in (jobs, results, dead_letters):
+        await sqs.delete_queue(QueueUrl=url)
+
+
+async def _depth(sqs: Any, queue: str) -> tuple[int, int]:
+    """``(visible, invisible)`` — the queue's own count of what is waiting."""
+    response = await sqs.get_queue_attributes(
+        QueueUrl=queue,
+        AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
+    )
+    attributes = response["Attributes"]
+    return (
+        int(attributes["ApproximateNumberOfMessages"]),
+        int(attributes["ApproximateNumberOfMessagesNotVisible"]),
+    )
+
+
+async def _drain(sqs: Any, queue: str) -> list[dict[str, Any]]:
+    """Everything currently visible on ``queue``, read and taken off it.
+
+    The receive count comes with it: one test asserts how many times SQS
+    delivered a message before redrive collected it, and that number is only in
+    the message's attributes.
+    """
+    response = await sqs.receive_message(
+        QueueUrl=queue,
+        MaxNumberOfMessages=10,
+        WaitTimeSeconds=0,
+        AttributeNames=["ApproximateReceiveCount"],
+    )
+    return response.get("Messages", [])
+
+
+async def _await_message(sqs: Any, queue: str, *, timeout: float = 8.0) -> dict[str, Any] | None:
+    """The next message to appear on ``queue``, or ``None`` if none does.
+
+    Redrive and visibility expiry are SQS's own timers, so waiting for them is
+    the price of asserting on them; the loop is bounded so a broken rule fails
+    the test rather than hanging it.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        messages = await _drain(sqs, queue)
+        if messages:
+            return messages[0]
+        await asyncio.sleep(0.2)
+    return None
+
+
+async def _poll_until_delivered(
+    consumer: JobConsumer, deliveries: int, *, timeout: float = 10.0
+) -> None:
+    """Poll until the consumer has received ``deliveries`` messages in total.
+
+    The visibility timeout ends when it ends — measured at a little over the
+    configured second, because SQS expires it in its own sweeps — so a
+    redelivery is waited *for* rather than slept at. Polling an empty queue costs
+    nothing and touches nothing.
+    """
+    deadline = time.monotonic() + timeout
+    while consumer.counters.received < deliveries and time.monotonic() < deadline:
+        await consumer.poll_once()
+        if consumer.counters.received < deliveries:
+            await asyncio.sleep(0.25)
+
+
+async def _await_dead_letter(
+    sqs: Any, queues: Queues, *, timeout: float = 12.0
+) -> dict[str, Any] | None:
+    """The message redrive carries to the DLQ, waited for while driving the source queue.
+
+    SQS decides whether a message has been received too often when it *receives*
+    it, so waiting on the DLQ alone waits forever. Each pass here checks the DLQ
+    and then makes another receive attempt on the source queue with no
+    visibility, so the count keeps climbing and the redrive policy can act.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        arrived = await _drain(sqs, queues.dead_letters)
+        if arrived:
+            return arrived[0]
+        await sqs.receive_message(
+            QueueUrl=queues.jobs, MaxNumberOfMessages=10, WaitTimeSeconds=0, VisibilityTimeout=0
+        )
+        await asyncio.sleep(0.2)
+    return None
+
+
+# ── The consumer ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def storage() -> StubStorage:
+    return StubStorage()
+
+
+@pytest.fixture
+def detector(monkeypatch: pytest.MonkeyPatch) -> StubDetector:
+    stub = StubDetector()
+    monkeypatch.setattr(indexer_sqs, "detect_faces", stub)
+    return stub
+
+
+@pytest.fixture
+def matcher(monkeypatch: pytest.MonkeyPatch) -> StubMatcher:
+    """Matching, replaced only where a test asks for it: otherwise it is real."""
+    stub = StubMatcher()
+    monkeypatch.setattr(indexer_sqs, "match_faces", stub)
+    return stub
+
+
+@pytest.fixture
+def settings(queues: Queues) -> Config:
+    """Configuration whose queues are this test's, and whose clocks are short."""
+    return Config(
+        sqs_job_queue_url=queues.jobs,
+        sqs_results_queue_url=queues.results,
+        sqs_max_messages=10,
+        sqs_wait_time_seconds=0,
+        sqs_visibility_timeout_seconds=_VISIBILITY_SECONDS,
+        worker_concurrency=2,
+        match_max_distance=0.6,
+        match_neighbours=5,
+        b2_bucket=_BUCKET,
+        s3_allowed_buckets=[_BUCKET],
+        jwks_url="http://test/jwks",
+    )
+
+
+@pytest.fixture
+def session_factory(engine: AsyncEngine) -> Any:
+    return create_session_factory(engine)
+
+
+@pytest.fixture
+def consumer(
+    sqs: Any,
+    settings: Config,
+    storage: StubStorage,
+    detector: StubDetector,
+    session_factory: Any,
+) -> JobConsumer:
+    """The real consumer, the real ledger and the real matcher; dlib and B2 doubled."""
+    return JobConsumer(
+        client=sqs,
+        settings=settings,
+        storage=storage,
+        engine=object(),
+        session_factory=session_factory,
+    )
+
+
+def _result_for(body: str, matches: list[Match]) -> str:
+    """The result body a completed job with these matches would publish."""
+    job = JobMessage.model_validate_json(body)
+    return ResultMessage(
+        schema_version=SCHEMA_VERSION,
+        job_key=job.job_key,
+        event_id=job.event_id,
+        photo_id=job.photo_id,
+        status="completed",
+        faces_detected=1,
+        matches=matches,
+        error=None,
+        processed_at=0,
+    ).model_dump_json()
+
+
+async def _row(session_factory: Any) -> ProcessedJob:
+    """The ledger's row for the fixture job, read on a session of its own."""
+    async with session_factory() as session:
+        return (
+            await session.execute(select(ProcessedJob).where(ProcessedJob.job_key == _JOB_KEY))
+        ).scalar_one()
+
+
+# ── The ledger's SQL ──────────────────────────────────────────────────────────
+
+
+async def test_a_claim_is_taken_once_and_then_held(session: AsyncSession) -> None:
+    """The first claim owns the job; the second finds the row and is refused.
+
+    This is the rule that keeps two deliveries of one job from both running it,
+    and it is the statement's own: the insert conflicts, the update's condition
+    is false for a fresh ``processing`` row, and nothing is returned.
+    """
+    assert await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    assert not await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+
+    row = (
+        await session.execute(select(ProcessedJob).where(ProcessedJob.job_key == _JOB_KEY))
+    ).scalar_one()
+    assert row.status is JobStatus.PROCESSING
+    assert row.event_id == _EVENT_ID
+    assert row.photo_id == _PHOTO_ID
+    assert row.completed_at is None
+    assert row.result_id is None
+
+
+async def test_a_claim_older_than_the_window_can_be_taken_again(session: AsyncSession) -> None:
+    """A stale ``processing`` row is presumed abandoned, and the window is the caller's.
+
+    An hour-old claim is taken with a one-minute window and refused with a
+    two-hour one, on the same row — so the staleness is the argument's, and both
+    sides of the comparison are the database's own clock. The re-claim also
+    starts the window again, which the last assertion pins: without that, the row
+    would stay stale and every following delivery could take it too.
+    """
+    await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    await session.execute(text("UPDATE processed_jobs SET received_at = now() - interval '1 hour'"))
+    await session.commit()
+
+    assert not await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=7200)
+    assert await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    assert not await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+
+
+@pytest.mark.parametrize(
+    ("finish", "status"),
+    [
+        pytest.param(mark_job_completed, JobStatus.COMPLETED, id="completed"),
+        pytest.param(mark_job_failed, JobStatus.FAILED, id="failed"),
+    ],
+)
+async def test_a_terminal_row_is_never_claimed_again(
+    session: AsyncSession, finish: Any, status: JobStatus
+) -> None:
+    """Done is done, however old: no window makes a result get published twice.
+
+    Both terminal states behave the same way, because both mean a result has
+    already been published — which is what a redelivery has to be acknowledged
+    against, not re-run.
+    """
+    await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    await finish(session, _JOB_KEY, result_id="msg-1")
+    await session.execute(text("UPDATE processed_jobs SET received_at = now() - interval '1 day'"))
+    await session.commit()
+
+    assert not await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=1)
+
+    row = (
+        await session.execute(select(ProcessedJob).where(ProcessedJob.job_key == _JOB_KEY))
+    ).scalar_one()
+    assert row.status is status
+    assert row.result_id == "msg-1"
+    assert row.completed_at is not None
+
+
+async def test_job_status_reports_each_state_and_nothing_for_an_unknown_key(
+    session: AsyncSession,
+) -> None:
+    assert await job_status(session, _JOB_KEY) is None
+
+    await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    assert await job_status(session, _JOB_KEY) is JobStatus.PROCESSING
+
+    await mark_job_failed(session, _JOB_KEY, result_id="msg-1")
+    assert await job_status(session, _JOB_KEY) is JobStatus.FAILED
+
+
+async def test_the_ledger_is_durable_across_sessions(
+    engine: AsyncEngine, session: AsyncSession
+) -> None:
+    """A claim committed by one session is visible to another — that is the point."""
+    assert await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+
+    async with create_session_factory(engine)() as other:
+        assert await job_status(other, _JOB_KEY) is JobStatus.PROCESSING
+        assert not await claim_job(other, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+
+
+async def test_a_result_id_is_recorded_with_the_terminal_state(session: AsyncSession) -> None:
+    """The id of the published result is the receipt a redelivery is checked against."""
+    await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+
+    await mark_job_completed(session, _JOB_KEY, result_id="msg-abc")
+
+    row = (
+        await session.execute(select(ProcessedJob).where(ProcessedJob.job_key == _JOB_KEY))
+    ).scalar_one()
+    assert row.result_id == "msg-abc"
+    assert row.completed_at is not None
+    assert await session.scalar(select(func.count()).select_from(ProcessedJob)) == 1
+
+
+# ── The consumer over a real queue ────────────────────────────────────────────
+
+
+async def test_a_job_is_run_its_result_published_and_its_message_deleted(
+    sqs: Any, queues: Queues, consumer: JobConsumer, detector: StubDetector, session_factory: Any
+) -> None:
+    """The whole hop: a message arrives, a result leaves, the message goes.
+
+    The row keeps the id of the message that actually landed on the results
+    queue, read back off the queue rather than from the send's return value —
+    which is the only way to check that the id recorded is the id Events sees.
+    """
+    detector.faces = 2
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 1
+
+    published = await _await_message(sqs, queues.results)
+    assert published is not None, f"no result reached the results queue: {consumer.counters}"
+    result = parse_result_message(published["Body"])
+    assert result.job_key == _JOB_KEY
+    assert result.event_id == _EVENT_ID
+    assert result.photo_id == _PHOTO_ID
+    assert result.status == "completed"
+    assert result.faces_detected == 2
+    assert result.matches == []
+    assert result.error is None
+
+    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await consumer.poll_once() == 0
+
+    row = await _row(session_factory)
+    assert row.status is JobStatus.COMPLETED
+    assert row.result_id == published["MessageId"]
+
+
+async def test_a_permanent_failure_publishes_a_terminal_result_and_deletes_the_message(
+    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage, session_factory: Any
+) -> None:
+    """A refusal about the photo reaches Events with its code, and the message goes."""
+    storage.failure = ObjectNotFound("gone")
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 1
+
+    published = await _await_message(sqs, queues.results)
+    assert published is not None
+    result = parse_result_message(published["Body"])
+    assert result.status == "failed"
+    assert result.error == "object_not_found"
+
+    assert await _depth(sqs, queues.jobs) == (0, 0)
+    row = await _row(session_factory)
+    assert row.status is JobStatus.FAILED
+    assert row.result_id == published["MessageId"]
+
+
+async def test_a_transient_failure_leaves_the_message_invisible_and_undeleted(
+    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage, session_factory: Any
+) -> None:
+    """Nothing is published and nothing is acknowledged: SQS holds the message.
+
+    The queue's own count says so: the message is not visible (the receive
+    claimed it for the configured visibility timeout) and it has not been
+    deleted, which is the state redrive exists to act on.
+    """
+    storage.failure = TransientStorageError("b2 said 503")
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 1
+
+    assert await _depth(sqs, queues.jobs) == (0, 1)
+    assert await _drain(sqs, queues.results) == []
+    row = await _row(session_factory)
+    assert row.status is JobStatus.PROCESSING
+    assert consumer.counters.retried == 1
+
+
+async def test_a_redelivered_job_is_retried_and_can_succeed(
+    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage
+) -> None:
+    """The second delivery runs the job again once its claim has gone stale.
+
+    The visibility timeout has expired by then, which is also the window after
+    which the first claim is presumed abandoned — so the retry is a retry, not a
+    duplicate the row blocks.
+    """
+    storage.failure = TransientStorageError("b2 said 503")
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+    assert await consumer.poll_once() == 1
+
+    storage.failure = None
+    await _poll_until_delivered(consumer, 2)
+
+    assert consumer.counters.received == 2
+    published = await _await_message(sqs, queues.results)
+    assert published is not None
+    assert parse_result_message(published["Body"]).status == "completed"
+    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert consumer.counters.published == 1
+    assert consumer.counters.retried == 1
+
+
+async def test_a_second_delivery_of_a_finished_job_is_acknowledged_without_a_second_result(
+    sqs: Any, queues: Queues, consumer: JobConsumer
+) -> None:
+    """The same job_key twice: one result, both messages gone.
+
+    This is the producer sending the same job twice, and it exercises the same
+    acknowledgement a redelivery after a failed delete takes: the row already
+    says completed, so the delivery is acknowledged and nothing is run.
+    """
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+    assert await consumer.poll_once() == 1
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 1
+
+    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert consumer.counters.duplicates == 1
+    assert consumer.counters.published == 1
+    assert len(await _drain(sqs, queues.results)) == 1
+
+
+async def test_two_deliveries_of_one_job_in_a_batch_produce_one_result(
+    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage
+) -> None:
+    """Two messages for one job_key arriving together: one runs, one waits.
+
+    The second delivery finds the claim already taken and is left on the queue
+    rather than acknowledged — deleting it would drop the job if the first
+    worker died. It comes back after the visibility timeout, finds the row
+    terminal, and is acknowledged then.
+    """
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 2
+
+    assert consumer.counters.published == 1
+    assert len(await _drain(sqs, queues.results)) == 1
+
+    await _poll_until_delivered(consumer, 3)
+
+    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert consumer.counters.published == 1
+    assert consumer.counters.duplicates == 1
+
+
+# ── Redrive and the dead-letter queue ─────────────────────────────────────────
+
+
+async def test_an_unparseable_message_is_left_for_redrive_reaches_the_dlq(
+    sqs: Any, queues: Queues, consumer: JobConsumer
+) -> None:
+    """Nothing is published for a body that is not a job, and redrive collects it.
+
+    The message is delivered ``maxReceiveCount`` times — the last delivery is
+    the one whose count reaches the maximum — and is then moved to the DLQ
+    rather than redelivered. Nothing reaches the results queue at any point,
+    which is the cost this rule carries: Events is never told about this photo.
+    """
+    sent = await sqs.send_message(QueueUrl=queues.jobs, MessageBody="not json at all")
+
+    assert await consumer.poll_once() == 1
+    assert consumer.counters.refused == 1
+    assert await _depth(sqs, queues.jobs) == (0, 1)
+
+    await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
+    assert consumer.counters.dlq_events == 1, "the last delivery was not counted as a DLQ event"
+
+    arrived = await _await_dead_letter(sqs, queues)
+    assert arrived is not None, "the message never reached the dead-letter queue"
+    assert arrived["Body"] == "not json at all"
+    assert arrived["MessageId"] == sent["MessageId"], "redrive carried a different message"
+    # SQS handed it to the consumer exactly maxReceiveCount times, and the last
+    # of those was the one with no delivery after it — the rule the consumer's
+    # "last delivery" escalation rests on. The DLQ's own copy starts a fresh
+    # count, so this is the number that means anything.
+    assert consumer.counters.received == _MAX_RECEIVE_COUNT
+    assert await _drain(sqs, queues.results) == []
+
+
+async def test_the_last_delivery_publishes_a_terminal_result_but_does_not_delete(
+    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage, session_factory: Any
+) -> None:
+    """A transient failure on the delivery redrive will not repeat becomes terminal.
+
+    Events is told the job failed — with the code of the failure that kept it
+    from succeeding — while the message is left for redrive, so the payload that
+    caused it reaches the DLQ and an operator keeps the evidence. Both halves are
+    asserted: the result on one queue, the message on its way to the other.
+    """
+    storage.failure = TransientStorageError("b2 said 503")
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 1
+    assert await _drain(sqs, queues.results) == []
+
+    await _poll_until_delivered(consumer, 2)
+    assert consumer.counters.received == 2, "the second delivery never arrived"
+
+    published = await _await_message(sqs, queues.results)
+    assert published is not None, "the last delivery published no terminal result"
+    result = parse_result_message(published["Body"])
+    assert result.status == "failed"
+    assert result.error == "transient_storage_error"
+    assert consumer.counters.dlq_events == 1
+
+    row = await _row(session_factory)
+    assert row.status is JobStatus.FAILED
+    assert row.result_id == published["MessageId"]
+
+    arrived = await _await_dead_letter(sqs, queues)
+    assert arrived is not None, "the message never reached the dead-letter queue"
+    assert await _depth(sqs, queues.jobs) == (0, 0)
+
+
+async def test_a_job_whose_result_is_too_large_goes_to_the_dlq_unpublished(
+    sqs: Any, queues: Queues, consumer: JobConsumer, matcher: StubMatcher
+) -> None:
+    """The one failure that can neither be sent nor announced.
+
+    A result is as large as its matches and its echoed correlation strings, and
+    SQS's body cap is 256 KiB: this job matches enough users for the body to
+    exceed it. The send is refused before it leaves — a retry cannot shrink the
+    body, so it is permanent — and the terminal result that would report it
+    carries the same matches, so nothing can be announced either. The message is
+    left for redrive, which is the only place this job's outcome can be seen.
+    """
+    matcher.matches = [Match(user_id=uuid4(), distance=0.1) for _ in range(_MATCHES_PAST_THE_CAP)]
+    body = _job_body()
+    result = _result_for(body, matcher.matches)
+    assert len(body.encode()) <= MAX_MESSAGE_BYTES, "the job message itself must be sendable"
+    assert len(result.encode()) > MAX_MESSAGE_BYTES, "the premise: this result cannot be sent"
+
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=body)
+
+    assert await consumer.poll_once() == 1
+    assert consumer.counters.refused == 1, "an over-long result is permanent, not a retry"
+    assert consumer.counters.retried == 0
+    assert await _depth(sqs, queues.jobs) == (0, 1), "the message must not be acknowledged"
+
+    await _poll_until_delivered(consumer, 2)
+
+    arrived = await _await_dead_letter(sqs, queues)
+    assert arrived is not None, "the message never reached the dead-letter queue"
+    assert await _drain(sqs, queues.results) == []
+
+
+async def test_a_visible_message_is_received_for_the_configured_visibility_timeout(
+    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage
+) -> None:
+    """The timeout on the receive is the configured one, measured on the queue.
+
+    The consumer overrides the queue's own default, so the deployment's setting
+    decides how long a claimed message stays out of every other consumer's
+    reach — and, with it, how long a crashed worker's job waits before its
+    redelivery can be claimed.
+    """
+    storage.failure = TransientStorageError("b2 said 503")
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
+
+    assert await consumer.poll_once() == 1
+
+    # Invisible now, and visible again once the window has passed.
+    assert await _depth(sqs, queues.jobs) == (0, 1)
+    await asyncio.sleep(_VISIBILITY_SECONDS + 1.0)
+    assert (await _depth(sqs, queues.jobs))[0] == 1
