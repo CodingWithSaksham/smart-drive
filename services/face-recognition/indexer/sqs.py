@@ -1,0 +1,698 @@
+"""Consume event-photo jobs: run each one, then decide what its message deserves.
+
+The last stage of the asynchronous pipeline and the only thing that runs it. It
+long-polls the jobs queue, and for every message it decides three things: whether
+the job is worth running at all, what the failures in the pipeline mean, and
+whether the message may be acknowledged. The stages it drives decide nothing
+about that — detection, matching and retrieval each report their own typed
+failures, and result assembly publishes what it is handed.
+
+**The acknowledgement rule is the one that matters: never delete before
+publishing.** A deleted message is a photo nobody will ever be told about, so the
+result reaches the queue first and the delete follows it. The window between the
+two — a publish whose delete never happened — is what ``processed_jobs`` covers:
+the message comes back, the ledger says the job is done, and the duplicate is
+acknowledged without a second publish. Events is told that duplicate results are
+possible regardless, because an at-least-once queue cannot promise otherwise.
+
+**A failure's polarity decides a photo's fate, and both mistakes are real.**
+
+* The job parsed and the failure is **permanent** — the object is not there, the
+  bytes are not an image, the stored vectors are from another model — so a
+  terminal ``failed`` result is published carrying the failure's ``code``, and
+  the message is then deleted.
+* The job parsed and the failure is **transient** — a 5xx from B2, a decoder that
+  ran out of memory, inference failing for reasons about the worker rather than
+  the photo — so nothing is published and nothing is deleted: redrive decides.
+  ``InferenceError`` and ``IncompatibleVectorError`` carry neither ``code`` nor
+  ``permanent``, unlike everything else on this path (R50), so both are named
+  explicitly in :func:`classify_failure`: inference is transient, because the same
+  photo may well succeed on a less-loaded worker, and an incompatible index is
+  permanent, because no retry changes which vectors are stored.
+* **The job did not parse** — an unparseable body, an unknown ``schema_version``,
+  a contract failure — so there is nothing to correlate and nobody to tell.
+  **Nothing is published and nothing is deleted.** A result carries ``job_key``,
+  ``event_id`` and ``photo_id`` as required fields and an unparsed body holds none
+  of them; the failure's bounded ``code`` (and, for a version this service does not
+  speak, its bounded version echo) is logged and counted instead, and the message
+  is left for redrive to carry to the DLQ. The echo is what separates "we do not
+  speak your version" from "your body is garbage" in those logs.
+
+Two consequences follow from that third rule and belong to the deployment rather
+than to this module. **A job that ends in the DLQ un-published leaves the Events
+service waiting forever** — nothing will ever tell it about that photo — so the
+DLQ needs an alarm and Events' read model needs a timeout; both arrive in the
+observability and deployment tasks of this plan, and this is the module that
+makes them necessary. And the DLQ is where an operator's only evidence lives,
+which is why a terminal failure is *not* deleted when its result could not be
+published either: redrive still carries the payload to the DLQ.
+
+The last delivery is the other half of that. A message whose
+``ApproximateReceiveCount`` has reached the queue's redrive ``maxReceiveCount``
+will not be delivered again, so a transient failure on it is treated as terminal:
+the failure's code is published, the row is marked failed — and the message is
+still not deleted, so redrive collects it and an operator keeps the evidence.
+That is what makes the rule "never delete before publishing" rather than "always
+delete after publishing" (R4).
+
+**A publish failure is never turned into a terminal result.** The channel that
+would announce the failure is the channel that just broke, so a job whose result
+could not be sent is left for redelivery whatever the polarity of the send
+failure. One of those is worth naming: the result's echoed correlation strings
+have no length bound, so a ``job_key`` near SQS's 262,144-byte body cap produces
+a body past it. That is refused before the send leaves — a retry cannot shrink the
+body, so it is permanent — and it cannot be announced either, because the terminal
+result would carry the same oversized strings. That job's outcome goes to the DLQ.
+
+**Concurrency is bounded and inference runs off the loop.** ``worker_concurrency``
+gates how many jobs this consumer runs at once, and the blocking dlib call is
+pushed to a thread, so a batch of slow photos does not stop the consumer from
+receiving. Both are configuration, never literals: the batch size, the long-poll
+wait and the visibility timeout all come from ``config``.
+
+The counters on :class:`JobConsumer` are what an operator watches until the
+observability task exports them as metrics: messages received, results published,
+duplicates acknowledged, jobs deferred for redelivery, jobs refused outright, and
+deliveries that reached their last attempt.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Final
+
+from botocore.exceptions import BotoCoreError, ClientError
+from sqlalchemy.exc import SQLAlchemyError
+
+from database.models import JobStatus
+from database.repositories import (
+    IncompatibleVectorError,
+    claim_job,
+    job_status,
+    mark_job_completed,
+    mark_job_failed,
+)
+from indexer.inference import InferenceError
+from indexer.matching import match_faces
+from indexer.pipeline import PipelineError, detect_faces
+from indexer.results import publish_result
+from s3.storage import StorageError
+from schemas.messages import ContractError, JobMessage, parse_job_message
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from config import Config
+    from indexer.inference import DetectedFace, InferenceEngine
+    from s3.storage import S3Storage
+
+logger = logging.getLogger(__name__)
+
+# The largest body SQS accepts, in bytes. Measured rather than remembered: the
+# send is refused for anything past it, and a body of exactly this size is
+# accepted. It is a guard and not a guarantee — the length is checked before the
+# send so an over-long result is classified as what it is instead of being read
+# back out of a service error.
+MAX_MESSAGE_BYTES: Final = 262_144
+
+# The system attribute the receive count lives in. Requested by its older name:
+# botocore 1.43's `MessageSystemAttributeNames` is documented as the current one,
+# but LocalStack 3.0 answers `Attributes` only when `AttributeNames` is given,
+# and real SQS honours both. This is the one spelling that works against each.
+_RECEIVE_COUNT_ATTRIBUTE: Final = "ApproximateReceiveCount"
+
+# How much of a correlation string a log record may repeat. Every one of them is
+# caller text with no length bound in the contract, and a log line is not where a
+# 200 KiB key should land.
+_MAX_CORRELATION_IN_LOG: Final = 128
+
+
+class ResultTooLargeError(Exception):
+    """The assembled result cannot fit in an SQS message.
+
+    ``code`` and ``permanent`` follow the shape of the other taxonomies on this
+    path, and the polarity is the point: the body is a function of the job's own
+    correlation strings, so delivering the message again produces the same
+    oversized result. A retry cannot help, and neither can a terminal result —
+    it would carry the same strings — so the message is left for redrive and the
+    DLQ is where its outcome can be seen.
+    """
+
+    code: ClassVar[str] = "result_too_large"
+    permanent: ClassVar[bool] = True
+
+
+@dataclass(frozen=True)
+class Failure:
+    """What a caught failure means for the message it interrupted.
+
+    ``code`` is the machine-readable name that reaches Events when the failure is
+    permanent, and the log record either way. ``permanent`` is whether delivering
+    the message again could ever produce a different answer.
+    """
+
+    code: str
+    permanent: bool
+
+
+def classify_failure(exc: BaseException) -> Failure:
+    """The code and polarity of a failure raised while a job was running.
+
+    Two failures are named explicitly because they are the two that carry
+    neither ``code`` nor ``permanent`` (R50) — everything else on this path was
+    built with both, and a handler that reached for ``exc.code`` would lose a job
+    to an ``AttributeError`` rather than classify it. ``InferenceError`` is
+    transient: inference fails for reasons that are often about the worker rather
+    than the photo, and a retry may well succeed. ``IncompatibleVectorError`` is
+    permanent: no redelivery changes which vectors are stored.
+
+    Everything that is not recognised is transient, which is the stance
+    ``s3/storage.py`` documents for the same reason — a permanent mark would
+    discard the photo silently, while a retry that cannot succeed ends in the
+    DLQ where a person can see it.
+    """
+    if isinstance(exc, IncompatibleVectorError):
+        return Failure("incompatible_vector", permanent=True)
+    if isinstance(exc, InferenceError):
+        return Failure("inference_error", permanent=False)
+    if isinstance(exc, (ResultTooLargeError, StorageError, PipelineError)):
+        return Failure(exc.code, permanent=exc.permanent)
+    if isinstance(exc, SQLAlchemyError):
+        return Failure("database_error", permanent=False)
+    if isinstance(exc, (ClientError, BotoCoreError)):
+        return Failure("results_queue_error", permanent=False)
+    return Failure("unclassified_error", permanent=False)
+
+
+class SqsResultPublisher:
+    """One job's publisher: sends the body once and keeps the id SQS gave it.
+
+    ``publish_result`` deliberately returns nothing, so the ``MessageId`` the
+    ledger records has to be retained here, on the object the publish went
+    through. That object is created per job — see
+    :meth:`JobConsumer._new_publisher` — because a single adapter shared between
+    concurrent jobs would be one field written by every send and read by every
+    completion, and the row would keep whichever id happened to be there.
+    """
+
+    def __init__(self, *, client: Any, queue_url: str) -> None:
+        self._client = client
+        self._queue_url = queue_url
+        self.message_id: str | None = None
+
+    async def __call__(self, body: str) -> None:
+        """Send ``body``, or raise — an SQS refusal is the caller's to classify.
+
+        The size guard runs before the send: it is the one publish failure that
+        is permanent, and it is decided here rather than read back out of a
+        service error's text. ``message_id`` stays ``None`` if the response
+        carries no id — a queue that answers without one is a fact about the
+        response, and the column that records it is nullable for exactly that.
+        """
+        if len(body.encode()) > MAX_MESSAGE_BYTES:
+            raise ResultTooLargeError(
+                f"the result body is {len(body.encode())} bytes, "
+                f"over the {MAX_MESSAGE_BYTES}-byte limit"
+            )
+        response = await self._client.send_message(QueueUrl=self._queue_url, MessageBody=body)
+        message_id = response.get("MessageId")
+        self.message_id = message_id if isinstance(message_id, str) else None
+
+
+@dataclass
+class ConsumerCounters:
+    """What happened to the messages this consumer took off the queue.
+
+    Six outcomes, and they are meant to be read together: a rise in ``retried``
+    with a flat ``dlq_events`` is a service having a bad minute, while a rise in
+    ``refused`` is a producer sending something this deployment cannot read. One
+    thing that happens to a message is deliberately not here — a delivery that
+    found another worker's claim is left on the queue and logged, not counted,
+    because nothing about the job has been decided by it.
+    """
+
+    received: int = 0
+    published: int = 0
+    duplicates: int = 0
+    retried: int = 0
+    refused: int = 0
+    dlq_events: int = 0
+
+
+class JobConsumer:
+    """The worker's job loop: poll, run, publish, acknowledge — or leave it for SQS.
+
+    Every collaborator is injected: the SQS client (whose lifecycle the caller
+    owns — one client per event loop, closed when the worker stops), the
+    settings, the storage adapter, the face engine and the session factory. The
+    consumer builds none of them and holds no module-global state, so a test
+    hands it doubles and the entrypoint hands it the process's singletons.
+    """
+
+    def __init__(
+        self,
+        *,
+        client: Any,
+        settings: Config,
+        storage: S3Storage,
+        engine: InferenceEngine,
+        session_factory: Any,
+    ) -> None:
+        self._client = client
+        self._settings = settings
+        self._storage = storage
+        self._engine = engine
+        self._session_factory = session_factory
+        self._queue_url = str(settings.sqs_job_queue_url)
+        self._results_queue_url = str(settings.sqs_results_queue_url)
+        self._jobs = asyncio.Semaphore(settings.worker_concurrency)
+        self._stopping = asyncio.Event()
+        self._redrive_resolved = False
+        self._max_receive_count: int | None = None
+        self.counters = ConsumerCounters()
+
+    async def run(self) -> None:
+        """Poll until :meth:`stop` is called, finishing the batch in hand first.
+
+        A batch that is already running is never cancelled: the jobs in it hold
+        claims and are waiting on publish, and dropping them mid-flight is how a
+        message ends up acknowledged with no result. So the flag is read between
+        polls, and a batch completes before the loop returns.
+
+        With ``sqs_wait_time_seconds`` at 0 — short polling — an idle queue
+        returns at once and this loop spins as fast as the network allows. That
+        is the configured behaviour rather than something hidden here: the
+        setting's default is a 20-second long poll, which is what keeps an idle
+        worker quiet.
+        """
+        while not self._stopping.is_set():
+            await self.poll_once()
+
+    def stop(self) -> None:
+        """Ask the loop to finish: the batch in flight completes, no new poll starts."""
+        self._stopping.set()
+
+    async def poll_once(self) -> int:
+        """Receive one batch and process it to completion, returning how many arrived.
+
+        One poll, so a caller — the tests, or an entrypoint that wants a bounded
+        unit of work — can drive the consumer without a clock. A receive failure
+        propagates: a worker that cannot reach its queue is not working, and
+        spinning on it quietly would hide that.
+        """
+        response = await self._client.receive_message(
+            QueueUrl=self._queue_url,
+            MaxNumberOfMessages=self._settings.sqs_max_messages,
+            WaitTimeSeconds=self._settings.sqs_wait_time_seconds,
+            VisibilityTimeout=self._settings.sqs_visibility_timeout_seconds,
+            AttributeNames=[_RECEIVE_COUNT_ATTRIBUTE],
+        )
+        messages = response.get("Messages") or []
+        self.counters.received += len(messages)
+        if messages:
+            await asyncio.gather(*(self._handle(message) for message in messages))
+        return len(messages)
+
+    async def _handle(self, message: Mapping[str, Any]) -> None:
+        """Run one message under the concurrency bound, and never let it raise.
+
+        The catch-all is deliberate: one job's failure must not take down the
+        consumer for every other job, and an exception this class did not
+        anticipate is classified as transient like any other — nothing is
+        published, nothing is deleted, and the message is redelivered. Only
+        ``CancelledError`` escapes, because a shutdown is not a job failure.
+        """
+        async with self._jobs:
+            try:
+                await self._process(message)
+            except Exception as exc:
+                self.counters.retried += 1
+                logger.warning(
+                    "A job could not be handled at all (type=%s): "
+                    "the message is left for redelivery",
+                    type(exc).__name__,
+                )
+
+    async def _process(self, message: Mapping[str, Any]) -> None:
+        """From a queue message to whatever it deserves: a result, or redelivery."""
+        body = message.get("Body")
+        if not isinstance(body, (str, bytes)):
+            # Not a job: there is no body to parse and nothing to correlate.
+            self.counters.refused += 1
+            logger.error(
+                "A message carried no body this service can read (code=%s): left for redrive",
+                "invalid_message",
+            )
+            await self._note_if_last_delivery(message, "invalid_message")
+            return
+
+        try:
+            job = parse_job_message(body)
+        except ContractError as exc:
+            # The contract's own failures carry bounded text by construction —
+            # a field name, a version-shaped echo — so this message is the one
+            # exception type whose text may be logged. Nothing else from the body
+            # reaches a log.
+            self.counters.refused += 1
+            logger.error(
+                "A message was refused and left for redrive (code=%s, type=%s): %s",
+                exc.code,
+                type(exc).__name__,
+                exc,
+            )
+            await self._note_if_last_delivery(message, exc.code)
+            return
+
+        async with self._session_factory() as session:
+            claimed = await claim_job(
+                session,
+                job.job_key,
+                job.event_id,
+                job.photo_id,
+                stale_after_seconds=self._settings.sqs_visibility_timeout_seconds,
+            )
+            if not claimed:
+                await self._settle_duplicate(session, message, job)
+                return
+            await self._run(session, message, job)
+
+    async def _settle_duplicate(
+        self, session: AsyncSession, message: Mapping[str, Any], job: JobMessage
+    ) -> None:
+        """A job this consumer did not get to claim: acknowledge it, or leave it be.
+
+        A terminal row means a result has already been published for this job,
+        so the delivery is acknowledged without running anything — that is the
+        crash window between publish and delete, and the reason a duplicate
+        delivery does not produce a second result. A row that is still
+        ``processing`` means another worker holds the job; nothing is deleted,
+        because deleting it would drop the job if that worker died, and the
+        delivery will come back to find the row terminal or stale.
+        """
+        status = await job_status(session, job.job_key)
+        if status is None or status is JobStatus.PROCESSING:
+            logger.info(
+                "A job is already in flight; the delivery is left to redelivery (job_key=%s)",
+                _bounded(job.job_key),
+            )
+            return
+        self.counters.duplicates += 1
+        logger.info(
+            "A finished job was delivered again (job_key=%s, status=%s): acknowledged",
+            _bounded(job.job_key),
+            status,
+        )
+        await self._delete(message)
+
+    async def _run(
+        self, session: AsyncSession, message: Mapping[str, Any], job: JobMessage
+    ) -> None:
+        """The pipeline for one claimed job, and the decision its outcome forces."""
+        faces: list[DetectedFace] | None = None
+        try:
+            image = await self._storage.download_image(_reference(job))
+            # dlib blocks, so it runs on a thread: a batch of slow photos must not
+            # stop this consumer from receiving the next one.
+            faces = await asyncio.to_thread(
+                detect_faces, image, engine=self._engine, settings=self._settings
+            )
+            matches = await match_faces(session, faces, settings=self._settings)
+        except Exception as exc:
+            await self._settle_failure(session, message, job, exc, faces)
+            return
+
+        publisher = self._new_publisher()
+        try:
+            await publish_result(
+                job,
+                publisher=publisher,
+                faces_detected=len(faces),
+                matches=matches,
+            )
+        except Exception as exc:
+            await self._settle_publish_failure(message, job, exc)
+            return
+
+        await mark_job_completed(session, job.job_key, result_id=publisher.message_id)
+        await self._delete(message)
+        self.counters.published += 1
+
+    async def _settle_failure(
+        self,
+        session: AsyncSession,
+        message: Mapping[str, Any],
+        job: JobMessage,
+        exc: BaseException,
+        faces: list[DetectedFace] | None,
+    ) -> None:
+        """What a failed job does: retry, or publish the code and stop.
+
+        A transient failure short of the last delivery is simply left: the log
+        names the type and the code, and the message stays for redrive. Anything
+        else is terminal — a permanent failure, or a transient one on the
+        delivery redrive will not repeat — and publishes the failure's code. The
+        face count is passed when detection had got as far as counting: the
+        contract does not cross-check it, so a result assembled without it would
+        report zero beside a photo that was read.
+        """
+        failure = classify_failure(exc)
+        last_delivery = await self._is_last_delivery(message)
+        if not failure.permanent and not last_delivery:
+            self.counters.retried += 1
+            logger.warning(
+                "A job failed and will be redelivered (job_key=%s, type=%s, code=%s)",
+                _bounded(job.job_key),
+                type(exc).__name__,
+                failure.code,
+            )
+            return
+
+        # The type and the code, never the exception: a failure raised underneath
+        # this service carries caller text of any shape, and printing it is how a
+        # signed URL reaches a log.
+        logger.error(
+            "A job's failure is terminal (job_key=%s, type=%s, code=%s, last_delivery=%s)",
+            _bounded(job.job_key),
+            type(exc).__name__,
+            failure.code,
+            last_delivery,
+        )
+
+        publisher = self._new_publisher()
+        try:
+            await publish_result(
+                job,
+                publisher=publisher,
+                faces_detected=0 if faces is None else len(faces),
+                error=failure.code,
+            )
+        except Exception as publish_exc:
+            # The channel that would report the failure is the one that broke.
+            # Nothing is marked and nothing is deleted: the job has no result,
+            # and the message goes to the DLQ rather than disappearing.
+            await self._settle_publish_failure(message, job, publish_exc)
+            return
+
+        await mark_job_failed(session, job.job_key, result_id=publisher.message_id)
+        self.counters.published += 1
+        if last_delivery:
+            # Terminal for Events, but the message stays: redrive moves it to the
+            # DLQ, and an operator keeps the payload that caused this.
+            self._note_dlq_event(message, failure.code, job_key=job.job_key)
+            return
+        await self._delete(message)
+
+    async def _settle_publish_failure(
+        self, message: Mapping[str, Any], job: JobMessage, exc: BaseException
+    ) -> None:
+        """A result that could not be sent is never acknowledged.
+
+        Whatever its polarity, the failure came from the results channel, so a
+        terminal result announcing it would take the same broken path. The
+        message stays for redelivery; a permanent one (an over-large body) can
+        never become sendable, and redrive carries it to the DLQ.
+        """
+        failure = classify_failure(exc)
+        if failure.permanent:
+            self.counters.refused += 1
+        else:
+            self.counters.retried += 1
+        logger.error(
+            "A result could not be published (job_key=%s, type=%s, code=%s): "
+            "the message is left for redelivery",
+            _bounded(job.job_key),
+            type(exc).__name__,
+            failure.code,
+        )
+        await self._note_if_last_delivery(message, failure.code, job_key=job.job_key)
+
+    def _new_publisher(self) -> SqsResultPublisher:
+        """A publisher for exactly one job, so its ``MessageId`` is that job's.
+
+        Created per job and read immediately after the publish it belongs to:
+        one adapter shared between concurrent jobs would be a single field every
+        send writes and every completion reads, and a row would end up holding
+        whichever id was written last (R: the race Task 13's review measured).
+        """
+        return SqsResultPublisher(client=self._client, queue_url=self._results_queue_url)
+
+    async def _delete(self, message: Mapping[str, Any]) -> None:
+        """Acknowledge one message. Only ever called once its result is published."""
+        await self._client.delete_message(
+            QueueUrl=self._queue_url, ReceiptHandle=message["ReceiptHandle"]
+        )
+
+    async def _is_last_delivery(self, message: Mapping[str, Any]) -> bool:
+        """Whether this delivery is the one redrive will not repeat.
+
+        SQS delivers a message ``maxReceiveCount`` times and moves it to the DLQ
+        instead of the next attempt, so the delivery whose count has reached the
+        policy's maximum is the last one this service will ever see.
+        """
+        maximum = await self._redrive_max_receive_count()
+        if maximum is None:
+            return False
+        count = _receive_count(message)
+        return count is not None and count >= maximum
+
+    async def _redrive_max_receive_count(self) -> int | None:
+        """The queue's redrive ``maxReceiveCount``, read once, or ``None`` if it has none.
+
+        The DLQ is infrastructure-owned, so the number lives on the queue rather
+        than in this service's configuration. It is read once and kept: it
+        changes when someone reconfigures the queue, not between messages, and an
+        API call per job would be paid for a value that cannot have moved. A read
+        that fails is not cached — the next failure tries again — and a read that
+        answers with a policy this module cannot parse is treated as "no policy",
+        never as a maximum of one: guessing downward would publish a terminal
+        result on a delivery redrive was still going to repeat.
+        """
+        if self._redrive_resolved:
+            return self._max_receive_count
+        try:
+            response = await self._client.get_queue_attributes(
+                QueueUrl=self._queue_url, AttributeNames=["RedrivePolicy"]
+            )
+        except Exception as exc:
+            logger.warning(
+                "The job queue's redrive policy could not be read (type=%s): "
+                "the last delivery is unknown",
+                type(exc).__name__,
+            )
+            return None
+        self._redrive_resolved = True
+        self._max_receive_count = _max_receive_count(_attribute(response, "RedrivePolicy"))
+        return self._max_receive_count
+
+    async def _note_if_last_delivery(
+        self, message: Mapping[str, Any], code: str, *, job_key: str | None = None
+    ) -> None:
+        """Count a DLQ event when nothing else is going to happen to this message."""
+        if await self._is_last_delivery(message):
+            self._note_dlq_event(message, code, job_key=job_key)
+
+    def _note_dlq_event(
+        self, message: Mapping[str, Any], code: str, *, job_key: str | None
+    ) -> None:
+        """Log the delivery that redrive is about to collect, and count it.
+
+        This is the line an alarm is built on: the message is going to the DLQ
+        with nothing published for it, which is the one outcome no other part of
+        the system reports.
+        """
+        self.counters.dlq_events += 1
+        logger.error(
+            "A delivery at the redrive limit is going to the dead-letter queue "
+            "(code=%s, receive_count=%s, job_key=%s)",
+            code,
+            _receive_count(message),
+            _bounded(job_key) if job_key is not None else "an unparsed message",
+        )
+
+
+def _reference(job: JobMessage) -> str:
+    """The ``s3://bucket/key`` reference the storage adapter parses.
+
+    The message carries the two parts separately so the allow-list can be applied
+    to the message alone; joining them is this module's, and the adapter refuses
+    anything with a scheme in either half — which the contract already checked —
+    before it reaches storage.
+    """
+    return f"s3://{job.bucket}/{job.object_key}"
+
+
+def _attribute(response: Any, name: str) -> Any:
+    """One entry of a ``GetQueueAttributes`` response, or ``None``.
+
+    A response is JSON from a service and is treated as such: anything that is
+    not the shape it should be reads as absent rather than raising here.
+    """
+    if not isinstance(response, dict):
+        return None
+    attributes = response.get("Attributes")
+    if not isinstance(attributes, dict):
+        return None
+    return attributes.get(name)
+
+
+def _max_receive_count(policy: Any) -> int | None:
+    """The redrive policy's maximum, or ``None`` when it is absent or unreadable.
+
+    AWS renders ``maxReceiveCount`` as a string inside the policy's JSON and
+    other tooling writes it as a number, so both are accepted; a policy that is
+    not JSON, or a maximum that is not a positive integer, is no policy. The
+    policy itself is server text and is never echoed — it carries a queue ARN,
+    and a value this module merely failed to understand is not one to print.
+    """
+    if not isinstance(policy, str):
+        return None
+    try:
+        parsed = json.loads(policy)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    value = parsed.get("maxReceiveCount")
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        count = int(value)
+    except ValueError:
+        return None
+    return count if count >= 1 else None
+
+
+def _receive_count(message: Mapping[str, Any]) -> int | None:
+    """How many times SQS has delivered this message, or ``None`` if it did not say.
+
+    The attribute is requested on every receive; a count that is absent or
+    unreadable is *unknown*, and unknown is not the last delivery. Guessing
+    upward would publish a terminal result for a job redrive was still going to
+    retry, which is the failure this whole rule exists to avoid.
+    """
+    attributes = message.get("Attributes")
+    if not isinstance(attributes, dict):
+        return None
+    value = attributes.get(_RECEIVE_COUNT_ATTRIBUTE)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _bounded(value: str) -> str:
+    """``value``, cut at :data:`_MAX_CORRELATION_IN_LOG` and marked when it was cut."""
+    if len(value) <= _MAX_CORRELATION_IN_LOG:
+        return value
+    return f"{value[:_MAX_CORRELATION_IN_LOG]}..."
