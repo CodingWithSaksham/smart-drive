@@ -1,4 +1,5 @@
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI
+
 from auth.middleware import AuthMiddleware
 
 app = FastAPI(
@@ -11,9 +12,10 @@ app = FastAPI(
 app.add_middleware(AuthMiddleware)
 
 @app.get("/health")
-async def health():
+async def health() -> dict[str, str]:
     return {"status": "ok"}
 
+
 @app.get("/protected")
-async def protected():
+async def protected() -> dict[str, str]:
     return {"message": "This is protected"}

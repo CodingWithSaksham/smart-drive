@@ -1,14 +1,14 @@
 """initial
 
 Revision ID: 001
-Revises: 
+Revises:
 Create Date: 2026-10-09 19:16:00.000000
 
 """
-from alembic import op
-import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
 import pgvector.sqlalchemy
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
 
 # Model dimension is finalized for dlib (128d)
 FINALIZED_EMBEDDING_DIM = 128
@@ -31,7 +31,7 @@ def upgrade() -> None:
         sa.Column('processed_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=True),
         sa.PrimaryKeyConstraint('event_id', 'image_id')
     )
-    
+
     op.create_table('user_profiles',
         sa.Column('user_id', sa.String(), nullable=False),
         sa.Column('embedding', pgvector.sqlalchemy.Vector(FINALIZED_EMBEDDING_DIM), nullable=True),

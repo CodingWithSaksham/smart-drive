@@ -1,3 +1,16 @@
+"""Runtime configuration.
+
+``config`` is the process-wide singleton every module imports. Settings are
+read from the environment under their bare uppercase names — ``POSTGRES_DSN``,
+``MATCH_MAX_DISTANCE``, ``B2_SECRET_ACCESS_KEY`` — with ``.env`` filling in
+local development; ``.env.example`` lists the whole set.
+
+A setting has no default when no value would be correct for every deployment:
+a missing one must fail at startup instead of falling back to a guess.
+"""
+
+from typing import Literal
+
 from pydantic import AnyHttpUrl, Field, PostgresDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -7,41 +20,63 @@ class Config(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
-        # `cfg` is a read-only singleton — nothing in the service assigns to it
-        # — so keep that an enforced invariant instead of a convention.
+        # `config` is a read-only singleton — nothing in the service assigns to
+        # it — so keep that an enforced invariant instead of a convention.
         frozen=True,
     )
 
-    # PostgreSQL
+    # PostgreSQL. psycopg 3 backs both the async engine the worker uses and the
+    # connection Alembic migrations run on.
     postgres_dsn: PostgresDsn = PostgresDsn(
-        "postgresql+asyncpg://smartdrive:smartdrive@postgres:5432/smartdrive"
+        "postgresql+psycopg://smartdrive:smartdrive@postgres:5432/smartdrive"
     )
-
-    worker_processes: int = Field(default=1, ge=1)
-    batch_size: int = Field(default=16, gt=0)
     embedding_dim: int = Field(default=128, gt=0)
 
-    # AWS / SQS
-    aws_region: str = "us-east-1"
-    aws_endpoint_url: AnyHttpUrl | None = None
-    sqs_index_queue_url: AnyHttpUrl
-    sqs_dlq_url: AnyHttpUrl
+    # Worker
+    worker_concurrency: int = Field(default=4, ge=1)
+    log_level: str = "INFO"
 
-    # Object storage (S3-compatible). Production uses Backblaze B2:
-    #   S3_ENDPOINT_URL=https://s3.<bucket-region>.backblazeb2.com
-    #   S3_REGION=<bucket-region>  (e.g. us-west-004, not us-east-1)
-    #   S3_ACCESS_KEY_ID=<application keyID>
-    #   S3_SECRET_ACCESS_KEY=<application key>
+    # SQS
+    sqs_results_queue_url: AnyHttpUrl
+    sqs_region: str = "us-east-1"
+    # Unset against real AWS; LocalStack needs the endpoint override.
+    sqs_endpoint_url: AnyHttpUrl | None = None
+    sqs_max_messages: int = Field(default=10, ge=1, le=10)
+    sqs_wait_time_seconds: int = Field(default=20, ge=0, le=20)
+    sqs_visibility_timeout_seconds: int = Field(default=60, ge=0)
+
+    # Face matching. Required: the deployment owns the tolerance, and a default
+    # here would silently change who matches whom.
+    match_max_distance: float = Field(ge=0, le=2)  # cosine distance, so 0..2
+    match_neighbours: int = Field(ge=1)
+
+    # Identity of the embeddings in the index, so a model or preprocessing
+    # change can be re-indexed deliberately rather than mixed in.
+    face_model_name: str = "dlib_face_recognition_resnet_model_v1"
+    face_model_version: str = "1.0"
+    face_preprocessing_version: str = "1.0"
+    face_detection_model: Literal["hog", "cnn"] = "hog"
+    num_jitters: int = Field(default=1, ge=1)
+
+    # Object storage (S3-compatible; production is Backblaze B2):
+    #   B2_ENDPOINT_URL=https://s3.<bucket-region>.backblazeb2.com
+    #   B2_REGION=<bucket-region>  (e.g. us-west-004, not us-east-1)
     # Anything left unset falls back to aiobotocore's standard AWS_* env vars
     # and credential chain (which is how tests reach LocalStack).
-    s3_endpoint_url: AnyHttpUrl | None = None
-    s3_region: str = "us-east-1"
-    s3_access_key_id: str | None = None
-    s3_secret_access_key: SecretStr | None = None
+    b2_endpoint_url: AnyHttpUrl | None = None
+    b2_region: str = "us-east-1"
+    b2_bucket: str = Field(min_length=1)
+    b2_access_key_id: str | None = None
+    b2_secret_access_key: SecretStr | None = None
+    # Buckets the service may read image references from; a reference arrives as
+    # an s3:// URI, so the allowlist is what keeps it inside our own storage.
+    s3_allowed_buckets: list[str] = Field(min_length=1)
 
     # Images
     max_image_size_mb: int = Field(default=20, gt=0)
-    s3_allowed_buckets: list[str]
+    # Cap on decoded pixels, so a small compressed file cannot expand into an
+    # unbounded bitmap.
+    max_image_pixels: int = Field(default=50_000_000, gt=0)
 
     # Auth
     jwks_url: AnyHttpUrl

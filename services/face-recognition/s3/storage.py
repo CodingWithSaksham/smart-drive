@@ -48,12 +48,12 @@ class S3Storage:
             # after the first fail with "cannot reuse already awaited coroutine".
             async with self._session.create_client(
                 "s3",
-                region_name=config.s3_region,
-                endpoint_url=str(config.s3_endpoint_url) if config.s3_endpoint_url else None,
-                aws_access_key_id=config.s3_access_key_id,
+                region_name=config.b2_region,
+                endpoint_url=str(config.b2_endpoint_url) if config.b2_endpoint_url else None,
+                aws_access_key_id=config.b2_access_key_id,
                 aws_secret_access_key=(
-                    config.s3_secret_access_key.get_secret_value()
-                    if config.s3_secret_access_key
+                    config.b2_secret_access_key.get_secret_value()
+                    if config.b2_secret_access_key
                     else None
                 ),
                 config=_S3_CLIENT_CONFIG,

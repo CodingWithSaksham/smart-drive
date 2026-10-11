@@ -1,21 +1,12 @@
-import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError
 
-os.environ["JWKS_URL"] = "http://test/jwks"
-os.environ["JWKS_ISSUER"] = "http://test-issuer.com"
-os.environ["SQS_INDEX_QUEUE_URL"] = "http://test/index-queue"
-os.environ["SQS_DLQ_URL"] = "http://test/dlq"
-os.environ["S3_ALLOWED_BUCKETS"] = '["my-bucket"]'
-os.environ["S3_ENDPOINT_URL"] = "https://s3.us-west-004.backblazeb2.com"
-os.environ["S3_REGION"] = "us-west-004"
-os.environ["S3_ACCESS_KEY_ID"] = "test-key-id"
-os.environ["S3_SECRET_ACCESS_KEY"] = "test-application-key"  # noqa: S105
-
 from s3.storage import S3Storage
+
+pytestmark = pytest.mark.unit
 
 
 def _body(*chunks: bytes) -> AsyncMock:

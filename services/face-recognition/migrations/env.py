@@ -1,11 +1,11 @@
 import asyncio
 from logging.config import fileConfig
 
+from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from alembic import context
 from config import config as app_config
 from database.models import Base
 
@@ -19,6 +19,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
+
 
 def run_migrations_offline() -> None:
     url = app_config.postgres_dsn.unicode_string()
@@ -41,12 +42,10 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_async_migrations() -> None:
-    configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = app_config.postgres_dsn.unicode_string()
-    
-    connectable = async_engine_from_config(
-        configuration,
-        prefix="sqlalchemy.",
+    # The DSN comes from the service configuration, not from alembic.ini, so
+    # migrations and the application can never disagree about the database.
+    connectable = create_async_engine(
+        app_config.postgres_dsn.unicode_string(),
         poolclass=pool.NullPool,
     )
 

@@ -1,8 +1,19 @@
-from sqlalchemy import Column, String, BigInteger, Integer, DateTime, func, UniqueConstraint, ForeignKeyConstraint
-from sqlalchemy.orm import declarative_base
-from sqlalchemy.dialects.postgresql import UUID
-from pgvector.sqlalchemy import Vector
 import uuid
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    DateTime,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import declarative_base
+
 from config import config
 
 Base = declarative_base()

@@ -3,13 +3,13 @@ import json
 import logging
 
 from aiobotocore.session import get_session
+from inference import InferenceEngine
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from storage import S3StorageAdapter
 
 from config import config
-from inference import InferenceEngine
-from storage import S3StorageAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +39,12 @@ async def process_single_message(msg_body: str, session: AsyncSession) -> None:
     try:
         payload = json.loads(msg_body)
     except json.JSONDecodeError as e:
-        raise ValueError(f"Malformed JSON: {e}")
+        raise ValueError(f"Malformed JSON: {e}") from e
 
     try:
         event = IndexMessage.model_validate(payload)
     except ValidationError as e:
-        raise ValueError(f"Invalid payload fields: {e}")
+        raise ValueError(f"Invalid payload fields: {e}") from e
 
     if event.schema_version != "1.0":
         logger.warning(f"Unsupported schema version: {event.schema_version}")
