@@ -11,8 +11,12 @@ dependencies = [
     "python-multipart>=0.0.20,<1",
     "prometheus-client>=0.26.0,<0.27",
     "pydantic-settings>=2.15.0",
+    # RS256 verification: pyjwt signs/verifies with this and the JWKS n/e are
+    # turned into a key through it.
     "pyjwt>=2.15.1",
+    "cryptography>=43.0.0",
     "requests>=2.34.2",
+    "httpx>=0.25.0",
     "sqlalchemy[asyncio]>=2.1.4",
     "alembic>=1.20.0",
     "pgvector>=0.5.1",
@@ -33,7 +37,6 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.16.10",
     "ty>=0.0.85",
-    "httpx>=0.25.0",
 ]
 
 [tool.uv]
