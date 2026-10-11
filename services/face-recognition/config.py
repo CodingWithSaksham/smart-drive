@@ -91,9 +91,9 @@ class Config(BaseSettings):
     # unbounded bitmap.
     max_image_pixels: int = Field(default=50_000_000, gt=0)
 
-    # Auth
+    # Auth. There is no issuer setting: auth-service never sets an `iss` claim,
+    # so one could never be validated against.
     jwks_url: AnyHttpUrl
-    jwks_issuer: AnyHttpUrl  # Auth Service
     auth_enabled: bool = True  # dev-only bypass; disable at your own risk
 
     def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:

@@ -17,7 +17,6 @@ pytestmark = pytest.mark.unit
 # exactly the field it is exercising.
 REQUIRED = {
     "b2_bucket": "smartdrive-photos",
-    "jwks_issuer": "http://auth/.well-known/issuer",
     "jwks_url": "http://auth/.well-known/jwks.json",
     "match_max_distance": 0.6,
     "match_neighbours": 5,
@@ -69,9 +68,7 @@ def test_postgres_password_is_absent_from_repr() -> None:
     assert "user:**********@db:5432/smartdrive" in repr(cfg)
 
 
-@pytest.mark.parametrize(
-    "missing", ["match_max_distance", "match_neighbours", "sqs_job_queue_url"]
-)
+@pytest.mark.parametrize("missing", ["match_max_distance", "match_neighbours", "sqs_job_queue_url"])
 def test_settings_without_defaults_are_required(missing: str) -> None:
     with pytest.raises(ValidationError, match=missing):
         Config(_env_file=None, **required_without(missing))

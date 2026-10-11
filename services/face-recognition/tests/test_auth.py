@@ -1,0 +1,510 @@
+"""Unit tests for JWT verification, written against what auth-service issues.
+
+Access tokens carry ``sub``, ``email``, ``email_verified``, ``exp``, ``iat`` and
+``jti`` — no ``iss``, no ``aud``, and no ``kid`` in the header. Tokens here are
+minted with ``cryptography`` (never with pyjwt's own signing path, so a bug
+there cannot mask itself) and the JWKS is served by an ``httpx.MockTransport``,
+so no test needs the network or a running Auth service.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import time
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from fastapi import FastAPI
+
+# Runtime import on purpose: FastAPI resolves route annotations when it builds
+# the app, so a type-checking-only import leaves the parameter unresolved (422).
+from api.deps import ConfigDep, CurrentUserIdDep  # noqa: TC001
+from auth.exceptions import JWKSUnavailableError
+from auth.jwks import JWKSProvider
+from auth.middleware import UNAUTHENTICATED_PATHS, AuthMiddleware
+from config import config
+
+pytestmark = pytest.mark.unit
+
+_JWKS_URL = "https://auth.test/.well-known/jwks.json"
+_KID = "test-kid"
+_SUB = "9f8c1e2a-7b3d-4c5e-8f01-2a3b4c5d6e7f"
+_EMAIL = "u@example.com"
+
+
+# ── Token / JWKS helpers ──────────────────────────────────────────────────────
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def sign_token(
+    private_key, *, alg: str = "RS256", kid: str | None = None, claims: dict | None = None
+) -> str:
+    """Hand-rolled JWT signer. ``claims`` overrides the defaults; a None value drops the claim."""
+    header = {"alg": alg, "typ": "JWT"}
+    if kid is not None:
+        header["kid"] = kid
+    payload = {
+        "sub": _SUB,
+        "email": _EMAIL,
+        "email_verified": True,
+        "iat": _now(),
+        "exp": _now() + 3600,
+        "jti": "tok-1",
+    }
+    for name, value in (claims or {}).items():
+        if value is None:
+            payload.pop(name, None)
+        else:
+            payload[name] = value
+    header_b64 = _b64url(json.dumps(header).encode())
+    payload_b64 = _b64url(json.dumps(payload).encode())
+    signing_input = f"{header_b64}.{payload_b64}"
+    if alg == "none":
+        return signing_input + "."
+    if alg == "HS256":
+        # The alg-confusion trick: HMAC keyed by the *public* key's SPKI PEM,
+        # which an attacker has from the JWKS endpoint.
+        secret = private_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        signature = hmac.new(secret, signing_input.encode(), hashlib.sha256).digest()
+    else:
+        signature = private_key.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{signing_input}.{_b64url(signature)}"
+
+
+def jwks_for(*public_keys, kid: str = _KID) -> dict:
+    """A JWKS document in the shape auth-service serves (unpadded base64url n/e)."""
+    keys = []
+    for index, public_key in enumerate(public_keys):
+        numbers = public_key.public_numbers()
+        keys.append(
+            {
+                "kty": "RSA",
+                "use": "sig",
+                "alg": "RS256",
+                "kid": kid if index == 0 else f"{kid}-{index}",
+                "n": _b64url(numbers.n.to_bytes((numbers.n.bit_length() + 7) // 8, "big")),
+                "e": _b64url(numbers.e.to_bytes((numbers.e.bit_length() + 7) // 8, "big")),
+            }
+        )
+    return {"keys": keys}
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+class _JwksServer:
+    """MockTransport handler standing in for auth-service; ``mode`` simulates failures."""
+
+    def __init__(self, jwks: dict) -> None:
+        self.jwks = jwks
+        self.fetches = 0
+        self.mode = "ok"
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.fetches += 1
+        if self.mode == "down":
+            return httpx.Response(503, request=request)
+        return httpx.Response(200, json=self.jwks, request=request)
+
+
+def _build_app(server: _JwksServer, jwks_http: httpx.AsyncClient) -> FastAPI:
+    """A protected app wired the way main.py wires it — through ``app.state``."""
+    app = FastAPI()
+    app.state.config = config
+    app.state.jwks = JWKSProvider(_JWKS_URL, client=jwks_http)
+    app.add_middleware(AuthMiddleware)
+
+    @app.get("/me")
+    async def me(user_id: CurrentUserIdDep) -> dict[str, str]:
+        return {"user_id": user_id}
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    # A path that merely *starts with* an unauthenticated one.
+    @app.get("/health/deep")
+    async def health_deep(user_id: CurrentUserIdDep) -> dict[str, str]:
+        return {"user_id": user_id}
+
+    return app
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(scope="module")
+def rsa_keys():
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return private_key, private_key.public_key()
+
+
+@pytest.fixture
+async def client(rsa_keys):
+    """(app, http client, jwks server) for a minimal protected app.
+
+    ASGITransport deliberately does not run the lifespan, so ``app.state`` is
+    wired by hand here, exactly as main.py's lifespan would.
+    """
+    _, public_key = rsa_keys
+    server = _JwksServer(jwks_for(public_key))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
+        app = _build_app(server, jwks_http)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            yield app, http, server
+
+
+# ── A token auth-service would actually issue ─────────────────────────────────
+
+
+async def test_a_valid_access_token_yields_the_user_id_from_sub(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+
+    response = await http.get("/me", headers=_bearer(sign_token(private_key)))
+
+    assert response.status_code == 200
+    assert response.json() == {"user_id": _SUB}
+
+
+async def test_the_user_id_comes_from_sub_not_from_a_user_id_claim(client, rsa_keys):
+    """Auth puts the id in ``sub``; a ``user_id`` claim must not shadow it."""
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, claims={"user_id": "some-other-id"})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.json() == {"user_id": _SUB}
+
+
+async def test_a_token_without_an_iss_claim_is_accepted(client, rsa_keys):
+    """The live defect: Auth never sets ``iss``, so requiring one rejects every real token."""
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key)
+    assert "iss" not in jwt.decode(token, options={"verify_signature": False})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 200
+
+
+async def test_a_keyless_header_resolves_the_single_jwks_key(client, rsa_keys):
+    """Auth's token header carries no kid, so the JWKS's one key is the only candidate."""
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key)
+    assert "kid" not in jwt.get_unverified_header(token)
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 200
+
+
+async def test_a_header_naming_the_jwks_kid_also_resolves(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+
+    response = await http.get("/me", headers=_bearer(sign_token(private_key, kid=_KID)))
+
+    assert response.status_code == 200
+
+
+async def test_a_keyless_token_is_rejected_when_the_jwks_holds_several_keys(client, rsa_keys):
+    _, http, server = client
+    private_key, public_key = rsa_keys
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server.jwks = jwks_for(public_key, other.public_key())
+
+    response = await http.get("/me", headers=_bearer(sign_token(private_key)))
+
+    assert response.status_code == 401
+
+
+async def test_an_unknown_kid_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+
+    response = await http.get("/me", headers=_bearer(sign_token(private_key, kid="rotated-away")))
+
+    assert response.status_code == 401
+
+
+# ── Tokens that must be rejected ──────────────────────────────────────────────
+
+
+async def test_an_expired_token_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, claims={"exp": _now() - 60})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
+async def test_a_token_without_exp_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, claims={"exp": None})  # None drops the claim
+    assert "exp" not in jwt.decode(token, options={"verify_signature": False})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
+async def test_a_refresh_token_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, claims={"type": "refresh"})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
+async def test_a_token_signed_with_another_key_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    response = await http.get("/me", headers=_bearer(sign_token(other_key)))
+
+    assert response.status_code == 401
+
+
+async def test_an_alg_none_token_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, alg="none")
+    assert jwt.get_unverified_header(token)["alg"] == "none"
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
+async def test_an_hs256_token_signed_with_the_public_key_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, alg="HS256")
+    assert jwt.get_unverified_header(token)["alg"] == "HS256"
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
+async def test_an_empty_subject_is_rejected(client, rsa_keys):
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, claims={"sub": ""})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
+# ── The Authorization header ──────────────────────────────────────────────────
+
+
+async def test_a_missing_authorization_header_is_rejected(client):
+    _, http, _ = client
+
+    response = await http.get("/me")
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"].startswith("Bearer")
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        "Basic dXNlcjpwdw==",  # not a Bearer token
+        "Bearer",  # no token
+        "Bearer ",  # empty token
+        "bearerx",  # scheme-like prefix, no separator
+        "not.a.jwt",  # scheme that is not a scheme at all
+        "Bearer not-a-jwt",  # right scheme, unusable token
+    ],
+)
+async def test_a_malformed_authorization_header_is_rejected(client, authorization):
+    _, http, _ = client
+
+    response = await http.get("/me", headers={"Authorization": authorization})
+
+    assert response.status_code == 401
+
+
+# ── The JWKS client ───────────────────────────────────────────────────────────
+
+
+async def test_the_jwks_is_fetched_once_and_then_cached(client, rsa_keys):
+    _, http, server = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key)
+
+    first = await http.get("/me", headers=_bearer(token))
+    second = await http.get("/me", headers=_bearer(token))
+
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert server.fetches == 1
+
+
+async def test_an_unreachable_jwks_is_503_and_not_401(client, rsa_keys, caplog):
+    _, http, server = client
+    caplog.set_level(logging.CRITICAL, logger="auth.jwks")
+    server.mode = "down"
+
+    response = await http.get("/me", headers=_bearer(sign_token(rsa_keys[0])))
+
+    assert response.status_code == 503
+
+
+async def test_a_jwks_without_keys_is_503(client, rsa_keys, caplog):
+    _, http, server = client
+    caplog.set_level(logging.CRITICAL, logger="auth.jwks")
+    server.jwks = {"keys": []}
+
+    response = await http.get("/me", headers=_bearer(sign_token(rsa_keys[0])))
+
+    assert response.status_code == 503
+
+
+async def test_an_expired_cache_refetches_the_keys(rsa_keys, caplog):
+    _, public_key = rsa_keys
+    caplog.set_level(logging.CRITICAL, logger="auth.jwks")
+    server = _JwksServer(jwks_for(public_key))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
+        provider = JWKSProvider(_JWKS_URL, ttl=0, client=jwks_http)
+
+        assert await provider.get_key(None) is not None
+        assert await provider.get_key(None) is not None
+
+    assert server.fetches == 2  # a TTL, not a key pinned for the process's lifetime
+
+
+async def test_a_failed_fetch_is_not_retried_immediately(rsa_keys, caplog):
+    """A token flood during an outage must not become a flood against auth-service."""
+    _, public_key = rsa_keys
+    caplog.set_level(logging.CRITICAL, logger="auth.jwks")
+    server = _JwksServer(jwks_for(public_key))
+    server.mode = "down"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
+        provider = JWKSProvider(_JWKS_URL, ttl=300, client=jwks_http)
+
+        for _ in range(3):
+            with pytest.raises(JWKSUnavailableError):
+                await provider.get_key(None)
+
+    assert server.fetches == 1  # the rest were answered from the backoff
+
+
+async def test_the_provider_is_substitutable_without_touching_module_state(rsa_keys):
+    """The middleware asks ``app.state.jwks`` for keys — no module-level client to patch."""
+    _, public_key = rsa_keys
+
+    class _StubProvider:
+        async def get_key(self, kid: str | None):
+            assert kid is None  # auth-service's header carries no kid
+            return public_key
+
+    app = FastAPI()
+    app.state.config = config
+    app.state.jwks = _StubProvider()
+
+    @app.get("/me")
+    async def me(user_id: CurrentUserIdDep) -> dict[str, str]:
+        return {"user_id": user_id}
+
+    app.add_middleware(AuthMiddleware)
+    transport = httpx.ASGITransport(app=app)
+    private_key, _ = rsa_keys
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        response = await http.get("/me", headers=_bearer(sign_token(private_key)))
+
+    assert response.status_code == 200
+    assert response.json() == {"user_id": _SUB}
+
+
+# ── The bypass ────────────────────────────────────────────────────────────────
+
+
+async def test_auth_disabled_bypasses_verification(client):
+    app, http, server = client
+    app.state.config = config.model_copy(update={"auth_enabled": False})
+
+    response = await http.get("/me")  # no Authorization header at all
+
+    assert response.status_code == 200
+    assert response.json() == {"user_id": ""}
+    assert server.fetches == 0  # the bypass never reaches the JWKS
+
+
+async def test_only_the_listed_paths_are_unauthenticated(client):
+    _, http, _ = client
+
+    assert "/health" in UNAUTHENTICATED_PATHS
+    assert (await http.get("/health")).status_code == 200
+    assert (await http.get("/health/deep")).status_code == 401
+
+
+async def test_a_request_cannot_talk_its_way_past_verification(client):
+    """The switch is configuration; nothing a client sends can reach it."""
+    _, http, _ = client
+
+    response = await http.get(
+        "/me?auth_enabled=false",
+        headers={"X-Auth-Enabled": "false", "Authorization": "Basic dXNlcjpwdw=="},
+    )
+
+    assert response.status_code == 401
+
+
+async def test_the_config_provider_comes_from_the_app_it_serves():
+    app = FastAPI()
+    app.state.config = config
+
+    @app.get("/settings")
+    async def settings(settings: ConfigDep) -> dict[str, bool]:
+        return {"auth_enabled": settings.auth_enabled}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        response = await http.get("/settings")
+
+    assert response.json() == {"auth_enabled": True}
+
+
+async def test_the_user_id_dependency_fails_closed_without_the_middleware():
+    """A route reached without the gate cannot pick up an identity from nowhere."""
+    app = FastAPI()
+
+    @app.get("/me")
+    async def me(user_id: CurrentUserIdDep) -> dict[str, str]:
+        return {"user_id": user_id}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        response = await http.get("/me")
+
+    assert response.status_code == 401

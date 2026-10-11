@@ -34,7 +34,6 @@ _TEST_ENV = {
     "S3_ALLOWED_BUCKETS": '["my-bucket"]',
     # Auth
     "JWKS_URL": "http://test/jwks",
-    "JWKS_ISSUER": "http://test-issuer.com",
 }
 
 os.environ.update(_TEST_ENV)

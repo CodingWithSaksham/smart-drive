@@ -1,3 +1,11 @@
+"""The Bearer-token gate in front of every route.
+
+Verification happens here, once per request, and what it establishes is left on
+``request.state.user_id`` for the route's dependencies to read. The gate's two
+inputs — the configuration and the JWKS provider — are taken from ``app.state``,
+so an app decides both by wiring them up.
+"""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -5,50 +13,56 @@ from typing import TYPE_CHECKING
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from .exceptions import JWKSUnavailableError, UnauthorizedException
+from .jwks import verify_access_token
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from fastapi import Request, Response
 
-from .jwks import authorize_user
+# Served without a token. Membership is by exact path, so nothing nested under
+# an exempt path inherits the exemption.
+UNAUTHENTICATED_PATHS: frozenset[str] = frozenset({"/health"})
+
+
+def _bearer_token(request: Request) -> str:
+    """The token from ``Authorization: Bearer <token>``, or a 401-shaped exception."""
+    authorization = request.headers.get("Authorization")
+    if not authorization:
+        raise UnauthorizedException("Authorization header is missing")
+
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise UnauthorizedException("Authorization header must be a Bearer token")
+
+    return token
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(
         self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        from config import config
-        if not config.auth_enabled or request.url.path == "/health":
+        config = request.app.state.config
+        if not config.auth_enabled or request.url.path in UNAUTHENTICATED_PATHS:
+            # No token was checked, so there is no user; the empty id keeps
+            # "bypassed" distinct from "the gate never ran".
+            request.state.user_id = ""
             return await call_next(request)
 
-        authorization = request.headers.get("Authorization")
-
-        if not authorization:
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Missing Authorization header"},
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-        scheme, _, token = authorization.partition(" ")
-
-        if scheme.lower() != "bearer" or not token:
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Invalid Authorization header"},
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-        from auth.exceptions import UnauthorizedException
         try:
-            payload = authorize_user(token)
-        except UnauthorizedException as e:
+            token = _bearer_token(request)
+            claims = await verify_access_token(token, request.app.state.jwks)
+        except UnauthorizedException as exc:
             return JSONResponse(
-                status_code=e.status_code,
-                content={"detail": e.detail},
-                headers=e.headers,
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers,
+            )
+        except JWKSUnavailableError:
+            return JSONResponse(
+                status_code=503, content={"detail": "Authentication is unavailable"}
             )
 
-        request.state.user = payload
-
+        request.state.user_id = claims["sub"]
         return await call_next(request)
