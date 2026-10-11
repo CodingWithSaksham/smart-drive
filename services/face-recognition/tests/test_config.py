@@ -26,12 +26,6 @@ REQUIRED = {
 }
 
 # Env var names are the bare uppercase field names (pydantic-settings default).
-OPTIONAL_ENV_VARS = (
-    "POSTGRES_DSN",
-    "S3_ALLOWED_BUCKETS",
-    "MATCH_MAX_DISTANCE",
-    "MATCH_NEIGHBOURS",
-)
 
 
 def build_config(**overrides: object) -> Config:
@@ -45,9 +39,14 @@ def required_without(*omitted: str) -> dict[str, object]:
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The session environment supplies these; drop them so a test can prove what it wants."""
-    for name in OPTIONAL_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
+    """Drop ambient settings, so each test proves what it claims.
+
+    ``tests/conftest.py`` supplies these for the session; without this fixture an
+    exported setting would satisfy a field and turn a default-value assertion
+    into a statement about the developer's shell.
+    """
+    for field in Config.model_fields:
+        monkeypatch.delenv(field.upper(), raising=False)
 
 
 def test_postgres_dsn_uses_the_psycopg_driver() -> None:
