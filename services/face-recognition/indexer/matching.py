@@ -25,6 +25,12 @@ other way round (#15, #25). The collapsed list is ordered by ascending distance,
 with the user id as the tiebreak, so two users at the same distance still have
 one order: the whole result is deterministic, not just one face's candidates,
 and it does not depend on the order the faces or their candidates arrived in.
+The distances are finite, so that ordering is a total order rather than one with
+a NaN loose in it. The finiteness is a property of the vectors and not a
+re-check here: both sides of every comparison are refused if they are non-finite
+or have no direction — a stored embedding by ``api/signup.py``, a detected
+face's vector by :func:`indexer.pipeline.detect_faces` — and the ``vector(128)``
+column refuses a non-finite element on input. Nothing here re-checks it.
 
 **No faces and no qualifying candidates are both valid answers**, and both come
 back as an empty list. A photo with no faces never queries the index at all —
@@ -33,14 +39,19 @@ no-face photo into a failed job; the first job that has a face reports it. A
 face whose nearest users are all past the threshold is a face that matched
 nobody.
 
-This stage authors no failure of its own, and wraps none it did not author.
-Everything that can fail here already has a type:
+This stage defines no failure type of its own, and renames none it is handed.
+The conditions that can fail here already have types:
 :class:`~database.repositories.IncompatibleVectorError` when stored embeddings
 exist but none belong to the configured identity — permanent, because no
 redelivery can change which vectors are stored (#27) — and the database's own
 failures for the transient half. They travel as themselves, because the consumer
 classifies by the type it caught; an empty match list in their place would let
-"the stored vectors came from another encoding" read as "nobody matched".
+"the stored vectors came from another encoding" read as "nobody matched". One
+violation is left untyped on purpose: were the repository to return something
+that is not a ``(user_id, distance)`` pair, building the contract's ``Match``
+would raise pydantic's own ``ValidationError`` — a broken contract rather than a
+condition of the job, and one carrying no ``code`` and no ``permanent`` to
+classify.
 
 Nothing is persisted, and no embedding is logged or kept.
 """
