@@ -200,8 +200,14 @@ async def test_a_faces_rows_come_back_as_contract_matches(
 
     ``Match`` is ``{user_id, distance}`` in ``schemas/messages.py``; inventing a
     second pair shape here would put two definitions of the same thing on the
-    path. The repository returns a ``UUID`` and the contract declares a ``UUID``,
-    so nothing has to be converted — or silently reinterpreted — in between.
+    path. The exact values are what the equality pins, and the field *types* are
+    deliberately not asserted: ``Match``'s annotations are enforced by pydantic
+    whatever this stage passes — measured: wrapping the id in ``str()`` before
+    constructing the ``Match`` leaves every test in this module green — so an
+    ``isinstance`` check here would hold no matter what the module did. Whether
+    the repository's ``user_id`` really is a ``UUID`` is asserted where it comes
+    back from the query, against real pgvector
+    (``tests/integration/test_repositories.py``).
     """
     face = _face(seed=1)
     repository.answer(face, (_A, 0.19), (_B, 0.55))
@@ -210,8 +216,6 @@ async def test_a_faces_rows_come_back_as_contract_matches(
 
     assert matches == [Match(user_id=_A, distance=0.19), Match(user_id=_B, distance=0.55)]
     assert isinstance(matches[0], Match)
-    assert isinstance(matches[0].user_id, UUID)
-    assert isinstance(matches[0].distance, float)
 
 
 async def test_a_smaller_distance_is_the_better_match_and_comes_first(
@@ -382,6 +386,26 @@ async def test_two_faces_matching_the_same_user_collapse_to_the_smallest_distanc
     matches = await match_faces(session, [first, second], settings=settings)
 
     assert matches == [Match(user_id=_A, distance=0.12), Match(user_id=_B, distance=0.5)]
+
+
+async def test_a_best_possible_match_at_distance_zero_is_not_overwritten(
+    session: Any, settings: Config, repository: StubRepository
+) -> None:
+    """``0.0`` is a real distance, not an absent one.
+
+    It is the only falsy value a distance can legally take, so a "has this user
+    been seen yet" test written as ``if not current`` would read "a perfect
+    match" as "no match yet" and let a worse face's distance replace it. Both
+    directions are covered — a ``0.0`` that arrives first and one that arrives
+    later — and either way each user keeps the smallest distance seen.
+    """
+    first, second = _face(seed=1), _face(seed=2)
+    repository.answer(first, (_A, 0.0), (_B, 0.31))
+    repository.answer(second, (_A, 0.42), (_B, 0.0))
+
+    matches = await match_faces(session, [first, second], settings=settings)
+
+    assert matches == [Match(user_id=_A, distance=0.0), Match(user_id=_B, distance=0.0)]
 
 
 async def test_the_collapsed_result_does_not_depend_on_face_or_candidate_order(
