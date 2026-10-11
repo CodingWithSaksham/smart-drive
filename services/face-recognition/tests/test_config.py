@@ -22,6 +22,7 @@ REQUIRED = {
     "match_max_distance": 0.6,
     "match_neighbours": 5,
     "s3_allowed_buckets": ["smartdrive-photos"],
+    "sqs_job_queue_url": "http://sqs/jobs",
     "sqs_results_queue_url": "http://sqs/results",
 }
 
@@ -58,8 +59,20 @@ def test_postgres_dsn_uses_the_psycopg_driver() -> None:
     assert dsn.path == "/smartdrive"
 
 
-@pytest.mark.parametrize("missing", ["match_max_distance", "match_neighbours"])
-def test_match_settings_are_required(missing: str) -> None:
+def test_postgres_password_is_absent_from_repr() -> None:
+    # The default DSN's password is also its username ("smartdrive"), so a
+    # distinct password is what proves the redaction.
+    cfg = build_config(postgres_dsn="postgresql+psycopg://user:s3cr3t@db:5432/smartdrive")
+
+    assert "s3cr3t" not in repr(cfg)
+    # The rest of the DSN stays readable, so repr(config) is still useful.
+    assert "user:**********@db:5432/smartdrive" in repr(cfg)
+
+
+@pytest.mark.parametrize(
+    "missing", ["match_max_distance", "match_neighbours", "sqs_job_queue_url"]
+)
+def test_settings_without_defaults_are_required(missing: str) -> None:
     with pytest.raises(ValidationError, match=missing):
         Config(_env_file=None, **required_without(missing))
 
@@ -78,9 +91,15 @@ def test_embedding_dim_defaults_to_128() -> None:
     assert build_config().embedding_dim == 128
 
 
-@pytest.mark.parametrize("field", ["max_image_size_mb", "max_image_pixels"])
-def test_image_limits_are_positive(field: str) -> None:
-    assert getattr(build_config(), field) > 0
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [("max_image_size_mb", 20), ("max_image_pixels", 50_000_000)],
+)
+def test_image_limits_are_positive(field: str, expected: int) -> None:
+    limit = getattr(build_config(), field)
+
+    assert limit > 0
+    assert limit == expected
 
 
 def test_secret_settings_are_secret_and_absent_from_repr() -> None:
@@ -111,17 +130,17 @@ def test_config_is_frozen() -> None:
 def test_worker_and_model_settings_have_defaults() -> None:
     cfg = build_config()
 
-    assert cfg.sqs_region == "us-east-1"
-    assert 1 <= cfg.sqs_max_messages <= 10
-    assert 0 <= cfg.sqs_wait_time_seconds <= 20
-    assert cfg.sqs_visibility_timeout_seconds > 0
-    assert cfg.worker_concurrency >= 1
+    assert cfg.worker_concurrency == 4
     assert cfg.log_level == "INFO"
+    assert cfg.sqs_region == "us-east-1"
+    assert cfg.sqs_max_messages == 10
+    assert cfg.sqs_wait_time_seconds == 20
+    assert cfg.sqs_visibility_timeout_seconds == 60
+    assert cfg.face_model_name == "dlib_face_recognition_resnet_model_v1"
+    assert cfg.face_model_version == "1.0"
+    assert cfg.face_preprocessing_version == "1.0"
     assert cfg.face_detection_model == "hog"
-    assert cfg.num_jitters >= 1
-    assert cfg.face_model_name
-    assert cfg.face_model_version
-    assert cfg.face_preprocessing_version
+    assert cfg.num_jitters == 1
 
 
 def test_module_singleton_is_importable() -> None:

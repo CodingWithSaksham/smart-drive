@@ -9,10 +9,19 @@ A setting has no default when no value would be correct for every deployment:
 a missing one must fail at startup instead of falling back to a guess.
 """
 
-from typing import Literal
+from collections.abc import Iterable
+from typing import Any, Literal
 
 from pydantic import AnyHttpUrl, Field, PostgresDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _redacted_dsn(dsn: PostgresDsn) -> str:
+    """``postgresql+psycopg://user:**********@host:5432/db`` — safe to log."""
+    host = dsn.hosts()[0]
+    credentials = f"{host['username']}:**********@" if host.get("username") is not None else ""
+    port = f":{host['port']}" if host.get("port") else ""
+    return f"{dsn.scheme}://{credentials}{host['host']}{port}{dsn.path}"
 
 
 class Config(BaseSettings):
@@ -37,6 +46,10 @@ class Config(BaseSettings):
     log_level: str = "INFO"
 
     # SQS
+    # The queue the worker consumes event-photo jobs from, and the queue it
+    # publishes matching results to. Both are required: a worker without a
+    # queue is a misconfiguration, not a default.
+    sqs_job_queue_url: AnyHttpUrl
     sqs_results_queue_url: AnyHttpUrl
     sqs_region: str = "us-east-1"
     # Unset against real AWS; LocalStack needs the endpoint override.
@@ -82,6 +95,11 @@ class Config(BaseSettings):
     jwks_url: AnyHttpUrl
     jwks_issuer: AnyHttpUrl  # Auth Service
     auth_enabled: bool = True  # dev-only bypass; disable at your own risk
+
+    def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:
+        """Redact the DSN's password, so ``repr(config)`` is safe to log."""
+        for name, value in super().__repr_args__():
+            yield name, _redacted_dsn(value) if name == "postgres_dsn" else value
 
 
 config = Config()

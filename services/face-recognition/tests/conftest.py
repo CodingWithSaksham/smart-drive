@@ -21,6 +21,7 @@ _TEST_ENV = {
     "MATCH_MAX_DISTANCE": "0.6",
     "MATCH_NEIGHBOURS": "5",
     # SQS
+    "SQS_JOB_QUEUE_URL": "http://localhost:4566/000000000000/job-queue",
     "SQS_RESULTS_QUEUE_URL": "http://localhost:4566/000000000000/results-queue",
     "SQS_ENDPOINT_URL": "http://localhost:4566",
     # Object storage. Endpoint, region and credentials are Backblaze B2 shaped
