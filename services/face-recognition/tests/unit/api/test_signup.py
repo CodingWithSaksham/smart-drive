@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 
 from api import signup
-from api.signup import (
+from api.exceptions import (
     ImageTooLargeError,
     ImageTooManyPixelsError,
     InferenceFailedError,
