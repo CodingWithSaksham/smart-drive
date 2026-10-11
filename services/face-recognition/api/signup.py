@@ -30,6 +30,7 @@ import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.exceptions import (
+    DecoderOutOfMemoryError,
     ImageTooLargeError,
     ImageTooManyPixelsError,
     InferenceFailedError,
@@ -41,7 +42,13 @@ from api.exceptions import (
     UnreadableImageError,
 )
 from database.repositories import upsert_embedding
-from imaging.decode import TooManyPixels, UndecodableImage, UnknownImageSize, decode_rgb
+from imaging.decode import (
+    DecoderOutOfMemory,
+    TooManyPixels,
+    UndecodableImage,
+    UnknownImageSize,
+    decode_rgb,
+)
 from indexer.inference import EMBEDDING_DIM, InferenceError
 
 if TYPE_CHECKING:
@@ -159,6 +166,10 @@ def _decode_rgb(data: bytes, settings: Config) -> np.ndarray:
         raise UnknownImageSizeError("the uploaded image's size could not be established") from exc
     except TooManyPixels as exc:
         raise ImageTooManyPixelsError(str(exc)) from exc
+    except DecoderOutOfMemory as exc:
+        raise DecoderOutOfMemoryError(
+            "the uploaded image could not be decoded on this server"
+        ) from exc
 
 
 def _one_face(engine: InferenceEngine, image: np.ndarray) -> DetectedFace:

@@ -26,17 +26,21 @@ classifies by the type it caught and deletes the message instead of retrying it
 failure raised underneath, by Pillow, cv2, numpy or the engine, is not this
 stage's to type.
 
-The engine's own ``InferenceError`` is **not** re-raised as a member of this
-family either: it is the engine's to report, and the consumer classifies by the
-type it caught. Its polarity is *transient*, and that is a decision rather than
-a default. Inference fails for reasons that are often about the worker rather
-than the photo — memory pressure under ``worker_concurrency``, an internal
-library failure — and the same photo may well succeed on another attempt, on
-this pod or another. Marking it permanent would discard a user's event photo on
-evidence about the machine, while a retry that genuinely cannot succeed exhausts
-the redrive policy and lands in the DLQ, where a person sees it. That is the
-same asymmetry :class:`~s3.storage.TransientStorageError` documents for a
-request that never completed.
+Two failures are worth another delivery, and neither is a property of the photo.
+The decode's is :class:`DecoderOutOfMemoryError`, which says so with
+``permanent = False`` — the raster would not fit beside whatever else this
+worker was already holding, and the same bytes may decode on a less-loaded one.
+The other is the engine's own ``InferenceError``, which is **not** re-raised as
+a member of this family: it is the engine's to report, and the consumer
+classifies by the type it caught. Its polarity is *transient*, and that is a
+decision rather than a default. Inference fails for reasons that are often about
+the worker rather than the photo — memory pressure under ``worker_concurrency``,
+an internal library failure — and the same photo may well succeed on another
+attempt, on this pod or another. Marking either one permanent would discard a
+user's event photo on evidence about the machine, while a retry that genuinely
+cannot succeed exhausts the redrive policy and lands in the DLQ, where a person
+sees it. That is the same asymmetry :class:`~s3.storage.TransientStorageError`
+documents for a request that never completed.
 """
 
 from __future__ import annotations
@@ -45,7 +49,13 @@ from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 
-from imaging.decode import TooManyPixels, UndecodableImage, UnknownImageSize, decode_rgb
+from imaging.decode import (
+    DecoderOutOfMemory,
+    TooManyPixels,
+    UndecodableImage,
+    UnknownImageSize,
+    decode_rgb,
+)
 from indexer.inference import EMBEDDING_DIM
 
 if TYPE_CHECKING:
@@ -61,13 +71,14 @@ class PipelineError(Exception):
     message is for a human and is never parsed. Neither ever carries image
     bytes, a crop or a vector.
 
-    ``permanent`` is a class attribute and it holds for the whole family: bytes
-    that will not decode, a size that cannot be established, a header past the
-    pixel cap and a vector the index cannot hold all answer the same way when
-    the message is delivered again, so a consumer classifies by the type it
-    caught and deletes the message instead of retrying it. The one failure that
-    *is* worth another delivery is not a member — it is the engine's own
-    ``InferenceError``, whose polarity the module docstring records.
+    ``permanent`` is a class attribute and it holds for the whole family except
+    where a member overrides it: bytes that will not decode, a size that cannot
+    be established, a header past the pixel cap and a vector the index cannot
+    hold all answer the same way when the message is delivered again, so a
+    consumer classifies by the type it caught and deletes the message instead of
+    retrying it. :class:`DecoderOutOfMemoryError` is the member that does not,
+    and the engine's own ``InferenceError`` — whose polarity the module docstring
+    records — is not a member at all.
     """
 
     code: ClassVar[str] = "pipeline_error"
@@ -102,6 +113,19 @@ class InvalidEmbeddingError(PipelineError):
     """The engine answered with a vector the index cannot hold."""
 
     code = "invalid_embedding"
+
+
+class DecoderOutOfMemoryError(PipelineError):
+    """The decoder could not allocate the raster — the machine's failure, not the photo's.
+
+    The one member of this family that says ``permanent = False``, the shape
+    :class:`~s3.storage.TransientStorageError` sets: the same bytes may decode on
+    a worker holding fewer rasters, so the message is left for redelivery
+    instead of being deleted on a verdict about the file.
+    """
+
+    code = "decoder_out_of_memory"
+    permanent = False
 
 
 def detect_faces(
@@ -144,9 +168,10 @@ def _decode_rgb(data: bytes, settings: Config) -> np.ndarray:
     measurement live in :mod:`imaging.decode`, which defines no code and no
     polarity of its own. What belongs here is the translation into this stage's
     failures: an unreadable body, a size nothing could establish, and a raster
-    over the cap — each permanent, and each carrying the code a consumer
-    records. The pixel-cap messages are the shared module's, because they name
-    the dimensions that made the refusal.
+    over the cap — all permanent — plus the allocation that failed, which is the
+    one that is not, and is the reason the polarity is decided here rather than
+    there. The pixel-cap messages are the shared module's, because they name the
+    dimensions that made the refusal.
     """
     try:
         return decode_rgb(data, max_image_pixels=settings.max_image_pixels)
@@ -156,6 +181,8 @@ def _decode_rgb(data: bytes, settings: Config) -> np.ndarray:
         raise UnknownImageSizeError("the object's size could not be established") from exc
     except TooManyPixels as exc:
         raise ImageTooManyPixelsError(str(exc)) from exc
+    except DecoderOutOfMemory as exc:
+        raise DecoderOutOfMemoryError("the image could not be decoded on this worker") from exc
 
 
 def _checked_faces(faces: list[DetectedFace]) -> list[DetectedFace]:

@@ -13,21 +13,26 @@ caller maps them to the codes and statuses its own layer speaks.
 
 from __future__ import annotations
 
+import contextlib
 import io
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from imaging.decode import (
     DecodeError,
+    DecoderOutOfMemory,
     TooManyPixels,
     UndecodableImage,
     UnknownImageSize,
     decode_rgb,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 pytestmark = pytest.mark.unit
 
@@ -91,6 +96,70 @@ def _half_png_bytes() -> bytes:
     return data[: len(data) // 2]
 
 
+def _half_jpeg_bytes() -> bytes:
+    """A JPEG cut inside its data stream, where Pillow's *parse* is what refuses it.
+
+    The JPEG plugin reads past the marker it identifies the format by, so a cut
+    file raises ``OSError`` ("Truncated File Read") from ``Image.open`` itself
+    rather than opening — which is the clause that would otherwise go untested.
+    Measured over 59 cut points across six formats: every file Pillow refused
+    this way was refused by cv2 as well.
+    """
+    image = np.zeros((64, 64, 3), dtype=np.uint8)
+    image[:, :, 0], image[:, :, 1], image[:, :, 2] = 200, 20, 30
+    encoded, buffer = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    assert encoded, "the fixture image must encode"
+    data = buffer.tobytes()
+    return data[: len(data) // 2]
+
+
+def _vmsize_bytes() -> int | None:
+    """This process's address space, as ``VmSize``, or ``None`` where there is no procfs."""
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmSize:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        return None
+    return None
+
+
+@contextlib.contextmanager
+def _capped_address_space(headroom: int = 32 * 1024 * 1024) -> Generator[None]:
+    """Hold this process a little above the address space it already uses.
+
+    The window is one decode: the raster below needs ~147 MB and cannot be
+    allocated, while the headroom left over covers the header parse, the failure
+    and its traceback. The soft limit is restored on the way out and the hard
+    limit is never touched, so the cap cannot outlive the test.
+    """
+    resource = pytest.importorskip("resource")  # POSIX only
+    current = _vmsize_bytes()
+    if current is None:
+        pytest.skip("capping the address space needs /proc/self/status")
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    resource.setrlimit(resource.RLIMIT_AS, (current + headroom, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+
+@pytest.fixture(scope="module")
+def wide_png() -> bytes:
+    """A 7000x7000 PNG — 49 Mpx, inside the shipped 50M cap, ~147 MB decoded.
+
+    Solid colour, so it compresses to roughly 150 KB and costs nothing to send:
+    what is large is the raster, not the file, which is the whole reason the
+    pixel cap exists. Built before any test caps the address space.
+    """
+    encoded, buffer = cv2.imencode(".png", np.zeros((7000, 7000, 3), dtype=np.uint8))
+    assert encoded, "the fixture image must encode"
+    return buffer.tobytes()
+
+
 @pytest.fixture
 def decode_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Every ``cv2.imdecode`` call, recorded — the ordering assertions read this."""
@@ -113,9 +182,11 @@ def test_every_failure_is_a_decode_error_and_carries_no_code() -> None:
 
     The API turns these into HTTP statuses and the indexer turns them into the
     permanent/transient split the queue consumer acts on. A ``code`` or a
-    ``permanent`` flag here would be a third vocabulary neither caller records.
+    ``permanent`` flag here would be a third vocabulary neither caller records —
+    including for the one failure whose polarity is the opposite of the rest:
+    that is the callers' to say, in their own words.
     """
-    for error in (UndecodableImage, TooManyPixels, UnknownImageSize):
+    for error in (UndecodableImage, TooManyPixels, UnknownImageSize, DecoderOutOfMemory):
         assert issubclass(error, DecodeError)
         assert not hasattr(error, "code")
         assert not hasattr(error, "permanent")
@@ -209,6 +280,45 @@ def test_a_body_the_decoder_cannot_read_is_undecodable() -> None:
         decode_rgb(_half_png_bytes(), max_image_pixels=_CAP)
 
 
+def test_a_file_the_header_parser_finds_broken_is_undecodable(decode_spy: list[int]) -> None:
+    """A parse that names the file broken is the file's failure, not the cap's.
+
+    Pillow engaged the JPEG handler and found the stream cut short, which is
+    evidence about the bytes rather than about what could not be measured — the
+    distinction ``UnknownImageSize`` exists for. Refused here rather than handed
+    to cv2 either way, so the ordering does not depend on which failure this is.
+    """
+    data = _half_jpeg_bytes()
+    with pytest.raises(OSError) as caught:
+        Image.open(io.BytesIO(data))
+    # The fixture must exercise *this* clause: an unidentified format raises a
+    # subclass of OSError and belongs to the other failure.
+    assert not isinstance(caught.value, UnidentifiedImageError)
+    decode_spy.clear()
+
+    with pytest.raises(UndecodableImage):
+        decode_rgb(data, max_image_pixels=_CAP)
+
+    assert decode_spy == []
+
+
+def test_a_decoder_that_cannot_allocate_is_its_own_failure(wide_png: bytes) -> None:
+    """The library's real allocation failure, not a constructed exception.
+
+    A machine that cannot give the decoder the raster says nothing about the
+    bytes: the same file may decode on a worker that is not already holding
+    several of them, so classifying it as undecodable would discard a photo on
+    evidence about the machine. The status is cv2's own — measured on this path
+    as ``code == -4`` with ``err == "Failed to allocate 147000000 bytes"``.
+    """
+    with _capped_address_space(), pytest.raises(DecoderOutOfMemory) as caught:
+        decode_rgb(wide_png, max_image_pixels=50_000_000)
+
+    cause = caught.value.__cause__
+    assert isinstance(cause, cv2.error)
+    assert cause.code == cv2.Error.StsNoMem
+
+
 def test_a_decoder_that_raises_is_undecodable(monkeypatch: pytest.MonkeyPatch) -> None:
     """``imdecode`` raising is a refusal of the bytes, not an untyped escape.
 
@@ -218,7 +328,13 @@ def test_a_decoder_that_raises_is_undecodable(monkeypatch: pytest.MonkeyPatch) -
     """
 
     def exploding(*args: Any, **kwargs: Any) -> Any:
-        raise cv2.error("the decoder refused the stream")
+        error = cv2.error("the decoder refused the stream")
+        # Stated rather than inherited: a constructed ``cv2.error`` takes
+        # whatever the last real one left in cv2's error state, so without this
+        # the test would classify whatever ran before it — the memory status
+        # driven by the test above, for one.
+        error.code = cv2.Error.StsError
+        raise error
 
     monkeypatch.setattr(cv2, "imdecode", exploding)
 

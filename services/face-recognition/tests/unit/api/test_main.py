@@ -66,6 +66,7 @@ _ERROR_CODES = (
     "image_too_many_pixels",
     "unreadable_image",
     "unknown_image_size",
+    "decoder_out_of_memory",
     "no_face_detected",
     "multiple_faces_detected",
     "inference_failed",
@@ -476,6 +477,18 @@ def _a_body_the_decoder_cannot_read(
     return data[: len(data) // 2]
 
 
+def _out_of_memory_decoder(*args: Any, **kwargs: Any) -> Any:
+    """A decoder failing the way cv2 fails when the raster will not fit.
+
+    The status is cv2's own (measured as ``-4`` on a real allocation failure);
+    it is set here because a constructed ``cv2.error`` inherits whatever the last
+    real one left behind.
+    """
+    error = cv2.error("Failed to allocate 147000000 bytes")
+    error.code = cv2.Error.StsNoMem
+    raise error
+
+
 def _no_face(engine: StubEngine, repository: StubRepository, app: FastAPI) -> bytes:
     engine.faces = []
     return _png_bytes(_rgb())
@@ -549,6 +562,30 @@ def test_each_failure_maps_to_its_own_status_and_code(
     assert response.json()["code"] == expected_code
     assert response.json()["detail"]  # a human-readable reason travels with the code
     assert set(response.json()).isdisjoint(_SUCCESS_FIELDS)
+
+
+def test_a_decoder_that_cannot_allocate_answers_503(
+    monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
+    engine: StubEngine,
+    repository: StubRepository,
+    rsa_keys,
+) -> None:
+    """The one decode failure that is the server's, not the upload's.
+
+    A raster that did not fit is a condition about this machine — the same
+    request may succeed on a retry — so it answers 503 with its own code rather
+    than a 400 telling the client its photo is bad.
+    """
+    monkeypatch.setattr(cv2, "imdecode", _out_of_memory_decoder)
+
+    response = _post(client, image=_png_bytes(_rgb()), token=_token(rsa_keys[0]))
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "decoder_out_of_memory"
+    assert set(response.json()).isdisjoint(_SUCCESS_FIELDS)
+    assert engine.images == []
+    assert repository.user_ids == []
 
 
 def test_a_persistence_failure_reports_an_error_and_never_a_success_body(

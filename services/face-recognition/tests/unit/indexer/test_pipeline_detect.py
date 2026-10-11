@@ -30,8 +30,10 @@ import pytest
 from PIL import Image
 
 from config import Config, config
+from imaging.decode import DecoderOutOfMemory
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceEngine, InferenceError
 from indexer.pipeline import (
+    DecoderOutOfMemoryError,
     ImageTooManyPixelsError,
     InvalidEmbeddingError,
     InvalidImageError,
@@ -89,6 +91,34 @@ def _half_png_bytes() -> bytes:
     """A PNG truncated inside its data stream: the header parses, the image does not."""
     data = _png_bytes(_rgb())
     return data[: len(data) // 2]
+
+
+def _half_jpeg_bytes() -> bytes:
+    """A JPEG cut where Pillow's *parse* is what refuses it — ``OSError``, not a decode.
+
+    The JPEG handler reads past the marker it identifies the format by, so a cut
+    file raises from ``Image.open`` itself, and that refusal has to be typed here
+    rather than escaping as a bare ``OSError``.
+    """
+    image = np.zeros((64, 64, 3), dtype=np.uint8)
+    image[:, :, 0], image[:, :, 1], image[:, :, 2] = 200, 20, 30
+    encoded, buffer = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    assert encoded, "the fixture image must encode"
+    data = buffer.tobytes()
+    return data[: len(data) // 2]
+
+
+def _out_of_memory_decoder(*args: Any, **kwargs: Any) -> Any:
+    """A decoder failing the way cv2 fails when the raster will not fit.
+
+    The status is cv2's own, set on the exception because a constructed
+    ``cv2.error`` inherits whatever the last real one left behind. The shared
+    module's own test drives the genuine allocation failure under a capped
+    address space; this one is here to pin the mapping this layer adds to it.
+    """
+    error = cv2.error("Failed to allocate 147000000 bytes")
+    error.code = cv2.Error.StsNoMem
+    raise error
 
 
 def _vector(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> np.ndarray:
@@ -197,20 +227,35 @@ def decode_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         (InvalidEmbeddingError, "invalid_embedding"),
     ],
 )
-def test_every_failure_is_typed_permanent_and_named(error: type[PipelineError], code: str) -> None:
+def test_every_permanent_failure_is_typed_permanent_and_named(
+    error: type[PipelineError], code: str
+) -> None:
     """The consumer classifies by the type it caught and records the code.
 
-    All four are deterministic — bytes that will not decode, a size that cannot
+    These four are deterministic — bytes that will not decode, a size that cannot
     be established, a header past the cap and a vector the index cannot hold all
     answer the same way on a redelivery — so a retry buys nothing and the
-    message is deleted instead. The one failure that is not this family's to
-    report is the engine's own, and the module documents the polarity the
-    consumer applies to it.
+    message is deleted instead. The two failures that are *not* this family's to
+    report are the engine's own and the decoder's memory failure, and the module
+    documents the polarity the consumer applies to each.
     """
     assert issubclass(error, PipelineError)
     assert PipelineError.permanent is True
     assert error.permanent is True
     assert error.code == code
+
+
+def test_the_decode_memory_failure_is_the_one_that_is_retryable() -> None:
+    """A machine that could not give the decoder the raster is not a verdict on the photo.
+
+    The same bytes may decode on a worker holding fewer rasters, so this failure
+    says ``permanent = False`` — the shape ``TransientStorageError`` sets, and
+    the whole claim a consumer reads off the type. Marking it permanent would
+    discard a user's photo on evidence about the machine.
+    """
+    assert issubclass(DecoderOutOfMemoryError, PipelineError)
+    assert DecoderOutOfMemoryError.code == "decoder_out_of_memory"
+    assert DecoderOutOfMemoryError.permanent is False
 
 
 def test_the_failure_codes_are_distinct() -> None:
@@ -219,9 +264,10 @@ def test_the_failure_codes_are_distinct() -> None:
         UnknownImageSizeError.code,
         ImageTooManyPixelsError.code,
         InvalidEmbeddingError.code,
+        DecoderOutOfMemoryError.code,
     }
 
-    assert len(codes) == 4
+    assert len(codes) == 5
 
 
 # ── Detection and per-face embedding ──────────────────────────────────────────
@@ -493,6 +539,50 @@ def test_a_body_the_decoder_cannot_read_is_an_invalid_image(
     assert engine.images == []
 
 
+def test_a_file_the_header_parser_finds_broken_is_an_invalid_image(
+    engine: StubEngine, settings: Config
+) -> None:
+    """Pillow's refusal to parse a cut file is this stage's "not an image", not its
+    "size unknown" one: the parser identified the format and found the file
+    broken, which is evidence about the bytes.
+
+    Regression guard for the clause itself: with ``OSError`` uncought this
+    escapes as a bare ``builtins.OSError`` — a failure with no code, permanent
+    flag or place in the taxonomy the consumer classifies by.
+    """
+    with pytest.raises(InvalidImageError) as caught:
+        detect_faces(_half_jpeg_bytes(), engine=engine, settings=settings)
+
+    assert caught.value.code == "invalid_image"
+    assert caught.value.permanent is True
+    assert engine.images == []
+
+
+def test_a_decoder_that_runs_out_of_memory_is_retryable(
+    monkeypatch: pytest.MonkeyPatch, engine: StubEngine, settings: Config
+) -> None:
+    """An allocation failure is transient here, unlike every other decode failure.
+
+    The photo is not the problem — the worker's memory is — so the message is
+    left for redelivery rather than deleted, and a retry that cannot succeed
+    ends up in the DLQ where a person sees it.
+    """
+    monkeypatch.setattr(cv2, "imdecode", _out_of_memory_decoder)
+
+    with pytest.raises(DecoderOutOfMemoryError) as caught:
+        detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
+
+    assert caught.value.code == "decoder_out_of_memory"
+    assert caught.value.permanent is False
+    # The chain says where the polarity came from: the shared decode classified
+    # cv2's status, and this layer is what turned it transient.
+    cause = caught.value.__cause__
+    assert isinstance(cause, DecoderOutOfMemory)
+    assert isinstance(cause.__cause__, cv2.error)
+    assert cause.__cause__.code == cv2.Error.StsNoMem
+    assert engine.images == []
+
+
 def test_a_decompression_bomb_header_is_refused_as_too_many_pixels(
     monkeypatch: pytest.MonkeyPatch, engine: StubEngine, settings: Config
 ) -> None:
@@ -537,7 +627,7 @@ def test_an_image_at_the_pixel_cap_is_not_refused(engine: StubEngine) -> None:
 
 
 def test_an_oversize_header_is_refused_before_the_decoder_runs(
-    monkeypatch: pytest.MonkeyPatch, engine: StubEngine
+    decode_spy: list[int], engine: StubEngine
 ) -> None:
     """The cap is applied to the declared size, before a decoder allocates a raster.
 
@@ -546,21 +636,13 @@ def test_an_oversize_header_is_refused_before_the_decoder_runs(
     building the bitmap. Decoding is spied on to make that ordering observable:
     "``imdecode`` never ran" is what "no raster was allocated" means here.
     """
-    decoded: list[int] = []
-    real_imdecode = cv2.imdecode
-
-    def imdecode_spy(buffer: np.ndarray, *args: Any, **kwargs: Any) -> Any:
-        decoded.append(buffer.size)
-        return real_imdecode(buffer, *args, **kwargs)
-
-    monkeypatch.setattr(cv2, "imdecode", imdecode_spy)
     settings = config.model_copy(update={"max_image_pixels": 100})
 
     with pytest.raises(ImageTooManyPixelsError) as caught:
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
     assert caught.value.code == "image_too_many_pixels"
-    assert decoded == []
+    assert decode_spy == []
     assert engine.images == []
 
 

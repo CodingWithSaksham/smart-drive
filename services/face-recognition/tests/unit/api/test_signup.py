@@ -31,6 +31,7 @@ from starlette.datastructures import UploadFile
 
 from api import signup
 from api.exceptions import (
+    DecoderOutOfMemoryError,
     ImageTooLargeError,
     ImageTooManyPixelsError,
     InferenceFailedError,
@@ -81,6 +82,39 @@ def _png_bytes(image: np.ndarray) -> bytes:
 def _upload(data: bytes, *, filename: str = "face.png") -> UploadFile:
     """An upload over ``data``, shaped like the one a multipart route hands over."""
     return UploadFile(io.BytesIO(data), filename=filename, size=len(data))
+
+
+def _half_png() -> bytes:
+    """A PNG cut inside its data stream: the header parses, the decoder refuses it."""
+    data = _png_bytes(_rgb())
+    return data[: len(data) // 2]
+
+
+def _half_jpeg() -> bytes:
+    """A JPEG cut where Pillow's own parse refuses it — ``OSError``, before cv2.
+
+    Measured across 59 cut points in six formats: every file Pillow refused this
+    way was refused by cv2 as well, so the upload is broken rather than merely
+    unmeasurable.
+    """
+    image = np.zeros((64, 64, 3), dtype=np.uint8)
+    image[:, :, 0], image[:, :, 1], image[:, :, 2] = 200, 20, 30
+    encoded, buffer = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    assert encoded, "the fixture image must encode"
+    data = buffer.tobytes()
+    return data[: len(data) // 2]
+
+
+def _out_of_memory_decoder(*args: Any, **kwargs: Any) -> Any:
+    """A decoder failing the way cv2 fails when the raster will not fit.
+
+    The status is cv2's own (measured as ``-4`` on a real allocation failure);
+    it is set here because a constructed ``cv2.error`` inherits whatever the last
+    real one left behind.
+    """
+    error = cv2.error("Failed to allocate 147000000 bytes")
+    error.code = cv2.Error.StsNoMem
+    raise error
 
 
 def _vector(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> np.ndarray:
@@ -369,20 +403,51 @@ async def test_bytes_whose_size_cannot_be_established_are_rejected_with_their_ow
     assert repository.calls == []
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(_half_png(), id="png-cut-in-its-data"),
+        pytest.param(_half_jpeg(), id="jpeg-cut-in-its-header"),
+    ],
+)
 async def test_a_body_the_decoder_cannot_read_is_rejected_as_unreadable(
-    engine: StubEngine, repository: StubRepository, session: AsyncMock
+    data: bytes, engine: StubEngine, repository: StubRepository, session: AsyncMock
 ) -> None:
-    """The header parsed, so the size was established — the data does not decode.
+    """The data does not decode, which is the separation from the failure above.
 
-    A PNG truncated inside its data stream is the separation between this failure
-    and the one above: the pixel cap answered, so the upload is refused for what
-    it holds rather than for what could not be measured.
+    A PNG cut inside its data stream reaches the decoder and comes back refused;
+    a JPEG cut where Pillow's own parse refuses it never gets that far. Both are
+    about the file — the parser identified the format and found it broken, or
+    the cap answered and the decoder refused — so both are ``unreadable_image``
+    rather than ``unknown_image_size``, which is about what could not be
+    measured.
     """
-    data = _png_bytes(_rgb())
     with pytest.raises(UnreadableImageError) as caught:
-        await _register(_upload(data[: len(data) // 2]), engine=engine, session=session)
+        await _register(_upload(data), engine=engine, session=session)
 
     assert caught.value.code == "unreadable_image"
+    assert engine.images == []
+    assert repository.calls == []
+
+
+async def test_a_decoder_that_runs_out_of_memory_is_reported_as_a_server_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: StubEngine,
+    repository: StubRepository,
+    session: AsyncMock,
+) -> None:
+    """The upload is fine; the machine could not build the raster this time.
+
+    A client-side refusal would be a lie and a retry would be pointless: there is
+    its own failure for it, the one this layer maps to 503, because the same
+    request may well succeed on a less-loaded server.
+    """
+    monkeypatch.setattr(cv2, "imdecode", _out_of_memory_decoder)
+
+    with pytest.raises(DecoderOutOfMemoryError) as caught:
+        await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
+
+    assert caught.value.code == "decoder_out_of_memory"
     assert engine.images == []
     assert repository.calls == []
 
@@ -826,6 +891,7 @@ def test_every_failure_carries_a_distinct_machine_readable_code() -> None:
         ImageTooManyPixelsError.code,
         UnreadableImageError.code,
         UnknownImageSizeError.code,
+        DecoderOutOfMemoryError.code,
         NoFaceDetectedError.code,
         MultipleFacesDetectedError.code,
         InvalidEmbeddingError.code,
@@ -838,6 +904,7 @@ def test_every_failure_carries_a_distinct_machine_readable_code() -> None:
         "image_too_many_pixels",
         "unreadable_image",
         "unknown_image_size",
+        "decoder_out_of_memory",
         "no_face_detected",
         "multiple_faces_detected",
         "invalid_embedding",
@@ -851,6 +918,7 @@ def test_every_failure_carries_a_distinct_machine_readable_code() -> None:
             ImageTooManyPixelsError,
             UnreadableImageError,
             UnknownImageSizeError,
+            DecoderOutOfMemoryError,
             NoFaceDetectedError,
             MultipleFacesDetectedError,
             InvalidEmbeddingError,

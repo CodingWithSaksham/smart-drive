@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 # parameter unresolved.
 from api.deps import ConfigDep, CurrentUserIdDep, FaceEngineDep, SessionDep  # noqa: TC001
 from api.exceptions import (
+    DecoderOutOfMemoryError,
     ImageTooLargeError,
     ImageTooManyPixelsError,
     InferenceFailedError,
@@ -59,6 +60,7 @@ _STATUS_BY_ERROR: dict[type[SignupError], int] = {
     NoFaceDetectedError: status.HTTP_422_UNPROCESSABLE_CONTENT,
     MultipleFacesDetectedError: status.HTTP_422_UNPROCESSABLE_CONTENT,
     InferenceFailedError: status.HTTP_503_SERVICE_UNAVAILABLE,
+    DecoderOutOfMemoryError: status.HTTP_503_SERVICE_UNAVAILABLE,
     InvalidEmbeddingError: status.HTTP_500_INTERNAL_SERVER_ERROR,
     PersistenceFailedError: status.HTTP_500_INTERNAL_SERVER_ERROR,
 }
@@ -96,8 +98,8 @@ second row.
 Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
 
 * `400` `unreadable_image` / `unknown_image_size` — the upload is not an image
-  this service can decode, or its size could not be established, so the pixel
-  limit could not be applied before a decoder would have allocated the raster
+  this service can read, or its format was not identified, so nothing could
+  bound its size before a decoder would have allocated the raster
 * `401` — no token, an expired one, a refresh token, or one whose `sub` names no
   user this service can write against; refused by the auth gate, or by the
   identity it leaves behind, before the upload is looked at. Every 401 carries
@@ -110,7 +112,9 @@ Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
 * `500` `invalid_embedding` / `persistence_failed` / `registration_failed` — the
   engine produced an unstorable vector, the write failed, or the failure has no
   status of its own
-* `503` `inference_failed` — the face engine could not process the image
+* `503` `inference_failed` / `decoder_out_of_memory` — the face engine could not
+  process the image, or the server could not allocate room for it; both are
+  worth retrying
 """
 
 
@@ -123,8 +127,8 @@ Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
     responses={
         400: {
             "model": ErrorResponse,
-            "description": "The upload is not a decodable image, or its size could not be "
-            "established and so could not be bounded before decoding.",
+            "description": "The upload is not an image this service can read, or its format "
+            "was not identified and so its size could not be bounded before decoding.",
         },
         401: {
             "description": "No token, an expired or invalid one, a refresh token, or one whose "
@@ -148,8 +152,8 @@ Failures answer with a status and a body of `{{"code": ..., "detail": ...}}`:
         },
         503: {
             "model": ErrorResponse,
-            "description": "The face engine could not process the image; the request is "
-            "worth retrying.",
+            "description": "The face engine could not process the image, or the server "
+            "could not allocate room for it; the request is worth retrying.",
         },
     },
 )

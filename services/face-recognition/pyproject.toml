@@ -23,8 +23,9 @@ dependencies = [
     # numpy 2.5 requires Python >= 3.12; this service runs on 3.11.
     "numpy==2.4.6",
     "opencv-python-headless>=5.0.0.93",
-    # api/signup.py opens the upload with PIL directly for the header-size and
-    # pixel checks; face_recognition only pulls it in transitively.
+    # imaging/decode.py opens the bytes with PIL directly to answer the declared
+    # size before anything decodes them; face_recognition only pulls it in
+    # transitively.
     "pillow>=12.3.0",
     "face_recognition>=1.3.0",
     "face-recognition-models",

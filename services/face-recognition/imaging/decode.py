@@ -20,6 +20,15 @@ The conversion is unconditional and lives here for the reason the engine
 refuses to guess it: ``imdecode`` hands back BGR, the engine takes RGB, and the
 two cannot be told apart by inspection, so a guess would change the embedding
 without saying so.
+
+One decode failure is not about the bytes at all. When the decoder cannot
+*allocate* the raster, that is a condition about the machine: the same photo may
+decode on a worker that is not already holding several rasters of its own,
+which is why it is :class:`DecoderOutOfMemory` and not
+:class:`UndecodableImage`. Marking it permanently bad would discard a user's
+photo on evidence about the machine; as a retryable failure, a retry that
+genuinely cannot succeed exhausts the caller's redrive policy and lands where a
+person sees it.
 """
 
 from __future__ import annotations
@@ -30,22 +39,40 @@ import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
+# The statuses OpenCV reports for an allocation it could not satisfy.
+# ``StsNoMem`` is measured on the path that matters: a 7000x7000 PNG decoded with
+# the process's address space held just above what it already used raises
+# ``cv2.error`` with ``code == -4`` and ``err == "Failed to allocate 147000000
+# bytes"``. Of the 29 ``cv2.Error.Sts*`` constants it is the only one that means
+# "this machine could not give the decoder memory": ``StsBadMemBlock`` (-214) is
+# an internal invariant about a block that no retry changes, and ``StsNullPtr``
+# (-27) is a caller bug. The ``getattr`` is because the comparison is the whole
+# classification — a raised shape with no ``code`` must fall to the "undecodable"
+# side rather than turning into an ``AttributeError`` out of a handler.
+_OUT_OF_MEMORY_STATUSES = frozenset({cv2.Error.StsNoMem})
+
 
 class DecodeError(Exception):
-    """Base of the three failures this module raises.
+    """Base of the four failures this module raises.
 
     No ``code`` and no ``permanent``: those are each caller's vocabulary — the
     API maps these to HTTP statuses, the indexer maps them to the
     permanent/transient split its queue consumer acts on — so the translation
-    belongs at the call site, where the word means something.
+    belongs at the call site, where the word means something. That holds for
+    :class:`DecoderOutOfMemory` too, whose polarity is the opposite of the other
+    three and is the callers' to state.
     """
 
 
 class UndecodableImage(DecodeError):  # noqa: N818 — the family is named for the failure
-    """The bytes are not an image this decoder can read.
+    """The bytes are not a usable image.
 
-    The size was established and the data does not decode: truncated, corrupt,
-    or in a format the decoder has no codec for.
+    Two paths reach it. The header parser identified the format and found the
+    file broken before it would state a size — a JPEG cut in half reports
+    "Truncated File Read" — or the size was stated and the decoder refused the
+    data. Both are findings about the file, which is what separates this from
+    :class:`UnknownImageSize`: measured over 59 truncation cut points in six
+    formats, no file the parser refused this way was decoded by cv2 either.
     """
 
 
@@ -54,24 +81,38 @@ class TooManyPixels(DecodeError):  # noqa: N818 — the family is named for the 
 
 
 class UnknownImageSize(DecodeError):  # noqa: N818 — the family is named for the failure
-    """The image's size could not be established, so it cannot be bounded.
+    """The format was not identified, so no size was established and none can be bounded.
 
-    Pillow could not read the header, and that is a refusal rather than a
-    pass-through: the bytes may well be a valid image in a format Pillow does
-    not read — Radiance HDR is one cv2 decodes and Pillow cannot identify — and
-    handing it to a decoder that allocates the whole raster on the strength of a
-    header nobody read is how an unbounded bitmap gets built. It is *not* this
-    module's "not an image" failure: the file may decode perfectly well; what
-    cannot be done is proving the raster is within the limit before it exists.
+    Pillow did not recognise the file, and refusing rather than passing it down
+    is the point: the bytes may well be a valid image in a format Pillow does not
+    read — Radiance HDR is one cv2 decodes and Pillow cannot identify — and
+    handing that to a decoder which allocates the whole raster on the strength of
+    a header nobody read is how an unbounded bitmap gets built. It is *not* this
+    module's "not an image" failure either: nothing here established that the
+    file is bad, only that the raster could not be proven to be within the limit
+    before it existed.
+    """
+
+
+class DecoderOutOfMemory(DecodeError):  # noqa: N818 — the family is named for the failure
+    """The decoder could not allocate the raster it was about to build.
+
+    A condition about the machine rather than about the bytes: the same photo may
+    decode on a worker that is not already holding several rasters. It is
+    therefore the one decode failure whose callers may treat it as worth another
+    attempt, and it is the only one this module raises that says nothing about
+    the file.
     """
 
 
 # ponytail: this code was duplicated in api/signup.py and indexer/pipeline.py,
 # each copy carrying a note to extract it "when a third decoder appears, or the
-# first time one of the two guards changes without the other". The second clause
-# fired: a file Pillow cannot identify is now refused in both. The ceiling that
-# note named is spent rather than deferred — what would re-open the question is
-# a caller that needs a different order of checks, and there is none.
+# first time one of the two guards changes without the other". Neither clause
+# fired on its own — no third decoder of this kind appeared, and the one guard
+# that did change was changed in both copies at once. The extraction is a ruling
+# rather than a trigger: the alternative was making the same refusal twice, by
+# hand, in two layers. What would re-open the question is a caller that needs a
+# different order of checks, and there is none.
 def decode_rgb(data: bytes, *, max_image_pixels: int) -> np.ndarray:
     """``data`` decoded to ``HxWx3`` RGB, or refused before a raster is allocated.
 
@@ -85,6 +126,8 @@ def decode_rgb(data: bytes, *, max_image_pixels: int) -> np.ndarray:
     try:
         decoded = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
     except cv2.error as exc:
+        if getattr(exc, "code", None) in _OUT_OF_MEMORY_STATUSES:
+            raise DecoderOutOfMemory("the decoder could not allocate the image") from exc
         raise UndecodableImage("the image could not be decoded") from exc
 
     if decoded is None:
@@ -106,7 +149,14 @@ def _check_declared_pixels(data: bytes, max_image_pixels: int) -> None:
     without allocating the raster, which is what makes the cap a refusal rather
     than a measurement. Every way that parse can fail is a refusal of its own —
     a file Pillow will not identify has no size this module can check, and
-    leaving it to cv2 is the one path where the cap never answers at all.
+    leaving it to cv2 is the one path where the cap never answers at all — and
+    the refusal is typed by what the parser's failure said about the file rather
+    than by which clause caught it.
+
+    ``UnidentifiedImageError`` is a subclass of ``OSError``, so its clause has to
+    come first: an unrecognised format is the one failure of the four that leaves
+    the file's own validity unproven, and it would otherwise be classified as
+    broken by the broader clause below it.
     """
     try:
         with Image.open(io.BytesIO(data)) as image:
@@ -115,10 +165,14 @@ def _check_declared_pixels(data: bytes, max_image_pixels: int) -> None:
         raise TooManyPixels(
             f"the image declares more pixels than the {max_image_pixels} limit"
         ) from exc
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, ValueError) as exc:
         raise UnknownImageSize(
-            "the image's size could not be established, so it cannot be bounded before decoding"
+            "the image's format was not identified, so its size could not be established"
         ) from exc
+    except OSError as exc:
+        # What a plugin raises when it engaged with the format and found the
+        # stream cut short or corrupt: a named brokenness, not an unknown.
+        raise UndecodableImage("the image could not be decoded") from exc
 
     if width * height > max_image_pixels:
         raise TooManyPixels(

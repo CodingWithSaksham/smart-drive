@@ -33,17 +33,19 @@ class ImageTooManyPixelsError(SignupError):
 
 
 class UnreadableImageError(SignupError):
-    """The bytes are not an image this service can decode.
+    """The bytes are not a usable image.
 
-    The size was established and the data does not decode: truncated, corrupt, or
-    in a format the decoder has no codec for.
+    The header parser identified the format and found the file broken — a cut
+    JPEG, a corrupt stream — or the size was established and the decoder refused
+    the data. Either way the upload itself is the problem, which is what the
+    client acts on.
     """
 
     code = "unreadable_image"
 
 
 class UnknownImageSizeError(SignupError):
-    """The upload's size could not be established, so its pixels cannot be bounded.
+    """The upload's format was not identified, so its pixels cannot be bounded.
 
     Deliberately not ``UnreadableImageError``: the file may be a decodable image
     in a format the header parser does not read, and telling the client it is
@@ -81,6 +83,20 @@ class InferenceFailedError(SignupError):
     """
 
     code = "inference_failed"
+
+
+class DecoderOutOfMemoryError(SignupError):
+    """The decoder could not allocate the upload's raster.
+
+    The one decode failure that is the server's rather than the upload's: the
+    photo may be perfectly good and the machine too loaded to hold one more
+    bitmap, so the client is told to come back rather than that its file is bad —
+    and a retry on a less-loaded server may well succeed. It answers under a code
+    of its own so that telling "your file is broken" apart from "we were full"
+    does not depend on reading a message.
+    """
+
+    code = "decoder_out_of_memory"
 
 
 class PersistenceFailedError(SignupError):
