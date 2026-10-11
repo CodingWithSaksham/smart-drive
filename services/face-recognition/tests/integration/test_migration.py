@@ -141,8 +141,9 @@ def test_check_constraint_refuses_a_127_dimension_embedding(connection: Connecti
         connection.execute(insert(UserFaceEmbedding).values(**_embedding_row(uuid4(), 127)))
 
 
+@pytest.mark.usefixtures("migrated")
 def test_downgrade_then_upgrade_round_trip_succeeds(
-    migrated: Engine, alembic_config: AlembicConfig
+    alembic_config: AlembicConfig,
 ) -> None:
     """``upgrade → downgrade → upgrade``, on the one database.
 
