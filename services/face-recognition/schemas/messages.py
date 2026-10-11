@@ -45,7 +45,7 @@ from typing import ClassVar, Final, Literal, TypeVar
 # unresolved forward reference and the first parse would raise PydanticUserError.
 from uuid import UUID  # noqa: TC003
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 # The version both messages declare. Each model spells it as a `Literal`, which
 # is what a checker reads, and every fixture is asserted against this name — so
@@ -159,12 +159,21 @@ class Match(BaseModel):
     distance is the index's cosine comparison — **lower is better** — and it is
     not a confidence, which dlib does not produce: calling a distance one would
     invert what it means.
+
+    The distance is a finite number. ``float`` would also admit NaN and the
+    infinities, and pydantic serialises all three to ``null`` in JSON — a body
+    this contract's own :func:`parse_result_message` refuses — so a match built
+    with one could not be read back once it was on the queue, after the producer
+    had already recorded the job as finished. Refusing the value here is what
+    keeps the two directions of the contract consistent, and it is a property of
+    the wire rather than of the index: the matching stage's distances are finite
+    already, because the vectors it compares are.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     user_id: UUID
-    distance: float
+    distance: float = Field(allow_inf_nan=False)
 
 
 class ResultMessage(BaseModel):

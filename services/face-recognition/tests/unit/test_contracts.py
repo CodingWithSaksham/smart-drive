@@ -16,12 +16,13 @@ fixtures carry that weight instead.
 from __future__ import annotations
 
 import json
+from math import inf, nan
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from schemas.messages import (
     SCHEMA_VERSION,
@@ -396,6 +397,38 @@ def test_the_score_is_a_distance_and_never_a_confidence() -> None:
     assert "distance" in set(_json_keys(_load("result_valid.json")))
     for name in (*_VALID, *_REFUSALS):
         assert "confidence" not in set(_json_keys(_load(name))), name
+
+
+@pytest.mark.parametrize("value", [nan, inf, -inf], ids=["nan", "inf", "-inf"])
+def test_a_non_finite_distance_is_refused(value: float) -> None:
+    """A distance is a number, and the three floats that are not one are refused.
+
+    ``float`` admits NaN and both infinities, and pydantic serialises all three
+    to ``null`` in JSON — so a match built with one would publish a body this
+    contract's own parser rejects, and the failure would land on the far side of
+    the consumer: the result is on the queue, the input message has been
+    acknowledged, Events refuses the body as a contract failure, and the job
+    produces nothing usable with nobody told. Refusing the value where it enters
+    is what keeps the contract's two directions consistent with each other.
+    """
+    with pytest.raises(ValidationError):
+        Match(user_id=UUID(int=1), distance=value)
+
+
+def test_a_null_distance_in_a_body_is_refused_like_any_other_bad_field() -> None:
+    """The shape a non-finite distance serialised to — ``null`` — is not a number.
+
+    This is the receiving half of the same rule: a producer that had let a NaN
+    through would have published exactly this body, and the consumer must refuse
+    it rather than read ``null`` as a distance.
+    """
+    payload = _load("result_valid.json")
+    payload["matches"][0]["distance"] = None
+
+    with pytest.raises(ContractError) as raised:
+        parse_result_message(json.dumps(payload))
+
+    assert "distance" in str(raised.value)
 
 
 # ── what a failure may never carry ────────────────────────────────────────────
