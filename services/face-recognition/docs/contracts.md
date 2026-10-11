@@ -94,11 +94,13 @@ Queue: `SQS_RESULTS_QUEUE_URL`.
 | `error` | string or null | Required. `null` when the status is `completed`; the machine-readable failure `code` when it is `failed`. Never a human sentence. |
 | `processed_at` | integer | Required. Unix seconds. |
 
-`matches` is ordered by ascending `distance`, best first — that is the result
-assembler's rule rather than something this contract enforces, and it is what
-makes the list readable as a ranking. Which `error` code pairs with the
-`failed` status is the producer's obligation for the same reason; the model
-does not cross-check the two fields.
+`matches` is ordered by ascending `distance`, best first — that is
+`indexer/matching.py`'s rule rather than something this contract enforces, and
+it is what makes the list readable as a ranking. `indexer/results.py` publishes
+the list as it receives it, so the ordering is applied in exactly one place: a
+re-sort belongs in `matching.py`, not in the publisher. Which `error` code pairs
+with the `failed` status is the producer's obligation for the same reason; the
+model does not cross-check the two fields.
 
 **A result is published for every terminal outcome.** A photo with no faces
 (`result_valid_no_matches.json`) and a photo whose faces match nobody
@@ -119,6 +121,11 @@ or derived into a `confidence`, which would rank in the opposite direction
 (issues #15 and #25) — a consumer that read one as the other would invert every
 match. The tests assert both halves of that rule: `distance` is present, and no
 field, nested model or fixture carries `confidence`.
+
+It is also a **finite** number. NaN and the two infinities are refused where a
+match is built (`Match` sets `allow_inf_nan=False`), because all three would
+serialise to `null` — a body this document's own parser refuses — so a match
+carrying one could not be read back off the queue.
 
 A match carries a user id and a distance and nothing else: no name, no image, no
 vector.
