@@ -1,0 +1,83 @@
+# The runnable stack: two processes from one image — the API and the worker.
+#
+# No infrastructure is defined here on purpose. Locally the dependencies come
+# from docker-compose.test.yml (pgvector + LocalStack), which stays this
+# service's dependency stack; a deployment points the same variables at its real
+# Postgres, SQS and B2. Every value below is the local default and every one of
+# them is overridable from the environment or from this directory's .env — the
+# file config.py already reads.
+#
+# The API publishes no host port: Caddy owns the edge and proxies /api/faces/*
+# here over the project's default network (see caddy/Caddyfile).
+
+x-face-recognition: &face-recognition
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: face-recognition:latest
+  restart: unless-stopped
+  networks:
+    # `default` is what makes the API routable: the root compose gives Caddy no
+    # network of its own, so Caddy sits on the project's default network.
+    # `smartdrive` is where the rest of the stack lives — above all
+    # auth-service, whose JWKS endpoint this service verifies tokens against.
+    - default
+    - smartdrive
+  environment:
+    # PostgreSQL. This service needs the `vector` extension, so it is a
+    # pgvector-enabled instance rather than the plain postgres the Go services
+    # share.
+    POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg://smartdrive:smartdrive@postgres:5432/smartdrive}
+    # SQS. SQS_ENDPOINT_URL is what points the client at LocalStack; leave it
+    # unset against real AWS so the SDK builds the regional endpoint itself.
+    SQS_JOB_QUEUE_URL: ${SQS_JOB_QUEUE_URL:-http://localstack:4566/000000000000/job-queue}
+    SQS_RESULTS_QUEUE_URL: ${SQS_RESULTS_QUEUE_URL:-http://localstack:4566/000000000000/results-queue}
+    SQS_ENDPOINT_URL: ${SQS_ENDPOINT_URL:-http://localstack:4566}
+    SQS_REGION: ${SQS_REGION:-us-east-1}
+    # Face matching. Both are required settings with no default in config.py:
+    # the deployment owns the tolerance, because a default here would silently
+    # decide who matches whom.
+    MATCH_MAX_DISTANCE: ${MATCH_MAX_DISTANCE:-0.6}
+    MATCH_NEIGHBOURS: ${MATCH_NEIGHBOURS:-5}
+    # Object storage. No credentials are listed: aiobotocore reads its standard
+    # AWS_* variables and credential chain, which is how a deployment supplies
+    # them without a secret ever appearing in this file.
+    B2_BUCKET: ${B2_BUCKET:-smartdrive-photos}
+    S3_ALLOWED_BUCKETS: '${S3_ALLOWED_BUCKETS:-["smartdrive-photos"]}'
+    # Auth
+    JWKS_URL: ${JWKS_URL:-http://auth-service:8081/.well-known/jwks.json}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  # The API runs the image's own CMD (uvicorn main:app), which is what the
+  # Dockerfile exists to start by default.
+  api:
+    <<: *face-recognition
+    # /healthz answers without touching the database, the model or storage, so
+    # it is the probe that says the process is alive; start_period covers the
+    # dlib model load the lifespan performs before it serves.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import httpx; httpx.get('http://localhost:8000/healthz', timeout=5).raise_for_status()",
+        ]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+  # No healthcheck: the worker runs no HTTP server. Its readiness is the line it
+  # logs once the model is loaded, and a model that will not load exits the
+  # process non-zero instead of half-serving the queue.
+  worker:
+    <<: *face-recognition
+    command: ["python", "worker.py"]
+
+networks:
+  # Declared here as the sibling service files declare it, so a multi-file
+  # run resolves to a single instance. `default` needs no declaration.
+  smartdrive:
+    driver: bridge
