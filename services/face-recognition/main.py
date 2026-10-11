@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from api.routes.faces import router as faces_router
+from api.routes.health import router as health_router
 from auth.jwks import JWKSProvider
 from auth.middleware import AuthMiddleware
 from config import config
@@ -53,8 +54,4 @@ app = FastAPI(
 
 app.add_middleware(AuthMiddleware)
 app.include_router(faces_router)
-
-
-@app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+app.include_router(health_router)

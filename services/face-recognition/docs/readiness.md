@@ -1,0 +1,81 @@
+# Readiness: what each process reports, and how
+
+This service runs as two processes from one image: the API (`uvicorn main:app`)
+and the worker (`worker.py`). They answer the same question — *can this process
+do its job right now?* — in two different ways, because only one of them can be
+asked over a socket. This document is the contract on both, and
+`tests/unit/api/test_health.py` pins the API half of it.
+
+## The API — asked over HTTP
+
+Two endpoints, both served without a token:
+
+| Endpoint | Answers | Checks | Body |
+|---|---|---|---|
+| `GET /healthz` | `200`, always | nothing | `{"status": "ok"}` |
+| `GET /ready` | `200` when every check passes, `503` otherwise | the model is loaded; the database answers | `{"status": ..., "checks": {"model": bool, "database": bool}}` |
+
+**`/healthz` is liveness and reaches nothing.** It reads no singleton, opens no
+connection and loads nothing, so a database that is down, a model that never
+loaded and an object store that is unreachable are all states in which this
+process is still alive. That is the point: a liveness probe that fails on a
+dependency has a supervisor kill a process that was only waiting for that
+dependency.
+
+**`/ready` is readiness and reports on what the lifespan built.** The face
+model is loaded during startup (`initialize()`), so until that returns every
+registration would fail and "running" is not yet "ready"; the database's engine
+is lazy — creating it opens nothing — so its reachability is a question only a
+round-trip answers. Both checks run on every request and both are reported, so a
+process with two broken dependencies says so once rather than one at a time, and
+no verdict is remembered: a dependency that recovers is reported ready on the
+next probe rather than after a restart.
+
+**Both are unauthenticated**, and that is why neither body carries more than the
+verdict. They are members of `UNAUTHENTICATED_PATHS` in `auth/middleware.py`
+(membership is by exact path, so nothing routed below them inherits the
+exemption); a probe holds no token and could hold none, since one that had to
+authenticate could only report on the auth path. Nothing either one renders is
+a credential, a connection string, a host name, a user or a word about the model
+beyond whether it is loaded — the failure behind a `503` is precisely where all
+of those would otherwise leak, and it is reduced to `false`.
+
+## The worker — no HTTP server
+
+The worker runs no HTTP server: it has no port, so nothing can probe it over
+HTTP, and `/healthz` and `/ready` are the API process's endpoints rather than
+its own. What a deployment has instead:
+
+* **It logs its readiness once, at startup**, after the face model has loaded —
+  the same event the API's `/ready` reports, in the form a process with no
+  listener has: a line in the log.
+* **It exits non-zero when the model cannot load.** A worker that started with a
+  broken model would poll the queue and either acknowledge jobs it cannot
+  process — losing faces with no error anywhere — or fail every one of them
+  into the redrive path. Stopping at startup leaves the messages on the queue,
+  where a fixed worker finds them.
+* **Its readiness is therefore process-level**, not request-level: the process
+  is either running with a loaded model, or it is not running at all. Nothing
+  takes a worker in and out of rotation — a supervisor restarts it.
+
+The API's two probes say nothing about the worker and the worker answers nothing
+for the API: they are separate processes with separate dependencies, and one
+being ready is not evidence for the other.
+
+## Configuration is not a readiness state
+
+`config = Config()` runs while `config` is imported, and `main` imports it. A
+configuration this service cannot run with — a missing required setting, a
+match tolerance out of range — therefore stops the process *at startup*, before
+there is a server to answer `/ready` or a worker to poll a queue. There is no
+"unready" answer to a broken configuration and no endpoint that could give one;
+what a deployment sees is a container that exits. This is why the API's
+readiness checks name dependencies and not settings.
+
+## What is deliberately not checked
+
+Object storage is not part of either probe. A bucket that cannot be reached
+fails the job that needed the photo — a bounded, per-job failure with a retry
+and redrive policy (`docs/contracts.md`) — rather than the process, and a probe
+that took a process out of rotation over it would take out the registrations
+that never touch a bucket.

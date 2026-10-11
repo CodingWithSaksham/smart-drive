@@ -22,8 +22,11 @@ if TYPE_CHECKING:
     from fastapi import Request, Response
 
 # Served without a token. Membership is by exact path, so nothing nested under
-# an exempt path inherits the exemption.
-UNAUTHENTICATED_PATHS: frozenset[str] = frozenset({"/health"})
+# an exempt path inherits the exemption. The two probes are here because the
+# thing that calls them — an orchestrator's liveness check, a load balancer's
+# readiness check — holds no token and could hold none: a probe that has to
+# authenticate can only report on the auth path.
+UNAUTHENTICATED_PATHS: frozenset[str] = frozenset({"/healthz", "/ready"})
 
 
 def _bearer_token(request: Request) -> str:

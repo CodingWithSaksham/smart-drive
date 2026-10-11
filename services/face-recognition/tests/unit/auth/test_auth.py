@@ -137,13 +137,13 @@ def _build_app(server: _JwksServer, jwks_http: httpx.AsyncClient) -> FastAPI:
         # client would see it, which for a canonical id is the claim's own text.
         return {"user_id": str(user_id)}
 
-    @app.get("/health")
-    async def health() -> dict[str, str]:
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     # A path that merely *starts with* an unauthenticated one.
-    @app.get("/health/deep")
-    async def health_deep(user_id: CurrentUserIdDep) -> dict[str, str]:
+    @app.get("/healthz/deep")
+    async def healthz_deep(user_id: CurrentUserIdDep) -> dict[str, str]:
         return {"user_id": str(user_id)}
 
     # What the middleware itself left behind, read without a provider in the
@@ -481,9 +481,9 @@ async def test_auth_disabled_bypasses_verification_and_yields_no_identity(client
 async def test_only_the_listed_paths_are_unauthenticated(client):
     _, http, _ = client
 
-    assert "/health" in UNAUTHENTICATED_PATHS
-    assert (await http.get("/health")).status_code == 200
-    assert (await http.get("/health/deep")).status_code == 401
+    assert "/healthz" in UNAUTHENTICATED_PATHS
+    assert (await http.get("/healthz")).status_code == 200
+    assert (await http.get("/healthz/deep")).status_code == 401
 
 
 async def test_a_request_cannot_talk_its_way_past_verification(client):
