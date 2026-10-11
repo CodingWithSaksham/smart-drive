@@ -37,6 +37,7 @@ result, so this contract is asserted against the fixtures in
 from __future__ import annotations
 
 import json
+import re
 from typing import ClassVar, Final, Literal, TypeVar
 
 # Runtime import on purpose: pydantic resolves a model's annotations when it
@@ -56,11 +57,20 @@ SCHEMA_VERSION: Final = "1.0"
 # passes it straight through — so it is checked for on its own.
 _URL_SCHEME = "://"
 
-# How much of a string `schema_version` a failure may quote back. The sender
-# chooses what sits in that field, so the echo is bounded: long enough that an
-# operator can recognise a version during a rolling deploy, short enough that
-# nothing can ride out through it.
+# What a version looks like: `1.0`, `v3.1`, `1.2.0-rc1`, `1.0.0+build7`. Anchored
+# and narrow on purpose — the echo exists so an operator can read the version a
+# producer sent, so a value that is not one is a payload in the field's place and
+# is named rather than quoted. A length cap alone would not do: a credential in a
+# URL's userinfo sits inside the first few characters.
+_VERSION = re.compile(r"v?\d+(\.\d+){0,3}(?:[-+][0-9A-Za-z.]{1,16})?")
+
+# How much of a caller's text a failure may repeat. A field name is short by
+# nature and a version is bounded above; every position a sender can fill is
+# capped, so that none of them can carry a body out to a log.
 _MAX_VERSION_ECHO = 64
+_MAX_FIELD_NAME = 32
+_MAX_DESCRIBED_FIELDS = 3
+_MAX_DESCRIPTION = 256
 
 _Model = TypeVar("_Model", bound=BaseModel)
 
@@ -71,10 +81,13 @@ class ContractError(Exception):
     ``code`` is the stable, machine-readable name a consumer records — it is
     what a terminal ``failed`` result carries in its ``error`` field — and the
     message is for a human and is never parsed. Neither carries the body: an
-    offending body can be base64 image bytes or a signed URL. The one caller
-    value that reaches a failure is a string ``schema_version``, and only its
-    first :data:`_MAX_VERSION_ECHO` characters; a ``schema_version`` of any
-    other shape is named by its type and never shown.
+    offending body can be base64 image bytes or a signed URL.
+
+    Caller text reaches a failure only as a field name, and only up to
+    :data:`_MAX_FIELD_NAME` characters of it — a key is as long as its sender
+    likes, and a payload-sized one is not a name. ``schema_version`` is the one
+    value that may be echoed, and only when it is a version; see
+    :func:`_version_text`.
 
     ``permanent`` is a class attribute and it holds for the whole family. An
     unparseable body, a missing field, an unknown version and a location
@@ -204,12 +217,13 @@ def parse_result_message(body: str | bytes) -> ResultMessage:
 def _parse(model: type[_Model], body: str | bytes) -> _Model:
     """Decode ``body`` and validate it as ``model``, or refuse it permanently.
 
-    No value from the body reaches a failure, with the single bounded exception
-    of a string ``schema_version`` (see :func:`_version_text`). Pydantic's own
-    rendering of a validation error includes the input it refused, and an input
-    here can be a base64 photo or a signed URL; only which fields failed and how
-    is kept, and the underlying error is suppressed rather than chained so that a
-    printed traceback does not bring it back.
+    No value from the body reaches a failure. The two pieces of caller text that
+    can are both bounded where they are built — a field name in :func:`_describe`
+    and a version-shaped ``schema_version`` in :func:`_version_text`. Pydantic's
+    own rendering of a validation error includes the input it refused, and an
+    input here can be a base64 photo or a signed URL; only which fields failed
+    and how is kept, and the underlying error is suppressed rather than chained
+    so that a printed traceback does not bring it back.
 
     A body deep enough to exhaust the decoder's stack is refused here too: it is
     as unparseable as a truncated one, and a ``RecursionError`` escaping to the
@@ -239,33 +253,57 @@ def _parse(model: type[_Model], body: str | bytes) -> _Model:
         ) from None
 
 
-def _version_text(version: object) -> str:
-    """The declared version, as much of it as may safely be repeated.
+def _bounded(value: str, limit: int) -> str:
+    """``value``, cut at ``limit`` characters and marked when it was cut."""
+    return value if len(value) <= limit else f"{value[:limit]}..."
 
-    A string is quoted, truncated to :data:`_MAX_VERSION_ECHO` characters: a
-    version is what an operator needs when a producer deploys a contract this
-    service cannot read, and a version is short — so a long value here is a
-    payload being smuggled through the field. Any other JSON shape is named by
-    its type and not shown at all, because the field's name says nothing about
-    what a sender put in it.
+
+def _version_text(version: object) -> str:
+    """The declared version, quoted only when it is one.
+
+    A version is what an operator needs to read when a producer deploys a
+    contract this service cannot understand, so ``1.0``, ``v3.1`` and
+    ``1.2.0-rc1`` are quoted whole — truncated to :data:`_MAX_VERSION_ECHO`
+    characters only so an absurd number cannot make the failure long. Everything
+    else is named and not shown: another JSON shape, or a string that is not a
+    version, because the field's name says nothing about what a sender put in it
+    and a URL can carry credentials before any cap would bite.
     """
     if version is None:
         return "none"
-    if isinstance(version, str):
-        return repr(version[:_MAX_VERSION_ECHO])
-    return f"a JSON {type(version).__name__}"
+    if not isinstance(version, str):
+        return f"a JSON {type(version).__name__}"
+    if not _VERSION.fullmatch(version):
+        return "a string that is not a version"
+    return repr(_bounded(version, _MAX_VERSION_ECHO))
+
+
+def _field_path(loc: tuple[int | str, ...]) -> str:
+    """The failing field's path, with every step of it bounded.
+
+    For an extra field pydantic puts the sender's own key into ``loc``, so these
+    steps are caller text in the same way a value is — except that one of them
+    can be any length at all. Each is cut to :data:`_MAX_FIELD_NAME`, since a
+    name longer than that is a payload wearing a field's name.
+    """
+    return ".".join(_bounded(str(step), _MAX_FIELD_NAME) for step in loc) or "<body>"
 
 
 def _describe(exc: ValidationError) -> str:
     """Which fields failed and how — never what they held.
 
     The location and the message are all a caller acts on. ``input`` and ``ctx``
-    hold the offending value itself and are not read. Pydantic's messages are
-    templates over the failure rather than the value — the one character they
-    can quote is the one that stopped a UUID parsing, in the ``uuid_parsing``
-    message — so a body's photo, URL or vector does not come through here.
+    hold the offending value itself and are not read; the locations are bounded
+    by :func:`_field_path`, and how many of them are listed and how long the
+    sentence gets are bounded here, so a body full of long keys cannot add up to
+    itself. Pydantic's messages are templates over the failure rather than the
+    value — the one character they can quote is the one that stopped a UUID
+    parsing, in the ``uuid_parsing`` message.
     """
-    return "; ".join(
-        f"{'.'.join(str(part) for part in error['loc']) or '<body>'}: {error['msg']}"
-        for error in exc.errors()
+    errors = exc.errors()
+    described = "; ".join(
+        f"{_field_path(error['loc'])}: {error['msg']}" for error in errors[:_MAX_DESCRIBED_FIELDS]
     )
+    if len(errors) > _MAX_DESCRIBED_FIELDS:
+        described = f"{described}; and {len(errors) - _MAX_DESCRIBED_FIELDS} more"
+    return _bounded(described, _MAX_DESCRIPTION)

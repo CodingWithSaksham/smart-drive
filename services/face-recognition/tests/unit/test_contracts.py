@@ -53,10 +53,15 @@ _VALID = (
     "result_valid_nobody_matched.json",
 )
 
-# A failure is a sentence about the message, not a copy of it. The one caller
-# value that may be quoted back is a string `schema_version`, and only up to a
-# bounded length — anything longer than this means a value came out whole.
-_MAX_FAILURE_LENGTH = 256
+# A failure is a sentence about the message, not a copy of it. Caller text
+# reaches one only as a field name or a version-shaped `schema_version`, both
+# bounded in the module; anything approaching this length means something came
+# out whole — a body, a key, or a key's worth of image.
+_MAX_FAILURE_LENGTH = 512
+
+# The image that `job_base64_image.json` carries, reused as a *field name*: a
+# key is caller text too, and a name is a shorter walk to the same leak.
+_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
 
 class _Refusal(NamedTuple):
@@ -134,14 +139,17 @@ _REFUSALS: dict[str, _Refusal] = {
     "job_signed_url_in_schema_version.json": _Refusal(
         parse_job_message,
         UnknownSchemaVersionError,
-        "unsupported schema_version",
-        "schema_version is a presigned URL: a string is echoed, so it is bounded and "
-        "truncated rather than repeated whole",
+        "a string that is not a version",
+        "schema_version is a presigned URL: the echo admits a version and nothing else, "
+        "so a URL is named rather than quoted — a length cap would still carry "
+        "credentials that sit early in the value",
     ),
+    # The phrase names the failure, not the sender's key: a key is caller text,
+    # and that a short one is reported at all is asserted on its own below.
     "job_base64_image.json": _Refusal(
         parse_job_message,
         ContractError,
-        "image_base64",
+        "Extra inputs are not permitted",
         "the body carries the photo itself in an extra field; a job carries a location "
         "and nothing else",
     ),
@@ -427,14 +435,44 @@ def test_a_validation_failure_suppresses_the_pydantic_error() -> None:
     assert raised.value.__suppress_context__ is True
 
 
-def test_a_long_version_is_truncated_rather_than_copied_into_the_failure() -> None:
-    """A version is worth quoting; a payload under that key is not.
+@pytest.mark.parametrize(
+    "version", ["1.1", "2.0", "10", "v3.1", "1.2.0-rc1", "1.0.0+build7", "2.0.1-beta.3"]
+)
+def test_a_version_shaped_string_is_echoed_whole(version: str) -> None:
+    """A wrong version during a rolling deploy is what an operator needs to read.
 
-    The sender decides what sits in `schema_version`, so the quote is bounded:
-    an operator sees enough of a wrong version to recognise it, and a body
-    cannot ride into a log line through this field.
+    Every shape a release can put in this field stays readable — the echo is
+    gated on the value being a version, not on its length.
     """
-    version = "https://s3.us-west-004.backblazeb2.com/x?X-Amz-Signature=" + "6b1f" * 50_000
+    payload = _load("job_valid.json") | {"schema_version": version}
+
+    with pytest.raises(UnknownSchemaVersionError) as raised:
+        parse_job_message(json.dumps(payload))
+
+    assert version in str(raised.value)
+
+
+def test_a_credential_bearing_version_is_not_echoed_at_all() -> None:
+    """A cap shrinks a leak whose size the sender chooses; the shape gate removes it.
+
+    This value is *shorter* than any cap worth having, so truncation cannot be
+    what keeps the password out — only refusing to quote a non-version can.
+    """
+    version = "https://user:s3cr3t-p4ssword@example.test/1.0"
+    payload = _load("job_valid.json") | {"schema_version": version}
+
+    with pytest.raises(UnknownSchemaVersionError) as raised:
+        parse_job_message(json.dumps(payload))
+
+    text = str(raised.value)
+    assert "s3cr3t-p4ssword" not in text
+    assert version not in text
+    assert len(text) < _MAX_FAILURE_LENGTH
+
+
+def test_a_version_shaped_number_is_bounded_too() -> None:
+    """The shape gate admits a version; the cap keeps an absurd one from being long."""
+    version = "1." + "0" * 200_000
     payload = _load("job_valid.json") | {"schema_version": version}
 
     with pytest.raises(UnknownSchemaVersionError) as raised:
@@ -442,7 +480,67 @@ def test_a_long_version_is_truncated_rather_than_copied_into_the_failure() -> No
 
     text = str(raised.value)
     assert version not in text
-    assert "https://s3.us-west-004" in text, "a string version keeps a usable echo"
+    assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
+
+
+@pytest.mark.parametrize(
+    ("path", "key"),
+    [
+        pytest.param((), "A" * 5_000, id="top-level-five-thousand-character-key"),
+        pytest.param((), _BASE64, id="top-level-image-as-a-key"),
+        pytest.param(("matches", 0), "Z" * 3_000, id="inside-a-match-three-thousand"),
+    ],
+)
+def test_an_extra_field_cannot_smuggle_a_payload_through_its_name(
+    path: tuple[str | int, ...], key: str
+) -> None:
+    """An extra field is reported by the name the sender chose, and a name is caller text.
+
+    A five-thousand-character key is not a field name, it is a payload: the
+    failure would carry it — or an entire base64 image — out to whatever logs the
+    message, which is the same leak as a value echoed whole, reached through the
+    one part of a failure that is built by hand.
+    """
+    payload = _load("result_valid.json")
+    node = payload
+    for step in path:
+        node = node[step]
+    node[key] = 1
+
+    with pytest.raises(ContractError) as raised:
+        parse_result_message(json.dumps(payload))
+
+    text = str(raised.value)
+    assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
+    assert key not in text
+    # The whole sentence being short is not enough on its own: a bound on the
+    # total would still repeat the first couple of hundred characters of a long
+    # key, so what comes back is a *name* — cut at a short cap — or nothing.
+    assert key[:64] not in text
+
+
+def test_many_extra_fields_cannot_add_up_to_a_body() -> None:
+    """Each reported name is bounded, and so is the sentence that lists them."""
+    payload = _load("result_valid.json") | {f"{'K' * 3_000}{index}": 1 for index in range(50)}
+
+    with pytest.raises(ContractError) as raised:
+        parse_result_message(json.dumps(payload))
+
+    text = str(raised.value)
+    assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
+    assert "K" * 3_000 not in text
+
+
+def test_an_extra_field_is_named_when_the_name_is_a_name() -> None:
+    """The bound must not cost the diagnostic: a short key is still reported."""
+    payload = _load("result_valid.json") | {"image_base64": _BASE64}
+
+    with pytest.raises(ContractError) as raised:
+        parse_result_message(json.dumps(payload))
+
+    text = str(raised.value)
+    assert "image_base64" in text
+    assert _BASE64 not in text
     assert len(text) < _MAX_FAILURE_LENGTH
 
 
