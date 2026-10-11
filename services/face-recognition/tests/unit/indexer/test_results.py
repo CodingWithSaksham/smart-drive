@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import os
 import time
 from typing import Any
 from uuid import UUID
@@ -491,20 +490,27 @@ async def test_a_match_the_contract_does_not_recognise_is_refused_not_published(
 
 
 async def test_the_services_own_credentials_are_not_in_the_payload(
-    job: JobMessage, publisher: StubPublisher
+    job: JobMessage, publisher: StubPublisher, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The configured object-storage credentials stay where they belong.
 
-    The stage reads no configuration, and this asserts it on the wire bytes
-    against the values the test environment really carries: a result that had
+    The credentials the process carries are sentinels set here rather than
+    values read back from the environment: a test that searched ``os.environ``
+    would, on failure, print whatever the developer had exported — today the
+    conftest pins test values, but that is one edit away from a live key in a
+    test log. The sentinels really are in the environment for the duration of
+    the call, so this still asserts on the wire bytes that a result which had
     grown a debug field, a client or a location would show one of them.
     """
+    monkeypatch.setenv("B2_ACCESS_KEY_ID", "sentinel-access-key-id")
+    monkeypatch.setenv("B2_SECRET_ACCESS_KEY", "sentinel-secret-access-key")
+
     await publish_result(job, faces_detected=0, matches=[], publisher=publisher)
 
     _assert_absent(
         publisher.bodies[0],
-        os.environ["B2_SECRET_ACCESS_KEY"],
-        os.environ["B2_ACCESS_KEY_ID"],
+        "sentinel-access-key-id",
+        "sentinel-secret-access-key",
     )
 
 
