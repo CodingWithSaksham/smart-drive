@@ -1,63 +1,97 @@
-"""initial
+"""user face embeddings and processed jobs
 
 Revision ID: 001
 Revises:
 Create Date: 2026-10-09 19:16:00.000000
 
+The whole schema. It replaces the revision this service was first sketched
+around, whose tables (``event_photos``, ``event_faces``, ``user_profiles``)
+persisted event-face embeddings for a query-later index. The pipeline that
+shipped instead is transient: a face is matched against the registered users on
+the way through and only the result is published, so no event photo, crop or
+embedding is stored — and the service has never been deployed, so there is no
+database holding the old schema to migrate away from.
 """
-import pgvector.sqlalchemy
+
 import sqlalchemy as sa
 from alembic import op
+from pgvector.sqlalchemy import Vector
 from sqlalchemy.dialects import postgresql
 
-# Model dimension is finalized for dlib (128d)
-FINALIZED_EMBEDDING_DIM = 128
+# dlib's encoder returns 128-dimensional vectors. A different size is a new
+# revision, not an edit to this one.
+EMBEDDING_DIM = 128
 
 # revision identifiers, used by Alembic.
-revision = '001'
+revision = "001"
 down_revision = None
 branch_labels = None
 depends_on = None
 
+
 def upgrade() -> None:
-    # Ensure vector extension exists
-    op.execute('CREATE EXTENSION IF NOT EXISTS vector;')
+    op.execute("CREATE EXTENSION IF NOT EXISTS vector;")
 
-    op.create_table('event_photos',
-        sa.Column('event_id', sa.String(), nullable=False),
-        sa.Column('image_id', sa.String(), nullable=False),
-        sa.Column('image_url', sa.String(), nullable=False),
-        sa.Column('taken_at', sa.BigInteger(), nullable=True),
-        sa.Column('processed_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=True),
-        sa.PrimaryKeyConstraint('event_id', 'image_id')
+    op.create_table(
+        "user_face_embeddings",
+        sa.Column("user_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("embedding", Vector(EMBEDDING_DIM), nullable=False),
+        # What produced `embedding`: vectors are only comparable within one
+        # (model, version, preprocessing) triple, and this is what says which.
+        sa.Column("model_name", sa.Text(), nullable=False),
+        sa.Column("model_version", sa.Text(), nullable=False),
+        sa.Column("preprocessing_version", sa.Text(), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        # `user_id` is the primary key, so a user has one active embedding and
+        # registration replaces it. Deliberately not a foreign key: users are
+        # auth-service's, and this service never reads that database.
+        sa.PrimaryKeyConstraint("user_id"),
+        sa.CheckConstraint(f"vector_dims(embedding) = {EMBEDDING_DIM}", name="ck_embedding_dim"),
+    )
+    # Cosine, matching the distance the matcher searches with. HNSW over any
+    # other operator class would rank the same faces differently.
+    op.create_index(
+        "ix_user_face_embeddings_hnsw",
+        "user_face_embeddings",
+        ["embedding"],
+        postgresql_using="hnsw",
+        postgresql_ops={"embedding": "vector_cosine_ops"},
     )
 
-    op.create_table('user_profiles',
-        sa.Column('user_id', sa.String(), nullable=False),
-        sa.Column('embedding', pgvector.sqlalchemy.Vector(FINALIZED_EMBEDDING_DIM), nullable=True),
-        sa.PrimaryKeyConstraint('user_id')
-    )
-
-    op.create_table('event_faces',
-        sa.Column('id', postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column('event_id', sa.String(), nullable=False),
-        sa.Column('image_id', sa.String(), nullable=False),
-        sa.Column('face_index', sa.Integer(), nullable=False),
-        sa.Column('embedding', pgvector.sqlalchemy.Vector(FINALIZED_EMBEDDING_DIM), nullable=True),
-        sa.ForeignKeyConstraint(['event_id', 'image_id'], ['event_photos.event_id', 'event_photos.image_id'], ondelete='CASCADE'),
-        sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('event_id', 'image_id', 'face_index', name='uq_event_image_face')
-    )
-
-    # Create HNSW index
-    op.execute(
-        "CREATE INDEX idx_event_faces_embedding ON event_faces USING hnsw (embedding vector_l2_ops) WITH (m = 16, ef_construction = 64);"
+    # Durable job state: one row per consumed message, so a redelivery is seen
+    # as done rather than matched and published twice.
+    op.create_table(
+        "processed_jobs",
+        sa.Column("job_key", sa.Text(), nullable=False),
+        sa.Column("event_id", sa.Text(), nullable=False),
+        sa.Column("photo_id", sa.Text(), nullable=False),
+        sa.Column("status", sa.Text(), nullable=False),  # processing | completed | failed
+        # SQS message id of the published result; NULL until the match completes.
+        sa.Column("result_id", sa.Text(), nullable=True),
+        sa.Column(
+            "received_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
+        sa.PrimaryKeyConstraint("job_key"),
     )
 
 
 def downgrade() -> None:
-    op.drop_index('idx_event_faces_embedding', table_name='event_faces')
-    op.drop_table('event_faces')
-    op.drop_table('user_profiles')
-    op.drop_table('event_photos')
-    op.execute('DROP EXTENSION IF EXISTS vector;')
+    op.drop_index("ix_user_face_embeddings_hnsw", table_name="user_face_embeddings")
+    op.drop_table("user_face_embeddings")
+    op.drop_table("processed_jobs")
+    op.execute("DROP EXTENSION IF EXISTS vector;")
