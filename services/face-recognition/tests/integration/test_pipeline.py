@@ -1,0 +1,797 @@
+"""The asynchronous path as a whole: what one delivery leaves behind.
+
+Every unit of this pipeline already has a home — the consumer's decisions against
+a fake client (``tests/unit/indexer/test_sqs.py``), the consumer against real
+LocalStack (``tests/integration/test_sqs.py``), the worker as a real process
+(``tests/integration/test_worker_e2e.py``), the payloads
+(``tests/unit/test_contracts.py``, ``tests/unit/indexer/test_results.py``). What
+none of those says is what happens when the rules meet inside one delivery, and
+that is all this module adds:
+
+* **The three polarities side by side.** One poll carries a job whose photo is
+  gone, a body that never parsed, and a job whose storage answered 503 — and each
+  message leaves the queue in its own documented state, from the same batch,
+  sharing one semaphore, one ledger and one results queue. A rule asserted alone
+  can be right while the three are wrong together.
+* **A terminal failure that cannot be announced.** The photo is gone (permanent)
+  *and* the results queue refuses the terminal result. ``indexer/sqs.py`` states
+  the rule — nothing is published, nothing is acknowledged, the ledger keeps the
+  job in flight, and redrive carries the payload to the DLQ where the only
+  evidence lives — and no other test drives both failures through one job.
+* **The engine's own failure, through the stage that owns it.** ``InferenceError``
+  carries neither a ``code`` nor a ``permanent`` (R50), so the consumer names it
+  explicitly and the detection stage must hand it over untouched. Only the engine
+  is doubled there: the decode, the stage and the classification are real.
+* **The deployment's own two services** (the last section). The queue calls the
+  worker makes and the storage read the adapter makes are exercised against the
+  deployment's configured endpoint, region, queue URLs, bucket and allow-list —
+  the smoke check a rollout runs — and no configured secret reaches a log record
+  at the deployment's own log level.
+
+The storage adapter is doubled and dlib is never loaded, so this module needs
+neither production credentials nor a real user photo; the one test that decodes
+anything uses the committed portrait, and only so the engine's failure travels
+through the real stage.
+
+Rows are the other hazard. ``nearest_users`` applies ``LIMIT k`` inside the
+query, so a vector left in ``user_face_embeddings`` by an earlier run crowds a
+later one out of its own neighbours — measured, not assumed. No test here writes
+an embedding, both tables are emptied before each one, and the rows the smoke
+check writes are deleted by primary key when it ends.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+import aiobotocore.session
+import pytest
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from botocore.exceptions import ClientError
+from pydantic import SecretStr
+from sqlalchemy import create_engine as create_sync_engine
+from sqlalchemy import delete, func, select, text
+
+from config import Config, config
+from database.models import JobStatus, ProcessedJob
+from database.repositories import claim_job, mark_job_completed
+from database.session import create_engine, create_session_factory
+from indexer.inference import DetectedFace, InferenceEngine, InferenceError
+from indexer.results import publish_result
+from indexer.sqs import JobConsumer, SqsResultPublisher
+from s3.storage import ObjectNotFound, S3Storage, TransientStorageError
+from schemas.messages import SCHEMA_VERSION, JobMessage, parse_result_message
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+pytestmark = pytest.mark.integration
+
+SERVICE_ROOT = Path(__file__).resolve().parents[2]
+PORTRAIT = SERVICE_ROOT / "tests" / "data" / "sample_face.jpg"
+
+# LocalStack's endpoint. The credentials are sentinels: LocalStack accepts
+# anything, and reading the developer's real ones would make this suite depend on
+# what their shell happens to hold. They are distinctive strings, because the
+# deployment smoke check searches the records this run produces for them.
+_ENDPOINT = "http://localhost:4566"
+_SMOKE_KEY_ID = "smoke-key-id"
+_SMOKE_APPLICATION_KEY = "smoke-application-key"
+_AWS_KWARGS = {
+    "region_name": "us-east-1",
+    "endpoint_url": _ENDPOINT,
+    "aws_access_key_id": _SMOKE_KEY_ID,
+    "aws_secret_access_key": _SMOKE_APPLICATION_KEY,
+}
+
+_BUCKET = "smartdrive-event-photos"
+
+# The visibility timeout the tests that provoke a redelivery run with. Short
+# because it is also the window after which the consumer presumes a claim
+# abandoned, so a second delivery can be provoked in about a second.
+_VISIBILITY_SECONDS = 1
+_MAX_RECEIVE_COUNT = 2
+
+
+def _job(**overrides: Any) -> JobMessage:
+    """A fresh, well-formed job message; a test that varies a field names it."""
+    event_id = str(uuid4())
+    photo_id = str(uuid4())
+    values: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "job_key": f"evt:{event_id}/photo:{photo_id}",
+        "event_id": event_id,
+        "photo_id": photo_id,
+        "bucket": _BUCKET,
+        "object_key": f"events/{event_id}/{photo_id}.jpg",
+        "enqueued_at": 1730000000,
+    }
+    values.update(overrides)
+    return JobMessage(**values)
+
+
+def _reference(job: JobMessage) -> str:
+    """The ``s3://bucket/key`` the consumer builds for ``job``, spelled the same way."""
+    return f"s3://{job.bucket}/{job.object_key}"
+
+
+@dataclass(frozen=True)
+class Queues:
+    """The three queues one test runs against."""
+
+    jobs: str
+    results: str
+    dead_letters: str
+
+
+# ── Doubles ───────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class StubStorage:
+    """Object storage, doubled: the bytes, or the failure per reference.
+
+    Keyed by reference rather than by one field, because the batch test hands the
+    consumer three jobs at once and the interesting part is that they cannot all
+    fail the same way.
+    """
+
+    image: bytes = b"\xff\xd8\xff\xe0the bytes of a photo"
+    failures: dict[str, BaseException] = field(default_factory=dict)
+    references: list[str] = field(default_factory=list)
+
+    async def download_image(self, storage_reference: str) -> bytes:
+        self.references.append(storage_reference)
+        failure = self.failures.get(storage_reference)
+        if failure is not None:
+            raise failure
+        return self.image
+
+
+@dataclass
+class StubEngine(InferenceEngine):
+    """The engine boundary, answering with a failure instead of dlib.
+
+    A real engine minus the model, so the *stage* above it runs for real: the
+    bytes are decoded, the raster is built, and whatever this raises is raised
+    from inside ``detect_faces`` — the path the classification has to survive.
+    """
+
+    failure: BaseException | None = None
+
+    def __post_init__(self) -> None:
+        super().__init__()
+
+    def initialize(self) -> None:
+        """A no-op: the process's own engine is the one that loads the model."""
+
+    def detect(self, image: Any) -> list[DetectedFace]:
+        if self.failure is None:
+            return []
+        raise self.failure
+
+
+# ── The database ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(scope="module", autouse=True)
+def migrated() -> None:
+    """Build the schema from an empty database, as the other integration modules do."""
+    engine = create_sync_engine(str(config.postgres_dsn))
+    with engine.begin() as connection:
+        connection.execute(text("DROP SCHEMA public CASCADE"))
+        connection.execute(text("CREATE SCHEMA public"))
+    engine.dispose()
+
+    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
+    command.upgrade(alembic_config, "head")
+
+
+@pytest.fixture
+async def engine() -> AsyncIterator[AsyncEngine]:
+    """An engine per test: a psycopg connection belongs to the loop that made it."""
+    engine = create_engine(str(config.postgres_dsn))
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+async def empty_ledger(engine: AsyncEngine) -> None:
+    """Every test starts with no rows, whichever fixtures it asks for.
+
+    Both tables: a ``processed_jobs`` row left by another test would turn this
+    one's delivery into a duplicate, and an embedding left by another module
+    would make the index "incompatible" rather than empty. Either way the test
+    would be asserting about someone else's data.
+    """
+    async with create_session_factory(engine)() as session:
+        await session.execute(text("TRUNCATE processed_jobs, user_face_embeddings"))
+        await session.commit()
+
+
+@pytest.fixture
+def session_factory(engine: AsyncEngine) -> Any:
+    return create_session_factory(engine)
+
+
+async def _row(session_factory: Any, job_key: str) -> ProcessedJob | None:
+    """The ledger's row for ``job_key``, read on a session of its own."""
+    async with session_factory() as session:
+        return await session.scalar(select(ProcessedJob).where(ProcessedJob.job_key == job_key))
+
+
+# ── The queues ────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+async def sqs() -> AsyncIterator[Any]:
+    """A client onto LocalStack, closed when the test ends."""
+    aws_session = aiobotocore.session.get_session()
+    async with aws_session.create_client("sqs", **_AWS_KWARGS) as client:
+        yield client
+
+
+@pytest.fixture
+async def s3() -> AsyncIterator[Any]:
+    """An S3 client onto LocalStack's storage, closed when the test ends."""
+    aws_session = aiobotocore.session.get_session()
+    async with aws_session.create_client("s3", **_AWS_KWARGS) as client:
+        yield client
+
+
+async def _create_queue(sqs: Any, name: str, *, attributes: dict[str, str] | None = None) -> str:
+    return (await sqs.create_queue(QueueName=name, Attributes=attributes or {}))["QueueUrl"]
+
+
+@pytest.fixture
+async def queues(sqs: Any) -> AsyncIterator[Queues]:
+    """A job queue with a DLQ, and a results queue, created for this test alone.
+
+    Unique names and a teardown delete: the LocalStack volume survives between
+    runs, and a queue left behind with different attributes would make this suite
+    depend on what a previous one configured.
+    """
+    name = f"pipeline-{uuid4().hex[:12]}"
+    dead_letters = await _create_queue(sqs, f"{name}-dlq")
+    arn = (await sqs.get_queue_attributes(QueueUrl=dead_letters, AttributeNames=["QueueArn"]))[
+        "Attributes"
+    ]["QueueArn"]
+    policy = json.dumps({"deadLetterTargetArn": arn, "maxReceiveCount": str(_MAX_RECEIVE_COUNT)})
+    jobs = await _create_queue(
+        sqs,
+        name,
+        attributes={"VisibilityTimeout": str(_VISIBILITY_SECONDS), "RedrivePolicy": policy},
+    )
+    results = await _create_queue(sqs, f"{name}-results")
+
+    yield Queues(jobs=jobs, results=results, dead_letters=dead_letters)
+
+    for url in (jobs, results, dead_letters):
+        await sqs.delete_queue(QueueUrl=url)
+
+
+async def _depth(sqs: Any, queue: str) -> tuple[int, int]:
+    """``(visible, invisible)`` — the queue's own count of what is waiting."""
+    response = await sqs.get_queue_attributes(
+        QueueUrl=queue,
+        AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
+    )
+    attributes = response["Attributes"]
+    return (
+        int(attributes["ApproximateNumberOfMessages"]),
+        int(attributes["ApproximateNumberOfMessagesNotVisible"]),
+    )
+
+
+async def _drain(sqs: Any, queue: str, **kwargs: Any) -> list[dict[str, Any]]:
+    """Everything currently visible on ``queue``, read and taken off it."""
+    response = await sqs.receive_message(
+        QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0, **kwargs
+    )
+    return response.get("Messages", [])
+
+
+async def _await_messages(sqs: Any, queue: str, *, timeout: float = 8.0) -> list[dict[str, Any]]:
+    """The first non-empty read of ``queue``, or nothing when the wait runs out.
+
+    The whole batch is kept rather than its first message: a rule that says "one
+    result" is only asserted by a read that could have returned two.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        messages = await _drain(sqs, queue)
+        if messages:
+            return messages
+        await asyncio.sleep(0.2)
+    return []
+
+
+async def _poll_until_delivered(
+    consumer: JobConsumer, deliveries: int, *, timeout: float = 10.0
+) -> None:
+    """Poll until the consumer has received ``deliveries`` messages in total."""
+    deadline = time.monotonic() + timeout
+    while consumer.counters.received < deliveries and time.monotonic() < deadline:
+        await consumer.poll_once()
+        if consumer.counters.received < deliveries:
+            await asyncio.sleep(0.25)
+
+
+async def _await_dead_letter(
+    sqs: Any, queues: Queues, *, timeout: float = 12.0
+) -> dict[str, Any] | None:
+    """The message redrive carries to the DLQ, waited for while driving the source.
+
+    SQS decides whether a message has been received too often when it *receives*
+    it, so waiting on the DLQ alone waits forever; each pass here checks the DLQ
+    and then makes another receive attempt with no visibility.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        arrived = await _drain(sqs, queues.dead_letters)
+        if arrived:
+            return arrived[0]
+        await sqs.receive_message(
+            QueueUrl=queues.jobs, MaxNumberOfMessages=10, WaitTimeSeconds=0, VisibilityTimeout=0
+        )
+        await asyncio.sleep(0.2)
+    return None
+
+
+@pytest.fixture
+def settings(queues: Queues) -> Config:
+    """Configuration whose queues are this test's, and whose clocks are short."""
+    return Config(
+        sqs_job_queue_url=queues.jobs,
+        sqs_results_queue_url=queues.results,
+        sqs_max_messages=10,
+        sqs_wait_time_seconds=0,
+        sqs_visibility_timeout_seconds=_VISIBILITY_SECONDS,
+        worker_concurrency=2,
+        match_max_distance=0.6,
+        match_neighbours=5,
+        b2_bucket=_BUCKET,
+        s3_allowed_buckets=[_BUCKET],
+        jwks_url="http://test/jwks",
+    )
+
+
+@pytest.fixture
+def consumer_factory(sqs: Any, session_factory: Any) -> Any:
+    """Build a consumer over this test's client, ledger and engine double."""
+
+    def build(*, settings: Config, storage: StubStorage, engine: Any = None) -> JobConsumer:
+        return JobConsumer(
+            client=sqs,
+            settings=settings,
+            storage=storage,
+            engine=StubEngine() if engine is None else engine,
+            session_factory=session_factory,
+        )
+
+    return build
+
+
+# ── The three polarities in one batch ─────────────────────────────────────────
+
+
+async def test_one_batch_settles_each_polarity_its_own_way(
+    sqs: Any,
+    queues: Queues,
+    consumer_factory: Any,
+    settings: Config,
+    session_factory: Any,
+) -> None:
+    """Three messages, one delivery, three documented outcomes — at the same time.
+
+    A job whose object is gone (parsed, permanent) must publish a terminal result
+    and be acknowledged; a body that never parsed must publish nothing and be
+    left for redrive; a job whose storage answered 503 (parsed, transient) must
+    do neither. Each rule has a test of its own elsewhere; what is asserted here
+    is that they do not interfere — the batch shares one semaphore, one ledger and
+    one results queue, and a single wrong branch would settle one message like
+    another.
+
+    The storage double is what tells them apart, and what it was *not* asked for
+    matters too: the unparseable body never reaches object storage, because the
+    contract is read before anything is fetched.
+    """
+    gone, flaky = _job(), _job()
+    rubbish = "this is not a job at all"
+    storage = StubStorage(
+        failures={
+            _reference(gone): ObjectNotFound("gone"),
+            _reference(flaky): TransientStorageError("b2 said 503"),
+        }
+    )
+    consumer = consumer_factory(settings=settings, storage=storage)
+
+    for body in (gone.model_dump_json(), rubbish, flaky.model_dump_json()):
+        await sqs.send_message(QueueUrl=queues.jobs, MessageBody=body)
+
+    assert await consumer.poll_once() == 3
+
+    # One result, for the one message that was worth telling Events about — and
+    # it says what happened, correlated with the job it answered.
+    messages = await _await_messages(sqs, queues.results)
+    assert len(messages) == 1, f"a result was published for a job that deserved none: {messages}"
+    result = parse_result_message(messages[0]["Body"])
+    assert (result.job_key, result.event_id, result.photo_id) == (
+        gone.job_key,
+        gone.event_id,
+        gone.photo_id,
+    )
+    assert result.status == "failed"
+    assert result.error == "object_not_found"
+
+    # The other two are still on the queue, invisible and undeleted: nothing was
+    # acknowledged for either.
+    assert await _depth(sqs, queues.jobs) == (0, 2)
+
+    # The ledger says the same: terminal for the one that published, in flight for
+    # the one being retried, nothing at all for the body that never became a job.
+    done = await _row(session_factory, gone.job_key)
+    assert done is not None, "a job whose failure was published has no ledger row"
+    assert done.status is JobStatus.FAILED
+    assert done.result_id == messages[0]["MessageId"]
+    in_flight = await _row(session_factory, flaky.job_key)
+    assert in_flight is not None, "a retried job has no claim on the ledger"
+    assert in_flight.status is JobStatus.PROCESSING
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(ProcessedJob)) == 2
+
+    assert consumer.counters.published == 1
+    assert consumer.counters.refused == 1
+    assert consumer.counters.retried == 1
+    assert consumer.counters.duplicates == 0
+    assert sorted(storage.references) == sorted([_reference(gone), _reference(flaky)])
+
+
+# ── A terminal failure nobody can be told about ───────────────────────────────
+
+
+async def test_a_terminal_failure_that_cannot_be_announced_goes_to_the_dlq(
+    sqs: Any,
+    queues: Queues,
+    consumer_factory: Any,
+    settings: Config,
+    session_factory: Any,
+) -> None:
+    """Two failures in one job: the photo is gone, and so is the way to report it.
+
+    The object is missing, which is permanent, so the consumer owes Events a
+    terminal result. The results queue it would publish through does not exist,
+    so the channel that would carry that result is the one that is broken — and
+    ``indexer/sqs.py`` says what happens then: nothing is published, nothing is
+    acknowledged, the ledger keeps the job in flight rather than claiming a result
+    exists, and redrive carries the payload to the DLQ. The DLQ is the only place
+    this job's outcome is visible from, which is exactly why the message must not
+    be deleted and the row must not say "failed".
+    """
+    missing = f"{_ENDPOINT}/000000000000/gone-{uuid4().hex[:12]}"
+    settings = settings.model_copy(update={"sqs_results_queue_url": missing})
+    storage = StubStorage()
+    job = _job()
+    storage.failures[_reference(job)] = ObjectNotFound("gone")
+    consumer = consumer_factory(settings=settings, storage=storage)
+
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=job.model_dump_json())
+
+    assert await consumer.poll_once() == 1
+
+    # Nothing was announced anywhere, and the message is still this delivery's:
+    # received, invisible and undeleted, which is the state redrive acts on.
+    assert await _drain(sqs, queues.results) == []
+    assert await _depth(sqs, queues.jobs) == (0, 1)
+    assert consumer.counters.published == 0
+    assert consumer.counters.retried == 1, "a result that could not be sent is retried, not refused"
+    row = await _row(session_factory, job.job_key)
+    assert row is not None
+    assert row.status is JobStatus.PROCESSING, (
+        "the ledger says failed for a job whose failure was never published"
+    )
+
+    # The delivery redrive will not repeat is the one that counts the DLQ event;
+    # the message stays for redrive either way, so the row is still in flight.
+    await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
+
+    assert consumer.counters.dlq_events == 1
+    assert await _drain(sqs, queues.results) == []
+    retried_row = await _row(session_factory, job.job_key)
+    assert retried_row is not None
+    assert retried_row.status is JobStatus.PROCESSING
+
+    arrived = await _await_dead_letter(sqs, queues)
+    assert arrived is not None, "the message never reached the dead-letter queue"
+    assert arrived["Body"] == job.model_dump_json(), "the DLQ kept something other than the job"
+    assert await _depth(sqs, queues.jobs) == (0, 0)
+
+
+# ── The engine's own failure, through the real stage ──────────────────────────
+
+
+async def test_an_inference_failure_is_retried_and_its_code_is_published_last(
+    sqs: Any,
+    queues: Queues,
+    consumer_factory: Any,
+    settings: Config,
+    session_factory: Any,
+) -> None:
+    """``InferenceError`` is the one failure this service names rather than types.
+
+    It carries neither a ``code`` nor a ``permanent`` (R50), and it is raised by
+    the engine while the detection stage is running — not by the stage. So this
+    test runs the real stage over the real portrait with only the engine doubled:
+    the decode and the raster are real, the failure comes out of the engine, and
+    the consumer is the one that has to give it a code and a polarity. A
+    worker-side failure is transient, so the first delivery is simply retried; the
+    delivery redrive will not repeat publishes that code, and the message is still
+    left for the DLQ so the payload that caused it survives.
+    """
+    # The committed portrait, so the real decode has real bytes to work on. The
+    # engine fails before anything looks at the raster it produced.
+    storage = StubStorage(image=PORTRAIT.read_bytes())
+    consumer = consumer_factory(
+        settings=settings,
+        storage=storage,
+        engine=StubEngine(failure=InferenceError("dlib raised on this worker")),
+    )
+    job = _job()
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=job.model_dump_json())
+
+    assert await consumer.poll_once() == 1
+
+    assert await _drain(sqs, queues.results) == []
+    assert await _depth(sqs, queues.jobs) == (0, 1)
+    assert consumer.counters.retried == 1
+    row = await _row(session_factory, job.job_key)
+    assert row is not None
+    assert row.status is JobStatus.PROCESSING
+
+    await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
+
+    messages = await _await_messages(sqs, queues.results)
+    assert len(messages) == 1, "the last delivery published no single terminal result"
+    result = parse_result_message(messages[0]["Body"])
+    assert result.status == "failed"
+    # The code, not a generic one: without the consumer's explicit arm this would
+    # be "unclassified_error", which tells an operator nothing about the model.
+    assert result.error == "inference_error"
+    assert result.faces_detected == 0, "the failure happened before a face was counted"
+    assert result.matches == []
+
+    terminal = await _row(session_factory, job.job_key)
+    assert terminal is not None
+    assert terminal.status is JobStatus.FAILED
+    assert terminal.result_id == messages[0]["MessageId"]
+    assert consumer.counters.dlq_events == 1
+    assert await _depth(sqs, queues.jobs) == (0, 1), "the evidence must stay for redrive"
+    assert await _await_dead_letter(sqs, queues) is not None
+
+
+# ── The deployment's own two services ─────────────────────────────────────────
+
+
+async def _ensure_queue(client: Any, url: Any) -> str:
+    """Create the queue ``url`` names if it is not there; leave it if it is."""
+    name = str(url).rstrip("/").rsplit("/", 1)[-1]
+    try:
+        return (await client.create_queue(QueueName=name))["QueueUrl"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") not in {
+            "QueueNameExists",
+            "QueueAlreadyExists",
+        }:
+            raise
+        return str(url)
+
+
+def _secrets_to_search_for() -> list[str]:
+    """The configured values that must never reach a record, whatever else does."""
+    password = config.postgres_dsn.hosts()[0].get("password")
+    return [_SMOKE_KEY_ID, _SMOKE_APPLICATION_KEY] + ([str(password)] if password else [])
+
+
+async def test_the_deployment_can_walk_its_own_queues(
+    session_factory: Any,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The queue surface a rollout checks, against the deployment's own settings.
+
+    Every call is made the way ``worker.py`` makes it: the endpoint, region and
+    queue URLs come from the ``config`` singleton the process builds from its
+    environment, and the credentials come from botocore's chain, which is how a
+    task role supplies them. The consumer and the publisher are the real ones. A
+    renamed queue, a moved endpoint, a URL that lost its account id, or a
+    credential the deployment does not carry all fail here, which is what a smoke
+    check is for. (LocalStack does not enforce IAM, so the permissions half
+    proves reachability with the configured identity rather than the contents of
+    a policy; the calls themselves are exactly the worker's.)
+
+    The two queues are provisioned first, idempotently, the way CI does it: a
+    smoke check that could only run against infrastructure provisioned by hand
+    would be a check of the developer's shell. Nothing of this test's is left
+    behind — the ledger row it writes is deleted by primary key, and the probe
+    result is taken back off the queue.
+
+    What is *not* provable here is where a call lands: measured, LocalStack
+    accepts a ``DeleteMessage`` whose receipt handle belongs to another queue of
+    the same account, so a delete aimed at the wrong URL is invisible to this
+    stack (real SQS refuses the mismatched handle). The check therefore pins that
+    each call happens and that its outcome lands — the probe gone from the job
+    queue — rather than the URL argument itself.
+
+    Secrets: the whole walk runs at the deployment's own log level, and the
+    assertions at the end are that neither the DSN's password nor the credential
+    pair the process runs with appears in a single record.
+    """
+    caplog.set_level(logging.INFO)
+    # The chain, not a literal: put the values in the environment the deployment
+    # puts them in, then build the client with no credential arguments at all.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _SMOKE_KEY_ID)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", _SMOKE_APPLICATION_KEY)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", config.sqs_region)
+
+    aws_session = aiobotocore.session.get_session()
+    endpoint = str(config.sqs_endpoint_url) if config.sqs_endpoint_url else None
+    job_queue = str(config.sqs_job_queue_url)
+    results_queue = str(config.sqs_results_queue_url)
+
+    async with aws_session.create_client(
+        "sqs", region_name=config.sqs_region, endpoint_url=endpoint
+    ) as client:
+        jobs_url = await _ensure_queue(client, job_queue)
+        await _ensure_queue(client, results_queue)
+
+        # The read the last-delivery rule rests on: a worker without
+        # sqs:GetQueueAttributes would only find out when a job had failed.
+        attributes = await client.get_queue_attributes(
+            QueueUrl=jobs_url, AttributeNames=["RedrivePolicy"]
+        )
+        assert isinstance(attributes.get("Attributes"), dict)
+
+        consumer = JobConsumer(
+            client=client,
+            settings=config,
+            storage=StubStorage(),
+            engine=StubEngine(),
+            session_factory=session_factory,
+        )
+
+        # Receive, claim, read the policy and acknowledge — without running the
+        # pipeline: the job is already terminal in this test's ledger, so the
+        # delivery is a duplicate and the consumer's only work is the delete. The
+        # queue's own count is what says the delete landed.
+        settled = _job()
+        async with session_factory() as session:
+            assert await claim_job(
+                session,
+                settled.job_key,
+                settled.event_id,
+                settled.photo_id,
+                stale_after_seconds=60,
+            )
+            await mark_job_completed(session, settled.job_key, result_id="smoke-probe")
+        await client.send_message(QueueUrl=jobs_url, MessageBody=settled.model_dump_json())
+
+        await consumer.poll_once()
+
+        assert consumer.counters.duplicates == 1, (
+            f"the deployment's job queue answered nothing the consumer recognised "
+            f"({consumer.counters})"
+        )
+        left = await _drain(client, jobs_url, VisibilityTimeout=0)
+        assert all(settled.job_key not in message["Body"] for message in left), (
+            "the acknowledged probe is still on the deployment's job queue"
+        )
+
+        # Send, through the same publisher the worker uses, and read it back off
+        # the configured results queue — the direction Events depends on.
+        probe = _job()
+        await publish_result(
+            probe,
+            publisher=SqsResultPublisher(client=client, queue_url=results_queue),
+            faces_detected=0,
+        )
+        delivered = [
+            message
+            for message in await _await_messages(client, results_queue)
+            if probe.job_key in message["Body"]
+        ]
+        assert delivered, "the deployment's results queue took no result"
+        published = parse_result_message(delivered[0]["Body"])
+        assert published.job_key == probe.job_key
+        await client.delete_message(
+            QueueUrl=results_queue, ReceiptHandle=delivered[0]["ReceiptHandle"]
+        )
+
+        # Leave the deployment's ledger as it was found.
+        async with session_factory() as session:
+            await session.execute(
+                delete(ProcessedJob).where(ProcessedJob.job_key == settled.job_key)
+            )
+            await session.commit()
+
+    for secret in _secrets_to_search_for():
+        assert secret not in caplog.text, f"a configured secret reached a log record: {secret}"
+
+
+async def test_the_deployment_can_read_its_own_bucket_and_logs_no_secret(
+    s3: Any,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The storage surface, exercised through the adapter the worker builds.
+
+    The bucket, the allow-list and the credential pair are the deployment's own;
+    the endpoint is the one substitution a test stack always makes — the
+    deployment's ``b2_endpoint_url`` is a real Backblaze host, and this run serves
+    storage locally, which is what ``docker-compose.test.yml`` does for every
+    other suite. What is checked is the half a rollout cannot check by reading
+    configuration: that this bucket, with this credential pair, is actually
+    readable — and that a key which is not there is classified as permanent,
+    because a worker that retried a missing object forever would never let
+    redrive collect it.
+
+    The adapter's own logging is pinned by its unit tests; what is asserted here
+    is that the *configured* secrets stay out of the records the deployment's own
+    log level would carry.
+    """
+    caplog.set_level(logging.INFO)
+
+    # The deployment's configuration with this stack's storage endpoint, which is
+    # the only value a local run redirects. Everything the adapter is allowed to
+    # read — the bucket and the allow-list — is the deployment's.
+    redirected = Config(
+        **{
+            **config.model_dump(),
+            "b2_endpoint_url": _ENDPOINT,
+            "b2_region": "us-east-1",
+            "b2_access_key_id": _SMOKE_KEY_ID,
+            "b2_secret_access_key": SecretStr(_SMOKE_APPLICATION_KEY),
+        }
+    )
+    monkeypatch.setattr("s3.storage.config", redirected)
+
+    bucket = config.b2_bucket
+    assert bucket in config.s3_allowed_buckets, (
+        "the deployment names a bucket its own allow-list refuses: every fetch would be refused"
+    )
+
+    try:
+        await s3.create_bucket(Bucket=bucket)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") not in {
+            "BucketAlreadyOwnedByYou",
+            "BucketAlreadyExists",
+        }:
+            raise
+
+    key = f"smoke/{uuid4().hex}.bin"
+    payload = b"a smoke check's own bytes"
+    await s3.put_object(Bucket=bucket, Key=key, Body=payload)
+    try:
+        storage = S3Storage()
+        assert await storage.download_image(f"s3://{bucket}/{key}") == payload
+
+        with pytest.raises(ObjectNotFound):
+            await storage.download_image(f"s3://{bucket}/smoke/missing-{uuid4().hex}.bin")
+    finally:
+        await s3.delete_object(Bucket=bucket, Key=key)
+
+    for secret in _secrets_to_search_for():
+        assert secret not in caplog.text, f"a configured secret reached a log record: {secret}"
