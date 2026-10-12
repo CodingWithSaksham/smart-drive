@@ -103,10 +103,18 @@ func (f *fakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, proc
 	if f.recordErr != nil {
 		return false, f.recordErr
 	}
-	// A write lands when the result is newer than what is recorded, or when the
-	// recorded one was claimed and never applied. That second half is the whole
-	// point: it is what makes a crashed attempt retryable.
-	if f.seen && !processedAt.After(f.latest) && !f.unapplied {
+	// The rule the repository enforces in SQL, restated — and it has to stay
+	// restated correctly, because nothing else checks it: the repository's own
+	// guard runs in Postgres and these tests never reach a database.
+	//
+	// A write lands when the result is newer than the record, or when the record
+	// was claimed and never applied. That second branch is what makes a crashed
+	// attempt retryable, and it applies only to a result that is not *older* than
+	// the claim — otherwise a redelivered older result would take the unapplied
+	// claim and overwrite a newer one's work.
+	newer := processedAt.After(f.latest)
+	retryOfClaim := f.unapplied && !processedAt.Before(f.latest)
+	if f.seen && !newer && !retryOfClaim {
 		return false, nil
 	}
 	f.seen = true
@@ -186,9 +194,12 @@ func (f *fakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interface
 		return nil, f.keysErr
 	}
 
+	// Deliberately not the bucket `eventsSettings` configures. The delete must
+	// use the bucket each photo was stored against, and returning the configured
+	// one here would make that indistinguishable from reading configuration.
 	refs := make([]interfaces.ObjectRef, 0, len(f.keys))
 	for _, key := range f.keys {
-		refs = append(refs, interfaces.ObjectRef{Bucket: "test-bucket", Key: key})
+		refs = append(refs, interfaces.ObjectRef{Bucket: photoBucket, Key: key})
 	}
 	return refs, nil
 }
@@ -352,7 +363,8 @@ type fakeBlobs struct {
 	presignErr error
 	prefixN    int
 
-	statCalls int
+	statCalls       int
+	statHadDeadline bool
 	// statErrOnCall fails a chosen lookup by its 1-based number, so a test can
 	// have the original resolve and the thumbnail beside it not exist.
 	statErrOnCall func(call int, key string) error
@@ -360,6 +372,7 @@ type fakeBlobs struct {
 	presignedSizes []int64
 	presignedKeys  []string
 	deleted        []string
+	deletedFrom    map[string][]string
 }
 
 func (f *fakeBlobs) PresignUpload(_ context.Context, _, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
@@ -375,8 +388,12 @@ func (f *fakeBlobs) PresignUpload(_ context.Context, _, objectKey string, conten
 	}, nil
 }
 
-func (f *fakeBlobs) DeleteMany(_ context.Context, _ string, objectKeys []string) error {
+func (f *fakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []string) error {
 	f.deleted = append(f.deleted, objectKeys...)
+	if f.deletedFrom == nil {
+		f.deletedFrom = map[string][]string{}
+	}
+	f.deletedFrom[bucket] = append(f.deletedFrom[bucket], objectKeys...)
 	return f.deleteErr
 }
 
@@ -384,7 +401,11 @@ func (f *fakeBlobs) PresignDownload(_ context.Context, _, objectKey string, _ ti
 	return "https://storage.test/download/" + objectKey, nil
 }
 
-func (f *fakeBlobs) Stat(_ context.Context, _, key string) (int64, error) {
+func (f *fakeBlobs) Stat(ctx context.Context, _, key string) (int64, error) {
+	// Recorded so a test can prove the caller bounded the call. The reconciler
+	// runs on the process context, which has no deadline of its own, so without
+	// an explicit bound one stall would end the sweeper for the process's life.
+	_, f.statHadDeadline = ctx.Deadline()
 	f.statCalls++
 	if f.statErrOnCall != nil {
 		if err := f.statErrOnCall(f.statCalls, key); err != nil {
@@ -412,6 +433,10 @@ var (
 
 // eventsSettings is the configuration under test: small, explicit limits so a
 // boundary case can be written without arithmetic.
+// photoBucket is the bucket the fake stores photos against, and it differs from
+// the configured one on purpose — see ListObjectKeys.
+const photoBucket = "photo-bucket"
+
 func eventsSettings() service.ServiceSettings {
 	return service.ServiceSettings{
 		Bucket:         "test-bucket",
@@ -1245,6 +1270,17 @@ func TestDeleteEvent(t *testing.T) {
 			}
 			if !reflect.DeepEqual(fixture.blobs.deleted, keys) {
 				t.Errorf("deleted objects = %v, want %v", fixture.blobs.deleted, keys)
+			}
+
+			// From the bucket each photo was stored against, not the configured
+			// one. The two differ here on purpose: reading configuration would
+			// delete from wherever it points today, which is not where the peer
+			// was told to fetch the objects from.
+			if got := fixture.blobs.deletedFrom[photoBucket]; !reflect.DeepEqual(got, keys) {
+				t.Errorf("deleted from %q: %v, want %v", photoBucket, got, keys)
+			}
+			if got := fixture.blobs.deletedFrom[eventsSettings().Bucket]; len(got) != 0 {
+				t.Errorf("deleted from the configured bucket %q: %v — the objects live in the photo's own", eventsSettings().Bucket, got)
 			}
 		})
 	}

@@ -276,6 +276,51 @@ func TestApplyResultSkipsADuplicateOrStaleDelivery(t *testing.T) {
 	}
 }
 
+func TestApplyResultRefusesAnOlderResultThatWouldTakeAnUnappliedClaim(t *testing.T) {
+	// The narrow case the ledger's guard exists for, and the one a fake written
+	// from the obvious rule gets wrong: a newer result has claimed the ledger and
+	// is still applying when an older one is redelivered. The claim is unapplied,
+	// so a guard of "admit anything while unapplied" lets the older result in —
+	// and it then overwrites the newer one's matches, rolling the photo back.
+	fixture, _, _, result := resultFixture(t)
+	fixture.results.seen = true
+	fixture.results.latest = time.Unix(result.ProcessedAt, 0).UTC()
+	fixture.results.unapplied = true
+	// A second earlier than the claim already sitting in the ledger.
+	result.ProcessedAt -= 60
+
+	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+		t.Fatalf("ApplyResult: %v", err)
+	}
+
+	if fixture.faces.replaceCalls != 0 {
+		t.Error("an older result overwrote a newer one's matches")
+	}
+	if len(fixture.photos.completed) != 0 {
+		t.Error("an older result moved the photo")
+	}
+	if len(fixture.results.applied) != 0 {
+		t.Error("an older result marked the claim applied")
+	}
+}
+
+func TestApplyResultRetriesItsOwnUnappliedClaim(t *testing.T) {
+	// The other half of the same rule: the *same* result redelivered after a
+	// failed attempt must land, or a crashed apply would strand the photo.
+	fixture, _, _, result := resultFixture(t)
+	fixture.results.seen = true
+	fixture.results.latest = time.Unix(result.ProcessedAt, 0).UTC()
+	fixture.results.unapplied = true
+
+	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+		t.Fatalf("ApplyResult: %v", err)
+	}
+
+	if fixture.faces.replaceCalls != 1 {
+		t.Errorf("ReplaceMatches called %d times, want 1 — a retry of an unapplied claim must land", fixture.faces.replaceCalls)
+	}
+}
+
 func TestApplyResultAppliesANewerReprocess(t *testing.T) {
 	// A reprocessed photo keeps the same job key by design, so a "have I seen
 	// this key" check would refuse exactly the result that should be applied.

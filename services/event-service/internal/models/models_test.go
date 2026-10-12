@@ -72,4 +72,18 @@ func TestComputedFieldsAreReadableWithoutBeingColumns(t *testing.T) {
 	if field.Updatable {
 		t.Error("photo_count is updatable, so GORM would try to write a column that does not exist")
 	}
+
+	// Read-only is not enough on its own: `->` still creates a real column, and
+	// one that nothing writes stays NULL forever. The counting query then
+	// returns that column from `events.*` alongside the subquery's alias — two
+	// columns of the same name, and the reported number depends on which one
+	// GORM scans last.
+	//
+	// `IgnoreMigration` is the flag the migrator reads before adding a column,
+	// and it is the only thing that keeps this one out of the table; the field
+	// stays in the schema either way, which is why the readable check above
+	// still has something to scan.
+	if !field.IgnoreMigration {
+		t.Error("photo_count is not excluded from migration, so AutoMigrate creates a column nothing writes and the counting query returns it twice")
+	}
 }

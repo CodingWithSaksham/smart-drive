@@ -64,6 +64,13 @@ func TestReconcileRepublishesAPhotoLeftUnqueued(t *testing.T) {
 	if len(fixture.photos.queued) != 1 || fixture.photos.queued[0] != photo.ID {
 		t.Errorf("queued = %v, want [%s]", fixture.photos.queued, photo.ID)
 	}
+
+	// Bounded, because this goroutine outlives every request: a bucket that
+	// accepts a connection and then stalls would block the sweeper for good and
+	// no later tick would run.
+	if !fixture.blobs.statHadDeadline {
+		t.Error("the sweeper's storage call carried no deadline, so one stall would end it for the life of the process")
+	}
 }
 
 func TestReconcileOnlyLooksAtPhotosThatWereNeverQueued(t *testing.T) {
