@@ -57,6 +57,12 @@ _HEALTHZ = "/healthz"
 _READY = "/ready"
 _REGISTER = "/faces/register"
 
+# The one statement readiness may send: it proves the server is answering *and*
+# that it is a database this service can write embeddings to. Spelled out here
+# rather than imported from the probe, so that weakening the probe back to "is
+# something listening?" fails these tests instead of agreeing with them.
+_VECTOR_CHECK = "SELECT 1 FROM pg_extension WHERE extname = 'vector'"
+
 # A DSN a real deployment would hold, password and all, used as the text an
 # exception from the database carries: whatever renders the failure must not be
 # the response.
@@ -108,8 +114,11 @@ class RecordingEngine:
     ``connect_failure`` is where an unreachable host dies and ``execute_failure``
     is where a host that answers and then refuses the statement dies; both are
     "not ready" and neither may escape as an exception of the probe's own.
-    ``statements`` is what makes a probe that never asks the database — one that
-    reports readiness from the presence of an object — fail here.
+    ``extension_installed`` is what a *usable* database answers with: a host
+    that pings back without the ``vector`` extension is reachable and useless,
+    and telling those apart is what this double exists for. ``statements`` is
+    what makes a probe that never asks the database — one that reports readiness
+    from the presence of an object — fail here.
     """
 
     def __init__(
@@ -117,15 +126,27 @@ class RecordingEngine:
         *,
         connect_failure: Exception | None = None,
         execute_failure: Exception | None = None,
+        extension_installed: bool = True,
     ) -> None:
         self.connect_failure = connect_failure
         self.execute_failure = execute_failure
+        self.extension_installed = extension_installed
         self.statements: list[str] = []
 
     def connect(self) -> _RecordingConnection:
         if self.connect_failure is not None:
             raise self.connect_failure
         return _RecordingConnection(self)
+
+
+class _RecordingResult:
+    """What ``execute`` hands back: one row when the extension was found."""
+
+    def __init__(self, found: bool) -> None:
+        self._found = found
+
+    def scalar(self) -> int | None:
+        return 1 if self._found else None
 
 
 class _RecordingConnection:
@@ -140,10 +161,11 @@ class _RecordingConnection:
     async def __aexit__(self, *exc_info: Any) -> bool:
         return False
 
-    async def execute(self, statement: Any) -> None:
+    async def execute(self, statement: Any) -> _RecordingResult:
         self._engine.statements.append(str(statement))
         if self._engine.execute_failure is not None:
             raise self._engine.execute_failure
+        return _RecordingResult(self._engine.extension_installed)
 
 
 def _initialized(engine: InferenceEngine, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -265,8 +287,8 @@ def test_ready_is_200_once_the_model_has_initialized(
         ),
         pytest.param(
             None,
-            OperationalError("SELECT 1", None, Exception("statement refused")),
-            ["SELECT 1"],
+            OperationalError(_VECTOR_CHECK, None, Exception("statement refused")),
+            [_VECTOR_CHECK],
             id="execute",
         ),
     ],
@@ -319,7 +341,35 @@ def test_ready_asks_the_database_rather_than_assuming_it(
     response = client.get(_READY)
 
     assert response.status_code == 200
-    assert database.statements == ["SELECT 1"]
+    assert database.statements == [_VECTOR_CHECK]
+
+
+def test_ready_refuses_a_database_without_the_vector_extension(
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database that answers is not yet a database this service can use.
+
+    The deployment shares networks with services whose own postgres carries the
+    same user, password and database name, so a hostname can resolve to an
+    instance that answers every ping and has no ``vector`` type — reachable,
+    ready-looking, and unable to accept a single embedding. Readiness has to
+    tell those apart, which is why the probe asks for the extension instead of
+    for a heartbeat.
+    """
+    engine = InferenceEngine()
+    _initialized(engine, monkeypatch)
+    database = RecordingEngine(extension_installed=False)
+    app.state.face_engine = engine
+    app.state.engine = database
+
+    response = client.get(_READY)
+
+    assert database.statements == [_VECTOR_CHECK]
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unavailable",
+        "checks": {"model": True, "database": False},
+    }
 
 
 def test_ready_reports_every_failed_check_rather_than_the_first(

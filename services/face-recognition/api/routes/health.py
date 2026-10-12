@@ -15,8 +15,10 @@ be used. The two it names are the two a request cannot do without:
 * the face model, which the lifespan loads at startup — until that returns,
   every registration would fail, so "running" is not yet "ready";
 * the database, whose engine is lazy and opens nothing until it is queried
-  (see ``database.session``), so its reachability is a question only a
-  round-trip answers.
+  (see ``database.session``), so whether it can be used at all is a question
+  only a round-trip answers — and one that asks for this service's ``vector``
+  extension, because a database that answers without it is not one this service
+  can write to.
 
 It builds nothing of its own — everything it checks is already on ``app.state``
 — so what it reports is the state a real request meets.
@@ -73,8 +75,9 @@ async def healthz(response: Response) -> dict[str, str]:
 @router.get(
     "/ready",
     summary="Readiness probe",
-    description="Answers 200 once the face model has loaded and the database answers, and 503 "
-    "until both do, naming which check failed. Unauthenticated, and never cached: every "
+    description="Answers 200 once the face model has loaded and the database answers as one this "
+    "service can use — its `vector` extension installed — and 503 "
+    "until then, naming which check failed. Unauthenticated, and never cached: every "
     "request probes again and every response carries `Cache-Control: no-store`. The body "
     "carries no credential, connection string or model detail.",
     responses={
@@ -96,7 +99,7 @@ async def ready(engine: EngineDep, face_engine: FaceEngineDep) -> JSONResponse:
     """
     checks = {
         "model": face_engine.is_initialized,
-        "database": await _database_is_reachable(engine),
+        "database": await _database_is_usable(engine),
     }
     is_ready = all(checks.values())
     return JSONResponse(
@@ -110,8 +113,18 @@ async def ready(engine: EngineDep, face_engine: FaceEngineDep) -> JSONResponse:
     )
 
 
-async def _database_is_reachable(engine: EngineDep) -> bool:
-    """One round-trip to PostgreSQL, as a bool rather than as an exception.
+async def _database_is_usable(engine: EngineDep) -> bool:
+    """One round-trip that asks PostgreSQL for the extension this service needs.
+
+    Reachable is a weaker question than usable, and the difference is not
+    hypothetical: this service shares a network with other deployments whose
+    postgres carries the same user, password and database name, so a bare
+    ``SELECT 1`` cannot tell that instance from the one embeddings are written
+    to. The index is a ``vector`` column, so a database without the extension
+    accepts the connection, answers the ping, and fails the first write — which
+    is exactly the state a readiness probe exists to keep out of rotation. One
+    query answers both halves: the row exists only where the server is answering
+    *and* the extension is installed.
 
     An unreachable host, a refused connection and a statement the server rejects
     are one answer to a probe — not ready — and none of them may escape as a 500
@@ -126,8 +139,10 @@ async def _database_is_reachable(engine: EngineDep) -> bool:
     """
     try:
         async with engine.connect() as connection:
-            await connection.execute(text("SELECT 1"))
+            result = await connection.execute(
+                text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+            )
+            return result.scalar() == 1
     except Exception as exc:
         logger.warning("readiness: the database check failed with %s", type(exc).__name__)
         return False
-    return True

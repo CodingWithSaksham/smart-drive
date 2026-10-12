@@ -120,6 +120,18 @@ api.smartdrive.app {
 		reverse_proxy api:8000
 	}
 
+	# /metrics is scraped in-network by Prometheus and needs no token, so the
+	# edge must not publish it: the exposition carries python_info (the exact
+	# interpreter version), the process start time, resident memory, open file
+	# descriptors and GC counters, while every other path of this service meets
+	# the gate. Answered as an unmapped path, which is what it is from outside.
+	# An earlier exact-path handler rather than a negated matcher on the route
+	# below, because handle_path derives the prefix it strips from its matcher.
+	handle /api/faces/metrics {
+		header Content-Type application/json
+		respond `{"error":"not found"}` 404
+	}
+
 	handle_path /api/faces/* {
 		reverse_proxy api:8000
 	}

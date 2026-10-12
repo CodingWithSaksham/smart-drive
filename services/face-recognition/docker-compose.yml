@@ -1,14 +1,59 @@
 # The runnable stack: two processes from one image — the API and the worker.
 #
-# No infrastructure is defined here on purpose. Locally the dependencies come
-# from docker-compose.test.yml (pgvector + LocalStack), which stays this
-# service's dependency stack; a deployment points the same variables at its real
-# Postgres, SQS and B2. Every value below is the local default and every one of
-# them is overridable from the environment or from this directory's .env — the
-# file config.py already reads.
+# Precondition, because one invocation cannot give you both: run this file in
+# the same compose project as the root compose (what the Makefile's
+# `-p smartdrive` does) and Caddy can reach the API, because both join that
+# project's default network — but the dependencies are then whatever lives on
+# the smartdrive networks. Run it as the service directory's own project
+# (`docker compose -f services/face-recognition/docker-compose.yml up -d`) and
+# the defaults below resolve to docker-compose.test.yml's pgvector and
+# LocalStack, because that stack joins the same default network — but nothing
+# proxies to the API from outside. Pick the project by what you are doing.
+#
+# No infrastructure is defined here: docker-compose.test.yml stays this
+# service's dependency stack, and a deployment points the same variables at its
+# real Postgres, SQS and B2. Every value below is a local default and every one
+# of them is overridable from the environment or from this directory's .env —
+# the file config.py already reads.
 #
 # The API publishes no host port: Caddy owns the edge and proxies /api/faces/*
-# here over the project's default network (see caddy/Caddyfile).
+# here (see caddy/Caddyfile).
+
+x-face-env: &face-env
+  # PostgreSQL. This service needs the `vector` extension, and the name here is
+  # deliberately NOT `postgres`: that name is owned on the smartdrive networks
+  # by the Go services' plain postgres — same user, same password, same database
+  # name — so a default pointing at it would look connected while being useless.
+  # This one names what only the pgvector instance answers to.
+  #
+  # docker-compose.test.yml does not answer to it yet: that stack's postgres
+  # service is still called `postgres`, so until it carries this name (or an
+  # alias for it) a local run must pass POSTGRES_DSN explicitly, as its own
+  # follow-up task does.
+  POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg://smartdrive:smartdrive@face-recognition-postgres:5432/smartdrive}
+  # SQS. SQS_ENDPOINT_URL is what points the client at LocalStack; leave it
+  # unset against real AWS so the SDK builds the regional endpoint itself.
+  SQS_JOB_QUEUE_URL: ${SQS_JOB_QUEUE_URL:-http://localstack:4566/000000000000/job-queue}
+  SQS_RESULTS_QUEUE_URL: ${SQS_RESULTS_QUEUE_URL:-http://localstack:4566/000000000000/results-queue}
+  SQS_ENDPOINT_URL: ${SQS_ENDPOINT_URL:-http://localstack:4566}
+  SQS_REGION: ${SQS_REGION:-us-east-1}
+  # Face matching. config.py refuses to default either one — the deployment owns
+  # the tolerance, because a default there would silently decide who matches
+  # whom — so these two are local-development values and nothing more. They are
+  # also the one place the substitution bites: `${VAR:-default}` fills in on an
+  # empty value as well as an unset one, so `MATCH_MAX_DISTANCE=` yields 0.6
+  # here rather than the startup failure an empty setting means. A deployment
+  # sets both, in its own environment rather than through this file.
+  MATCH_MAX_DISTANCE: ${MATCH_MAX_DISTANCE:-0.6}
+  MATCH_NEIGHBOURS: ${MATCH_NEIGHBOURS:-5}
+  # Object storage. No credentials are listed: aiobotocore reads its standard
+  # AWS_* variables and credential chain, which is how a deployment supplies
+  # them without a secret ever appearing in this file.
+  B2_BUCKET: ${B2_BUCKET:-smartdrive-photos}
+  S3_ALLOWED_BUCKETS: '${S3_ALLOWED_BUCKETS:-["smartdrive-photos"]}'
+  # Auth
+  JWKS_URL: ${JWKS_URL:-http://auth-service:8081/.well-known/jwks.json}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
 x-face-recognition: &face-recognition
   build:
@@ -17,42 +62,25 @@ x-face-recognition: &face-recognition
   image: face-recognition:latest
   restart: unless-stopped
   networks:
-    # `default` is what makes the API routable: the root compose gives Caddy no
-    # network of its own, so Caddy sits on the project's default network.
+    # `default` is what makes the API routable, and only in the project the root
+    # compose runs in: the root gives Caddy no network of its own, so Caddy sits
+    # on that project's default network and this service has to be there too.
     # `smartdrive` is where the rest of the stack lives — above all
     # auth-service, whose JWKS endpoint this service verifies tokens against.
     - default
     - smartdrive
-  environment:
-    # PostgreSQL. This service needs the `vector` extension, so it is a
-    # pgvector-enabled instance rather than the plain postgres the Go services
-    # share.
-    POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg://smartdrive:smartdrive@postgres:5432/smartdrive}
-    # SQS. SQS_ENDPOINT_URL is what points the client at LocalStack; leave it
-    # unset against real AWS so the SDK builds the regional endpoint itself.
-    SQS_JOB_QUEUE_URL: ${SQS_JOB_QUEUE_URL:-http://localstack:4566/000000000000/job-queue}
-    SQS_RESULTS_QUEUE_URL: ${SQS_RESULTS_QUEUE_URL:-http://localstack:4566/000000000000/results-queue}
-    SQS_ENDPOINT_URL: ${SQS_ENDPOINT_URL:-http://localstack:4566}
-    SQS_REGION: ${SQS_REGION:-us-east-1}
-    # Face matching. Both are required settings with no default in config.py:
-    # the deployment owns the tolerance, because a default here would silently
-    # decide who matches whom.
-    MATCH_MAX_DISTANCE: ${MATCH_MAX_DISTANCE:-0.6}
-    MATCH_NEIGHBOURS: ${MATCH_NEIGHBOURS:-5}
-    # Object storage. No credentials are listed: aiobotocore reads its standard
-    # AWS_* variables and credential chain, which is how a deployment supplies
-    # them without a secret ever appearing in this file.
-    B2_BUCKET: ${B2_BUCKET:-smartdrive-photos}
-    S3_ALLOWED_BUCKETS: '${S3_ALLOWED_BUCKETS:-["smartdrive-photos"]}'
-    # Auth
-    JWKS_URL: ${JWKS_URL:-http://auth-service:8081/.well-known/jwks.json}
-    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  environment: *face-env
 
 services:
   # The API runs the image's own CMD (uvicorn main:app), which is what the
   # Dockerfile exists to start by default.
   api:
     <<: *face-recognition
+    # No AWS_* here, deliberately: no route of this service reads an object. It
+    # takes the signup photo as an upload and hands the bytes to the decoder;
+    # the bucket is read by the worker alone. An API credential would be a
+    # credential it never uses.
+    #
     # /healthz answers without touching the database, the model or storage, so
     # it is the probe that says the process is alive; start_period covers the
     # dlib model load the lifespan performs before it serves.
@@ -75,6 +103,20 @@ services:
   worker:
     <<: *face-recognition
     command: ["python", "worker.py"]
+    environment:
+      <<: *face-env
+      # LocalStack accepts any non-empty credentials, and in a container the
+      # botocore chain has nothing else to offer — no instance profile, no task
+      # role — so without these the worker cannot poll a queue at all.
+      #
+      # They are here, on the one service that reads a queue and a bucket, and
+      # NOT in the shared anchor above: botocore prefers environment credentials
+      # to an instance or task role, so a default in the anchor would silently
+      # outrank the role a deployment gave the task — a local convenience that
+      # becomes a production credential bug.
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
 
 networks:
   # Declared here as the sibling service files declare it, so a multi-file

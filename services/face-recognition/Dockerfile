@@ -54,6 +54,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN useradd -m -u 1000 appuser
 WORKDIR /app
+# WORKDIR creates /app root-owned, and COPY --chown sets the ownership of what
+# it copies, not of the directory it copies into — so without this /app itself
+# refuses a write from the user the containers run as.
+RUN chown appuser:appuser /app
 
 COPY --chown=appuser:appuser . .
 # Same path as in the builder, so the venv's shebangs and pyvenv.cfg stay valid.
