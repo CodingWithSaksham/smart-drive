@@ -43,6 +43,15 @@ class Config(BaseSettings):
     # Worker
     worker_concurrency: int = Field(default=4, ge=1)
     log_level: str = "INFO"
+    # The port the worker serves its metrics on. The service runs two processes
+    # from one image, and the numbers that say what the worker is doing — the
+    # queue's lag, the dead-letter events — live in the worker and nowhere else,
+    # so the worker is a scrape target of its own rather than something the API
+    # could report on behalf of. The API's port is its HTTP one and is not this.
+    # A default is safe here because the port is inside one container, unlike the
+    # API's published port; a deployment that runs several workers in one network
+    # namespace overrides it.
+    worker_metrics_port: int = Field(default=9100, ge=1, le=65535)
 
     # SQS
     # The queue the worker consumes event-photo jobs from, and the queue it

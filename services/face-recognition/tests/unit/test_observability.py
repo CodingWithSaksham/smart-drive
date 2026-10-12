@@ -40,14 +40,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
+import socket
 import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import cv2
+import httpx
 import jwt
 import numpy as np
 import pytest
@@ -58,6 +61,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import main
 import observability
+import worker
 from api import signup
 from auth.middleware import UNAUTHENTICATED_PATHS
 from config import Config, config
@@ -1280,3 +1284,198 @@ def test_a_process_with_no_consumer_exposes_no_job_counters(consumer: JobConsume
 
     assert _RECEIVED not in _metric_names()
     assert _sample(_RECEIVED) == 0.0
+
+
+# ── The worker's own scrape endpoint ──────────────────────────────────────────
+#
+# The counters live on the consumer, and the consumer lives in the worker — a
+# process that serves no routes. The API's `/metrics` therefore cannot report
+# them: it would be reporting the numbers of a process it is not. These tests are
+# about the port the worker binds for exactly that reason, and about the line the
+# worker writes, which is the same line the API writes.
+
+
+def _free_port() -> int:
+    """A port nothing is listening on, and not the one the service defaults to.
+
+    Bound and released rather than guessed, so the test cannot collide with
+    whatever else this machine is running; the default is excluded so that a
+    service which ignored its configuration and used the default would fail the
+    scrape test rather than pass it by accident.
+    """
+    default = Config.model_fields["worker_metrics_port"].default
+    while True:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+        if port != default:
+            return port
+
+
+def _configured_for(port: int) -> Config:
+    """The settings the worker reads, with the metrics port this test chose."""
+    return config.model_copy(update={"worker_metrics_port": port})
+
+
+def test_the_worker_lets_its_counters_be_scraped_from_its_own_port(
+    consumer: JobConsumer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The numbers exist at a target that can actually be scraped.
+
+    This is the whole reason the worker binds a port: its counters are bound in
+    *this* process and nowhere else, so the process that holds them is the only
+    one that can report them — and until this port existed, the seven outcomes
+    the consumer keeps, the DLQ events among them, reached no exposition at all.
+    """
+    port = _free_port()
+    monkeypatch.setattr(worker, "config", _configured_for(port))
+    consumer.counters.dlq_events = 7
+
+    server = worker._start_metrics_server()
+    try:
+        response = httpx.get(f"http://127.0.0.1:{port}/metrics", timeout=10.0)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    # The positive control: the series this process alone can report is in the
+    # body, read from the live dataclass rather than copied anywhere.
+    assert f"{_DLQ} 7.0" in response.text
+    assert _RECEIVED in response.text
+
+
+def test_a_metrics_port_that_will_not_bind_is_reported_and_the_worker_still_runs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A port that is taken costs the deployment its numbers, not its photos.
+
+    The job loop is the worker's job; the exposition is how the job is watched.
+    A worker that refused to start over a port conflict would trade an
+    observability outage for a processing one — and the failure is still loud,
+    and still visible as a scrape target that never comes up.
+    """
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        port = int(taken.getsockname()[1])
+        monkeypatch.setattr(worker, "config", _configured_for(port))
+
+        with caplog.at_level(logging.CRITICAL):
+            server = worker._start_metrics_server()
+
+    assert server is None
+    assert "metrics port could not be bound" in caplog.text
+    assert str(port) in caplog.text  # which port, so it can be fixed
+
+
+# ── Both processes write the same line ────────────────────────────────────────
+
+
+def _rendered_by(handler: logging.Handler, logger_name: str = "indexer.sqs") -> dict[str, Any]:
+    """One real record, logged through ``handler``, as the line it becomes.
+
+    The handler's stream is swapped rather than the record inspected, because
+    what is in question is the rendered line: a formatter that is correct and
+    installed on no handler writes nothing, and an assertion about the formatter
+    object could not tell that apart from a working one.
+    """
+    stream = io.StringIO()
+    previous = handler.setStream(stream)
+    try:
+        with observability.correlation(event_id=_EVENT_ID, photo_id=_PHOTO_ID, job_key=_JOB_KEY):
+            logging.getLogger(logger_name).info(
+                "A job was received (stage=%s)", "receive", extra={"stage": "receive"}
+            )
+    finally:
+        handler.setStream(previous)
+    return json.loads(stream.getvalue().strip())
+
+
+def test_installing_the_logging_twice_still_writes_each_record_once() -> None:
+    """Both entrypoints ask for it, so it has to be idempotent.
+
+    Two handlers on one process would write every record twice — and the second
+    line would be indistinguishable from the first, which is the kind of
+    duplicate nobody notices until they are counting something. The level is
+    asserted here too: a configuration that installed the format and left the
+    root logger at WARNING would emit none of the records that matter.
+    """
+    first = observability.install_logging("INFO")
+
+    assert observability.install_logging("INFO") is first
+    assert logging.getLogger().handlers.count(first) == 1
+
+    previous = logging.getLogger().level
+    try:
+        assert observability.install_logging("WARNING") is first
+        assert logging.getLogger().level == logging.WARNING
+    finally:
+        logging.getLogger().setLevel(previous)
+
+
+def test_the_api_process_writes_the_services_structured_line() -> None:
+    """The API installs the line as it is imported, and a real record goes through it.
+
+    Named on the module rather than looked up, so deleting the installation — the
+    failure this test exists for — is an ``AttributeError`` here rather than an
+    assertion that passes because some other module happened to install one.
+    """
+    assert main.LOG_HANDLER in logging.getLogger().handlers
+    assert isinstance(main.LOG_HANDLER.formatter, observability.JsonFormatter)
+
+    line = _rendered_by(main.LOG_HANDLER)
+
+    assert line["logger"] == "indexer.sqs"
+    assert line["level"] == "INFO"
+    assert line["message"] == "A job was received (stage=receive)"
+    assert line["event_id"] == _EVENT_ID
+    assert line["photo_id"] == _PHOTO_ID
+    assert line["job_key"] == _JOB_KEY
+    assert line["stage"] == "receive"
+
+
+def test_the_worker_writes_the_same_line_through_the_configuration_it_installs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker's own logging configuration is what installs it, not an accident.
+
+    The installer is spied on rather than assumed, so a configuration that fell
+    back to a plain-text format would be caught here — and the level it was given
+    is asserted with it, because a structured line at the wrong level is still a
+    line nobody reads.
+    """
+    levels: list[str] = []
+    installed: list[logging.Handler] = []
+    real = observability.install_logging
+
+    def spy(level: str) -> logging.Handler:
+        levels.append(level)
+        handler = real(level)
+        installed.append(handler)
+        return handler
+
+    monkeypatch.setattr(worker, "install_logging", spy)
+    root = logging.getLogger()
+    previous_level = root.level
+    try:
+        worker._configure_logging("WARNING")
+    finally:
+        root.setLevel(previous_level)
+
+    # The positive control: the worker configured logging through this service's
+    # installer, once, with the level the deployment asked for.
+    assert installed, "the worker did not install the service's logging"
+    assert levels == ["WARNING"]
+    line = _rendered_by(installed[0])
+
+    assert line["logger"] == "indexer.sqs"
+    assert line["message"] == "A job was received (stage=receive)"
+    assert (line["event_id"], line["photo_id"], line["job_key"]) == (
+        _EVENT_ID,
+        _PHOTO_ID,
+        _JOB_KEY,
+    )
+    assert line["stage"] == "receive"

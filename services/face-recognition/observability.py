@@ -230,15 +230,47 @@ def format_record(record: logging.LogRecord) -> str:
 
 
 class JsonFormatter(logging.Formatter):
-    """A handler's formatter, for a deployment that wants the line structured.
-
-    Installed by whoever configures logging — the worker's own setup, or
-    uvicorn's ``--log-config`` — rather than from here: this module owns what a
-    line may contain, not which stream it goes to.
-    """
+    """The formatter :func:`install_logging` puts on the handler it installs."""
 
     def format(self, record: logging.LogRecord) -> str:
         return format_record(record)
+
+
+# The one handler this process installed, if it did. A process has one stream of
+# records; a second handler would write each of them twice.
+_installed: logging.Handler | None = None
+
+
+def install_logging(level: str) -> logging.Handler:
+    """Send this process's records to stderr, in the format this service writes.
+
+    Called by both entrypoints — the API as its module is imported, the worker
+    before it builds anything — because the alternative is what happened the
+    first time: a formatter that is correct, tested, and installed on nothing.
+    Installing rather than documenting is the difference between logs that are
+    structured and logs that could be.
+
+    Idempotent: both entrypoints call it and a process that installed it twice
+    would write every line twice, so the handler is created once and the level it
+    was last given is applied to the root logger. The level matters as much as
+    the format — the root logger's default is WARNING, and a structured line
+    nobody emits is no more useful than a plain one — so this sets it rather than
+    leaving it to whoever imported first.
+
+    Returns the handler, so a caller that wants to know what this process logs
+    through has the object to look at.
+    """
+    global _installed
+    root = logging.getLogger()
+    if _installed is None:
+        # stderr, because the container's stdout is the API's access log and the
+        # worker's own records should not have to share a stream with it.
+        handler = logging.StreamHandler()
+        handler.setFormatter(JsonFormatter())
+        root.addHandler(handler)
+        _installed = handler
+    root.setLevel(level.upper())
+    return _installed
 
 
 # ── The metrics ───────────────────────────────────────────────────────────────

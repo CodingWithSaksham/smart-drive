@@ -2,9 +2,19 @@
 
 This is the second process from the service's one image — ``docker-compose.yml``
 runs the API from the image's own ``CMD`` and this file through ``command:
-["python", "worker.py"]``. It serves nothing: no port, no probes, no routes. What
-it has instead of an HTTP server is a log line when it is ready and an exit code
-when it is not, and ``docs/readiness.md`` is the contract for both.
+["python", "worker.py"]``. It serves no routes and answers no probe. What it has
+instead of a web server is a log line when it is ready, an exit code when it is
+not, and — because the numbers that say what it is *doing* live in this process
+and nowhere else — a metrics port of its own. ``docs/readiness.md`` is the
+contract for the first two, and says what the third is for.
+
+**The metrics port is a scrape target, not a probe.** Every counter on the
+consumer is bound in this process, so `GET /metrics` here reports what this
+worker actually did; the API's endpoint, in a process that never consumes a
+message, would report the same names as zeroes. It is started before the loop and
+a port that will not bind does not stop the worker — see
+:func:`_start_metrics_server` — because the photographs are the job and the
+numbers are how the job is watched.
 
 **The singletons are the API's, in the API's order, built here rather than
 borrowed.** ``main``'s lifespan places a settings object, a database engine, a
@@ -55,30 +65,72 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+from typing import TYPE_CHECKING
 
 import aiobotocore.session
+from prometheus_client import start_http_server
 
 from config import config
 from database.session import create_engine, create_session_factory
 from indexer.inference import InferenceEngine, InferenceError
 from indexer.sqs import JobConsumer
+from observability import install_logging
 from s3.storage import S3Storage
+
+if TYPE_CHECKING:
+    from wsgiref.simple_server import WSGIServer
 
 logger = logging.getLogger(__name__)
 
 
 def _configure_logging(level: str) -> None:
-    """Send this process's records to stderr at ``level``.
+    """Send this process's records to stderr at ``level``, in the service's format.
 
     Configured here because nothing else does it: the API inherits uvicorn's
     logging setup, and this process has no framework to inherit one from. A
     worker that logged nothing would be a process whose only visible failure mode
-    is its exit code.
+    is its exit code — and a worker that logged the same line in a different
+    shape would be a second format to parse during the incident that needs one.
+    The format itself belongs to ``observability``, which is where a record's
+    fields are decided; this only chooses to use it.
     """
-    logging.basicConfig(
-        level=level.upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
+    install_logging(level)
+
+
+def _start_metrics_server() -> WSGIServer | None:
+    """Serve this process's metrics on the configured port, or say why not.
+
+    The worker is a scrape target of its own, and it has to be: the counters the
+    consumer keeps — the dead-letter events among them, which is the line an
+    alarm is built on — are bound in this process, so the API's endpoint reports
+    the numbers of a process that never saw a job. ``start_http_server`` is the
+    metrics client's own answer for a process with no web framework: one daemon
+    thread, one handler, and the exposition on any path it is asked for. It
+    serves nothing else and answers no probe, so the readiness contract this file
+    documents is untouched.
+
+    A port that will not bind is reported and the loop goes on. The photographs
+    are the job; the numbers are how the job is watched, and refusing to start
+    would trade an observability outage for a processing one. What makes that
+    safe is that the failure is loud and that a scrape target which never comes
+    up is the one thing an alert on ``up`` is for.
+
+    Returns the server — ``None`` when it could not bind — so that the caller
+    holds the socket this process opened rather than it being unreachable state.
+    """
+    port = config.worker_metrics_port
+    try:
+        server, _ = start_http_server(port)
+    except OSError as exc:
+        logger.critical(
+            "The worker's metrics port could not be bound (port=%s, type=%s): the job "
+            "loop starts without a scrape endpoint, and nothing here will report it",
+            port,
+            type(exc).__name__,
+        )
+        return None
+    logger.info("worker metrics: /metrics is served on port %s", port)
+    return server
 
 
 def _install_signal_handlers(consumer: JobConsumer) -> None:
@@ -101,8 +153,14 @@ async def main() -> int:
     failure of the loop itself. The model is loaded first and the queue client is
     not built until it has loaded; see the module docstring for why that order is
     the point of this file.
+
+    Logging and the metrics port come before all of it, so that a process which
+    then refuses to start refuses in the service's own format, and so that the
+    port is listening for as long as the process exists rather than only once a
+    job has been consumed.
     """
     _configure_logging(config.log_level)
+    _start_metrics_server()
 
     engine = InferenceEngine(
         detection_model=config.face_detection_model, num_jitters=config.num_jitters

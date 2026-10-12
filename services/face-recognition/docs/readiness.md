@@ -3,7 +3,7 @@
 This service runs as two processes from one image: the API (`uvicorn main:app`)
 and the worker (`worker.py`). They answer the same question — *can this process
 do its job right now?* — in two different ways, because only one of them can be
-asked over a socket. This document is the contract on both, and
+asked that question over a socket. This document is the contract on both, and
 `tests/unit/api/test_health.py` pins the API half of it.
 
 ## The API — asked over HTTP
@@ -47,15 +47,16 @@ rotation — but a probe configured with a trailing slash is told it has an
 authentication problem when what it has is a path typo, so configure the path
 exactly as it is written above.
 
-## The worker — no HTTP server
+## The worker — no probe endpoint, one scrape port
 
-The worker runs no HTTP server: it has no port, so nothing can probe it over
-HTTP, and `/healthz` and `/ready` are the API process's endpoints rather than
-its own. What a deployment has instead:
+**The worker runs no HTTP server that anything probes.** It has no routes, it
+answers no `/healthz` and no `/ready`, and no orchestrator ever asks it a
+question — those are the API process's routes rather than its own. What a
+deployment has instead:
 
 * **It logs its readiness once, at startup**, after the face model has loaded —
-  the same event the API's `/ready` reports, in the form a process with no
-  listener has: a line in the log.
+  the same event the API's `/ready` reports, in the form a process with no probe
+  has: a line in the log.
 * **It exits non-zero when the model cannot load.** A worker that started with a
   broken model would poll the queue and either acknowledge jobs it cannot
   process — losing faces with no error anywhere — or fail every one of them
@@ -64,6 +65,21 @@ its own. What a deployment has instead:
 * **Its readiness is therefore process-level**, not request-level: the process
   is either running with a loaded model, or it is not running at all. Nothing
   takes a worker in and out of rotation — a supervisor restarts it.
+
+**It does bind one port, and it is not a probe.** `worker_metrics_port`
+(9100 by default) serves `GET /metrics` for a scraper, through the metrics
+client's own one-thread server rather than a web framework. The distinction
+matters because it is easy to read a listening socket as a readiness endpoint:
+this one answers no probe, reports nothing about whether the worker is ready,
+and is not in any orchestrator's rotation logic. It exists because the counters
+that describe what the worker is *doing* — jobs received, results published,
+retries, dead-letter events, queue age — are bound inside this process, so the
+API's `/metrics` cannot report them: it would be reporting the numbers of a
+process that has never consumed a message. Prometheus scrapes both targets. A
+port that will not bind is logged at `CRITICAL` and the worker starts anyway,
+which is the opposite of the model's rule above and deliberate: a port conflict
+costs the deployment its numbers, while refusing to start would cost it the
+photographs.
 
 The API's two probes say nothing about the worker and the worker answers nothing
 for the API: they are separate processes with separate dependencies, and one

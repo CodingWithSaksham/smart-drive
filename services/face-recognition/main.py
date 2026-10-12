@@ -10,7 +10,7 @@ from auth.middleware import AuthMiddleware
 from config import config
 from database.session import create_engine, create_session_factory
 from indexer.inference import InferenceEngine
-from observability import METRICS_CONTENT_TYPE, render_metrics
+from observability import METRICS_CONTENT_TYPE, install_logging, render_metrics
 from s3.storage import S3Storage
 
 
@@ -45,6 +45,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     await app.state.jwks.aclose()
     await app.state.engine.dispose()
 
+
+# This process's records, in the format the service writes — JSON, with the job
+# a record is about stamped on it. Installed as this module is imported rather
+# than in the lifespan, so that a failure *during* startup is structured too, and
+# held here because a process's logging configuration is worth being able to see
+# rather than being reachable only through the root logger. `worker.py` installs
+# the same one; uvicorn's own lines keep uvicorn's format, which is its business.
+LOG_HANDLER = install_logging(config.log_level)
 
 app = FastAPI(
     title="Face Recognition Service",
