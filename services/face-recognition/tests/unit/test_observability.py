@@ -43,8 +43,11 @@ import contextlib
 import io
 import json
 import logging
+import re
 import socket
 import time
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -54,6 +57,7 @@ import httpx
 import jwt
 import numpy as np
 import pytest
+from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
@@ -1435,6 +1439,136 @@ def test_the_api_process_writes_the_services_structured_line() -> None:
     assert line["photo_id"] == _PHOTO_ID
     assert line["job_key"] == _JOB_KEY
     assert line["stage"] == "receive"
+
+
+def test_every_setting_is_named_in_the_env_example() -> None:
+    """``config.py`` says ``.env.example`` "lists the whole set", and this keeps it true.
+
+    A settings file that claims to be complete and is not is the same defect as a
+    document that describes a process wrongly: the next person reads it, finds
+    the setting they need missing, and does not trust the rest. Commented-out
+    entries count, because that is how this file documents the settings a local
+    run should deliberately leave unset.
+    """
+    text = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+    named = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]*)=", text, flags=re.MULTILINE))
+
+    assert {field.upper() for field in Config.model_fields} <= named
+
+
+class _StubEngine:
+    """The worker's engine, reduced to a model that loads without dlib.
+
+    What is under test is what the worker does when something underneath it
+    fails, and loading dlib's weights to find that out would cost this test
+    seconds and prove nothing about the boundary.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.arguments = kwargs
+
+    def initialize(self) -> None:
+        return None
+
+
+class _RefusingSession:
+    """The AWS session whose client cannot be built — the boundary's failure.
+
+    ``create_client`` answers with this same object as a context manager, so the
+    failure lands where the real one does: entering the block that would have held
+    the queue client. It is raised rather than returned because a session that
+    answers with nothing is not a session that failed.
+    """
+
+    def __init__(self, failure: BaseException) -> None:
+        self._failure = failure
+
+    def create_client(self, *args: Any, **kwargs: Any) -> _RefusingSession:
+        return self
+
+    async def __aenter__(self) -> object:
+        raise self._failure
+
+    async def __aexit__(self, *exc_info: Any) -> bool:
+        return False
+
+
+@pytest.fixture
+def worker_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Everything ``main`` builds before it can fail, replaced.
+
+    The metrics server is doubled as well, and that one is not incidental: the
+    real one binds a socket, and a unit test that opened a listening port and
+    never closed it would be leaking into whatever runs next.
+    """
+    monkeypatch.setattr(worker, "InferenceEngine", _StubEngine)
+    monkeypatch.setattr(worker, "_start_metrics_server", lambda: None)
+
+
+async def test_a_failure_the_worker_never_anticipated_is_reported_by_type_and_not_printed(
+    worker_dependencies: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nothing escapes ``main`` as a traceback: the boundary reports it and exits.
+
+    A worker that dies with a traceback is a process whose last words are an
+    exception's — and an exception from this stack is where a credential lives. A
+    botocore error renders the request it failed, and for a signing failure that
+    request *is* the string that was signed, credential scope included: the same
+    leak this service already fixed once in the storage adapter. So the type is
+    reported, which is what a reader acts on, and the text is not.
+    """
+    secret = f"sigv4 string-to-sign for {_SIGNED_URL}"
+    monkeypatch.setattr(
+        worker.aiobotocore,
+        "session",
+        SimpleNamespace(
+            get_session=lambda: _RefusingSession(
+                ClientError(
+                    {"Error": {"Code": "SignatureDoesNotMatch", "Message": secret}},
+                    "CreateClient",
+                )
+            )
+        ),
+    )
+
+    # INFO as well as CRITICAL, because both records are asserted below: a
+    # capture set to CRITICAL would hide the one that proves the worker had
+    # started normally before this failure.
+    with caplog.at_level(logging.INFO):
+        code = await worker.main()
+
+    assert code == 1
+    # The positive control: the worker got as far as it normally would, so this
+    # is the boundary firing rather than the process falling over earlier.
+    assert "worker ready" in caplog.text
+    line = _serialised(caplog.records)
+    assert "ClientError" in line
+    assert secret not in line
+    assert secret not in caplog.text
+    assert "X-Amz-Signature" not in caplog.text
+
+
+async def test_a_cancellation_is_not_a_failure_and_the_boundary_does_not_swallow_it(
+    worker_dependencies: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The boundary catches what is unexpected, not what is a shutdown.
+
+    ``CancelledError`` derives from ``BaseException``, so an ``except Exception``
+    boundary leaves it alone — which is the same stance every other handler in
+    this service takes. A worker that turned a cancellation into a logged failure
+    and an exit code would be reporting a shutdown as a fault, and would be doing
+    it on the path a supervisor's SIGTERM takes.
+    """
+    monkeypatch.setattr(
+        worker.aiobotocore,
+        "session",
+        SimpleNamespace(get_session=lambda: _RefusingSession(asyncio.CancelledError())),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.main()
 
 
 def test_the_worker_writes_the_same_line_through_the_configuration_it_installs(

@@ -158,10 +158,41 @@ async def main() -> int:
     then refuses to start refuses in the service's own format, and so that the
     port is listening for as long as the process exists rather than only once a
     job has been consumed.
+
+    **Nothing escapes this function as a traceback.** The loop has its own
+    handler, because "the queue keeps the messages" is the sentence an operator
+    needs there and it is not true of every failure; everything else — a
+    credential chain with no credentials, a client that would not construct, a
+    session factory, a database that would not dispose — lands on the boundary at
+    the end of this function, which reports the failure's *type* and exits. A
+    traceback is not an acceptable last word for this process: a botocore error
+    renders the request it failed, and for a signing failure that request is the
+    string that was signed, credential scope included — the leak this service
+    already fixed once in the storage adapter. ``CancelledError`` is not caught,
+    here or anywhere else in this service: it derives from ``BaseException``, so
+    ``except Exception`` leaves it alone, and a cancellation is a shutdown rather
+    than a fault.
     """
     _configure_logging(config.log_level)
     _start_metrics_server()
+    try:
+        return await _serve_jobs()
+    except Exception as exc:
+        logger.critical(
+            "The worker stopped on a failure it never anticipated (type=%s): it exits "
+            "non-zero rather than continuing with a collaborator it cannot use",
+            type(exc).__name__,
+        )
+        return 1
 
+
+async def _serve_jobs() -> int:
+    """Build what the loop needs, run it, and dispose of it: ``main``'s body.
+
+    Split out so that the failure modes which have no handler of their own land
+    on one: this function may raise anything, and :func:`main` reports it by type
+    and exits. Nothing here catches what it cannot name.
+    """
     engine = InferenceEngine(
         detection_model=config.face_detection_model, num_jitters=config.num_jitters
     )
