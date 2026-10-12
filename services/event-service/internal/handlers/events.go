@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
@@ -286,6 +287,11 @@ func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
 // A missing or unparseable id is an error, never a zero UUID: a zero owner id
 // would create an event nobody owns, which nobody — including the admin who
 // asked for it — could then add to or delete.
+//
+// Every route calls this, including the ones that only read. "Any authenticated
+// user may view an event" is a requirement, and this is where it is enforced —
+// a read route that skipped the check would answer 200 to a request whose
+// middleware never ran, which is the difference between signed-in and public.
 func callerID(c fiber.Ctx) (uuid.UUID, error) {
 	value, ok := c.Locals("user_id").(string)
 	if !ok || value == "" {
@@ -351,6 +357,12 @@ func mapServiceError(c fiber.Ctx, err error) error {
 
 	case errors.Is(err, service.ErrInvalidBatch):
 		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size, and the batch must not be empty or larger than the maximum batch")
+
+	// The row already moved on — a second `complete` on a photo that is already
+	// uploaded, say. The request was well formed and the state refused it, which
+	// is a conflict rather than the 500 an unmapped error would produce.
+	case errors.Is(err, interfaces.ErrIllegalTransition):
+		return utils.ConflictError(c, "illegal_transition", "the photo is not in a state that allows this")
 
 	case errors.Is(err, service.ErrEventExists):
 		return utils.ConflictError(c, "event_exists", "an event with that name already exists")

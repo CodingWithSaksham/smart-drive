@@ -18,22 +18,22 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
 | 28 | Define processing and result contracts | **partial** | the models and `job_key` convention follow `contracts.md`; the message validator and its fixture tests are still to come |
 | 29 | Publish photo-processing jobs to SQS | **todo** | nothing publishes yet |
 | 30 | Consume face-matching results from SQS | **todo** | nothing consumes yet |
-| 31 | Store event photos in private B2 | **partial** | `internal/storage` exists; not yet wired into the routes |
+| 31 | Store event photos in private B2 | **done** | `internal/storage`; private objects, presigned direct upload, nothing proxied through the API |
 | 32 | Reliable photo-ingestion state transitions | **done** | `models.PhotoStatus` + `CanTransitionTo`; every move also guarded in the `UPDATE`, so a concurrent writer cannot drive an illegal one |
 | 33 | Make photo-job publication idempotent | **partial** | photos have stable UUIDs and a `job_key` column; publication itself is not written |
-| 34 | Track processing status per photo | **partial** | status column, transition rules and timestamps exist; exposure depends on the listing route |
+| 34 | Track processing status per photo | **done** | status, transition rules, timestamps, and the status on every photo a listing returns |
 | 35 | Associate multiple face matches with a photo | **done** | unique `(photo_id, user_id)`, zero-or-many rows per photo, replace-on-reprocess |
 | 36 | Validate event and photo ownership before accepting results | **partial** | HTTP write authorization is implemented; result correlation will resolve photos through Events-owned rows only |
 | 37 | Handle duplicate and out-of-order results | **partial** | the `processed_results` conditional upsert is written and reasoned; the consumer that calls it is not |
 | 38 | Configure SQS retry, visibility and dead-letter behaviour | **todo** | |
-| 39 | Secure access to event-photo object references | **partial** | bucket allow-list and short-lived presigning; not yet wired end to end |
-| 40 | Add APIs for event photo upload and listing | **partial** | the route surface is being built |
-| 41 | Validate uploaded image type, size and limits | **partial** | presign `content-length-range` plus a ranged magic-byte read; the peer keeps ownership of decode limits |
-| 42 | Clean up event-photo objects on deletion | **partial** | rows cascade on delete; storage cleanup is best-effort so it cannot block the delete |
+| 39 | Secure access to event-photo object references | **done** | bucket allow-list, short-lived presigned GETs, and no credentials or URLs in any message |
+| 40 | Add APIs for event photo upload and listing | **done** | the eight routes in `README.md`, with ownership enforced and covered by tests |
+| 41 | Validate uploaded image type, size and limits | **done** | a signed `Content-Length` bounds the body before it lands, the stored size and its magic bytes are checked after, and a refused upload is deleted |
+| 42 | Clean up event-photo objects on deletion | **done** | rows cascade; objects are deleted best-effort so a storage failure cannot resurrect an event |
 | 43 | Add event-photo processing observability | **partial** | request ids, a JSON error contract and structured startup logs; queue metrics still to come |
 | 44 | Integration tests for B2 uploads and SQS jobs | **todo** | |
 | 45 | Integration tests for result consumption | **todo** | |
-| 46 | Document local development and queue setup | **partial** | this file and `.env.example`; `README.md` to follow |
+| 46 | Document local development and queue setup | **partial** | this file, `.env.example` and a LocalStack init script; `README.md` to follow |
 | 47 | Reconciliation for photos stuck before or during processing | **todo** | |
 | 48 | Define deletion and retention policy | **partial** | delete semantics implemented; a time-based retention policy is a product decision nobody has made yet |
 
@@ -50,6 +50,11 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
   alternatives (SNS→HTTPS, EventBridge Pipes) all need the peer to change or add a publicly reachable
   endpoint, and SNS delivers at-least-once too, so none of them remove the idempotency work. A 20s
   long poll returns the instant a message lands, so latency is already immediate.
+- **Presigned PUT, not POST.** Backblaze B2 lists browser uploads to a presigned
+  POST as unsupported, and B2 is where this runs in production. A PUT carries no
+  policy document, so the size bound is a signed `Content-Length` — which is why
+  the batch request declares a size per photo — and the object's real size is
+  checked again once it lands.
 - **A conditional upsert, not a seen-this-key check, dedupes results.** A reprocessed photo keeps the
   same `job_key` by design, so "have I seen this key" would refuse exactly the result that should be
   applied. The ledger advances only when `processed_at` is newer, which handles duplicates, replays

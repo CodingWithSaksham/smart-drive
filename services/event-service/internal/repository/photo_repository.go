@@ -6,17 +6,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
-)
-
-var (
-	ErrPhotoNotFound = errors.New("photo not found")
-	// ErrIllegalTransition reports a move the lifecycle refuses, or one that
-	// lost a race with another writer.
-	ErrIllegalTransition = errors.New("illegal photo status transition")
 )
 
 type PhotoRepository struct{ db *gorm.DB }
@@ -37,7 +31,7 @@ func (r *PhotoRepository) FindByID(ctx context.Context, id uuid.UUID) (*models.P
 	var photo models.Photo
 	err := r.db.WithContext(ctx).First(&photo, "id = ?", id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrPhotoNotFound
+		return nil, interfaces.ErrPhotoNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -51,7 +45,7 @@ func (r *PhotoRepository) FindByJobKey(ctx context.Context, jobKey string) (*mod
 	var photo models.Photo
 	err := r.db.WithContext(ctx).First(&photo, "job_key = ?", jobKey).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrPhotoNotFound
+		return nil, interfaces.ErrPhotoNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -80,6 +74,23 @@ func (r *PhotoRepository) ListByEvent(ctx context.Context, eventID uuid.UUID, us
 		Offset(offset).
 		Find(&photos).Error
 	return photos, err
+}
+
+// CountByEvent counts the photos a listing would page through. It takes the same
+// filter as ListByEvent so the total and the page can never disagree about what
+// is being counted.
+func (r *PhotoRepository) CountByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error) {
+	var total int64
+
+	query := r.db.WithContext(ctx).Model(&models.Photo{}).Where("photos.event_id = ?", eventID)
+	if userID != nil {
+		query = query.
+			Joins("JOIN photo_faces ON photo_faces.photo_id = photos.id").
+			Where("photo_faces.user_id = ?", *userID)
+	}
+
+	err := query.Count(&total).Error
+	return total, err
 }
 
 // ListChangedSince returns the photos whose row changed after `since`, which is
@@ -175,7 +186,7 @@ func (r *PhotoRepository) mark(ctx context.Context, id uuid.UUID, to models.Phot
 		if _, err := r.FindByID(ctx, id); err != nil {
 			return err
 		}
-		return fmt.Errorf("%w: to %s", ErrIllegalTransition, to)
+		return fmt.Errorf("%w: to %s", interfaces.ErrIllegalTransition, to)
 	}
 	return nil
 }

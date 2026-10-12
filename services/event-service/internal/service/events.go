@@ -12,7 +12,6 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/imagefmt"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -155,9 +154,10 @@ type ServiceSettings struct {
 	// read from configuration at read time, so the reference survives a
 	// configuration change.
 	Bucket string
-	// MaxUploadBytes bounds a single object. It is handed to the storage service
-	// as a presign policy condition, and checked again against the stored
-	// object's size.
+	// MaxUploadBytes bounds a single object. It is enforced three times, because
+	// no single check can see both the request and the object: a declared size
+	// above it is refused before a URL is signed, and the stored object's real
+	// size is checked again when the upload is completed.
 	MaxUploadBytes int64
 	// UploadURLTTL is how long a download URL this service hands out stays
 	// valid.
@@ -259,7 +259,7 @@ func (s *EventService) List(ctx context.Context, page Page) ([]models.Event, int
 func (s *EventService) Get(ctx context.Context, id uuid.UUID) (*models.Event, error) {
 	event, err := s.events.FindByID(ctx, id)
 	if err != nil {
-		return nil, translateNotFound(err, repository.ErrEventNotFound, ErrEventNotFound)
+		return nil, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
 	}
 	return event, nil
 }
@@ -386,7 +386,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 
 	photo, err := s.photos.FindByID(ctx, photoID)
 	if err != nil {
-		return nil, translateNotFound(err, repository.ErrPhotoNotFound, ErrPhotoNotFound)
+		return nil, translateNotFound(err, interfaces.ErrPhotoNotFound, ErrPhotoNotFound)
 	}
 	if photo.EventID != eventID {
 		// A real photo of another event is answered exactly as a photo that does
@@ -478,7 +478,7 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 	// query computes — is the total it reports.
 	event, err := s.events.FindByID(ctx, eventID)
 	if err != nil {
-		return nil, 0, translateNotFound(err, repository.ErrEventNotFound, ErrEventNotFound)
+		return nil, 0, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
 	}
 
 	page = page.Normalize(s.settings.DefaultPageSize, s.settings.MaxPageSize)
@@ -498,12 +498,16 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 		return nil, 0, err
 	}
 
-	// The total is the event's photo count, not the caller's matched count: a
-	// per-user count is not part of PhotoRepository's contract, and the event's
-	// count is already reported to every authenticated viewer on the event
-	// itself, so this discloses nothing new. A client paging `mine` walks pages
-	// until one comes back short.
-	return views, int64(event.PhotoCount), nil
+	// The total counts the same rows the page came from. Reporting the event's
+	// photo count here would tell a client paging `mine` that there are more
+	// photos to fetch and leave it walking pages that never fill.
+	_ = event
+	total, err := s.photos.CountByEvent(ctx, eventID, caller)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return views, total, nil
 }
 
 // StalePhotos returns the photos of an event whose row changed after since,
@@ -546,7 +550,7 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID, callerID uuid.U
 	}
 
 	if err := s.events.Delete(ctx, eventID); err != nil {
-		return translateNotFound(err, repository.ErrEventNotFound, ErrEventNotFound)
+		return translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
 	}
 
 	for _, key := range keys {

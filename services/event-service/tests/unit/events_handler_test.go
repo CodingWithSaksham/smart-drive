@@ -15,7 +15,6 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 
 	"github.com/gofiber/fiber/v3"
@@ -64,7 +63,7 @@ func (f *fakeEvents) FindByID(_ context.Context, _ uuid.UUID) (*models.Event, er
 		return nil, f.findErr
 	}
 	if f.event == nil {
-		return nil, repository.ErrEventNotFound
+		return nil, interfaces.ErrEventNotFound
 	}
 	event := *f.event
 	return &event, nil
@@ -113,16 +112,31 @@ type fakePhotos struct {
 	markErr   error
 	uploadErr error
 
-	batches      [][]models.Photo
-	finds        []uuid.UUID
-	listCalls    int
-	userFilter   *uuid.UUID
-	lastListLim  int
-	lastListOff  int
-	changedSince time.Time
-	changedLimit int
-	uploaded     []uuid.UUID
-	failed       map[uuid.UUID]string
+	batches         [][]models.Photo
+	finds           []uuid.UUID
+	count           int64
+	countErr        error
+	countCalls      int
+	countEventID    uuid.UUID
+	countUserFilter *uuid.UUID
+	listCalls       int
+	userFilter      *uuid.UUID
+	lastListLim     int
+	lastListOff     int
+	changedSince    time.Time
+	changedLimit    int
+	uploaded        []uuid.UUID
+	failed          map[uuid.UUID]string
+}
+
+func (f *fakePhotos) CountByEvent(_ context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error) {
+	if f.countErr != nil {
+		return 0, f.countErr
+	}
+	f.countCalls++
+	f.countEventID = eventID
+	f.countUserFilter = userID
+	return f.count, nil
 }
 
 func (f *fakePhotos) CreateBatch(_ context.Context, photos []models.Photo) error {
@@ -141,7 +155,7 @@ func (f *fakePhotos) FindByID(_ context.Context, id uuid.UUID) (*models.Photo, e
 		return nil, f.findErr
 	}
 	if f.photo == nil {
-		return nil, repository.ErrPhotoNotFound
+		return nil, interfaces.ErrPhotoNotFound
 	}
 	photo := *f.photo
 	return &photo, nil
@@ -624,6 +638,7 @@ func TestCompleteUpload(t *testing.T) {
 		photo      *models.Photo
 		statSize   int64
 		prefix     []byte
+		uploadErr  error
 		wantStatus int
 		wantCode   string
 		wantReason string
@@ -682,6 +697,22 @@ func TestCompleteUpload(t *testing.T) {
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusOK,
 		},
+		{
+			// The row already moved on — a second confirmation of a photo that is
+			// already uploaded, say. The request was well formed and the stored
+			// state refused it, which is a conflict; unmapped it surfaced as a 500
+			// and told the client to try again at nothing.
+			name:       "confirming a photo that already moved on is a conflict",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			statSize:   1024,
+			prefix:     pngSignature,
+			uploadErr:  interfaces.ErrIllegalTransition,
+			wantStatus: fiber.StatusConflict,
+			wantCode:   "illegal_transition",
+			wantReason: "the photo is not in a state that allows this",
+		},
 	}
 
 	for _, test := range tests {
@@ -691,6 +722,7 @@ func TestCompleteUpload(t *testing.T) {
 			fixture.photos.photo = test.photo
 			fixture.blobs.statSize = test.statSize
 			fixture.blobs.prefix = test.prefix
+			fixture.photos.uploadErr = test.uploadErr
 
 			response := send(t, fixture.app, http.MethodPost,
 				fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
@@ -770,10 +802,13 @@ func TestListPhotos(t *testing.T) {
 		name       string
 		target     string
 		wantFilter bool
+		// wantCount is what the fake count returns, which stands in for how many
+		// rows the same filter would page through.
+		wantCount int64
 	}{
-		{name: "mine=true narrows the listing to the caller", target: "?mine=true", wantFilter: true},
-		{name: "an absent mine lists the whole event", target: "", wantFilter: false},
-		{name: "mine=false lists the whole event", target: "?mine=false", wantFilter: false},
+		{name: "mine=true narrows the listing to the caller", target: "?mine=true", wantFilter: true, wantCount: 2},
+		{name: "an absent mine lists the whole event", target: "", wantFilter: false, wantCount: 7},
+		{name: "mine=false lists the whole event", target: "?mine=false", wantFilter: false, wantCount: 7},
 	}
 
 	for _, test := range tests {
@@ -781,6 +816,7 @@ func TestListPhotos(t *testing.T) {
 			fixture := newEventsFixture(t, callerID.String())
 			fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation", PhotoCount: 7}
 			fixture.photos.list = []models.Photo{photo}
+			fixture.photos.count = test.wantCount
 
 			response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos"+test.target, "")
 
@@ -799,6 +835,21 @@ func TestListPhotos(t *testing.T) {
 				t.Errorf("the listing was filtered by %s, want every photo", *fixture.photos.userFilter)
 			}
 
+			// The total has to be counted over the same filter the page used.
+			// Reporting the event's photo count here would tell a client paging
+			// `mine` that there are more of its photos to fetch, and leave it
+			// walking pages that never fill.
+			if fixture.photos.countCalls == 0 {
+				t.Fatal("the listing reported a total without counting anything")
+			}
+			if test.wantFilter {
+				if fixture.photos.countUserFilter == nil || *fixture.photos.countUserFilter != callerID {
+					t.Error("the total was not counted over the same user filter as the page")
+				}
+			} else if fixture.photos.countUserFilter != nil {
+				t.Errorf("the total was counted over user %s, want the whole event", *fixture.photos.countUserFilter)
+			}
+
 			var body struct {
 				Photos []service.PhotoView `json:"photos"`
 				Total  int64               `json:"total"`
@@ -808,8 +859,8 @@ func TestListPhotos(t *testing.T) {
 			if len(body.Photos) != 1 {
 				t.Fatalf("photos = %d, want 1", len(body.Photos))
 			}
-			if body.Total != 7 {
-				t.Errorf("total = %d, want the event's photo count 7", body.Total)
+			if body.Total != test.wantCount {
+				t.Errorf("total = %d, want %d", body.Total, test.wantCount)
 			}
 			if body.Photos[0].URL == "" {
 				t.Error("a listed photo has no display URL")

@@ -4,13 +4,12 @@ import (
 	"context"
 	"errors"
 
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
-
-var ErrEventNotFound = errors.New("event not found")
 
 type EventRepository struct{ db *gorm.DB }
 
@@ -32,7 +31,7 @@ func (r *EventRepository) FindByID(ctx context.Context, id uuid.UUID) (*models.E
 		Where("events.id = ?", id).
 		First(&event).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrEventNotFound
+		return nil, interfaces.ErrEventNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -69,7 +68,7 @@ func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID) error {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return ErrEventNotFound
+		return interfaces.ErrEventNotFound
 	}
 	return nil
 }

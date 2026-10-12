@@ -11,6 +11,22 @@ import (
 	"github.com/google/uuid"
 )
 
+// The repositories' sentinel errors live here rather than beside the
+// implementations, so a caller can recognise a failure without importing the
+// storage layer. A service that has to name the concrete package to ask "was
+// this not found?" is depending on something it should not know exists.
+var (
+	// ErrEventNotFound reports that no event has the requested id.
+	ErrEventNotFound = errors.New("event not found")
+	// ErrPhotoNotFound reports that no photo with that id exists.
+	ErrPhotoNotFound = errors.New("photo not found")
+	// ErrIllegalTransition reports a lifecycle move the state machine refuses,
+	// or one that lost a race with another writer. It is a conflict rather than
+	// a bad request: the request itself was well formed, and what refused it was
+	// the row having already moved on.
+	ErrIllegalTransition = errors.New("illegal photo status transition")
+)
+
 // EventRepository is the event catalogue contract used by the handlers.
 type EventRepository interface {
 	Create(ctx context.Context, event *models.Event) error
@@ -41,6 +57,10 @@ type PhotoRepository interface {
 	ListChangedSince(ctx context.Context, eventID uuid.UUID, since time.Time, limit int) ([]models.Photo, error)
 	// ListStale is the reconciler's work queue.
 	ListStale(ctx context.Context, statuses []models.PhotoStatus, cutoff time.Time, limit int) ([]models.Photo, error)
+	// CountByEvent counts an event's photos, narrowed to one user's when userID
+	// is set — so a client paging `mine` gets a total for what it is paging
+	// rather than for the whole event.
+	CountByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error)
 
 	MarkUploaded(ctx context.Context, id uuid.UUID) error
 	MarkQueued(ctx context.Context, id uuid.UUID, jobKey string) error
