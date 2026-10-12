@@ -283,8 +283,8 @@ class StubJwks:
     def __init__(self, public_key: RSAPublicKey) -> None:
         self.public_key = public_key
 
-    async def get_key(self, kid: str | None) -> RSAPublicKey:
-        return self.public_key
+    async def get_key(self, kid: str | None) -> list[RSAPublicKey]:
+        return [self.public_key]
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────

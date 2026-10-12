@@ -2,7 +2,7 @@
 
 ## `sample_face.jpg`
 
-The one real photograph in this repository. `tests/test_smoke_inference.py` runs
+The one real photograph in this repository. `tests/smoke/test_smoke_inference.py` runs
 the actual dlib model over it, so it is committed rather than downloaded during
 a test run: the smoke test must be able to fail because the *engine* broke, not
 because the network was unavailable.
@@ -46,7 +46,7 @@ detection becomes the fragile part of the smoke test.
 ### Replacing it
 
 Anything committed here must be a decodable image holding exactly one
-front-facing face. `tests/test_smoke_inference.py` enforces that, so a bad
+front-facing face. `tests/smoke/test_smoke_inference.py` enforces that, so a bad
 replacement fails the suite rather than passing quietly. Record the source URL,
 the author, the licence and the retrieval date in this file when replacing it.
 

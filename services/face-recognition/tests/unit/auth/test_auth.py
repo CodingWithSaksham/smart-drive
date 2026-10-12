@@ -27,8 +27,8 @@ from fastapi import FastAPI, Request
 # Runtime import on purpose: FastAPI resolves route annotations when it builds
 # the app, so a type-checking-only import leaves the parameter unresolved (422).
 from api.deps import ConfigDep, CurrentUserIdDep  # noqa: TC001
-from auth.exceptions import JWKSUnavailableError
-from auth.jwks import JWKSProvider
+from auth.exceptions import JWKSUnavailableError, UnauthorizedException
+from auth.jwks import JWKSProvider, verify_access_token
 from auth.middleware import UNAUTHENTICATED_PATHS, AuthMiddleware
 from config import config
 
@@ -246,25 +246,76 @@ async def test_a_header_naming_the_jwks_kid_also_resolves(client, rsa_keys):
     assert response.status_code == 200
 
 
-async def test_a_keyless_token_is_unavailable_when_the_jwks_holds_several_keys(client, rsa_keys):
-    """An overlapping rotation cannot be told apart from a bad token, so it is not called one.
+async def test_a_keyless_token_is_verified_against_every_key_the_document_holds(client, rsa_keys):
+    """A keyless token against a document holding two keys is checked, not refused.
 
-    Auth's tokens carry no ``kid``, so a document holding two keys leaves the
-    verifying key unknowable: nothing about the token was checked, and answering
-    401 would tell a client whose token is perfectly good that it is not. The
-    honest answer is that authentication is unavailable — and it is a window
-    rather than a dead end, since the key set is refetched after each TTL and the
-    overlap is how a rotation is done.
+    A rotation overlap looks exactly like this: the document holds the key being
+    retired and the one replacing it, and every token auth-service issues names
+    neither of them. An RS256 signature verifies under at most one public key, so
+    trying the candidates cannot accept a forgery — it finds the signer, or none
+    of them is it. Refusing instead would take authentication down for a document
+    that is merely mid-rotation, and it would do so for as long as the document
+    holds two keys, since no token carries a ``kid`` to choose between them with.
     """
     _, http, server = client
-    private_key, public_key = rsa_keys
+    _, public_key = rsa_keys
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # The signer is the *second* key in the document, so a verification that
+    # stopped at the first candidate could not pass this test.
+    server.jwks = jwks_for(public_key, rotated.public_key())
+    token = sign_token(rotated)
+    assert "kid" not in jwt.get_unverified_header(token)
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 200
+    assert response.json() == {"user_id": _SUB}
+    assert server.fetches == 1  # a second candidate, not a second fetch
+
+
+async def test_a_keyless_token_no_cached_key_signed_is_rejected(client, rsa_keys):
+    """Trying every key is still a verification, so the other direction must hold.
+
+    A document holding two keys is not a document that accepts anything: a token
+    signed by neither is refused as a credential — the same 401 one wrong key
+    produces — and it earns one refetch first, because a key this process has not
+    seen yet is precisely what a token nothing verifies could be carrying.
+    """
+    _, http, server = client
+    _, public_key = rsa_keys
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     server.jwks = jwks_for(public_key, other.public_key())
+    stranger = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token = sign_token(stranger)
+    assert "kid" not in jwt.get_unverified_header(token)
 
-    response = await http.get("/me", headers=_bearer(sign_token(private_key)))
+    response = await http.get("/me", headers=_bearer(token))
 
-    assert response.status_code == 503
-    assert response.json() == {"detail": "Authentication is unavailable"}
+    assert response.status_code == 401
+    assert server.fetches == 2  # the fetch, and the one look a failed verification earns
+
+
+async def test_no_cached_key_signed_the_token_never_yields_claims(rsa_keys, caplog):
+    """The rejection direction asserted where a claims dict is what would come back.
+
+    ``verify_access_token`` is the call whose return value the middleware trusts,
+    so the failure that matters is not the status code but a *return*: claims for
+    a token none of the document's keys signed. It raises instead — for every
+    candidate, including the last — and ``pytest.raises`` is the assertion that
+    nothing downstream can read claims out of it.
+    """
+    _, public_key = rsa_keys
+    caplog.set_level(logging.CRITICAL, logger="auth.jwks")
+    second = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    stranger = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server = _JwksServer(jwks_for(public_key, second.public_key()))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
+        provider = JWKSProvider(_JWKS_URL, client=jwks_http)
+
+        with pytest.raises(UnauthorizedException):
+            await verify_access_token(sign_token(stranger), provider)
+
+    assert server.fetches == 2
 
 
 async def test_a_kid_the_document_lacks_is_refetched_on_a_miss(client, rsa_keys):
@@ -598,8 +649,8 @@ async def test_an_expired_cache_refetches_the_keys(rsa_keys, caplog):
     async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
         provider = JWKSProvider(_JWKS_URL, ttl=0, client=jwks_http)
 
-        assert await provider.get_key(None) is not None
-        assert await provider.get_key(None) is not None
+        assert await provider.get_key(None)
+        assert await provider.get_key(None)
 
     assert server.fetches == 2  # a TTL, not a key pinned for the process's lifetime
 
@@ -638,7 +689,7 @@ async def test_a_cache_expiring_under_a_burst_is_refetched_once(rsa_keys, caplog
     server = _JwksServer(jwks_for(public_key))
     async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
         provider = JWKSProvider(_JWKS_URL, client=jwks_http)
-        assert await provider.get_key(None) is not None  # the warm fetch
+        assert await provider.get_key(None)  # the warm fetch
         provider._fetched_at = 0.0  # every request below now finds the cache stale
 
         server.gate = asyncio.Event()
@@ -652,7 +703,7 @@ async def test_a_cache_expiring_under_a_burst_is_refetched_once(rsa_keys, caplog
         server.gate.set()
         keys = await asyncio.gather(*pending)
 
-    assert all(key is not None for key in keys)
+    assert all(keys)  # every request was handed the document's keys, not an empty answer
     assert server.fetches == 2  # the warm fetch, and one for the whole burst
 
 
@@ -663,7 +714,7 @@ async def test_the_provider_is_substitutable_without_touching_module_state(rsa_k
     class _StubProvider:
         async def get_key(self, kid: str | None):
             assert kid is None  # auth-service's header carries no kid
-            return public_key
+            return [public_key]
 
     app = FastAPI()
     app.state.config = config

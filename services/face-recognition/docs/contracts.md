@@ -255,8 +255,9 @@ queue's retention expires, nothing is ever moved to a dead-letter queue, and the
 DLQ event the worker counts — the line an alarm is built on — is never counted. A
 deployment that leaves the policy off has a worker that retries forever and no
 evidence of it anywhere. Provisioning the DLQ and the policy that names it is
-part of standing this service up — `docker-compose.yml` only points at the queue
-URL, so the queue itself is created by whoever builds the environment — and
+part of standing this service up — `docker-compose.yml` creates both queues, the
+dead-letter queue and the policy itself in its one-shot `localstack-init`, and a
+deployment provisions the same shape for whatever queues `SQS_*` points at — and
 `tests/integration/test_pipeline.py` provisions it the same way and then asserts
 the consumer can read it.
 

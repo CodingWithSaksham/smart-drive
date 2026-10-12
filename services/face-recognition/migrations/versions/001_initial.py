@@ -73,7 +73,13 @@ def upgrade() -> None:
     # as done rather than matched and published twice.
     op.create_table(
         "processed_jobs",
-        sa.Column("job_key", sa.Text(), nullable=False),
+        # The 512 is `JOB_KEY_MAX_CHARS` from the model, written out rather than
+        # imported for the same reason the status values are: this revision is a
+        # frozen snapshot, and a revision that reads live application code changes
+        # meaning the next time that code does. It is a bound the schema has to
+        # carry — the key is a btree entry — so `TEXT`, which enforces no length
+        # at all, is not what the model means by it.
+        sa.Column("job_key", sa.String(512), nullable=False),
         sa.Column("event_id", sa.Text(), nullable=False),
         sa.Column("photo_id", sa.Text(), nullable=False),
         # The values are literals, not `JobStatus` imported from the models:

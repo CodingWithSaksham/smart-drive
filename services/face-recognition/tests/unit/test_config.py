@@ -70,6 +70,99 @@ def _env_example() -> str:
     return (_SERVICE_ROOT / ".env.example").read_text(encoding="utf-8")
 
 
+# The files `make up` starts, by the rule the Makefile states: the root compose
+# file plus each service's own, chained one at a time under the project
+# `smartdrive`. A service's test stack (`docker-compose.test.yml`) is
+# deliberately not in that set — it runs from its own directory — and is read
+# separately below, because the project name a file resolves to is exactly what
+# decides whether two files can collide.
+_REPO_ROOT = _SERVICE_ROOT.parents[1]
+
+
+def _compose_files() -> list[Path]:
+    root = _REPO_ROOT / "docker-compose.yml"
+    return [root, *sorted((_REPO_ROOT / "services").glob("*/docker-compose.yml"))]
+
+
+def _compose_test_files() -> list[Path]:
+    return sorted((_REPO_ROOT / "services").glob("*/docker-compose.test.yml"))
+
+
+def _compose_names(path: Path) -> dict[str, set[str]]:
+    """The service and volume names a compose file declares at its top level.
+
+    Read as text rather than parsed: PyYAML is not in the pinned, frozen
+    dependency set the suites run on, so the shape is taken from the file itself
+    rather than from a fixed indent — the outermost indentation is the top
+    level, and a section's entries are the lines immediately inside it, however
+    deep an editor put them. Everything else in these files is a comment, an
+    anchor, or a block nested inside a service, and none of those is a name the
+    repository resolves.
+
+    An empty answer is never returned quietly. Reading a file as declaring no
+    name at all is a parse that failed, not a file that declares nothing: this
+    helper used to take two-space entries as given, so a reindented file emptied
+    both sets and every caller's comparison against it passed while comparing
+    nothing. Saying so here is what makes that a failure rather than a silent
+    loss of the property being tested.
+    """
+    significant = [
+        (len(line) - len(line.lstrip()), line.strip())
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    top = min((indent for indent, _ in significant), default=0)
+
+    names: dict[str, set[str]] = {"services": set(), "volumes": set()}
+    section: str | None = None
+    entry_indent: int | None = None
+    for indent, text in significant:
+        if indent == top:
+            key = text.partition(":")[0].strip()
+            section = key if key in names else None
+            entry_indent = None
+            continue
+        if section is None:
+            continue
+        if entry_indent is None:
+            # Whatever this file writes its first entry at is where its entries
+            # are; a service's own keys and list items are deeper than that.
+            entry_indent = indent
+        if indent != entry_indent:
+            continue
+        entry = text.partition(":")[0].strip()
+        if entry and not entry.startswith("-"):
+            names[section].add(entry)
+
+    assert names["services"] or names["volumes"], (
+        f"{path} could not be parsed: it read as declaring no service and no volume, so every "
+        "comparison against its names would pass without testing anything"
+    )
+    return names
+
+
+def _comment_above_env(name: str) -> str:
+    """The comment block immediately above a setting in ``.env.example``.
+
+    Anchored on the setting's name rather than on a line number, so a reflowed
+    comment does not move what this reads. Blank lines are stepped over on the
+    way up rather than read as the end of the block: a blank line between the
+    prose and the setting is a legitimate edit, and stopping there would report
+    the prose missing when it is present and merely separated — a failure
+    message pointing at the wrong file, or at the wrong cause.
+    """
+    lines = _env_example().splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith(f"{name}="))
+    block: list[str] = []
+    for line in reversed(lines[:start]):
+        if not line.strip():
+            continue
+        if not line.startswith("#"):
+            break
+        block.append(line)
+    return "\n".join(reversed(block))
+
+
 def test_the_shipped_allow_list_holds_the_bucket_the_job_contract_names() -> None:
     """The allow-list and the contract's own example are read, not remembered.
 
@@ -227,6 +320,113 @@ def test_the_shipped_tolerance_is_a_cosine_figure_for_the_metric_the_index_uses(
     # And not so strict that it matches nobody: a non-positive tolerance is not a
     # policy, it is a service that never answers.
     assert shipped > 0
+
+
+def test_no_name_this_service_runs_under_is_a_name_another_compose_file_owns() -> None:
+    """A compose name is global in its project, and two of these files can share one.
+
+    A *service* name shared with a file `make up` starts is two definitions
+    claiming one name in one project — the reason this service's database is
+    ``face-recognition-postgres`` and not the ``postgres`` both Go services
+    already own. A *volume* name shared with a file that can resolve to the same
+    project is quieter and worse: the two containers mount one data directory,
+    and nothing reports it. That is the state ``pgdata`` was in — this file and
+    ``docker-compose.test.yml`` both declared it, and both resolve to the project
+    named after this directory, since neither names a project and this file's own
+    header documents running it from here.
+
+    So the services this file starts must not be named by a file `make up` starts
+    beside it, and the volumes this service's two stacks declare must be declared
+    once each in the whole repository. ``pgdata`` stays the test stack's, which is
+    why nothing else may claim it: re-adding it to this file, or adding it to a
+    sibling's, fails here.
+    """
+    this_file = _SERVICE_ROOT / "docker-compose.yml"
+    mine = _compose_names(this_file)
+
+    started_beside = set().union(
+        *(_compose_names(path)["services"] for path in _compose_files() if path != this_file)
+    )
+    shared = mine["services"] & started_beside
+    assert not shared, (
+        f"{sorted(shared)} is a service name another file `make up` starts also declares: "
+        "one project, one meaning per name"
+    )
+
+    ours = mine["volumes"] | _compose_names(_SERVICE_ROOT / "docker-compose.test.yml")["volumes"]
+    declared_by: dict[str, set[str]] = {}
+    for path in [*_compose_files(), *_compose_test_files()]:
+        for name in _compose_names(path)["volumes"]:
+            declared_by.setdefault(name, set()).add(str(path.relative_to(_REPO_ROOT)))
+
+    for name in sorted(ours):
+        where = sorted(declared_by.get(name, set()))
+        assert len(where) == 1, (
+            f"the volume {name!r} is declared by {where}: two files that resolve to one "
+            "compose project share one data directory by name"
+        )
+
+
+def test_the_postgres_dsn_prose_names_the_file_that_defines_its_host() -> None:
+    """The comment above the DSN must say where the name comes from, and both halves are true.
+
+    ``.env.example`` is the file a developer copies to ``.env``, so its prose is
+    read as fact. It said ``face-recognition-postgres`` was the alias
+    ``docker-compose.test.yml`` gives its pgvector service — a true half: the test
+    stack does reach the name that way, and the container run this file is mostly
+    about does not use that file at all. The half it left out is the one that
+    matters: the name is a service ``docker-compose.yml`` defines itself, which is
+    what makes it resolve in the stack `make up` starts. The defining file is
+    found here rather than hardcoded, so a name that moves moves the sentence with
+    it.
+    """
+    dsn = re.search(r"^POSTGRES_DSN=(\S+)$", _env_example(), re.MULTILINE)
+    assert dsn is not None, ".env.example no longer sets POSTGRES_DSN"
+    host = str(PostgresDsn(dsn.group(1)).hosts()[0]["host"])
+
+    defining = [path.name for path in _compose_files() if host in _compose_names(path)["services"]]
+    assert defining, f"the shipped DSN names {host!r}, a service no compose file defines"
+
+    cited = _comment_above_env("POSTGRES_DSN")
+    assert cited, (
+        "no comment block was found above POSTGRES_DSN in .env.example, so nothing was read "
+        "about where the name comes from"
+    )
+    for name in [*defining, "docker-compose.test.yml"]:
+        assert name in cited, (
+            f"the comment above POSTGRES_DSN does not mention {name}, which is part of how "
+            f"the name {host!r} is reached"
+        )
+
+
+def test_the_contract_says_the_compose_file_creates_the_queues_it_provisions() -> None:
+    """The queue's provenance is checked against the file rather than trusted.
+
+    ``docs/contracts.md`` argues that the redrive policy is required rather than a
+    preference, and its evidence ended with "``docker-compose.yml`` only points at
+    the queue URL, so the queue itself is created by whoever builds the
+    environment" — true when it was written, false from the commit that added the
+    ``localstack-init`` service. The document is what a producer reads, so the
+    assertion is positive: a compose file that runs ``sqs create-queue`` is a
+    compose file the document has to credit with creating them.
+
+    The command is matched as a command — ``awslocal`` at the start of a line,
+    the way the file runs it — rather than as the phrase anywhere in the file.
+    A comment carrying the words ``sqs create-queue`` creates no queue, so a
+    substring test over the whole file would keep passing while the composition
+    no longer provisions anything.
+    """
+    compose = _compose()
+    document = (_SERVICE_ROOT / "docs" / "contracts.md").read_text(encoding="utf-8")
+
+    assert re.search(r"(?m)^[ \t]*awslocal sqs create-queue --queue-name \S+", compose), (
+        "docker-compose.yml no longer runs `awslocal sqs create-queue`, so this test proves "
+        "nothing any more: a comment naming the command would not create a queue"
+    )
+    assert "localstack-init" in document, (
+        "docker-compose.yml creates the queues in its localstack-init service; "
+        "docs/contracts.md does not say so"
+    )
 
 
 # Values for every setting that has no default in code, so a test can omit

@@ -9,9 +9,10 @@ issuer. Refresh tokens are marked ``type: "refresh"`` and are not access tokens.
 Both shapes a rotation takes end in the same place — a second look at the
 document, once, behind a cooldown. A token that names a key the cached document
 does not hold misses it. A token that names nothing, which is every token Auth
-issues, cannot miss: the signer has moved to a key this process has not seen, and
-the only symptom is that the document's one key does not verify the signature.
-Either way the document is fetched once more and the token looked at again
+issues, is tried against every key the document holds: an RS256 signature
+verifies under at most one public key, so the candidates can only identify the
+signer, never accept a token the signer's own key would reject. When none of them
+verifies, the document is fetched once more and the token looked at again
 against what came back, rather than the rotation being spent as a 401 for the
 rest of the cached document's life.
 """
@@ -63,6 +64,29 @@ def _same_key(left: RSAPublicKey | None, right: RSAPublicKey | None) -> bool:
     return left.public_numbers() == right.public_numbers()
 
 
+def _same_keys(left: list[RSAPublicKey], right: list[RSAPublicKey]) -> bool:
+    """Whether two candidate sets hold the same keys, by material rather than by object.
+
+    The generalisation of :func:`_same_key` to a token that names no key, whose
+    candidates are every key in the document: a refetch that brought back the
+    document a caller already looked at is not a new answer. Treating it as one
+    would spend a second verification on the same keys, and — worse — hand the
+    same answer to a request waiting behind the fetch that is meant to bring a
+    different one.
+    """
+    if len(left) != len(right):
+        return False
+    unmatched = list(right)
+    for key in left:
+        for index, candidate in enumerate(unmatched):
+            if _same_key(key, candidate):
+                del unmatched[index]
+                break
+        else:
+            return False
+    return True
+
+
 class JWKSProvider:
     """Fetches and caches auth-service's signing keys.
 
@@ -80,13 +104,14 @@ class JWKSProvider:
     would be fresh, the signer would have moved to a key that is not in it, and
     every request signed with that key would be answered "invalid token" — a
     credential verdict about a credential that is fine. The failure has two
-    shapes and one mechanism. A ``kid`` the document does not hold is a miss; a
-    key that does not verify the token is what a rotation looks like to a token
-    carrying no ``kid`` at all, which is every token auth-service signs. Both end
-    in one refetch and a second verification against the document it brings, and
-    the refetch is behind a cooldown armed before the fetch, so a flood of
-    unverifiable tokens — a rotation's, or an attacker's forged signatures —
-    collapses into one call to auth-service per cooldown instead of one call each.
+    shapes and one mechanism. A ``kid`` the document does not hold is a miss; no
+    key in the document verifying the token is what a rotation looks like to a
+    token carrying no ``kid`` at all, which is every token auth-service signs.
+    Both end in one refetch and a second verification against the document it
+    brings, and the refetch is behind a cooldown armed before the fetch, so a
+    flood of unverifiable tokens — a rotation's, or an attacker's forged
+    signatures — collapses into one call to auth-service per cooldown instead of
+    one call each.
 
     **A cache that has aged out is refetched once for a whole burst.** The stamp
     that says how old the document is moves only when a fetch succeeds, so every
@@ -97,14 +122,17 @@ class JWKSProvider:
     GET of its own — which, against an auth-service that is slow or down, is a
     burst's worth of requests all held to the client timeout.
 
-    **A keyless token against a document holding more than one key is an
-    availability failure, not a bad token.** Auth's tokens carry no ``kid``, so
-    the key can only be chosen when the document holds exactly one; during a
-    rotation overlap it holds two, and there is no way to tell which signed the
-    token. The answer is :class:`JWKSUnavailableError` — 503, "try again", which
-    is true — rather than a 401 telling the client its token is bad when nothing
-    about the token was checked. The next fetch after the overlap ends recovers
-    on its own, so this is a window, not a state to be repaired by hand.
+    **A keyless token is tried against every key the document holds.** Auth's
+    tokens carry no ``kid``, so the signer is identified by what verifies the
+    signature rather than by what the token names: each candidate is tried in
+    turn and the first that verifies it is the signer. A document holding two
+    keys — what a rotation overlap looks like — is answered like any other, and
+    there is no question to ask about which key signed the token, because an
+    RS256 signature verifies under at most one public key. More candidates means
+    more chances to *reject* a forgery, never fewer, so this cannot accept
+    anything a single-key document would refuse. :class:`JWKSUnavailableError` is
+    left for what is still true of it: a document that cannot be read, or that
+    holds no keys at all.
     """
 
     def __init__(
@@ -148,24 +176,22 @@ class JWKSProvider:
         self._keys = keys
         self._fetched_at = time.monotonic()
 
-    def _select_key(self, kid: str | None) -> RSAPublicKey | None:
-        """The key in the cached document that could have signed a token with this kid.
+    def _candidate_keys(self, kid: str | None) -> list[RSAPublicKey]:
+        """The cached keys that could have signed a token carrying this kid.
+
+        A token naming a key gets that key alone, or no candidate at all when the
+        document does not hold it. A token naming nothing — every token
+        auth-service issues — gets every key in the document, because nothing in
+        the token can narrow the field and the signature is what decides.
 
         Only called with a document that has been fetched and holds at least one
-        key. Raises :class:`JWKSUnavailableError` for a keyless token against a
-        document holding several: none of them can be preferred over the others,
-        so nothing about the token has been checked and it is unknown rather than
-        bad.
+        key, so a keyless token always has at least one candidate.
         """
-        if kid is not None:
-            return self._keys.get(kid)
+        if kid is None:
+            return list(self._keys.values())
 
-        if len(self._keys) == 1:
-            return next(iter(self._keys.values()))
-
-        raise JWKSUnavailableError(
-            f"auth-service's JWKS holds {len(self._keys)} keys and the token carries no kid"
-        )
+        key = self._keys.get(kid)
+        return [] if key is None else [key]
 
     async def _refresh_if_stale(self) -> None:
         """One fetch for a cache that is empty or has aged out, for everyone waiting on it.
@@ -194,15 +220,15 @@ class JWKSProvider:
             await self._fetch()
 
     async def _refetch_once(
-        self, kid: str | None, rejected: RSAPublicKey | None
-    ) -> RSAPublicKey | None:
-        """One refetch for a token the cached document cannot answer, or ``None``.
+        self, kid: str | None, rejected: list[RSAPublicKey]
+    ) -> list[RSAPublicKey]:
+        """One refetch for a token the cached document cannot answer, or nothing.
 
         Called on a miss — the token names a key the document does not hold — and
-        on a failed verification, where ``rejected`` is the key that failed it.
-        Both are what a rotation looks like from here: the signer is using a key
-        this process has not seen, and the cached document — still fresh by TTL —
-        will not grow it.
+        on a failed verification, where ``rejected`` is the candidate set the
+        caller has already tried. Both are what a rotation looks like from here:
+        the signer is using a key this process has not seen, and the cached
+        document — still fresh by TTL — will not grow it.
 
         The lock is held across the fetch, and the look-up is repeated inside it.
         A fetch is a network round trip, and without the lock every request that
@@ -210,11 +236,14 @@ class JWKSProvider:
         "invalid token" for tokens signed with the key that is arriving. Holding
         it, those requests wait for the answer and then find the key in the
         document it produced: the look-up below serves the one that named a
-        missing ``kid``, and a key that came back different from the rejected one
-        serves the one that named nothing. The cooldown is what applies *after*
-        the lock is released: it is armed before the await, so a failure that
-        follows the fetch does not start another one — one refetch per rotation,
-        never one per token.
+        missing ``kid``, and candidates that came back different from the
+        rejected ones serve the request that named nothing. The cooldown is what
+        applies *after* the lock is released: it is armed before the await, so a
+        failure that follows the fetch does not start another one — one refetch
+        per rotation, never one per token. While it runs, the answer is nothing
+        rather than the candidates the caller already tried: a document that has
+        not moved cannot answer a token it has already refused, and reoffering
+        them would spend one more verification per key to reach the same verdict.
 
         A refetch that cannot reach auth-service raises
         :class:`JWKSUnavailableError`, as :meth:`_fetch` does everywhere else: no
@@ -224,61 +253,67 @@ class JWKSProvider:
         than as an invalid-token verdict nothing here established.
         """
         async with self._refetch_lock:
-            key = self._select_key(kid)
-            if key is not None and not _same_key(key, rejected):
-                return key
+            keys = self._candidate_keys(kid)
+            if keys and not _same_keys(keys, rejected):
+                return keys
             now = time.monotonic()
             if now < self._refetch_after:
-                return None
+                # Nothing the caller has not already looked at: a non-empty set
+                # that differed from ``rejected`` returned above.
+                return []
             self._refetch_after = now + _FAILURE_BACKOFF_SECONDS
             await self._fetch()
-            return self._select_key(kid)
+            return self._candidate_keys(kid)
 
     async def get_key(
-        self, kid: str | None, *, rejected: RSAPublicKey | None = None
-    ) -> RSAPublicKey | None:
-        """The key to verify a token with, refetching once if the cache has nothing better.
+        self, kid: str | None, *, rejected: list[RSAPublicKey] | None = None
+    ) -> list[RSAPublicKey]:
+        """The keys to verify a token with, refetching once if the cache has nothing better.
 
-        ``kid`` is absent from every token auth-service issues today, so a
-        single-key JWKS is unambiguous and is used as the fallback. A ``kid`` the
-        cached document does not hold is a miss, and a miss refetches once — only
-        then, still absent, is it a token no known key can have signed.
+        ``kid`` is absent from every token auth-service issues today, so a token
+        naming nothing is offered every key the document holds and the signature
+        decides between them. A ``kid`` the cached document does not hold is a
+        miss, and a miss refetches once — only then, still absent, is it a token
+        no known key can have signed.
 
-        ``rejected`` is the key this token has already failed verification
-        against, handed back by the caller because nothing in the token can say
-        so. A cached document holding exactly one key says nothing about whether
-        that key is still the current one, and a token that names no key has no
-        other symptom of a rotation than its own failed verification; asking again
-        with that key asks for the document's answer *now*, refetching it if it
-        has not moved since. Without this the rotation is answered "invalid token"
-        for the document's whole TTL — the credential verdict about a credential
-        that is fine that the refetch above exists to prevent.
+        ``rejected`` is the candidate set this token has already failed
+        verification against, handed back by the caller because nothing in the
+        token can say so. A cached document says nothing about whether the keys
+        in it are still the current ones, and a token that names no key has no
+        other symptom of a rotation than its own failed verification; asking
+        again with those candidates asks for the document's answer *now*,
+        refetching it if it has not moved since. Without this the rotation is
+        answered "invalid token" for the document's whole TTL — the credential
+        verdict about a credential that is fine that the refetch above exists to
+        prevent.
 
-        Returns ``None`` when no key the document holds can have signed the token.
-        On the second look that is also what a signature that is simply wrong
-        gets: one refetch, bounded by the same cooldown as a rotation's, so that
-        no key verifying a token costs one call to auth-service per cooldown
-        rather than one call per unverifiable token. The other edge of that
-        bound, stated rather than discovered later: a caller with no credentials
-        at all can keep the cooldown armed by sending one unverifiable token per
-        window, and a rotation landing inside the window is then not picked up
-        until the staleness refresh — which never consults the cooldown — goes
-        out. That is the exposure the miss path has always had for a token naming
-        an unknown key, it costs the rotation minutes rather than the document's
-        whole lifetime, and a second cooldown for this path would buy a shorter
-        window at the price of two policies to reason about where one mechanism
-        was the point.
+        Returns the keys worth trying now: the candidates the document holds, or
+        an empty list when none of them can still answer — the document holds no
+        key the token names, or the candidates have already been rejected and the
+        cooldown is holding back the refetch that would replace them. On the
+        second look that is also what a signature that is simply wrong gets: one
+        refetch, bounded by the same cooldown as a rotation's, so that no key
+        verifying a token costs one call to auth-service per cooldown rather than
+        one call per unverifiable token. The other edge of that bound, stated
+        rather than discovered later: a caller with no credentials at all can keep
+        the cooldown armed by sending one unverifiable token per window, and a
+        rotation landing inside the window is then not picked up until the
+        staleness refresh — which never consults the cooldown — goes out. That is
+        the exposure the miss path has always had for a token naming an unknown
+        key, it costs the rotation minutes rather than the document's whole
+        lifetime, and a second cooldown for this path would buy a shorter window
+        at the price of two policies to reason about where one mechanism was the
+        point.
 
         Raises :class:`JWKSUnavailableError` when the question cannot be answered
-        at all: auth-service unreachable, or a keyless token against a document
-        holding more than one key.
+        at all: auth-service unreachable, or a document that holds no keys.
         """
         await self._refresh_if_stale()
 
-        key = self._select_key(kid)
-        if key is not None and not _same_key(key, rejected):
-            return key
-        return await self._refetch_once(kid, rejected)
+        keys = self._candidate_keys(kid)
+        if keys and not _same_keys(keys, rejected or []):
+            return keys
+        return await self._refetch_once(kid, rejected or [])
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -308,36 +343,53 @@ def _claims_if_signed_by(token: str, key: RSAPublicKey) -> dict[str, Any] | None
         raise UnauthorizedException("Invalid authentication token") from exc
 
 
+def _claims_signed_by_any(token: str, keys: list[RSAPublicKey]) -> dict[str, Any] | None:
+    """The claims of the first of ``keys`` that signed the token, or ``None`` for none.
+
+    The signer among a keyless token's candidates is the key that verifies the
+    signature, since nothing in the token narrows the field. An RS256 signature
+    verifies under at most one public key, so the order decides how many
+    verifications are spent and never the verdict.
+    """
+    for key in keys:
+        claims = _claims_if_signed_by(token, key)
+        if claims is not None:
+            return claims
+    return None
+
+
 async def verify_access_token(token: str, provider: JWKSProvider) -> dict[str, Any]:
     """The claims of a valid access token; raises ``UnauthorizedException`` otherwise.
 
-    ``JWKSUnavailableError`` travels up instead: no key was checked, so nothing
-    has been said about the token itself — including when it comes from the
-    second attempt below, whose refetch is the thing that could not reach
-    auth-service.
+    ``JWKSUnavailableError`` travels up instead: no key that could still answer
+    the token was reachable, so nothing has been said about the token itself. On
+    the first attempt that is literal — no key was looked at — and on the second
+    it is the answer the refetch could not bring: the cached candidates have all
+    been checked and refused, and the keys that could replace them sat behind a
+    fetch that did not reach auth-service. A rotation and an outage are the same
+    sight from here, and 401 would be a verdict on a credential that may be
+    perfectly good; 503 is the answer that asks the caller back instead.
 
-    A signature the key does not match is the one failure worth a second look,
-    and it gets exactly one: the provider refetches the document for it (see
-    :meth:`JWKSProvider.get_key`), which is how a rotation reaches a token that
-    names no key at all. Expiry and a disallowed algorithm are the token's own
-    problems, and no key will change either.
+    A signature none of the offered keys matches is the one failure worth a
+    second look, and it gets exactly one: the provider refetches the document for
+    it (see :meth:`JWKSProvider.get_key`), which is how a rotation reaches a
+    token that names no key at all. Expiry and a disallowed algorithm are the
+    token's own problems, and no key will change either.
     """
     try:
         kid = jwt.get_unverified_header(token).get("kid")
     except InvalidTokenError as exc:
         raise UnauthorizedException("Invalid authentication token") from exc
 
-    key = await provider.get_key(kid)
-    claims: dict[str, Any] | None = None
-    # At most two attempts: the key the cached document offers, and — if it does
-    # not verify the token — the key one refetch brings.
-    for _ in range(2):
-        if key is None:
-            break
-        claims = _claims_if_signed_by(token, key)
-        if claims is not None:
-            break
-        key = await provider.get_key(kid, rejected=key)
+    # At most two passes: the keys the cached document offers, and — if none of
+    # them verifies the token — the keys one refetch brings. The second pass runs
+    # only when the first had keys to try and none of them was the signer; the
+    # call that fetches them is the last one made here, whose answer is the only
+    # thing that could still change the verdict.
+    keys = await provider.get_key(kid)
+    claims = _claims_signed_by_any(token, keys)
+    if claims is None and keys:
+        claims = _claims_signed_by_any(token, await provider.get_key(kid, rejected=keys))
 
     if claims is None:
         raise UnauthorizedException("Invalid authentication token")

@@ -956,8 +956,8 @@ class StubJwks:
     def __init__(self, key: RSAPublicKey) -> None:
         self._key = key
 
-    async def get_key(self, kid: str | None) -> RSAPublicKey:
-        return self._key
+    async def get_key(self, kid: str | None) -> list[RSAPublicKey]:
+        return [self._key]
 
 
 def _rgb(size: int = 16) -> np.ndarray:

@@ -207,7 +207,7 @@ services:
       POSTGRES_PASSWORD: smartdrive
       POSTGRES_DB: smartdrive
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - face-recognition-pgdata:/var/lib/postgresql/data
     networks: [smartdrive]
     restart: unless-stopped
     healthcheck:
@@ -274,8 +274,16 @@ services:
 
 volumes:
   # The database's own volume, named rather than the default anonymous one so
-  # that a `down` without `-v` does not throw the local index away.
-  pgdata:
+  # that a `down` without `-v` does not throw the local index away. Prefixed for
+  # the same reason the service above is not named `postgres`: `pgdata` is a
+  # generic name, and `docker-compose.test.yml` already claims it. That file is
+  # this directory's own test stack, so it and this one resolve to the same
+  # compose project when either is run from here — and two files that resolve to
+  # one project share a volume by name, which would put the test database and a
+  # developer's local index in one data directory. An existing `pgdata` from an
+  # earlier run is orphaned by this rename: the next `up` starts from an empty
+  # database and needs `alembic upgrade head`.
+  face-recognition-pgdata:
 
 networks:
   # Declared here as the sibling service files declare it, so a multi-file

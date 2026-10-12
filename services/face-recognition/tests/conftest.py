@@ -7,8 +7,8 @@ mutated per test module — a module that set only some of them failed at
 collection time and took the whole session with it.
 
 Values match the services in ``docker-compose.test.yml`` and the ones
-``tests/test_storage.py`` asserts on. They overwrite whatever the ambient shell
-has, so a test run does not depend on the developer's environment.
+``tests/unit/s3/test_storage.py`` asserts on. They overwrite whatever the ambient
+shell has, so a test run does not depend on the developer's environment.
 
 Besides the environment, this module is where a helper that more than one test
 module would otherwise copy lives: the migration steps
