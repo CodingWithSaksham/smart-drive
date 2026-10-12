@@ -328,6 +328,7 @@ func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
 
 func TestUnfixturedBodiesAreRefused(t *testing.T) {
 	validJob := string(readFixture(t, "job_valid.json"))
+	eventID := uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f")
 
 	cases := []bodyCase{
 		// Not one JSON object.
@@ -374,6 +375,13 @@ func TestUnfixturedBodiesAreRefused(t *testing.T) {
 		{"a job_key missing its photo half", mutate(t, "job_valid.json", func(m map[string]any) {
 			m["job_key"] = "evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"
 		}), decodeJob, "invalid_message", "job_key"},
+		{"a job_key naming another photo than the message does", mutate(t, "job_valid.json", func(m map[string]any) {
+			other := uuid.MustParse("11111111-2222-4333-8444-555555555555")
+			m["job_key"] = JobKey(eventID, other)
+		}), decodeJob, "invalid_message", "job_key"},
+		{"a result whose job_key answers a different job", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["photo_id"] = "11111111-2222-4333-8444-555555555555"
+		}), decodeResult, "invalid_message", "job_key"},
 
 		// Unknown members, at the top level and inside a match. `confidence` is
 		// the one that matters most: distance and confidence rank in opposite
@@ -608,8 +616,14 @@ func TestJobKeyIsTheTwoIdsItIsBuiltFrom(t *testing.T) {
 	}
 	// The key this builds is the one the decoder accepts, which is what keeps
 	// the producer and this check from drifting apart.
-	if err := checkJobKey(key); err != nil {
+	if err := checkJobKey(key, eventID, photoID); err != nil {
 		t.Errorf("checkJobKey(%q) = %v, want it accepted", key, err)
+	}
+	// A key is held to exactly what JobKey builds: another spelling of the same
+	// UUID is a different string, and a lookup by it would find nothing.
+	braced := "evt:{" + eventID.String() + "}/photo:" + photoID.String()
+	if err := checkJobKey(braced, eventID, photoID); err == nil {
+		t.Errorf("checkJobKey(%q) accepted a key that is not the one JobKey builds", braced)
 	}
 }
 
