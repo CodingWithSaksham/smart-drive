@@ -65,8 +65,7 @@ import httpx
 import jwt
 import numpy as np
 import pytest
-from alembic import command
-from alembic.config import Config as AlembicConfig
+from conftest import upgrade_to_head
 from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import delete, func, select
 
@@ -76,7 +75,6 @@ from config import config
 from database.models import UserFaceEmbedding
 from database.session import create_engine, create_session_factory
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceEngine, InferenceError
-from s3.storage import S3Storage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -91,7 +89,6 @@ ARTIFACT = SERVICE_ROOT / "tests" / "data" / "sample_face.jpg"
 
 _PATH = "/faces/register"
 _BYTES_PER_MB = 1024 * 1024
-_BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
 
 # The four fields a 201 carries (issue #4), kept as a set so a failed
 # registration can be asserted to carry none of them.
@@ -137,7 +134,7 @@ def _vector(*, seed: int) -> np.ndarray:
 
 
 def _face(*, seed: int) -> DetectedFace:
-    return DetectedFace(index=0, bbox=_BOX, embedding=_vector(seed=seed))
+    return DetectedFace(embedding=_vector(seed=seed))
 
 
 def _token(
@@ -190,9 +187,6 @@ class StubEngine:
         if self.failure is not None:
             raise self.failure
         return list(self.faces)
-
-    def embed(self, image: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
-        raise AssertionError("the flow embeds inside detect; embed must not be called")
 
 
 class _RecordingS3Client:
@@ -319,9 +313,7 @@ def migrated() -> None:
     level_before = root.level
     root.setLevel(logging.INFO)
     try:
-        alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
-        alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
-        command.upgrade(alembic_config, "head")
+        upgrade_to_head()
 
         _LOGGING_ACROSS_MIGRATION["level_after"] = root.level
         _LOGGING_ACROSS_MIGRATION["disabled_after"] = sorted(
@@ -433,19 +425,17 @@ def app(
 
     The middleware and the routes are the real ones; the singletons the
     lifespan would build are the ones a request actually needs. The face engine
-    is the stub by default — ``real_app`` swaps in the real one — and object
-    storage is the real adapter, so a path that reached for it would go through
-    the client factory the B2 probe spies on.
+    is the stub by default; ``real_app`` swaps in the real one. Object storage
+    has no entry here because the lifespan builds none — the API never fetches
+    an object, and a path that reached for one would be reaching for something
+    that does not exist in this process; the B2 probe does not depend on it,
+    because the factory it spies on is the one every adapter goes through.
     """
     for name, value in {
         "config": config,
         "engine": db_engine,
         "session_factory": create_session_factory(db_engine),
         "face_engine": stub_engine,
-        # The cap is the deployment's, as the lifespan builds it — the adapter
-        # has no default of its own to fall back on, which is what keeps this
-        # one number from becoming two.
-        "storage": S3Storage(max_size_bytes=config.max_image_size_bytes),
         "jwks": jwks,
     }.items():
         monkeypatch.setattr(main.app.state, name, value, raising=False)
@@ -759,14 +749,14 @@ async def test_a_second_registration_replaces_the_stored_embedding(
     first_vector, second_vector = _vector(seed=1), _vector(seed=2)
     assert not np.array_equal(first_vector, second_vector)
 
-    stub_engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=first_vector)]
+    stub_engine.faces = [DetectedFace(embedding=first_vector)]
     first = await _post(client, image=_png_bytes(_rgb()), token=token(user_id))
     assert first.status_code == 201
     before = await _stored_row(verifier, user_id)
     assert before is not None
     assert np.array_equal(np.asarray(before["embedding"], dtype=np.float32), first_vector)
 
-    stub_engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=second_vector)]
+    stub_engine.faces = [DetectedFace(embedding=second_vector)]
     second = await _post(client, image=_png_bytes(_rgb()), token=token(user_id))
     assert second.status_code == 201
 

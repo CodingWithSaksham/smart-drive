@@ -50,7 +50,6 @@ from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceEngine, Infe
 pytestmark = pytest.mark.unit
 
 _USER_ID = uuid.UUID("8d3f0d0e-4f6e-4a1e-9d3e-2a52f1c9d4b7")
-_BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
 _BYTES_PER_MB = 1024 * 1024
 
 
@@ -124,8 +123,8 @@ def _vector(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> np.ndarray:
     return (vector / np.linalg.norm(vector)).astype(np.float32)
 
 
-def _face(index: int = 0, *, seed: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
-    return DetectedFace(index=index, bbox=_BOX, embedding=_vector(seed=seed, dim=dim))
+def _face(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
+    return DetectedFace(embedding=_vector(seed=seed, dim=dim))
 
 
 @dataclass
@@ -159,9 +158,6 @@ class StubEngine(InferenceEngine):
         if self.failure is not None:
             raise self.failure
         return list(self.faces)
-
-    def embed(self, image: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
-        raise AssertionError("the flow must use the embedding detect already produced")
 
 
 @dataclass
@@ -480,7 +476,7 @@ async def test_two_detected_faces_are_rejected_and_no_face_is_arbitrarily_select
     stranger's face under the user's id whenever a photo holds two people. The
     registration is refused instead; the user retakes the photo.
     """
-    engine.faces = [_face(seed=1), _face(index=1, seed=2)]
+    engine.faces = [_face(seed=1), _face(seed=2)]
 
     with pytest.raises(MultipleFacesDetectedError) as caught:
         await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
@@ -600,7 +596,7 @@ def _no_face(engine: StubEngine, repository: StubRepository) -> tuple[Config, Up
 
 
 def _several_faces(engine: StubEngine, repository: StubRepository) -> tuple[Config, UploadFile]:
-    engine.faces = [_face(seed=1), _face(index=1, seed=2)]
+    engine.faces = [_face(seed=1), _face(seed=2)]
     return config, _upload(_png_bytes(_rgb()))
 
 
@@ -705,7 +701,7 @@ async def test_a_non_finite_vector_is_rejected_before_persistence(
 ) -> None:
     vector = _vector(seed=1)
     vector[0] = bad_value
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=vector)]
+    engine.faces = [DetectedFace(embedding=vector)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
@@ -730,7 +726,7 @@ async def test_a_vector_the_index_cannot_hold_is_rejected_before_persistence(
     before a write that would come back as a database error over the user's
     registration.
     """
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=embedding)]
+    engine.faces = [DetectedFace(embedding=embedding)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
@@ -748,9 +744,7 @@ async def test_a_zero_norm_vector_is_rejected_before_persistence(
     engine it is handed — the same reason a wrong shape and a NaN are checked
     here rather than assumed away.
     """
-    engine.faces = [
-        DetectedFace(index=0, bbox=_BOX, embedding=np.zeros(EMBEDDING_DIM, dtype=np.float32))
-    ]
+    engine.faces = [DetectedFace(embedding=np.zeros(EMBEDDING_DIM, dtype=np.float32))]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
@@ -778,7 +772,7 @@ async def test_a_vector_that_stores_as_all_zeros_is_rejected_before_persistence(
     assert underflowing.any(), "every element must be non-zero before the cast"
     assert not underflowing.astype(np.float32).any(), "and all of them must underflow"
 
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=underflowing)]
+    engine.faces = [DetectedFace(embedding=underflowing)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
@@ -808,7 +802,7 @@ async def test_a_vector_whose_squares_underflow_is_rejected_before_persistence(
     assert stored.any(), "every element must still be a non-zero float32"
     assert float(np.linalg.norm(stored)) == 0.0, "and the sum of their squares must vanish"
 
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=degenerate)]
+    engine.faces = [DetectedFace(embedding=degenerate)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)

@@ -150,11 +150,12 @@ from indexer.inference import InferenceError
 from indexer.matching import match_faces
 from indexer.pipeline import PipelineError, detect_faces
 from indexer.results import publish_result
+from observability import STAGE_FIELD, bounded
 from s3.storage import StorageError
 from schemas.messages import ContractError, JobMessage, parse_job_message
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -171,22 +172,25 @@ logger = logging.getLogger(__name__)
 # back out of a service error.
 MAX_MESSAGE_BYTES: Final = 262_144
 
-# The system attributes the receive asks for. The count decides the last
-# delivery; the timestamp is what the queue age is measured from, so it is asked
-# for on the same call rather than fetched by a second one. Both are requested by
-# their older names: botocore 1.43's `MessageSystemAttributeNames` is documented
-# as the current spelling, but LocalStack 3.0 answers `Attributes` only when
-# `AttributeNames` is given, and real SQS honours both.
+# The system attribute the receive asks for: the count decides the last
+# delivery. Requested by its older name because botocore 1.43's
+# `MessageSystemAttributeNames` is documented as the current spelling, but
+# LocalStack 3.0 answers `Attributes` only when `AttributeNames` is given, and
+# real SQS honours both.
+#
+# `SentTimestamp` used to be asked for here as well, so that this worker could
+# measure a queue age of its own. It is gone: real SQS publishes
+# `ApproximateAgeOfOldestMessage` on the queue itself, continuously and whether
+# or not any worker is running, so a reading computed here would be a worse copy
+# of a number the platform already has — one that only moves when this process
+# polls, and that a scrape has to reach this process to see at all.
+#
+# Measured, because the claim matters and is not quite universal: LocalStack 3.0
+# — the stack `docker-compose.test.yml` runs — refuses the name outright with
+# `InvalidAttributeName`, and does not list it under `AttributeNames=["All"]`.
+# So an alarm on it is a property of the deployment's own queue and cannot be
+# exercised against this stack; nothing here depends on it either way.
 _RECEIVE_COUNT_ATTRIBUTE: Final = "ApproximateReceiveCount"
-_SENT_TIMESTAMP_ATTRIBUTE: Final = "SentTimestamp"
-
-# How much of a correlation string a log record may repeat. Every one of them is
-# caller text with no length bound in the contract, and a log line is not where a
-# 200 KiB key should land. The bound is `observability`'s, because the same
-# values are stamped on the records this module logs and on the ones written
-# underneath it, and one number is what keeps a message and a record from
-# disagreeing about how much of a key they repeat.
-_MAX_CORRELATION_IN_LOG: Final = observability.MAX_CORRELATION_IN_LOG
 
 # The two queues this module can be let down by, and the code each failure
 # carries. The name says which channel broke, because an operator alarms on one
@@ -455,7 +459,7 @@ class JobConsumer:
             MaxNumberOfMessages=self._settings.sqs_max_messages,
             WaitTimeSeconds=self._settings.sqs_wait_time_seconds,
             VisibilityTimeout=self._settings.sqs_visibility_timeout_seconds,
-            AttributeNames=[_RECEIVE_COUNT_ATTRIBUTE, _SENT_TIMESTAMP_ATTRIBUTE],
+            AttributeNames=[_RECEIVE_COUNT_ATTRIBUTE],
         )
         # The instant SQS started each message's visibility window, as this
         # process saw it: one reading for the batch, because they were handed
@@ -465,7 +469,6 @@ class JobConsumer:
         received_at = time.monotonic()
         messages = response.get("Messages") or []
         self.counters.received += len(messages)
-        _observe_queue_age(messages)
         if messages:
             await asyncio.gather(*(self._handle(message, received_at) for message in messages))
         return len(messages)
@@ -577,7 +580,7 @@ class JobConsumer:
                 "A job was received (stage=%s, event_id=%s, photo_id=%s, job_key=%s)",
                 "receive",
                 *_correlation_of(job),
-                extra={"stage": "receive"},
+                extra={STAGE_FIELD: "receive"},
             )
             async with self._session_factory() as session:
                 claimed = await claim_job(
@@ -620,7 +623,7 @@ class JobConsumer:
         if record is None or record.status is JobStatus.PROCESSING:
             logger.info(
                 "A job is already in flight; the delivery is left to redelivery (job_key=%s)",
-                _bounded(job.job_key),
+                bounded(job.job_key),
             )
             # Nothing is published for this message either, so if this was the
             # last delivery it is bound for the DLQ unannounced — the outcome the
@@ -634,18 +637,18 @@ class JobConsumer:
                 "A job_key was reused for another photo (code=%s, job_key=%s, "
                 "recorded=%s/%s, arriving=%s/%s): left for redrive",
                 "reused_job_key",
-                _bounded(job.job_key),
-                _bounded(record.event_id),
-                _bounded(record.photo_id),
-                _bounded(job.event_id),
-                _bounded(job.photo_id),
+                bounded(job.job_key),
+                bounded(record.event_id),
+                bounded(record.photo_id),
+                bounded(job.event_id),
+                bounded(job.photo_id),
             )
             await self._note_if_last_delivery(message, "reused_job_key", job_key=job.job_key)
             return
         self.counters.duplicates += 1
         logger.info(
             "A finished job was delivered again (job_key=%s, status=%s): acknowledged",
-            _bounded(job.job_key),
+            bounded(job.job_key),
             record.status,
         )
         await self._delete(message)
@@ -672,7 +675,7 @@ class JobConsumer:
                 "retrieval",
                 *_correlation_of(job),
                 len(image),
-                extra={"stage": "retrieval"},
+                extra={STAGE_FIELD: "retrieval"},
             )
             # dlib blocks, so it runs on a thread: a batch of slow photos must not
             # stop this consumer from receiving the next one. The thread inherits
@@ -686,7 +689,7 @@ class JobConsumer:
                 "inference",
                 *_correlation_of(job),
                 len(faces),
-                extra={"stage": "inference"},
+                extra={STAGE_FIELD: "inference"},
             )
             matches = await match_faces(session, faces, settings=self._settings)
             logger.info(
@@ -694,7 +697,7 @@ class JobConsumer:
                 "matching",
                 *_correlation_of(job),
                 len(matches),
-                extra={"stage": "matching"},
+                extra={STAGE_FIELD: "matching"},
             )
         except Exception as exc:
             observability.record_failure(
@@ -722,7 +725,7 @@ class JobConsumer:
             "publication",
             *_correlation_of(job),
             "completed",
-            extra={"stage": "publication"},
+            extra={STAGE_FIELD: "publication"},
         )
         observability.record_completion(
             duration_seconds=time.monotonic() - started,
@@ -760,7 +763,7 @@ class JobConsumer:
             self.counters.retried += 1
             logger.warning(
                 "A job failed and will be redelivered (job_key=%s, type=%s, code=%s)",
-                _bounded(job.job_key),
+                bounded(job.job_key),
                 type(exc).__name__,
                 failure.code,
             )
@@ -778,7 +781,7 @@ class JobConsumer:
         # signed URL reaches a log.
         logger.error(
             "A job's failure is terminal (job_key=%s, type=%s, code=%s, last_delivery=%s)",
-            _bounded(job.job_key),
+            bounded(job.job_key),
             type(exc).__name__,
             failure.code,
             last_delivery,
@@ -804,7 +807,7 @@ class JobConsumer:
             "publication",
             *_correlation_of(job),
             "failed",
-            extra={"stage": "publication"},
+            extra={STAGE_FIELD: "publication"},
         )
 
         if not await self._record_terminal(
@@ -849,7 +852,7 @@ class JobConsumer:
             logger.warning(
                 "The ledger would not take a finished job (job_key=%s, status=%s, type=%s, "
                 "code=%s): the message is left for redelivery",
-                _bounded(job.job_key),
+                bounded(job.job_key),
                 status,
                 type(exc).__name__,
                 classify_failure(exc).code,
@@ -877,6 +880,14 @@ class JobConsumer:
         passed by the caller that has one — the pipeline ran, and its time is the
         time of this attempt — and left out by the one that does not, because a
         failure being announced is not a stage this histogram measures.
+
+        The record carries the publication stage like the successes around it,
+        and that is not decoration: it is the only failure line a job can end on
+        that has a stage at all, and it is what tells a reader of the child's
+        structured log — ``tests/integration/test_worker_e2e.py`` waits for this
+        state from outside the process — which refusal this is without reading
+        the sentence. A marker built out of prose moves when the prose moves;
+        the field is part of the closed set a log consumer already switches on.
         """
         failure = classify_failure(exc)
         observability.record_failure(failure.code, duration_seconds=duration_seconds)
@@ -887,9 +898,10 @@ class JobConsumer:
         logger.error(
             "A result could not be published (job_key=%s, type=%s, code=%s): "
             "the message is left for redelivery",
-            _bounded(job.job_key),
+            bounded(job.job_key),
             type(exc).__name__,
             failure.code,
+            extra={STAGE_FIELD: "publication"},
         )
         await self._note_if_last_delivery(message, failure.code, job_key=job.job_key)
 
@@ -1005,7 +1017,7 @@ class JobConsumer:
             "(code=%s, receive_count=%s, job_key=%s)",
             code,
             _receive_count(message),
-            _bounded(job_key) if job_key is not None else "an unparsed message",
+            bounded(job_key) if job_key is not None else "an unparsed message",
         )
 
 
@@ -1052,43 +1064,7 @@ def _correlation_of(job: JobMessage) -> tuple[str, str, str]:
     greps one of them, and a stage that reported only the key would be a stage
     whose records cannot be found from the event they belong to.
     """
-    return _bounded(job.event_id), _bounded(job.photo_id), _bounded(job.job_key)
-
-
-def _observe_queue_age(messages: Sequence[Mapping[str, Any]]) -> None:
-    """Report how long the oldest message in this batch had waited on the queue.
-
-    Measured from what the receive already handed over rather than asked for by a
-    second call, so an operator's queue-lag graph costs nothing. A batch with no
-    message in it says nothing about the queue, so it leaves the reading alone
-    instead of reporting a queue that drained when the worker merely looked.
-    """
-    now_ms = time.time() * 1000
-    ages = [now_ms - sent for message in messages if (sent := _sent_timestamp(message)) is not None]
-    if ages:
-        observability.observe_queue_age(max(ages) / 1000)
-
-
-def _sent_timestamp(message: Mapping[str, Any]) -> float | None:
-    """When SQS says the message was sent, in milliseconds, or ``None``.
-
-    Absent or unreadable is unknown, and unknown is not an age: a guessed one
-    would put a number on a graph that no queue ever reported. ``bool`` is
-    excluded before the numeric branch for the same reason it is everywhere else
-    in this module — it is an ``int`` to Python and a JSON ``true`` to a sender.
-    """
-    attributes = message.get("Attributes")
-    if not isinstance(attributes, dict):
-        return None
-    value = attributes.get(_SENT_TIMESTAMP_ATTRIBUTE)
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, str)):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
+    return bounded(job.event_id), bounded(job.photo_id), bounded(job.job_key)
 
 
 def _reference(job: JobMessage) -> str:
@@ -1185,17 +1161,10 @@ def _require_storable_job_key(job_key: str) -> None:
     (:data:`database.models.JOB_KEY_MAX_CHARS`), which is what the schema states
     and what the index can hold. The failure carries the length and the bound and
     never the key: the key is caller text, and the whole point of a bounded log
-    line (``_bounded``) is that a long one does not reach it.
+    line (``observability.bounded``) is that a long one does not reach it.
     """
     if len(job_key) > JOB_KEY_MAX_CHARS:
         raise JobKeyTooLongError(
             f"job_key is {len(job_key)} characters, over the {JOB_KEY_MAX_CHARS} "
             f"characters this deployment can key a job by"
         )
-
-
-def _bounded(value: str) -> str:
-    """``value``, cut at :data:`_MAX_CORRELATION_IN_LOG` and marked when it was cut."""
-    if len(value) <= _MAX_CORRELATION_IN_LOG:
-        return value
-    return f"{value[:_MAX_CORRELATION_IN_LOG]}..."

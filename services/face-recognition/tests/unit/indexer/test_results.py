@@ -181,16 +181,16 @@ async def test_a_completed_job_is_published_as_the_exact_contract(
 ) -> None:
     """The whole body, field by field, against the contract's own field names.
 
-    The frozen ``processed_at`` is injected so this comparison can be the whole
-    message rather than the message minus the one field a clock fills.
+    ``processed_at`` is the one field a clock fills, so it is excluded from the
+    comparison rather than pinned — its value and its type are the subject of
+    their own test below, and excluding it here is what lets the rest of the
+    body be compared whole rather than field by field.
     """
     match = Match(user_id=_USER, distance=0.19)
 
-    await publish_result(
-        job, faces_detected=1, matches=[match], processed_at=_FROZEN_TIME, publisher=publisher
-    )
+    await publish_result(job, faces_detected=1, matches=[match], publisher=publisher)
 
-    assert _published(publisher) == {
+    assert _published(publisher) | {"processed_at": None} == {
         "schema_version": SCHEMA_VERSION,
         "job_key": _JOB_KEY,
         "event_id": _EVENT_ID,
@@ -199,7 +199,7 @@ async def test_a_completed_job_is_published_as_the_exact_contract(
         "faces_detected": 1,
         "matches": [{"user_id": str(_USER), "distance": 0.19}],
         "error": None,
-        "processed_at": _FROZEN_TIME,
+        "processed_at": None,
     }
 
 
@@ -226,7 +226,6 @@ async def test_a_failure_publishes_the_code_the_caller_handed_it(
         faces_detected=faces_detected,
         matches=[],
         error=code,
-        processed_at=_FROZEN_TIME,
         publisher=publisher,
     )
 
@@ -627,17 +626,6 @@ async def test_processed_at_is_unix_seconds_at_the_moment_of_publication(
     stamp = _published(publisher)["processed_at"]
     assert isinstance(stamp, int)
     assert before <= stamp <= after
-
-
-async def test_the_publication_time_can_be_pinned_by_the_caller(
-    job: JobMessage, publisher: StubPublisher
-) -> None:
-    """A caller that recorded the moment itself publishes its own timestamp."""
-    await publish_result(
-        job, faces_detected=0, matches=[], processed_at=_FROZEN_TIME, publisher=publisher
-    )
-
-    assert _published(publisher)["processed_at"] == _FROZEN_TIME
 
 
 # ── A publish failure is the caller's to see ─────────────────────────────────

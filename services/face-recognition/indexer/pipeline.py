@@ -47,8 +47,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
-import numpy as np
-
 from imaging.decode import (
     DecoderOutOfMemory,
     TooManyPixels,
@@ -56,9 +54,11 @@ from imaging.decode import (
     UnknownImageSize,
     decode_rgb,
 )
-from indexer.inference import EMBEDDING_DIM
+from indexer.inference import EMBEDDING_DIM, InvalidVectorError, check_index_vector
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from config import Config
     from indexer.inference import DetectedFace, InferenceEngine
 
@@ -137,8 +137,9 @@ def detect_faces(
     what this adds is the bound on what they expand to. The image is decoded,
     converted to RGB — the only colour order the engine takes — and handed to
     ``engine.detect`` once, which finds every face and embeds each one. The faces
-    keep the engine's order and its ``index``, the face's ordinal within the
-    photo, which is the value the result contract refers to.
+    keep the engine's order, which is the detector's, and nothing here reorders
+    them: the list position is the face's ordinal within the photo for anything
+    downstream that wants one.
 
     Zero faces is a valid outcome: the caller publishes a completed result with
     no matches. Every failure this stage authors is typed — see
@@ -204,40 +205,17 @@ def _checked_faces(faces: list[DetectedFace]) -> list[DetectedFace]:
     something which is not a face at all raises its own ``AttributeError`` from
     this loop rather than a failure of this module's — the declared return type
     rules that out, and it is not papered over.
+
+    The rule the loop applies is :func:`~indexer.inference.check_index_vector`'s,
+    which is where it is written down once — including the measurement behind
+    the norm clause. What this module owns is the mapping: that rule's refusal
+    becomes :class:`InvalidEmbeddingError`, whose code and ``permanent`` flag are
+    what the queue consumer classifies.
     """
     for face in faces:
         try:
-            vector = np.asarray(face.embedding, dtype=np.float64)
-        except (TypeError, ValueError) as exc:
-            raise InvalidEmbeddingError(
-                f"the engine returned no numeric vector: {type(face.embedding).__name__}"
-            ) from exc
-
-        if vector.shape != (EMBEDDING_DIM,):
-            raise InvalidEmbeddingError(
-                f"expected a {EMBEDDING_DIM}-D embedding, got shape {vector.shape}"
-            )
-        if not np.isfinite(vector).all():
-            raise InvalidEmbeddingError("the engine returned a non-finite embedding")
-        # A vector with no direction must never reach the index: cosine distance
-        # against one is undefined, and a row that cannot be compared is a face
-        # that either matches everyone or matches nobody, with nothing written
-        # down to say which. The check is on the value the column will hold,
-        # float32 — not on the float64 the numbers arrived as — because
-        # pgvector's arithmetic is float32 too, and a row whose squares underflow
-        # in that precision is one whose distances stop being distances.
-        #
-        # What the check has to be, measured against the deployment's pgvector
-        # (0.8.7): an all-1e-30 `vector(128)` sits 0 away from all forty
-        # dlib-shaped unit vectors it was queried with — a perfect match with
-        # every face in the index — and NaN away from itself. Every element of it
-        # survives the cast as a non-zero float32, so `not stored.any()` keeps
-        # it; what does not survive is the squares, which is why the norm is the
-        # test — it is 0 exactly there, and 1.1e-21 at 1e-22, where the distances
-        # come back right. That is the same rule
-        # ``indexer.inference._checked_vector`` applies before it normalises.
-        stored = vector.astype(np.float32)
-        if float(np.linalg.norm(stored)) == 0.0:
-            raise InvalidEmbeddingError("the engine returned a zero-norm embedding")
+            check_index_vector(face.embedding, dim=EMBEDDING_DIM)
+        except InvalidVectorError as exc:
+            raise InvalidEmbeddingError(str(exc)) from exc
 
     return faces

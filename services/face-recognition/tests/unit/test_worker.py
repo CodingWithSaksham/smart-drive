@@ -57,6 +57,9 @@ def collaborators(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     def storage_factory(**kwargs: Any) -> MagicMock:
         recorded["storage_arguments"] = kwargs
         recorded["storage"] = storage = MagicMock()
+        # Awaitable, because the loop's end closes it: the adapter owns a client
+        # for the process's life, and the worker is the thing that releases it.
+        storage.aclose = AsyncMock()
         return storage
 
     def consumer_factory(**kwargs: Any) -> MagicMock:
@@ -128,6 +131,10 @@ async def test_the_worker_bounds_storage_by_the_configured_image_size(
     # The consumer fetches through the adapter the settings produced, rather than
     # through one built beside it.
     assert collaborators["consumer_arguments"]["storage"] is collaborators["storage"]
+    # And the loop's end releases the client that adapter holds. Nothing else in
+    # the process does, so a worker that dropped this call would leave the pool
+    # to the interpreter.
+    collaborators["storage"].aclose.assert_awaited_once_with()
 
 
 async def test_the_worker_returns_one_when_the_model_will_not_load(

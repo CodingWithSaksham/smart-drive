@@ -75,10 +75,19 @@ deployment has instead:
 (9100 by default) serves `GET /metrics` for a scraper, through the metrics
 client's own one-thread server rather than a web framework. It exists because
 the counters that describe what the worker is *doing* — jobs received, results
-published, retries, dead-letter events, queue age — are bound inside this
+published, retries, dead-letter events — are bound inside this
 process, so the API's `/metrics` cannot report them: it would be reporting the
 numbers of a process that has never consumed a message. Prometheus scrapes both
-targets. A port that will not bind is logged at `CRITICAL` and the worker starts
+targets.
+
+Queue lag is not among these counters and never was worth being: real SQS
+publishes `ApproximateAgeOfOldestMessage` on the queue itself, continuously and
+whether or not this process is running, so alarm on that attribute rather than
+on anything here. (LocalStack 3.0 does not implement it — measured, it answers
+`InvalidAttributeName` — so that alarm belongs to the deployment's own queue and
+cannot be exercised against the test stack.)
+
+A port that will not bind is logged at `CRITICAL` and the worker starts
 anyway, which is the opposite of the model's rule above and deliberate: a port
 conflict costs the deployment its numbers, while refusing to start would cost it
 the photographs.

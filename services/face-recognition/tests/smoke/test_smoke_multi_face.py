@@ -33,7 +33,7 @@ import pytest
 
 from config import config
 from indexer import matching
-from indexer.inference import InferenceEngine
+from indexer.inference import EMBEDDING_DIM, InferenceEngine
 from indexer.matching import match_faces
 from indexer.pipeline import detect_faces
 
@@ -173,15 +173,19 @@ def test_the_two_person_photo_holds_two_faces(
     A composite that detected as one face would make every assertion below pass
     or fail for reasons that have nothing to do with the pipeline — the same
     guard the single-face smoke module puts on its own fixture. It also pins
-    what "the same person twice" means here: two boxes at different positions
-    and two vectors that are near-identical without being equal, so the collapse
-    in the next test is the aggregation's doing and not an equality check.
+    what "the same person twice" means here: two vectors that are near-identical
+    without being equal, so the collapse in the next test is the aggregation's
+    doing and not an equality check.
     """
     faces = detect_faces(two_person_photo, engine=engine, settings=config)
 
     assert len(faces) == 2, f"expected two faces in the composite, found {len(faces)}"
-    assert [face.index for face in faces] == [0, 1]
-    assert faces[0].bbox != faces[1].bbox
+    # Both faces carry a vector of the engine's own shape, and the two are not
+    # the same vector — the two properties a face still has. What used to be
+    # asserted here as well, ``face.index`` and ``face.bbox``, described fields
+    # the engine no longer carries: neither had a reader outside the tests.
+    for face in faces:
+        assert face.embedding.shape == (EMBEDDING_DIM,)
     assert not np.array_equal(faces[0].embedding, faces[1].embedding)
 
 

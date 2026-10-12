@@ -41,9 +41,7 @@ from uuid import uuid4
 import aiobotocore.session
 import numpy as np
 import pytest
-from alembic import command
-from alembic.config import Config as AlembicConfig
-from sqlalchemy import create_engine as create_sync_engine
+from conftest import build_schema_from_scratch, drain_queue, queue_depth
 from sqlalchemy import select, text
 
 from config import Config, config
@@ -128,8 +126,6 @@ class StubDetector:
     def __call__(self, image_bytes: bytes, *, engine: Any, settings: Any) -> list[DetectedFace]:
         return [
             DetectedFace(
-                index=index,
-                bbox=(0, 10, 20, 30),
                 embedding=np.zeros(EMBEDDING_DIM, dtype=np.float32),
             )
             for index in range(self.faces)
@@ -151,16 +147,8 @@ class StubMatcher:
 
 @pytest.fixture(scope="module", autouse=True)
 def migrated() -> None:
-    """Build the schema from an empty database, as the other integration modules do."""
-    engine = create_sync_engine(str(config.postgres_dsn))
-    with engine.begin() as connection:
-        connection.execute(text("DROP SCHEMA public CASCADE"))
-        connection.execute(text("CREATE SCHEMA public"))
-    engine.dispose()
-
-    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
-    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
-    command.upgrade(alembic_config, "head")
+    """Build the schema from an empty database — see ``tests/conftest.py``."""
+    build_schema_from_scratch()
 
 
 @pytest.fixture
@@ -215,30 +203,11 @@ async def queues(sqs: Any) -> AsyncIterator[Queues]:
         await sqs.delete_queue(QueueUrl=url)
 
 
-async def _depth(sqs: Any, queue: str) -> tuple[int, int]:
-    """``(visible, invisible)`` — the queue's own count of what is waiting."""
-    response = await sqs.get_queue_attributes(
-        QueueUrl=queue,
-        AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
-    )
-    attributes = response["Attributes"]
-    return (
-        int(attributes["ApproximateNumberOfMessages"]),
-        int(attributes["ApproximateNumberOfMessagesNotVisible"]),
-    )
-
-
-async def _drain(sqs: Any, queue: str) -> list[dict[str, Any]]:
-    """Everything currently visible on ``queue``, read and taken off it."""
-    response = await sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0)
-    return response.get("Messages", [])
-
-
 async def _await_messages(sqs: Any, queue: str, *, timeout: float = 8.0) -> list[dict[str, Any]]:
     """The first non-empty read of ``queue``, or nothing when the wait runs out."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        messages = await _drain(sqs, queue)
+        messages = await drain_queue(sqs, queue)
         if messages:
             return messages
         await asyncio.sleep(0.2)
@@ -361,7 +330,7 @@ async def test_the_documented_job_round_trips_into_the_documented_result(
     assert published.processed_at > expected.processed_at
 
     _documented_job_is_answered_by(published, _read("job_valid.json"))
-    assert await _depth(sqs, queues.jobs) == (0, 0), "the input was not acknowledged"
+    assert await queue_depth(sqs, queues.jobs) == (0, 0), "the input was not acknowledged"
 
     async with session_factory() as session:
         row = await session.scalar(
@@ -417,8 +386,12 @@ async def test_every_invalid_job_fixture_is_refused_without_a_trace(
     assert consumer.counters.refused == len(_INVALID_JOBS)
     assert consumer.counters.published == 0
     assert consumer.counters.duplicates == 0
-    assert await _drain(sqs, queues.results) == [], "a result was published for a body nobody sent"
-    assert await _depth(sqs, queues.jobs) == (0, len(_INVALID_JOBS)), "a refused body was deleted"
+    assert await drain_queue(sqs, queues.results) == [], (
+        "a result was published for a body nobody sent"
+    )
+    assert await queue_depth(sqs, queues.jobs) == (0, len(_INVALID_JOBS)), (
+        "a refused body was deleted"
+    )
 
     # Nothing was fetched, and nothing was recorded: there is no job to key a row
     # by, and no reference should have been built out of a body that never parsed.

@@ -22,13 +22,13 @@ import numpy as np
 import pytest
 from PIL import Image, UnidentifiedImageError
 
-from imaging.decode import (
+from imaging.decode import decode_rgb
+from imaging.exceptions import (
     DecodeError,
     DecoderOutOfMemory,
     TooManyPixels,
     UndecodableImage,
     UnknownImageSize,
-    decode_rgb,
 )
 
 if TYPE_CHECKING:

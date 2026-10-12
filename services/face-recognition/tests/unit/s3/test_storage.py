@@ -28,6 +28,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiobotocore.session import ClientCreatorContext
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
@@ -71,7 +72,21 @@ def _body(*chunks: bytes) -> AsyncMock:
 
 
 class _OneShotContext:
-    """Mimics aiobotocore's ClientCreatorContext, which can be entered only once."""
+    """Mimics aiobotocore's ClientCreatorContext, which can be entered only once.
+
+    ``__aexit__`` reaches the client through ``self._client``, the way the real
+    class does (``await self._client.__aexit__(...)``), so closing is observable
+    on the client double rather than being a constant this class returns.
+
+    **It is not faithful about the one failure that matters here.** The real
+    ``ClientCreatorContext`` leaves ``_client`` unbound until ``__aenter__``
+    resolves, so a context whose open failed cannot be closed at all and
+    ``__aexit__`` raises ``AttributeError``. This double binds ``_client`` in
+    ``__init__`` and is therefore closeable in every state. That is exactly why
+    ``test_a_client_whose_open_failed_leaves_nothing_for_aclose_to_close`` drives
+    the real aiobotocore class instead: the behaviour under test is the part this
+    double smooths over.
+    """
 
     def __init__(self, client: AsyncMock) -> None:
         self._client = client
@@ -84,6 +99,7 @@ class _OneShotContext:
         return self._client
 
     async def __aexit__(self, *exc_info: object) -> bool:
+        await self._client.__aexit__(*exc_info)
         return False
 
 
@@ -204,8 +220,17 @@ async def test_download_image_success(storage, s3_mocks):
 
 
 async def test_consecutive_downloads_reuse_the_storage_instance(storage, s3_mocks):
-    """Regression: client contexts are one-shot, so a cached context made every
-    download after the first fail with "cannot reuse already awaited coroutine"."""
+    """One client for the process, not one per download.
+
+    This test used to assert ``create_client.call_count == 2`` — a fresh client
+    per call — because the adapter's comment said aiobotocore's client context
+    manager is one-shot. Only *re-entering* the context manager is one-shot;
+    holding one that has been entered is the supported path, and the difference
+    is measurable: twelve ``head_bucket`` calls against LocalStack cost 22.6 ms
+    each through a fresh client and 6.5 ms each through a held one. The
+    one-shot-ness is still exercised here, because the double refuses a second
+    ``__aenter__`` — a regression back to caching the *context* fails loudly.
+    """
     s3_mocks.client.head_object.return_value = {"ContentLength": 50}
     s3_mocks.client.get_object.side_effect = [
         {"Body": _body(b"image_data")},
@@ -214,7 +239,91 @@ async def test_consecutive_downloads_reuse_the_storage_instance(storage, s3_mock
 
     assert await storage.download_image("s3://my-bucket/one.jpg") == b"image_data"
     assert await storage.download_image("s3://my-bucket/two.jpg") == b"image_data"
-    assert s3_mocks.session.create_client.call_count == 2
+    assert s3_mocks.session.create_client.call_count == 1
+
+
+async def test_two_downloads_that_overlap_still_open_one_client(storage, s3_mocks):
+    """The client is opened under a lock, so a concurrent batch opens one.
+
+    A batch's jobs run under ``worker_concurrency`` and each retrieves its photo,
+    so two downloads really do reach the open together. Two clients would mean
+    one connection pool replaced before anything closed it — a leak, not a second
+    download — and the double hands out the same client to both, so what is
+    asserted is the number of opens.
+    """
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    # One body per call: the streaming double hands its chunks out once, so two
+    # downloads sharing one would read the second one dry.
+    s3_mocks.client.get_object.side_effect = [
+        {"Body": _body(b"image_data")},
+        {"Body": _body(b"image_data")},
+    ]
+
+    results = await asyncio.gather(
+        storage.download_image("s3://my-bucket/one.jpg"),
+        storage.download_image("s3://my-bucket/two.jpg"),
+    )
+
+    assert results == [b"image_data", b"image_data"]
+    assert s3_mocks.session.create_client.call_count == 1
+
+
+async def test_the_client_is_closed_once_and_closing_twice_is_harmless(storage, s3_mocks):
+    """The adapter releases what it opened, and says nothing if it opened nothing.
+
+    The worker calls this once, after its loop; a process that never downloaded
+    anything has no client, and an adapter closed twice must not raise.
+    """
+    await storage.aclose()  # nothing was ever opened
+
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    s3_mocks.client.get_object.return_value = {"Body": _body(b"image_data")}
+    await storage.download_image("s3://my-bucket/one.jpg")
+
+    await storage.aclose()
+    await storage.aclose()
+
+    # The half the test's name promises and only had by construction: the context
+    # is exited, and the second close is a no-op rather than a second exit. The
+    # double reaches ``__aexit__`` through the client, so the count is readable
+    # here; before that forwarding existed this assertion could not be written.
+    assert s3_mocks.client.__aexit__.await_count == 1
+
+    assert s3_mocks.session.create_client.call_count == 1
+
+
+async def test_a_client_whose_open_failed_leaves_nothing_for_aclose_to_close(
+    storage, s3_mocks
+) -> None:
+    """The failed open is dropped, not held half-entered for ``aclose`` to trip over.
+
+    ``_connected`` used to assign the context to the instance *before* awaiting
+    its ``__aenter__``. aiobotocore's ``ClientCreatorContext.__aexit__`` is
+    ``await self._client.__aexit__(...)`` and binds that ``_client`` only inside
+    a successful enter, so a context whose open failed could not be closed at
+    all: ``aclose`` raised ``AttributeError`` from ``None``. In the worker that
+    is the shutdown ``finally`` — ``aclose`` beside ``database.dispose`` — so the
+    pool was never disposed and the entrypoint reported the attribute error as a
+    failure it never anticipated, a false failure signal for what was one failed
+    download.
+
+    Measured through aiobotocore's own context class rather than a double: the
+    real class is the one with the shape that made this reachable.
+    """
+
+    async def never_opens():
+        raise RuntimeError("the client could not be built")
+
+    s3_mocks.session.create_client.side_effect = lambda *args, **kwargs: ClientCreatorContext(
+        never_opens()
+    )
+
+    with pytest.raises(TransientStorageError):
+        await storage.download_image("s3://my-bucket/one.jpg")
+
+    # Nothing was opened, so there is nothing to close — the adapter's own
+    # contract for ``aclose``, and the one the worker's ``finally`` relies on.
+    await storage.aclose()
 
 
 async def test_download_image_reassembles_short_stream_chunks(storage, s3_mocks):
@@ -353,6 +462,11 @@ def test_the_adapter_carries_no_size_cap_of_its_own():
         pytest.param("s3://my-bucket/events/1/p.jpg?raw=1", "events/1/p.jpg?raw=1", id="query"),
         pytest.param("s3://my-bucket/events/1/p#1.jpg", "events/1/p#1.jpg", id="fragment"),
         pytest.param("s3://my-bucket/events/1/a\tb.jpg", "events/1/a\tb.jpg", id="tab"),
+        # The docstring above names tabs *and newlines*, and only the tab was
+        # here. urlparse strips both from the path, so this is the other half of
+        # the same claim: a key read out of `parsed.path` would be cut here too,
+        # and the fetch would silently target a different object.
+        pytest.param("s3://my-bucket/events/1/a\nb.jpg", "events/1/a\nb.jpg", id="newline"),
     ],
 )
 async def test_the_key_is_everything_after_the_bucket_taken_literally(

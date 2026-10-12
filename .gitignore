@@ -146,3 +146,12 @@ profile.cov
 # Go workspace file
 go.work
 go.work.sum
+
+# LocalStack's state directory. Both of this repo's LocalStack compose files —
+# services/face-recognition/docker-compose.yml and its docker-compose.test.yml —
+# mount `${LOCALSTACK_VOLUME_DIR:-./volume}`, so the queues, the dead-letter
+# queue and the S3 bucket's objects are written here. That is runtime state of a
+# container, not source: committing it would put a developer's queue backlog and
+# whatever the end-to-end test uploaded into the repository, and would conflict
+# on every machine that runs the stack.
+volume/

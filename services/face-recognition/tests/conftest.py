@@ -9,9 +9,24 @@ collection time and took the whole session with it.
 Values match the services in ``docker-compose.test.yml`` and the ones
 ``tests/test_storage.py`` asserts on. They overwrite whatever the ambient shell
 has, so a test run does not depend on the developer's environment.
+
+Besides the environment, this module is where a helper that more than one test
+module would otherwise copy lives: the migration steps
+(:func:`build_schema_from_scratch`, :func:`upgrade_to_head`), the three SQS calls
+every integration module makes (:func:`create_queue`, :func:`queue_depth`,
+:func:`drain_queue` — near-identical copies of which had accumulated in four of
+them), and the child process that answers what importing the API installs.
+Modules reach them with ``from conftest import ...``, the precedent the migration
+steps already set.
 """
 
+import functools
+import json
 import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
 
 _TEST_ENV = {
     # PostgreSQL (psycopg 3 drives the async engine; the database lives in
@@ -24,6 +39,15 @@ _TEST_ENV = {
     "SQS_JOB_QUEUE_URL": "http://localhost:4566/000000000000/job-queue",
     "SQS_RESULTS_QUEUE_URL": "http://localhost:4566/000000000000/results-queue",
     "SQS_ENDPOINT_URL": "http://localhost:4566",
+    # Both are pinned to the service's own defaults, and the visibility timeout
+    # is pinned for a reason beyond isolation: `test_pipeline.py` waits out
+    # `sqs_visibility_timeout_seconds + 15` when a run leaves a probe message
+    # in flight, so an exported 900 turns that cleanup into a fifteen-minute
+    # sleep inside a CI job that is given thirty minutes in total. A suite whose
+    # runtime an ambient value can change is not isolated, whatever its docstring
+    # says.
+    "SQS_WAIT_TIME_SECONDS": "20",
+    "SQS_VISIBILITY_TIMEOUT_SECONDS": "60",
     # Object storage. Endpoint, region and credentials are Backblaze B2 shaped
     # so the storage tests exercise the production client configuration.
     "B2_ENDPOINT_URL": "https://s3.us-west-004.backblazeb2.com",
@@ -39,3 +63,163 @@ _TEST_ENV = {
 }
 
 os.environ.update(_TEST_ENV)
+
+
+def build_schema_from_scratch() -> None:
+    """Drop the public schema and build it back from the migration, at head.
+
+    Six integration modules carried their own copy of this sequence — point
+    alembic at ``alembic.ini``, upgrade to head — four of them with the drop and
+    the recreate in front of it, and the copies had already begun to diverge:
+    two need the upgrade alone, because they run against a database other suites
+    use and must not empty it. What stays in each module is the *fixture*,
+    because their scopes differ and a module-scoped fixture cannot move to a
+    shared conftest without changing when it runs; what moves here are the two
+    bodies, so the drop-and-rebuild and the upgrade-alone are each written once.
+
+    Imports the service inside the function rather than at this module's top,
+    because ``config`` validates every required setting as it is imported and
+    this file is what puts those settings in the environment first — and because
+    a `unit` run should not pay for alembic and sqlalchemy at collection.
+    """
+    from sqlalchemy import create_engine as create_sync_engine
+    from sqlalchemy import text
+
+    from config import config
+
+    engine = create_sync_engine(str(config.postgres_dsn))
+    with engine.begin() as connection:
+        connection.execute(text("DROP SCHEMA public CASCADE"))
+        connection.execute(text("CREATE SCHEMA public"))
+    engine.dispose()
+
+    upgrade_to_head()
+
+
+def upgrade_to_head() -> None:
+    """Run the migration to head against the configured database."""
+    from alembic import command
+    from alembic.config import Config as AlembicConfig
+
+    here = Path(__file__).resolve().parents[1]
+    alembic_config = AlembicConfig(str(here / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(here / "migrations"))
+    command.upgrade(alembic_config, "head")
+
+
+# ── The queue, driven from outside, as every integration module drives it ─────
+
+
+async def create_queue(sqs: Any, name: str, *, attributes: dict[str, str] | None = None) -> str:
+    """``name``'s URL, creating the queue with ``attributes`` if any were given."""
+    return (await sqs.create_queue(QueueName=name, Attributes=attributes or {}))["QueueUrl"]
+
+
+async def queue_depth(sqs: Any, queue: str) -> tuple[int, int]:
+    """``(visible, invisible)`` — the queue's own count of what is waiting.
+
+    The two counts together are how a message's state is read from outside the
+    process that handles it: a message that has been received and not deleted is
+    invisible, and one that has been deleted is in neither count.
+    """
+    response = await sqs.get_queue_attributes(
+        QueueUrl=queue,
+        AttributeNames=[
+            "ApproximateNumberOfMessages",
+            "ApproximateNumberOfMessagesNotVisible",
+        ],
+    )
+    attributes = response["Attributes"]
+    return (
+        int(attributes["ApproximateNumberOfMessages"]),
+        int(attributes["ApproximateNumberOfMessagesNotVisible"]),
+    )
+
+
+async def drain_queue(sqs: Any, queue: str, **kwargs: Any) -> list[dict[str, Any]]:
+    """Everything currently visible on ``queue``, read and taken off it.
+
+    ``**kwargs`` are handed to ``receive_message``: the pipeline suite passes
+    ``VisibilityTimeout=0`` for a read that does not hide what it read from a
+    worker that is still polling.
+
+    No system attributes are asked for. What the callers read off these messages
+    is their body and their id, and a DLQ copy's receive count starts fresh
+    anyway — it would say nothing about how many times the source queue
+    delivered the message.
+    """
+    response = await sqs.receive_message(
+        QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0, **kwargs
+    )
+    return response.get("Messages", [])
+
+
+# ── What importing the API installs, measured where it can be ─────────────────
+
+# The record the child below writes: the logger it is written on and its
+# message. Named once and read by both sides, so the line a test asserts on and
+# the call that produced it cannot drift apart.
+API_IMPORT_PROBE_LOGGER = "the.imported.api"
+API_IMPORT_PROBE_MESSAGE = "a record written after nothing but importing the API"
+
+
+@functools.cache
+def record_from_a_freshly_imported_api() -> dict[str, Any]:
+    """One record, written by a process whose only setup was ``import main``.
+
+    **A child interpreter, because the running one cannot answer this about
+    itself.** The service's handler is a singleton and it lives on the root
+    logger, so in a test session a handler is there whatever ``main``'s own
+    import did: any earlier test that called ``install_logging``, ran the API's
+    lifespan or ran ``worker.main`` has already put it there. Measured, that is
+    not hypothetical — with the module-level installation in ``main.py`` deleted,
+    the whole unit suite still passed, and only ``test_observability.py`` run on
+    its own caught it, which made the guard a statement about test ordering
+    rather than about the call. A fresh interpreter has no earlier test to
+    borrow a sink from, so what it writes went through a handler that importing
+    ``main`` installed and nothing else put there.
+
+    The child *writes a record* rather than reporting its handler list, because
+    what a startup failure needs is a working sink and not a registry entry: a
+    handler that is installed and renders nothing is not the thing a reader of
+    ``main.py`` is promised. With nothing installed the interpreter's own
+    fallback writes the bare message to stderr, so the parse below fails on the
+    line it could not parse.
+
+    ``lru_cache`` because the answer cannot change while the source does not, so a
+    second ask reuses the interpreter this one spawned. The import is cheap: the
+    model is loaded by ``initialize``, which only the lifespan calls.
+    """
+    code = (
+        "import logging\n"
+        "import main\n"  # the import is the subject
+        f"logging.getLogger({API_IMPORT_PROBE_LOGGER!r}).warning({API_IMPORT_PROBE_MESSAGE!r})\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=str(Path(__file__).resolve().parents[1]),
+        # Deliberately not ``check=True``. A child that never reached the import
+        # at all — ``main`` that will not load, a setting the environment
+        # refuses, an interpreter that could not start — exits non-zero with the
+        # diagnosis on stderr, and ``check`` raises before either branch below
+        # can report it: ``CalledProcessError`` names the command and the status
+        # and drops the stderr it captured, which is the only part that says
+        # what happened. Both failures are stated here instead, and both quote
+        # the child.
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            "a process that only imported the API exited "
+            f"{result.returncode} instead of writing a record; its stderr was {result.stderr!r}"
+        )
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    try:
+        return json.loads(lines[-1])
+    except (IndexError, json.JSONDecodeError) as exc:
+        raise AssertionError(
+            "a process that only imported the API wrote no record through the service's "
+            f"formatter; its stderr was {result.stderr!r}"
+        ) from exc

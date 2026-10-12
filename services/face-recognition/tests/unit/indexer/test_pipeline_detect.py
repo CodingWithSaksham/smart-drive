@@ -127,10 +127,9 @@ def _vector(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> np.ndarray:
     return (vector / np.linalg.norm(vector)).astype(np.float32)
 
 
-def _face(index: int = 0, *, seed: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
+def _face(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
     """One detected face, with a vector the index can hold."""
-    bbox = _BOX if index % 2 == 0 else _OTHER_BOX
-    return DetectedFace(index=index, bbox=bbox, embedding=_vector(seed=seed, dim=dim))
+    return DetectedFace(embedding=_vector(seed=seed, dim=dim))
 
 
 @dataclass
@@ -288,15 +287,13 @@ def test_one_face_produces_one_embedding(engine: StubEngine, settings: Config) -
 
     assert faces == [face]
     assert faces[0] is face  # the engine's own object, not a copy of it
-    assert faces[0].index == face.index
-    assert faces[0].bbox == face.bbox
     assert np.array_equal(faces[0].embedding, face.embedding)
 
 
 def test_several_faces_produce_one_independent_embedding_each(
     engine: StubEngine, settings: Config
 ) -> None:
-    engine.faces = [_face(index=index, seed=index) for index in range(3)]
+    engine.faces = [_face(seed=index) for index in range(3)]
 
     faces = detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
@@ -315,11 +312,12 @@ def test_every_detected_face_is_processed_not_only_the_first(
     A stage that stopped at the first vector would read downstream as a photo
     with one person in it, and everyone else in it would match nobody.
     """
-    engine.faces = [_face(index=index, seed=index) for index in range(6)]
+    engine.faces = [_face(seed=index) for index in range(6)]
 
     faces = detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
-    assert [face.index for face in faces] == [0, 1, 2, 3, 4, 5]
+    # The order is the engine's, which is what carries each face's ordinal now
+    # that no field does; six distinct vectors say all six were embedded.
     assert len({face.embedding.tobytes() for face in faces}) == 6
 
 
@@ -327,34 +325,37 @@ def test_there_is_no_maximum_face_count_in_application_logic(
     engine: StubEngine, settings: Config
 ) -> None:
     """A crowd is neither refused nor truncated: there is no cap to trip."""
-    engine.faces = [_face(index=index, seed=index) for index in range(64)]
+    engine.faces = [_face(seed=index) for index in range(64)]
 
     faces = detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
     assert len(faces) == 64
-    assert [face.index for face in faces] == list(range(64))
 
 
-def test_each_embedding_keeps_its_source_face_index(engine: StubEngine, settings: Config) -> None:
-    """The index is the value the stored ``face_index`` and the result refer to.
+def test_each_embedding_keeps_its_source_face_position(
+    engine: StubEngine, settings: Config
+) -> None:
+    """Every vector stays with the face the engine reported it for, in that order.
 
-    It is kept exactly as the engine reported it — the stage neither renumbers
-    the faces nor reorders them — because a vector attributed to another
-    position in the photo is a match against the wrong person.
+    This used to assert a ``face_index`` field that was carried alongside the
+    vector. There is no such field and no such column — the list position *is*
+    the face's ordinal — so what is asserted now is the property that made the
+    field look necessary: the stage neither reorders the faces nor hands one
+    face's vector out under another's position, which would be a match against
+    the wrong person.
     """
     first, second, third = _vector(seed=1), _vector(seed=2), _vector(seed=3)
     engine.faces = [
-        DetectedFace(index=2, bbox=_BOX, embedding=third),
-        DetectedFace(index=0, bbox=_OTHER_BOX, embedding=first),
-        DetectedFace(index=1, bbox=_BOX, embedding=second),
+        DetectedFace(embedding=third),
+        DetectedFace(embedding=first),
+        DetectedFace(embedding=second),
     ]
 
     faces = detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
-    assert [face.index for face in faces] == [2, 0, 1]
-    assert np.array_equal(faces[0].embedding, third)
-    assert np.array_equal(faces[1].embedding, first)
-    assert np.array_equal(faces[2].embedding, second)
+    assert len(faces) == 3
+    for face, expected in zip(faces, (third, first, second), strict=True):
+        assert np.array_equal(face.embedding, expected)
 
 
 # ── The engine's vectors are checked, not trusted ─────────────────────────────
@@ -377,7 +378,7 @@ def test_a_non_finite_embedding_fails_the_job(
     """Regression: the stage this replaces logged this and returned it anyway."""
     vector = _vector(seed=1)
     vector[0] = bad
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=vector)]
+    engine.faces = [DetectedFace(embedding=vector)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
@@ -387,7 +388,7 @@ def test_a_non_finite_embedding_fails_the_job(
 
 def test_a_zero_embedding_fails_the_job(engine: StubEngine, settings: Config) -> None:
     """Cosine distance against a zero vector is undefined, so it is not a vector."""
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=np.zeros(EMBEDDING_DIM))]
+    engine.faces = [DetectedFace(embedding=np.zeros(EMBEDDING_DIM))]
 
     with pytest.raises(InvalidEmbeddingError):
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
@@ -409,7 +410,7 @@ def test_an_embedding_that_stores_as_all_zeros_fails_the_job(
     assert underflowing.any(), "every element must be non-zero before the cast"
     assert not underflowing.astype(np.float32).any(), "and all of them must underflow"
 
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=underflowing)]
+    engine.faces = [DetectedFace(embedding=underflowing)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
@@ -439,7 +440,7 @@ def test_an_embedding_whose_squares_underflow_fails_the_job(
     assert stored.any(), "every element must still be a non-zero float32"
     assert float(np.linalg.norm(stored)) == 0.0, "and the sum of their squares must vanish"
 
-    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=degenerate)]
+    engine.faces = [DetectedFace(embedding=degenerate)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
@@ -451,9 +452,7 @@ def test_an_embedding_that_is_not_a_vector_fails_the_job(
     engine: StubEngine, settings: Config
 ) -> None:
     """A caller bug still has to arrive as this stage's failure, not numpy's."""
-    engine.faces = [
-        DetectedFace(index=0, bbox=_BOX, embedding=cast("np.ndarray", "not a vector at all"))
-    ]
+    engine.faces = [DetectedFace(embedding=cast("np.ndarray", "not a vector at all"))]
 
     with pytest.raises(InvalidEmbeddingError):
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
@@ -469,9 +468,9 @@ def test_one_face_without_a_usable_vector_fails_the_whole_job(
     the result reports. The job fails instead.
     """
     engine.faces = [
-        _face(index=0, seed=1),
-        _face(index=1, seed=2, dim=EMBEDDING_DIM // 2),
-        _face(index=2, seed=3),
+        _face(seed=1),
+        _face(seed=2, dim=EMBEDDING_DIM // 2),
+        _face(seed=3),
     ]
 
     with pytest.raises(InvalidEmbeddingError):
@@ -491,7 +490,7 @@ def test_a_vector_supplied_as_a_plain_list_is_checked_by_value(
     contract, and that is not this stage's to repair.
     """
     vector = [float(value) for value in _vector(seed=1)]
-    supplied = DetectedFace(index=0, bbox=_BOX, embedding=cast("np.ndarray", vector))
+    supplied = DetectedFace(embedding=cast("np.ndarray", vector))
     engine.faces = [supplied]
 
     faces = detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
@@ -749,7 +748,7 @@ def test_the_engine_receives_the_decoded_image_as_rgb(engine: StubEngine, settin
 def test_nothing_is_written_to_disk_when_the_stage_succeeds(
     engine: StubEngine, settings: Config, disk_writes: list[str]
 ) -> None:
-    engine.faces = [_face(index=0, seed=1), _face(index=1, seed=2)]
+    engine.faces = [_face(seed=1), _face(seed=2)]
 
     detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
@@ -768,7 +767,7 @@ def test_nothing_is_written_to_disk_when_the_stage_fails(
 
 
 def test_the_returned_faces_carry_no_pixels(engine: StubEngine, settings: Config) -> None:
-    """The answer is a box and a vector per face — never a crop, never the raster.
+    """The answer is a vector per face — never a crop, never the raster.
 
     Nothing reachable from the result holds the decoded image, which is what the
     reference checks once the stub's own record is dropped. It does not pin the
@@ -785,7 +784,6 @@ def test_the_returned_faces_carry_no_pixels(engine: StubEngine, settings: Config
 
     assert reference() is None
     assert faces[0].embedding.shape == (EMBEDDING_DIM,)
-    assert faces[0].bbox == _BOX
 
 
 def test_the_raster_is_released_when_the_stage_raises(engine: StubEngine, settings: Config) -> None:

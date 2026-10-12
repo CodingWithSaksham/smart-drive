@@ -78,7 +78,6 @@ async def publish_result(
     faces_detected: int = 0,
     matches: Sequence[Match] = (),
     error: str | None = None,
-    processed_at: int | None = None,
 ) -> None:
     """Publish the terminal result for ``job``; return once the queue has it.
 
@@ -92,9 +91,14 @@ async def publish_result(
     or matching any leaves the defaults, which are the truthful values for a job
     that produced nothing; one that failed later passes what it knew.
 
-    ``processed_at`` is unix seconds and defaults to the moment of publication —
-    a caller that recorded the instant the job finished may hand its own, and
-    the tests pin one so the whole body can be compared.
+    ``processed_at`` is unix seconds at the moment of publication, and nothing
+    injects it. It used to be a keyword a caller could override, for the one
+    caller that was a test: no production path ever passed it, and the test that
+    existed to exercise it asserted only that the override worked. A test that
+    wants the whole body compared rather than the body minus a clock reading
+    excludes the field instead (``tests/integration/test_contracts_e2e.py``
+    already does), and the field's own value and type are pinned separately by
+    ``tests/unit/indexer/test_results.py``.
 
     The body handed to ``publisher`` is the contract's own serialisation, and a
     failure from that call propagates unchanged; see the module docstring for why
@@ -111,6 +115,6 @@ async def publish_result(
         faces_detected=faces_detected,
         matches=list(matches),
         error=error,
-        processed_at=int(time.time()) if processed_at is None else processed_at,
+        processed_at=int(time.time()),
     )
     await publisher(result.model_dump_json())

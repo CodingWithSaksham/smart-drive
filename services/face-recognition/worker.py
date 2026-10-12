@@ -83,20 +83,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _configure_logging(level: str) -> None:
-    """Send this process's records to stderr at ``level``, in the service's format.
-
-    Configured here because nothing else does it: the API inherits uvicorn's
-    logging setup, and this process has no framework to inherit one from. A
-    worker that logged nothing would be a process whose only visible failure mode
-    is its exit code — and a worker that logged the same line in a different
-    shape would be a second format to parse during the incident that needs one.
-    The format itself belongs to ``observability``, which is where a record's
-    fields are decided; this only chooses to use it.
-    """
-    install_logging(level)
-
-
 def _start_metrics_server() -> WSGIServer | None:
     """Serve this process's metrics on the configured port, or say why not.
 
@@ -115,8 +101,12 @@ def _start_metrics_server() -> WSGIServer | None:
     safe is that the failure is loud and that a scrape target which never comes
     up is the one thing an alert on ``up`` is for.
 
-    Returns the server — ``None`` when it could not bind — so that the caller
-    holds the socket this process opened rather than it being unreachable state.
+    Returns the server — ``None`` when it could not bind. The worker itself
+    discards it: the daemon thread is started on a bound method of the server, so
+    the socket outlives this frame without help, measured — the reference is
+    dropped and collected and the port still answers ``/metrics``. What reads the
+    return is the test that binds a real port here, which closes it again rather
+    than leaving a listener open for whatever runs next.
     """
     port = config.worker_metrics_port
     try:
@@ -173,7 +163,10 @@ async def main() -> int:
     ``except Exception`` leaves it alone, and a cancellation is a shutdown rather
     than a fault.
     """
-    _configure_logging(config.log_level)
+    # This process has no framework to inherit a logging setup from, so it
+    # installs the service's own. The format and the level are `observability`'s;
+    # all that is chosen here is to use them.
+    install_logging(config.log_level)
     _start_metrics_server()
     try:
         return await _serve_jobs()
@@ -215,6 +208,12 @@ async def _serve_jobs() -> int:
     )
 
     database = create_engine(config.postgres_dsn.unicode_string())
+    # The byte cap is the deployment's ``MAX_IMAGE_SIZE_MB``, the same setting
+    # the API's upload is bounded by — an object past it is a terminal failure,
+    # so a worker that carried a literal of its own would refuse photos this
+    # deployment had said were acceptable. Held here rather than built inline
+    # below because the loop's end is what closes it.
+    storage = S3Storage(max_size_bytes=config.max_image_size_bytes)
     aws_session = aiobotocore.session.get_session()
     try:
         async with aws_session.create_client(
@@ -225,11 +224,7 @@ async def _serve_jobs() -> int:
             consumer = JobConsumer(
                 client=client,
                 settings=config,
-                # The byte cap is the deployment's ``MAX_IMAGE_SIZE_MB``, the same
-                # setting the API's upload is bounded by — an object past it is a
-                # terminal failure, so a worker that carried a literal of its own
-                # would refuse photos this deployment had said were acceptable.
-                storage=S3Storage(max_size_bytes=config.max_image_size_bytes),
+                storage=storage,
                 engine=engine,
                 session_factory=create_session_factory(database),
             )
@@ -245,8 +240,23 @@ async def _serve_jobs() -> int:
                 return 1
     finally:
         # Disposed after the loop, never before: the last job's session is the
-        # loop's, and the client above closes with its block for the same reason.
-        await database.dispose()
+        # loop's, and the SQS client above closes with its block for the same
+        # reason. The storage adapter's own client is this process's for as long
+        # as the loop runs, so it is released here beside the database's pool —
+        # an adapter that opened a connection pool and left it to the
+        # interpreter would be relying on the exit to do its cleanup.
+        #
+        # The two are nested rather than sequenced, because one release failing
+        # must not skip the other: unsequenced, a client that would not close
+        # left the connection pool open too, and the failure reached ``main``
+        # looking like the job loop's — a CRITICAL and an exit 1 for a shutdown
+        # that had already done its work. Nested, the pool is released either
+        # way and the close failure is still what propagates, so it is reported
+        # as itself.
+        try:
+            await storage.aclose()
+        finally:
+            await database.dispose()
 
     logger.info("worker stopped: the batch in hand finished")
     return 0

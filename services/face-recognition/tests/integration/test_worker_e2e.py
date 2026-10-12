@@ -78,9 +78,8 @@ import aiobotocore.session
 import cv2
 import numpy as np
 import pytest
-from alembic import command
-from alembic.config import Config as AlembicConfig
 from botocore.exceptions import ClientError
+from conftest import create_queue, drain_queue, queue_depth, upgrade_to_head
 from sqlalchemy import delete, select
 
 from config import config
@@ -129,20 +128,37 @@ _CHILD_SETTINGS = config.model_copy(update={"num_jitters": _JITTERS})
 
 # The visibility timeout the queue and the child are both given. It is also the
 # window after which the consumer presumes a claim abandoned, so the two must
-# agree — and it has to outlast the job, or the message could be redelivered
-# while the worker is still inside it.
-_VISIBILITY_SECONDS = 30
+# agree — and it has to outlast the job by a margin nothing here has to measure,
+# or the message could be redelivered while the worker is still inside it: a
+# real dlib run at fifty jitters, on a machine this test does not control, is
+# seconds rather than a duration anybody can bound, and a redelivery mid-flight
+# leaves a second receipt handle whose message no delete of the first one
+# removes. Five minutes is that margin, and nothing in this module waits for the
+# window to expire, so its length costs this suite nothing.
+_VISIBILITY_SECONDS = 300
 
 # A child that hangs must fail the test rather than wedge the suite. Both bounds
 # are about ten times what the real thing takes — loading the model is ~1.5 s and
 # the job ~2.5 s at 50 jitters — so a worker that has stopped doing its job is
 # reported in under a minute instead of holding the suite open.
 _WORKER_TIMEOUT = 45.0
-# How long to wait for something to appear on a queue that a worker is filling.
+# How long to wait for something to appear on a queue that a worker is filling,
+# and for the child to reach a state this module asserts on. Generous for the
+# same reason as _WORKER_TIMEOUT: it is there to fail a worker that has stopped
+# doing its job, not to measure the machine, so a loaded runner only makes the
+# test slower.
 _QUEUE_TIMEOUT = 45.0
-# What the pipeline itself takes before its publish is attempted — the job
-# measured at ~2.5 s with 50 jitters, with room for a loaded machine.
-_PIPELINE_SECONDS = 8.0
+
+# What the child writes when a job's result could not be sent: the consumer's
+# ERROR record stamped with the publication stage. It is the one state a worker
+# holds when its result never left that is visible from outside the process —
+# the pipeline has run, the publish has been attempted and refused, and the
+# message has neither been acknowledged nor run again — and it is what the
+# worker that waits for that state polls for, rather than sleeping for a guessed
+# interval. Read from the log exactly as "worker ready" is: this module's
+# vantage point on the child is its log, its queues, its exit code and the
+# ledger. Two fields, not a sentence — see ``_refused_publish``.
+_PUBLISH_REFUSED_STAGE = "publication"
 
 
 @dataclass(frozen=True)
@@ -202,9 +218,7 @@ def migrated() -> None:
     so the upgrade is the idempotent one and every row written here is keyed by a
     fresh uuid rather than by an emptied table.
     """
-    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
-    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
-    command.upgrade(alembic_config, "head")
+    upgrade_to_head()
 
 
 @pytest.fixture
@@ -238,10 +252,10 @@ async def queues(aws: Clients) -> AsyncIterator[Queues]:
     suite depend on what a previous one configured.
     """
     name = f"worker-e2e-{uuid4().hex[:12]}"
-    jobs = await _create_queue(
+    jobs = await create_queue(
         aws.sqs, name, attributes={"VisibilityTimeout": str(_VISIBILITY_SECONDS)}
     )
-    results = await _create_queue(aws.sqs, f"{name}-results")
+    results = await create_queue(aws.sqs, f"{name}-results")
 
     yield Queues(jobs=jobs, results=results)
 
@@ -360,37 +374,6 @@ def _worker_env(queues: Queues, overrides: dict[str, str] | None) -> dict[str, s
 # ── The queue, the bucket and the ledger ──────────────────────────────────────
 
 
-async def _create_queue(sqs: Any, name: str, *, attributes: dict[str, str] | None = None) -> str:
-    return (await sqs.create_queue(QueueName=name, Attributes=attributes or {}))["QueueUrl"]
-
-
-async def _depth(sqs: Any, queue: str) -> tuple[int, int]:
-    """``(visible, invisible)`` — waiting, or received and unacknowledged.
-
-    The two counts together are how a message's state is read from outside: a
-    message that has been received and not deleted is invisible, and one that has
-    been deleted is in neither count.
-    """
-    response = await sqs.get_queue_attributes(
-        QueueUrl=queue,
-        AttributeNames=[
-            "ApproximateNumberOfMessages",
-            "ApproximateNumberOfMessagesNotVisible",
-        ],
-    )
-    attributes = response["Attributes"]
-    return (
-        int(attributes["ApproximateNumberOfMessages"]),
-        int(attributes["ApproximateNumberOfMessagesNotVisible"]),
-    )
-
-
-async def _drain(sqs: Any, queue: str) -> list[dict[str, Any]]:
-    """Everything currently visible on ``queue``, read and taken off it."""
-    response = await sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0)
-    return response.get("Messages", [])
-
-
 async def _await_in_flight(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT) -> None:
     """Wait until the worker has taken the message and has not acknowledged it.
 
@@ -400,12 +383,70 @@ async def _await_in_flight(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIME
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        visible, invisible = await _depth(sqs, queue)
+        visible, invisible = await queue_depth(sqs, queue)
         if invisible >= 1:
             assert visible == 0, f"the job is both waiting and in flight: {(visible, invisible)}"
             return
         await asyncio.sleep(0.02)
     pytest.fail(f"the worker did not take the job within {timeout:.0f}s")
+
+
+def _refused_publish(log: str) -> bool:
+    """Whether ``log`` holds the consumer's own record of a refused publish.
+
+    The log is the service's JSON, one record per line, and this reads two
+    *fields* of it — the level and the stage — rather than a phrase of the
+    sentence the record carries. That is the difference between a marker and a
+    quotation. This wait used to look for a substring of
+    ``_settle_publish_failure``'s message, so rewording that message turned the
+    test into a forty-five-second timeout whose report and dumped log pointed at
+    a worker that looked stalled; the fields are the closed set a log consumer
+    already switches on, and a message can be rewritten underneath them.
+
+    The stage is also what keeps a *different* error record — a terminal
+    pipeline failure, which carries the same level and the same job — from
+    standing in for the refusal and letting the test pass on a state it never
+    reached. ``logger`` is asserted too: the stage field is this consumer's own,
+    and a record from anywhere else is not this marker.
+
+    A line that is not JSON is skipped. The log is read while the child writes
+    it, so the tail can be a partial line, and a library writing to stderr
+    directly is not this record either.
+    """
+    for line in log.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and (
+            record.get("logger") == "indexer.sqs"
+            and record.get("level") == "ERROR"
+            and record.get("stage") == _PUBLISH_REFUSED_STAGE
+        ):
+            return True
+    return False
+
+
+async def _await_publish_refused(worker: Worker, *, timeout: float = _QUEUE_TIMEOUT) -> None:
+    """Wait until the child has run the job and had its publish refused.
+
+    The state a fixed sleep was standing in for, waited for instead of slept at:
+    the child's own record that the pipeline finished, that the send was
+    attempted, and that the consumer classified the refusal as a failure that
+    leaves the message where it is. Polling for it means a loaded machine makes
+    this test slower and nothing else — and a child that never got that far
+    fails the test with its log rather than passing it on a state it never
+    reached. What is looked for, and why it is a pair of fields rather than a
+    sentence, is ``_refused_publish``'s.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _refused_publish(worker.log()):
+            return
+        await asyncio.sleep(0.25)
+    pytest.fail(
+        f"the worker never reported a refused publish within {timeout:.0f}s\n{worker.log()}"
+    )
 
 
 async def _await_result(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT) -> Any | None:
@@ -416,7 +457,7 @@ async def _await_result(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        delivered = await _drain(sqs, queue)
+        delivered = await drain_queue(sqs, queue)
         if delivered:
             return delivered[0]
         await asyncio.sleep(0.25)
@@ -570,8 +611,8 @@ async def test_the_worker_takes_one_real_photo_to_the_results_queue(
 
     # Acknowledged, and only after the result was published: the message is in
     # neither of the queue's counts.
-    assert await _depth(aws.sqs, queues.jobs) == (0, 0)
-    assert await _drain(aws.sqs, queues.jobs) == []
+    assert await queue_depth(aws.sqs, queues.jobs) == (0, 0)
+    assert await drain_queue(aws.sqs, queues.jobs) == []
 
     assert "worker ready" in worker.log(), worker.log()
 
@@ -593,6 +634,17 @@ async def test_a_result_that_never_left_is_never_acknowledged(
     the job's message is still on the job queue, invisible and undeleted, which is
     the state SQS redelivers from. The ledger holds no terminal row for it.
 
+    **How the refusal is waited for.** The worker says when it has been refused
+    — an ERROR record stamped with the publication stage, which
+    ``_await_publish_refused`` reads out of the child's log — and this test waits
+    for that rather than for an interval it hopes is long enough: a fixed sleep
+    is a bet on how long a real dlib run takes on the machine the suite landed
+    on, and losing it means asserting against a job that has not finished — a
+    green test that proves less, or a red one about nothing. The window the
+    assertion below reads is
+    five minutes (``_VISIBILITY_SECONDS``), which is the other half of the same
+    bet: the message cannot come back while the worker is still inside the job.
+
     **Why this test rather than one that watches the delete follow the publish.**
     That ordering cannot be observed from outside the worker: the two calls are
     milliseconds apart and what remains afterwards is the same either way — a
@@ -612,18 +664,19 @@ async def test_a_result_that_never_left_is_never_acknowledged(
         queues, tmp_path, env_overrides={"SQS_RESULTS_QUEUE_URL": missing_results}
     ) as worker:
         await _await_in_flight(aws.sqs, queues.jobs)
-        # Long enough for the pipeline to have run and its publish to have been
-        # refused; the state asserted next is one a correct worker holds for as
-        # long as the delivery lasts, so this is a floor and not a deadline.
-        await asyncio.sleep(_PIPELINE_SECONDS)
+        # Waited for and not slept for: the worker is in the state this test is
+        # about — pipeline run, publish refused, message neither acknowledged nor
+        # run again — as soon as it says so, and the state asserted next is one a
+        # correct worker holds for as long as the delivery lasts.
+        await _await_publish_refused(worker)
 
-        assert await _depth(aws.sqs, queues.jobs) == (0, 1), worker.log()
+        assert await queue_depth(aws.sqs, queues.jobs) == (0, 1), worker.log()
         worker.signal()
         assert await worker.wait() == 0, worker.log()
 
     # Still there after a clean stop: a shutdown does not acknowledge it either.
-    assert await _depth(aws.sqs, queues.jobs) == (0, 1), worker.log()
-    assert await _drain(aws.sqs, queues.results) == []
+    assert await queue_depth(aws.sqs, queues.jobs) == (0, 1), worker.log()
+    assert await drain_queue(aws.sqs, queues.results) == []
 
     row = await _job_row(session, job.job_key)
     assert row is None or row.status is JobStatus.PROCESSING, (
@@ -658,8 +711,8 @@ async def test_a_signal_mid_flight_leaves_the_job_unacknowledged_and_finishes_it
 
         # Mid-flight: the message has been taken and not deleted, and no result
         # exists for it. This is the state the shutdown arrives into.
-        assert await _depth(aws.sqs, queues.jobs) == (0, 1)
-        assert await _drain(aws.sqs, queues.results) == []
+        assert await queue_depth(aws.sqs, queues.jobs) == (0, 1)
+        assert await drain_queue(aws.sqs, queues.results) == []
 
         worker.signal(signal.SIGTERM)
         assert await worker.wait() == 0, worker.log()
@@ -677,8 +730,8 @@ async def test_a_signal_mid_flight_leaves_the_job_unacknowledged_and_finishes_it
     assert row.status is JobStatus.COMPLETED
 
     # Deleted, but only once the job had been run and its result published.
-    assert await _depth(aws.sqs, queues.jobs) == (0, 0)
-    assert await _drain(aws.sqs, queues.jobs) == []
+    assert await queue_depth(aws.sqs, queues.jobs) == (0, 0)
+    assert await drain_queue(aws.sqs, queues.jobs) == []
 
 
 async def test_the_worker_refuses_an_object_past_the_configured_image_size(
@@ -760,7 +813,7 @@ async def test_a_model_that_will_not_load_exits_non_zero_without_taking_the_job(
     # Untouched: still waiting on the queue, and the delivery this test reads it
     # with is its first — SQS's own counter, so a worker that had taken the
     # message before refusing to start would read 2 here.
-    assert await _depth(aws.sqs, queues.jobs) == (1, 0)
+    assert await queue_depth(aws.sqs, queues.jobs) == (1, 0)
     received = await aws.sqs.receive_message(
         QueueUrl=queues.jobs,
         MaxNumberOfMessages=10,
@@ -771,5 +824,5 @@ async def test_a_model_that_will_not_load_exits_non_zero_without_taking_the_job(
     assert len(messages) == 1
     assert messages[0]["Attributes"]["ApproximateReceiveCount"] == "1"
 
-    assert await _drain(aws.sqs, queues.results) == []
+    assert await drain_queue(aws.sqs, queues.results) == []
     assert await _job_row(session, job.job_key) is None

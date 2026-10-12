@@ -78,11 +78,6 @@ _JOB = JobMessage(
 # this module opens a database — but the stage's signature requires one.
 _SESSION: Any = object()
 
-# A frozen publication time, so a body is a function of the photo alone.
-_PROCESSED_AT = 1_730_000_004
-
-_FIRST_BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
-
 
 # ── The photo and its vectors ─────────────────────────────────────────────────
 
@@ -144,12 +139,7 @@ def _user_vector(slot: int, distance: float) -> np.ndarray:
 
 def _face(slot: int) -> DetectedFace:
     """One face of the photo, in the slot whose plane its own users are built in."""
-    top = _FIRST_BOX[0] + 50 * slot
-    return DetectedFace(
-        index=slot,
-        bbox=(top, _FIRST_BOX[1], top + 70, _FIRST_BOX[3]),
-        embedding=_face_vector(slot),
-    )
+    return DetectedFace(embedding=_face_vector(slot))
 
 
 # ── The two doubles ───────────────────────────────────────────────────────────
@@ -164,14 +154,12 @@ class ScriptedEngine(InferenceEngine):
     on every run — so a photo-level result that matches is reproducible rather
     than merely equal on one machine. ``detections`` counts the passes over the
     photo, so a test can tell one detection of five faces from five detections of
-    one, and ``embeds`` counts the per-face re-embeddings a pipeline can be
-    tempted into making — a second pass over the same raster, per face, which is
-    the shape this service's predecessor ran.
+    one. There is no second counter for per-face re-embeddings: the engine has
+    no ``embed`` to call, so a pipeline cannot make that second pass at all.
     """
 
     faces: list[DetectedFace] = field(default_factory=list)
     detections: int = 0
-    embeds: int = 0
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -182,17 +170,6 @@ class ScriptedEngine(InferenceEngine):
     def detect(self, image: np.ndarray) -> list[DetectedFace]:
         self.detections += 1
         return list(self.faces)
-
-    def embed(self, image: np.ndarray, bbox: Any) -> np.ndarray:
-        """Counted, and answered with a vector: a re-embedding per face must be visible.
-
-        Nothing in the healthy path calls this — the engine embeds each face
-        inside ``detect`` — so the counter exists to make a pipeline that went
-        back for a second pass over the raster show up as a number rather than
-        as silence.
-        """
-        self.embeds += 1
-        return _basis(self.embeds % EMBEDDING_DIM)
 
 
 def _cosine_distance(query: np.ndarray, row: np.ndarray) -> float:
@@ -310,7 +287,6 @@ async def _process_photo(
         publisher=publisher,
         faces_detected=len(faces),
         matches=matches,
-        processed_at=_PROCESSED_AT,
     )
     (body,) = bodies
     return parse_result_message(body)
@@ -444,7 +420,6 @@ async def test_the_photo_is_read_once_and_no_face_is_re_embedded(
     result = await _process_photo(_photo_bytes(), engine=engine, settings=settings)
 
     assert engine.detections == 1
-    assert engine.embeds == 0
     assert len(index.queries) == 5
     assert result.faces_detected == 5
 
@@ -466,10 +441,8 @@ async def test_two_detections_of_one_person_collapse_to_one_match_at_the_smaller
     kept the last distance it saw, rather than the smallest, would report 0.375.
     """
     engine.faces = [
-        DetectedFace(index=0, bbox=_FIRST_BOX, embedding=_user_vector(slot=0, distance=0.25)),
-        DetectedFace(
-            index=1, bbox=(120, 90, 190, 20), embedding=_user_vector(slot=0, distance=0.375)
-        ),
+        DetectedFace(embedding=_user_vector(slot=0, distance=0.25)),
+        DetectedFace(embedding=_user_vector(slot=0, distance=0.375)),
     ]
     index.register(_ALICE, _face_vector(0))
 

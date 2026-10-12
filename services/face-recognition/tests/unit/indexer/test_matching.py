@@ -54,7 +54,7 @@ def _vector(seed: int) -> np.ndarray:
 
 def _face(seed: int) -> DetectedFace:
     """One detected face whose embedding no other seed reproduces."""
-    return DetectedFace(index=seed, bbox=(0, 0, 0, 0), embedding=_vector(seed))
+    return DetectedFace(embedding=_vector(seed))
 
 
 def _key(embedding: Any) -> bytes:

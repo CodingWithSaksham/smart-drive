@@ -38,12 +38,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.datastructures import UploadFile
 
 import main
+import observability
 from api import signup
 from api.exceptions import SignupError
 from auth.jwks import JWKSProvider
 from config import config
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceError
-from s3.storage import S3Storage
 
 if TYPE_CHECKING:
     import httpx
@@ -55,7 +55,6 @@ _PATH = "/faces/register"
 _FIELD = "image"
 _SUB = "9f8c1e2a-7b3d-4c5e-8f01-2a3b4c5d6e7f"
 _OTHER_SUB = "1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7a8b"
-_BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
 _BYTES_PER_MB = 1024 * 1024
 
 # What an exception's own text can carry, and what the formatter must therefore
@@ -109,8 +108,8 @@ def _vector(seed: int = 0, dim: int = EMBEDDING_DIM) -> np.ndarray:
     return (vector / np.linalg.norm(vector)).astype(np.float32)
 
 
-def _face(*, seed: int = 0, index: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
-    return DetectedFace(index=index, bbox=_BOX, embedding=_vector(seed, dim=dim))
+def _face(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
+    return DetectedFace(embedding=_vector(seed, dim=dim))
 
 
 def _rendered(value: bytes | np.ndarray) -> list[str]:
@@ -131,6 +130,30 @@ def _rendered(value: bytes | np.ndarray) -> list[str]:
         str(vector.tolist()),
         repr(np.asarray(vector, dtype=np.float32)),
     ]
+
+
+def _service_handler() -> logging.Handler:
+    """The handler this service has installed on the root logger.
+
+    Read off the root logger rather than taken from a name on ``main``, because
+    that is where the process actually keeps it, and an empty list still fails
+    here rather than at a later line that would have read a stale name. What this
+    lookup cannot establish is that *importing* ``main`` is what installed it:
+    the handler is a singleton, so a test that ran earlier in the session — the
+    lifespan one, which calls the same helper — would satisfy any root-logger
+    lookup either way, and this test's subject is uvicorn's adoption rather than
+    the installation's timing. That timing is asserted where it can be:
+    ``tests/unit/test_observability.py`` asks a fresh interpreter, which has no
+    earlier test to inherit a sink from.
+    """
+    root = logging.getLogger()
+    installed = [
+        handler
+        for handler in root.handlers
+        if isinstance(handler.formatter, observability.JsonFormatter)
+    ]
+    assert installed, "no handler with the service's formatter is installed on the root logger"
+    return installed[-1]
 
 
 @pytest.fixture(scope="module")
@@ -174,11 +197,10 @@ def _token(
 class StubEngine:
     """The engine boundary, with the test deciding what detection answers.
 
-    ``InferenceEngine``'s three calls, minus dlib: ``initialize`` records that
-    startup reached it, ``detect`` answers with whatever the test put in
-    ``faces`` or raises ``failure``, and ``embed`` refuses — the signup flow
-    embeds inside ``detect``, so reaching for it would be a second, wasted
-    encoding.
+    ``InferenceEngine``'s calls, minus dlib: ``initialize`` records that startup
+    reached it, and ``detect`` answers with whatever the test put in ``faces`` or
+    raises ``failure``. There is no ``embed`` to double — the engine has no such
+    call, and the flow takes the vector ``detect`` already produced.
     """
 
     def __init__(
@@ -198,9 +220,6 @@ class StubEngine:
         if self.failure is not None:
             raise self.failure
         return list(self.faces)
-
-    def embed(self, image: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
-        raise AssertionError("the flow embeds with detect; embed must not be called")
 
 
 class StubRepository:
@@ -503,7 +522,7 @@ def _no_face(engine: StubEngine, repository: StubRepository, app: FastAPI) -> by
 
 
 def _several_faces(engine: StubEngine, repository: StubRepository, app: FastAPI) -> bytes:
-    engine.faces = [_face(seed=1), _face(index=1, seed=2)]
+    engine.faces = [_face(seed=1), _face(seed=2)]
     return _png_bytes(_rgb())
 
 
@@ -793,35 +812,12 @@ async def test_the_lifespan_builds_the_process_singletons(built_engine: StubEngi
         assert isinstance(app.state.engine, AsyncEngine)
         assert isinstance(app.state.session_factory, async_sessionmaker)
         assert isinstance(app.state.face_engine, StubEngine)
-        assert isinstance(app.state.storage, S3Storage)
-        # The byte cap is the deployment's setting, not the adapter's own default.
-        assert app.state.storage.max_size_bytes == config.max_image_size_bytes
         assert isinstance(app.state.jwks, JWKSProvider)
         assert built_engine.initialized is True
         assert built_engine.arguments == {
             "detection_model": config.face_detection_model,
             "num_jitters": config.num_jitters,
         }
-
-
-async def test_the_lifespan_bounds_storage_by_the_configured_image_size(
-    built_engine: StubEngine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The storage adapter is handed the deployment's cap, not a literal of its own.
-
-    The setting this runs with is deliberately not the one that ships: the
-    adapter's own default and ``MAX_IMAGE_SIZE_MB``'s default are the same
-    number, so a test that compared the two as they are would pass whether the
-    entrypoint read the configuration or not. The deployment's number is the one
-    that decides — the worker is handed the same setting, and an object the API
-    accepts must be an object the worker will fetch.
-    """
-    tuned = config.model_copy(update={"max_image_size_mb": 3})
-    monkeypatch.setattr(main, "config", tuned)
-    app = FastAPI()
-
-    async with main.lifespan(app):
-        assert app.state.storage.max_size_bytes == 3 * _BYTES_PER_MB
 
 
 async def test_the_lifespan_hands_the_engine_the_configured_knobs(
@@ -862,23 +858,24 @@ def test_uvicorn_records_are_written_by_this_services_formatter() -> None:
     that still prints tracebacks.
     """
     uvicorn_error = logging.getLogger("uvicorn.error")
+    handler = _service_handler()
 
     # Membership rather than equality: a test run has capture handlers of its own
     # attached to loggers that do not propagate, and the assertion that matters is
     # that this service's handler is one of the ones a uvicorn record reaches.
-    assert main.LOG_HANDLER in uvicorn_error.handlers
+    assert handler in uvicorn_error.handlers
     assert uvicorn_error.propagate is False
-    assert main.LOG_HANDLER in logging.getLogger("uvicorn.access").handlers
+    assert handler in logging.getLogger("uvicorn.access").handlers
 
     stream = io.StringIO()
-    previous = main.LOG_HANDLER.setStream(stream)
+    previous = handler.setStream(stream)
     try:
         try:
             raise RuntimeError(_SIGNED_URL)
         except RuntimeError:
             uvicorn_error.error("Exception in ASGI application", exc_info=True)
     finally:
-        main.LOG_HANDLER.setStream(previous)
+        handler.setStream(previous)
 
     written = stream.getvalue().strip()
     line = json.loads(written)

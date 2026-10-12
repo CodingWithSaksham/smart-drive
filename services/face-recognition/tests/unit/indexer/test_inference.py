@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -120,43 +120,44 @@ def engine(fr: SimpleNamespace) -> InferenceEngine:
 # ── DetectedFace ──────────────────────────────────────────────────────────────
 
 
-def test_detected_face_carries_its_index_box_and_embedding() -> None:
-    embedding = _vector()
-    face = DetectedFace(index=2, bbox=_BOX, embedding=embedding)
+def test_detected_face_carries_its_embedding_and_nothing_else() -> None:
+    """One field, and the embedding is handed back as given.
 
-    assert face.index == 2
-    assert face.bbox == _BOX
+    A face used to carry its ordinal within the photo and the detector's box.
+    Neither had a reader outside these tests, there is no ``face_index`` column
+    and no face ordinal in ``ResultMessage``, so what is asserted here is the
+    field that is read — and that the dataclass has no others, which is what
+    stops one being added back without a reader.
+    """
+    embedding = _vector()
+    face = DetectedFace(embedding=embedding)
+
     assert face.embedding is embedding
+    assert [field.name for field in fields(face)] == ["embedding"]
 
 
 def test_detected_face_cannot_be_mutated() -> None:
-    face = DetectedFace(index=0, bbox=_BOX, embedding=_vector())
+    face = DetectedFace(embedding=_vector())
 
     with pytest.raises(FrozenInstanceError):
-        face.index = 1  # ty: ignore[invalid-assignment]
+        face.embedding = _vector()  # ty: ignore[invalid-assignment]
 
 
-def test_detected_faces_compare_without_comparing_the_embedding() -> None:
-    """Two faces are the same face when they are the same face in the photo.
+def test_comparing_two_faces_answers_instead_of_reaching_the_array() -> None:
+    """Regression: the generated equality compared the embeddings with ``==``.
 
-    Regression: with the generated equality, comparing values whose arrays differ
-    raised "truth value of an array is ambiguous" instead of answering.
+    A numpy array's ``==`` answers an array, and a comparison that reaches it
+    raises "truth value of an array is ambiguous" rather than answering. The
+    embedding is excluded from equality for that reason, and the exclusion still
+    holds now that it is the only field; the second assertion is what keeps it
+    that way, since a field added back with a default ``compare`` would start
+    being compared here.
     """
-    same_face = DetectedFace(index=0, bbox=_BOX, embedding=_vector(seed=1))
-    different_embedding = DetectedFace(index=0, bbox=_BOX, embedding=_vector(seed=2))
-    other_face = DetectedFace(index=1, bbox=_BOX, embedding=_vector(seed=1))
-
-    assert same_face == different_embedding
-    assert same_face != other_face
-
-
-def test_detected_faces_compare_against_equal_vectors_field_by_field() -> None:
-    vector = _vector()
-    left = DetectedFace(index=0, bbox=_BOX, embedding=vector)
-    right = DetectedFace(index=0, bbox=_BOX, embedding=vector.copy())
+    left = DetectedFace(embedding=_vector(seed=1))
+    right = DetectedFace(embedding=_vector(seed=2))
 
     assert left == right
-    assert np.array_equal(left.embedding, right.embedding)
+    assert [field.name for field in fields(DetectedFace) if field.compare] == []
 
 
 def test_importing_the_module_does_not_load_the_model() -> None:
@@ -301,8 +302,13 @@ def test_detect_returns_one_face_per_detection(
 
     faces = engine.detect(_image())
 
-    assert [face.index for face in faces] == [0, 1, 2]
-    assert [face.bbox for face in faces] == [_BOX, _OTHER_BOX, (200, 260, 280, 210)]
+    # One per detection, in the order the detector returned them — which is what
+    # carries the ordinal now that no field does.
+    assert len(faces) == 3
+    for face, expected in zip(
+        faces, (_vector(seed=1), _vector(seed=2), _vector(seed=3)), strict=True
+    ):
+        assert np.allclose(face.embedding, _normalised(expected), atol=1e-6)
 
 
 def test_detect_keeps_each_embedding_with_its_own_face(
@@ -472,89 +478,3 @@ def test_failure_messages_never_carry_the_embedding(
 
     assert "12345" not in str(excinfo.value)
     assert "(512,)" in str(excinfo.value)  # the shape is named, the values are not
-
-
-# ── embed ─────────────────────────────────────────────────────────────────────
-
-
-def test_embed_before_initialize_raises(fr: SimpleNamespace) -> None:
-    with pytest.raises(InferenceError, match="not initialized"):
-        InferenceEngine().embed(_image(), _BOX)
-
-
-def test_embed_returns_a_normalised_float32_vector(
-    engine: InferenceEngine, fr: SimpleNamespace
-) -> None:
-    _arrange(fr, encodings=[_vector() * 1000])
-
-    embedding = engine.embed(_image(), _BOX)
-
-    assert embedding.shape == (_DIM,)
-    assert embedding.dtype == np.float32
-    assert abs(float(np.linalg.norm(embedding)) - 1.0) < 1e-5
-
-
-def test_embed_asks_the_library_for_exactly_the_given_box(
-    engine: InferenceEngine, fr: SimpleNamespace
-) -> None:
-    _arrange(fr, encodings=[_vector()])
-    image = _image()
-
-    engine.embed(image, _BOX)
-
-    assert fr.face_encodings.call_args.kwargs["known_face_locations"] == [_BOX]
-    assert fr.face_encodings.call_args[0][0] is image  # RGB in, RGB out, no reorder
-    assert fr.face_locations.call_count == 0  # a box is given, so nothing is searched for
-
-
-def test_embed_raises_on_a_wrong_dimension_embedding(
-    engine: InferenceEngine, fr: SimpleNamespace
-) -> None:
-    _arrange(fr, encodings=[_vector(dim=512)])
-
-    with pytest.raises(InferenceError, match="128-D"):
-        engine.embed(_image(), _BOX)
-
-
-def test_embed_raises_on_a_non_finite_embedding(
-    engine: InferenceEngine, fr: SimpleNamespace
-) -> None:
-    vector = _vector()
-    vector[-1] = np.nan
-    _arrange(fr, encodings=[vector])
-
-    with pytest.raises(InferenceError, match="non-finite"):
-        engine.embed(_image(), _BOX)
-
-
-def test_embed_raises_on_a_zero_embedding(engine: InferenceEngine, fr: SimpleNamespace) -> None:
-    """Cosine distance against a zero vector is undefined, so it cannot be stored."""
-    _arrange(fr, encodings=[np.zeros(_DIM)])
-
-    with pytest.raises(InferenceError, match="zero-norm"):
-        engine.embed(_image(), _BOX)
-
-
-def test_embed_raises_on_something_that_is_not_an_image(
-    engine: InferenceEngine, fr: SimpleNamespace
-) -> None:
-    _arrange(fr, encodings=[_vector()])
-
-    with pytest.raises(InferenceError, match="HxWx3"):
-        engine.embed([1, 2, 3], _BOX)  # ty: ignore[invalid-argument-type]
-
-
-def test_embed_raises_when_the_encoder_produces_nothing(
-    engine: InferenceEngine, fr: SimpleNamespace
-) -> None:
-    _arrange(fr, encodings=[])
-
-    with pytest.raises(InferenceError, match="expected one embedding"):
-        engine.embed(_image(), _BOX)
-
-
-def test_embed_raises_when_the_encoder_fails(engine: InferenceEngine, fr: SimpleNamespace) -> None:
-    fr.face_encodings.side_effect = RuntimeError("dlib exploded")
-
-    with pytest.raises(InferenceError, match="encoding failed"):
-        engine.embed(_image(), _BOX)

@@ -21,14 +21,11 @@ imported.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config as AlembicConfig
-from sqlalchemy import create_engine as create_sync_engine
+from conftest import build_schema_from_scratch
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -44,7 +41,6 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.integration
 
-SERVICE_ROOT = Path(__file__).resolve().parents[2]
 EMBEDDING_DIM = 128
 
 MODEL_NAME = "dlib_face_recognition_resnet_model_v1"
@@ -70,16 +66,8 @@ OPPOSITE = vector(-3.0, 4.0)  # cos -3/5 → 1.6
 
 @pytest.fixture(scope="module", autouse=True)
 def migrated() -> None:
-    """Build the schema from an empty database, as ``test_migration.py`` does."""
-    engine = create_sync_engine(str(config.postgres_dsn))
-    with engine.begin() as connection:
-        connection.execute(text("DROP SCHEMA public CASCADE"))
-        connection.execute(text("CREATE SCHEMA public"))
-    engine.dispose()
-
-    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
-    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
-    command.upgrade(alembic_config, "head")
+    """Build the schema from an empty database — see ``tests/conftest.py``."""
+    build_schema_from_scratch()
 
 
 @pytest.fixture
@@ -401,3 +389,34 @@ async def test_the_engine_the_service_builds_carries_the_timeout(
 
     assert setting == str(STATEMENT_TIMEOUT_SECONDS * 1000)
     assert setting != "0", "zero is no timeout at all"
+
+
+async def test_a_connection_that_died_is_replaced_rather_than_handed_out() -> None:
+    """A pooled connection whose backend has gone is replaced at checkout.
+
+    This is the failure ``pool_pre_ping`` was turned on for, and it is exercised
+    rather than asserted on the flag: the pool takes a connection, the backend
+    behind it is terminated from a *separate* engine — the shape a database
+    restart leaves behind — and the next checkout has to succeed anyway. Without
+    the check the same sequence fails with ``OperationalError`` and the pool
+    hands the corpse to the next caller, which is a 500 for a request and a 503
+    from ``/ready`` until something else evicts it.
+
+    The engine is built here rather than taken from the shared fixture: the
+    fixture's pool is other tests', and terminating one of its backends would
+    make their order matter.
+    """
+    subject = create_engine(str(config.postgres_dsn))
+    killer = create_engine(str(config.postgres_dsn))
+    try:
+        async with subject.connect() as connection:
+            pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+
+        async with killer.connect() as connection:
+            assert await connection.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+
+        async with subject.connect() as connection:
+            assert await connection.scalar(text("SELECT 1")) == 1
+    finally:
+        await subject.dispose()
+        await killer.dispose()

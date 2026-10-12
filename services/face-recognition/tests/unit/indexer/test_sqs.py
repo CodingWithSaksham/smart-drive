@@ -118,10 +118,8 @@ def _redrive_policy(max_receive_count: int) -> str:
 _USER = UUID("3d1c9f7a-4b2e-4c8d-9f1a-6e5b2c7d8a90")
 
 
-def _face(index: int = 0) -> DetectedFace:
+def _face() -> DetectedFace:
     return DetectedFace(
-        index=index,
-        bbox=(0, 10, 20, 30),
         embedding=np.zeros(EMBEDDING_DIM, dtype=np.float32),
     )
 
@@ -393,7 +391,7 @@ class StubDetector:
     """
 
     def __init__(self, *, faces: list[DetectedFace] | None = None) -> None:
-        self.faces = [_face(0)] if faces is None else faces
+        self.faces = [_face()] if faces is None else faces
         self.delay = 0.0
         self.failure: BaseException | None = None
         self.calls: list[tuple[bytes, Any, Any]] = []
@@ -582,10 +580,11 @@ async def test_the_receive_call_takes_every_number_from_configuration(
     assert received["MaxNumberOfMessages"] == 3
     assert received["WaitTimeSeconds"] == 7
     assert received["VisibilityTimeout"] == 11
-    # Without the count the DLQ rule cannot run, and without the timestamp the
-    # queue-age gauge has nothing to measure from. Both are asked for on the one
-    # call, and the list stays exact so a third attribute still fails here.
-    assert received["AttributeNames"] == ["ApproximateReceiveCount", "SentTimestamp"]
+    # Without the count the DLQ rule cannot run, so it is the one attribute the
+    # receive asks for and the list stays exact: a second one added back here
+    # fails, and the queue's own `ApproximateAgeOfOldestMessage` is what an
+    # operator watches for lag rather than anything this call could carry.
+    assert received["AttributeNames"] == ["ApproximateReceiveCount"]
 
 
 async def test_the_consumer_polls_until_it_is_stopped(
@@ -914,7 +913,7 @@ async def test_a_failure_after_detection_reports_the_faces_it_counted(
     against the matches — so a terminal result assembled without it would report
     zero beside a photo the detector did read.
     """
-    detector.faces = [_face(0), _face(1)]
+    detector.faces = [_face(), _face()]
     matcher.failure = IncompatibleVectorError("another model")
     client.script([_message(_body())])
 
@@ -1626,7 +1625,7 @@ async def test_a_completed_job_publishes_the_count_the_matches_and_its_own_resul
     fetched from the bucket the message names, the detection runs against the
     injected engine and settings, and the row keeps the id SQS gave the result.
     """
-    detector.faces = [_face(0), _face(1), _face(2)]
+    detector.faces = [_face(), _face(), _face()]
     matcher.matches = [Match(user_id=_USER, distance=0.19)]
     client.script([_message(_body())])
 

@@ -33,7 +33,6 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.exceptions import (
@@ -56,12 +55,13 @@ from imaging.decode import (
     UnknownImageSize,
     decode_rgb,
 )
-from indexer.inference import EMBEDDING_DIM, InferenceError
+from indexer.inference import EMBEDDING_DIM, InferenceError, InvalidVectorError, check_index_vector
 
 if TYPE_CHECKING:
     from typing import Any
     from uuid import UUID
 
+    import numpy as np
     from sqlalchemy.ext.asyncio import AsyncSession
     from starlette.datastructures import UploadFile
 
@@ -220,42 +220,16 @@ def _checked_embedding(embedding: Any) -> np.ndarray:
     a number, or one with no direction must fail here, as a rejected
     registration, rather than after a round trip that leaves the caller with no
     idea what was stored.
+
+    The rule is :func:`~indexer.inference.check_index_vector`'s — written down
+    once, with the measurement behind its norm clause — and what this flow owns
+    is the mapping: that refusal becomes :class:`InvalidEmbeddingError`, whose
+    ``code`` the route turns into a response.
     """
     try:
-        vector = np.asarray(embedding, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
-        raise InvalidEmbeddingError(
-            f"the engine returned no numeric vector: {type(embedding).__name__}"
-        ) from exc
-
-    if vector.shape != (EMBEDDING_DIM,):
-        raise InvalidEmbeddingError(
-            f"expected a {EMBEDDING_DIM}-D embedding, got shape {vector.shape}"
-        )
-    if not np.isfinite(vector).all():
-        raise InvalidEmbeddingError("the engine returned a non-finite embedding")
-    # A vector with no direction must never reach the index: cosine distance
-    # against one is undefined, and the row is stored all the same, so the
-    # registration succeeds and the user's matching is quietly wrong from then
-    # on. The engine refuses it at its own boundary for the same reason; this
-    # flow cannot assume it was the engine's guard that ran.
-    #
-    # The check is on the value the column will hold, which is the float32 the
-    # cast below produces — not on the float64 the numbers arrived as. Measured
-    # against the deployment's pgvector (0.8.7): an all-1e-30 `vector(128)` sits
-    # 0 away from all forty dlib-shaped unit vectors it was queried with — a
-    # perfect match with every face in the index — and NaN away from itself.
-    # Every element of it survives the cast as a non-zero float32, so
-    # `not stored.any()` keeps it; what does not survive is the squares, which is
-    # why the norm is the test, and why it has to be the norm *of the stored
-    # value*: it is 0 exactly on that row, and 1.1e-21 at 1e-22, where the
-    # distances come back right. That is the same rule
-    # ``indexer.inference._checked_vector`` applies before it normalises.
-    stored = vector.astype(np.float32)
-    if float(np.linalg.norm(stored)) == 0.0:
-        raise InvalidEmbeddingError("the engine returned a zero-norm embedding")
-
-    return vector
+        return check_index_vector(embedding, dim=EMBEDDING_DIM)
+    except InvalidVectorError as exc:
+        raise InvalidEmbeddingError(str(exc)) from exc
 
 
 async def _store(

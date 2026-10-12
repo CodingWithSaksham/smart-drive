@@ -36,8 +36,19 @@ watches until this module exports them. :class:`_ConsumerCountersCollector` read
 that dataclass when the registry is scraped, so the number in the exposition and
 the number on the consumer cannot disagree: there is only one of each. What this
 module counts for itself is what no counter kept — a completed job's duration,
-the faces it found, the matches it made, the category of each failure, and how
-long the oldest message in a batch waited on the queue.
+the faces it found, the matches it made, and the category of each failure.
+
+Queue lag is deliberately not among them. Real SQS publishes
+``ApproximateAgeOfOldestMessage`` on the queue itself, continuously and whether
+or not a worker is running, so a gauge computed here could only be a worse copy
+of a number the platform already exports — one that reads zero while this worker
+is idle and a stranger's backlog is ageing, and that a scrape has to reach this
+process to see at all. The deployment alarms on the queue's own attribute.
+
+One caveat, measured rather than assumed: LocalStack 3.0 — the stack the test
+compose runs — does not implement that attribute and refuses the name, so this
+is a statement about the deployment's queue, not about every SQS-shaped
+endpoint. Nothing in this service reads it.
 
 **A metric label is bounded by construction, not by hope.** ``user_id`` and
 ``object_key`` are exactly the kind of value Prometheus labels must never take,
@@ -62,7 +73,6 @@ from prometheus_client import (
     CONTENT_TYPE_LATEST,
     REGISTRY,
     Counter,
-    Gauge,
     Histogram,
     generate_latest,
 )
@@ -172,7 +182,7 @@ _CORRELATION: ContextVar[Mapping[str, str]] = ContextVar(
 _BASE_RECORD_FACTORY = logging.getLogRecordFactory()
 
 
-def _bounded(value: str) -> str:
+def bounded(value: str) -> str:
     """``value``, cut at :data:`MAX_CORRELATION_IN_LOG` and marked when it was cut.
 
     ``str`` first, because the measurement and the cut would otherwise be the
@@ -216,7 +226,7 @@ def correlation(
     """
     given = {"event_id": event_id, "photo_id": photo_id, "job_key": job_key}
     token = _CORRELATION.set(
-        {name: _bounded(value) for name, value in given.items() if value is not None}
+        {name: bounded(value) for name, value in given.items() if value is not None}
     )
     try:
         yield
@@ -272,7 +282,7 @@ def format_record(record: logging.LogRecord) -> str:
     for name in (*_CORRELATION_FIELDS, STAGE_FIELD):
         value = getattr(record, name, None)
         if isinstance(value, str) and value:
-            line[name] = _bounded(value)
+            line[name] = bounded(value)
     if record.exc_info is not None and record.exc_info[0] is not None:
         line["error"] = record.exc_info[0].__name__
     return json.dumps(line)
@@ -392,10 +402,6 @@ _failures = Counter(
     "Failures the consumer classified, by the category it classified them into.",
     ["category"],
 )
-_queue_age = Gauge(
-    f"{_PREFIX}_queue_age_seconds",
-    "How long the oldest message in the batch the worker last received had waited.",
-)
 
 
 def failure_category(code: str) -> str:
@@ -440,16 +446,6 @@ def record_completion(*, duration_seconds: float, faces_detected: int, matches: 
     _job_duration.observe(duration_seconds)
     _faces_detected.inc(faces_detected)
     _matches.inc(matches)
-
-
-def observe_queue_age(seconds: float) -> None:
-    """Report how long the oldest message the worker just received had waited.
-
-    A gauge reading the last batch rather than a clock: the queue's own answer is
-    what an operator acts on, and SQS reports it per message. A negative value —
-    a sender whose clock is ahead of this worker's — reads as no wait at all.
-    """
-    _queue_age.set(max(0.0, seconds))
 
 
 class _ConsumerCountersCollector:

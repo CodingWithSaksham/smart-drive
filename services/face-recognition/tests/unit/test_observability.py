@@ -58,6 +58,11 @@ import jwt
 import numpy as np
 import pytest
 from botocore.exceptions import BotoCoreError, ClientError
+from conftest import (
+    API_IMPORT_PROBE_LOGGER,
+    API_IMPORT_PROBE_MESSAGE,
+    record_from_a_freshly_imported_api,
+)
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
@@ -118,7 +123,6 @@ _MATCHES = "face_recognition_matches_total"
 _FAILURES = "face_recognition_failures_total"
 _RETRIES = "face_recognition_retries_total"
 _DLQ = "face_recognition_dlq_events_total"
-_QUEUE_AGE = "face_recognition_queue_age_seconds"
 
 _NAMED_METRICS = (
     _RECEIVED,
@@ -129,7 +133,6 @@ _NAMED_METRICS = (
     _FAILURES,
     _RETRIES,
     _DLQ,
-    _QUEUE_AGE,
 )
 
 # Every counter the consumer keeps, and the metric each is exported as. The
@@ -177,17 +180,13 @@ def _body(**overrides: Any) -> str:
     return _job(**overrides).model_dump_json()
 
 
-def _message(
-    body: str | None = None, *, receipt: str = "rh-1", sent_ago_seconds: float | None = None
-) -> dict[str, Any]:
+def _message(body: str | None = None, *, receipt: str = "rh-1") -> dict[str, Any]:
     """One SQS message as ``receive_message`` hands it over.
 
-    ``sent_ago_seconds`` is what the queue reports as ``SentTimestamp`` — the one
-    part of a message that says how long it waited for a worker.
+    Only ``ApproximateReceiveCount`` is carried, because it is the only system
+    attribute the receive asks for: the count is what decides the last delivery.
     """
     attributes: dict[str, str] = {"ApproximateReceiveCount": "1"}
-    if sent_ago_seconds is not None:
-        attributes["SentTimestamp"] = str(int((time.time() - sent_ago_seconds) * 1000))
     message: dict[str, Any] = {
         "MessageId": f"sender-{receipt}",
         "ReceiptHandle": receipt,
@@ -198,10 +197,8 @@ def _message(
     return message
 
 
-def _face(*, index: int = 0, embedding: np.ndarray | None = None) -> DetectedFace:
+def _face(*, embedding: np.ndarray | None = None) -> DetectedFace:
     return DetectedFace(
-        index=index,
-        bbox=(0, 10, 20, 30),
         embedding=np.ones(EMBEDDING_DIM, dtype=np.float32) if embedding is None else embedding,
     )
 
@@ -1107,7 +1104,7 @@ async def test_a_completed_job_is_counted_with_its_faces_its_matches_and_its_dur
     Two faces and two matches, so a count that only ever moves by one is wrong
     here rather than merely lucky.
     """
-    detector.faces = [_face(index=0), _face(index=1)]
+    detector.faces = [_face(), _face()]
     matcher.matches = [Match(user_id=_USER, distance=0.3), Match(user_id=UUID(int=7), distance=0.5)]
     queue.script([_message(_body())])
     before = {name: _sample(name) for name in (_COMPLETED, _FACES, _MATCHES, _DURATION + "_count")}
@@ -1177,41 +1174,6 @@ async def test_a_failure_is_counted_wherever_in_the_pipeline_it_came_from(
     await consumer.poll_once()
 
     assert _sample(_FAILURES, {"category": category}) - before == 1.0
-
-
-async def test_the_queue_age_is_measured_from_the_message_that_arrived(
-    consumer: JobConsumer, queue: FakeSqsClient
-) -> None:
-    """How long a photo waited is the one thing only the queue knows.
-
-    The age is read from the message the receive handed over, so it costs no
-    second call to the queue; the attribute has to be asked for, which is what
-    the receive call is asserted on here.
-    """
-    queue.script([_message(_body(), sent_ago_seconds=5.0)])
-
-    await consumer.poll_once()
-
-    assert queue.received[0]["AttributeNames"] == ["ApproximateReceiveCount", "SentTimestamp"]
-    assert 4.9 <= _sample(_QUEUE_AGE) <= 6.0, "the age of a message sent five seconds ago"
-
-
-async def test_an_idle_queue_leaves_the_age_where_it_was(
-    consumer: JobConsumer, queue: FakeSqsClient
-) -> None:
-    """A batch with nothing in it says nothing about the queue's age.
-
-    Reading an empty batch as an age of zero would report a draining queue every
-    time the worker polled an idle one.
-    """
-    queue.script([_message(_body(), sent_ago_seconds=9.0)], [])
-    await consumer.poll_once()
-
-    measured = _sample(_QUEUE_AGE)
-
-    await consumer.poll_once()
-
-    assert _sample(_QUEUE_AGE) == measured
 
 
 # ── Labels: bounded by design ─────────────────────────────────────────────────
@@ -1518,7 +1480,6 @@ def test_the_exposition_is_the_text_format_a_scraper_reads(api: TestClient) -> N
 
     assert f"# TYPE {_COMPLETED} counter" in body
     assert f"# TYPE {_DURATION} histogram" in body
-    assert f"# TYPE {_QUEUE_AGE} gauge" in body
     assert body.endswith("\n")
 
 
@@ -1722,14 +1683,40 @@ def test_the_handler_is_put_back_after_something_replaces_the_root_handlers() ->
 def test_the_api_process_writes_the_services_structured_line() -> None:
     """The API installs the line as it is imported, and a real record goes through it.
 
-    Named on the module rather than looked up, so deleting the installation — the
-    failure this test exists for — is an ``AttributeError`` here rather than an
-    assertion that passes because some other module happened to install one.
+    **The installation is asserted in a child process, and the fields here.**
+    The handler is a singleton on the root logger, so in this process a handler
+    is there whatever ``main``'s own import did: any earlier test that called
+    ``install_logging``, ran the lifespan or ran ``worker.main`` has already
+    installed it. Measured, that made this test's previous claim — "deleting the
+    installation still fails here" — false: with the module-level call deleted,
+    the whole unit suite passed. A fresh interpreter has no earlier test to
+    inherit a sink from, so the record it is asked to write is what fails if
+    importing ``main`` installs nothing; see
+    :func:`~conftest.record_from_a_freshly_imported_api`. The in-process half
+    asserts what this process's own handler renders — the fields a *job's*
+    record carries, the correlation the context stamps and the stage the stage
+    names.
     """
-    assert main.LOG_HANDLER in logging.getLogger().handlers
-    assert isinstance(main.LOG_HANDLER.formatter, observability.JsonFormatter)
+    pre_lifespan = record_from_a_freshly_imported_api()
 
-    line = _rendered_by(main.LOG_HANDLER)
+    assert pre_lifespan["level"] == "WARNING"
+    assert pre_lifespan["logger"] == API_IMPORT_PROBE_LOGGER
+    assert pre_lifespan["message"] == API_IMPORT_PROBE_MESSAGE
+    # The closed set of fields, which is what an ``extra`` a caller attached
+    # cannot widen: this record carries the four every line has and nothing else.
+    assert set(pre_lifespan) == {"timestamp", "level", "logger", "message"}
+
+    root = logging.getLogger()
+    installed = [
+        handler
+        for handler in root.handlers
+        if isinstance(handler.formatter, observability.JsonFormatter)
+    ]
+
+    assert installed, "no handler with the service's formatter is on the root logger"
+    assert installed[-1] in root.handlers
+
+    line = _rendered_by(installed[-1])
 
     assert line["logger"] == "indexer.sqs"
     assert line["level"] == "INFO"
@@ -1922,15 +1909,22 @@ async def test_a_cancellation_is_not_a_failure_and_the_boundary_does_not_swallow
         await worker.main()
 
 
-def test_the_worker_writes_the_same_line_through_the_configuration_it_installs(
+async def test_the_worker_writes_the_same_line_through_the_logging_it_installs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The worker's own logging configuration is what installs it, not an accident.
+    """The worker's own entrypoint is what installs it, not an accident.
 
-    The installer is spied on rather than assumed, so a configuration that fell
-    back to a plain-text format would be caught here — and the level it was given
-    is asserted with it, because a structured line at the wrong level is still a
+    The installer is spied on rather than assumed, so a worker that fell back to
+    a plain-text format would be caught here — and the level it was given is
+    asserted with it, because a structured line at the wrong level is still a
     line nobody reads.
+
+    The subject is ``main`` rather than a helper it called. The version of this
+    test that called a ``_configure_logging`` wrapper directly passed whether or
+    not ``main`` ever invoked it, which is the one thing a deployment depends on:
+    the wrapper was inlined into the entrypoint, so the entrypoint is what is
+    exercised. The metrics port and the job loop are doubled — neither is this
+    test's subject, and the real one binds a socket.
     """
     levels: list[str] = []
     installed: list[logging.Handler] = []
@@ -1942,11 +1936,17 @@ def test_the_worker_writes_the_same_line_through_the_configuration_it_installs(
         installed.append(handler)
         return handler
 
+    async def serve() -> int:
+        return 0
+
     monkeypatch.setattr(worker, "install_logging", spy)
+    monkeypatch.setattr(worker, "_start_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "_serve_jobs", serve)
+    monkeypatch.setattr(worker, "config", config.model_copy(update={"log_level": "WARNING"}))
     root = logging.getLogger()
     previous_level = root.level
     try:
-        worker._configure_logging("WARNING")
+        assert await worker.main() == 0
     finally:
         root.setLevel(previous_level)
 

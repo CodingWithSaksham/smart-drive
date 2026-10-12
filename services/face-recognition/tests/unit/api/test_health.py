@@ -97,11 +97,10 @@ class Touched(BaseException):
 class Untouchable:
     """A singleton that fails the test the moment a probe reaches for it.
 
-    Set in ``app.state`` where the lifespan puts the engine, the face engine and
-    the storage client. A liveness probe that reads any of them — to report on
-    them, to warm them, to check them — raises through the request instead of
-    answering 200, which is the only way "reaches nothing" can be asserted
-    rather than asserted about.
+    Set in ``app.state`` where the lifespan puts the engine and the face engine.
+    A liveness probe that reads either — to report on it, to warm it, to check
+    it — raises through the request instead of answering 200, which is the only
+    way "reaches nothing" can be asserted rather than asserted about.
     """
 
     def __getattr__(self, attribute: str) -> Any:
@@ -218,13 +217,17 @@ def test_healthz_answers_200_without_a_token(client: TestClient) -> None:
 def test_healthz_reaches_no_dependency(client: TestClient, app: FastAPI) -> None:
     """The liveness probe answers with every dependency replaced by a trap.
 
-    A database that is down, a model that never loaded and an object store that
-    is unreachable are all states in which this process is still alive, so each
-    one is stood in for by a double that fails the test if it is touched at all.
+    A database that is down and a model that never loaded are both states in
+    which this process is still alive, so each is stood in for by a double that
+    fails the test if it is touched at all.
+
+    Object storage is not one of them, and this line used to trap it: the
+    lifespan built an ``app.state.storage`` no probe — and no route, and no
+    provider — ever read, so a trap on it could not fire. It is gone with the
+    entry it trapped.
     """
     app.state.engine = Untouchable()
     app.state.face_engine = Untouchable()
-    app.state.storage = Untouchable()
 
     response = client.get(_HEALTHZ)
 

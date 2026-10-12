@@ -55,11 +55,9 @@ from uuid import uuid4
 
 import aiobotocore.session
 import pytest
-from alembic import command
-from alembic.config import Config as AlembicConfig
 from botocore.exceptions import ClientError
+from conftest import build_schema_from_scratch, create_queue, drain_queue, queue_depth
 from pydantic import SecretStr
-from sqlalchemy import create_engine as create_sync_engine
 from sqlalchemy import delete, func, select, text
 
 from config import Config, config
@@ -207,16 +205,8 @@ class StubEngine(InferenceEngine):
 
 @pytest.fixture(scope="module", autouse=True)
 def migrated() -> None:
-    """Build the schema from an empty database, as the other integration modules do."""
-    engine = create_sync_engine(str(config.postgres_dsn))
-    with engine.begin() as connection:
-        connection.execute(text("DROP SCHEMA public CASCADE"))
-        connection.execute(text("CREATE SCHEMA public"))
-    engine.dispose()
-
-    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
-    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
-    command.upgrade(alembic_config, "head")
+    """Build the schema from an empty database — see ``tests/conftest.py``."""
+    build_schema_from_scratch()
 
 
 @pytest.fixture
@@ -273,10 +263,6 @@ async def s3() -> AsyncIterator[Any]:
         yield client
 
 
-async def _create_queue(sqs: Any, name: str, *, attributes: dict[str, str] | None = None) -> str:
-    return (await sqs.create_queue(QueueName=name, Attributes=attributes or {}))["QueueUrl"]
-
-
 @pytest.fixture
 async def queues(sqs: Any) -> AsyncIterator[Queues]:
     """A job queue with a DLQ, and a results queue, created for this test alone.
@@ -286,43 +272,22 @@ async def queues(sqs: Any) -> AsyncIterator[Queues]:
     depend on what a previous one configured.
     """
     name = f"pipeline-{uuid4().hex[:12]}"
-    dead_letters = await _create_queue(sqs, f"{name}-dlq")
+    dead_letters = await create_queue(sqs, f"{name}-dlq")
     arn = (await sqs.get_queue_attributes(QueueUrl=dead_letters, AttributeNames=["QueueArn"]))[
         "Attributes"
     ]["QueueArn"]
     policy = json.dumps({"deadLetterTargetArn": arn, "maxReceiveCount": str(_MAX_RECEIVE_COUNT)})
-    jobs = await _create_queue(
+    jobs = await create_queue(
         sqs,
         name,
         attributes={"VisibilityTimeout": str(_VISIBILITY_SECONDS), "RedrivePolicy": policy},
     )
-    results = await _create_queue(sqs, f"{name}-results")
+    results = await create_queue(sqs, f"{name}-results")
 
     yield Queues(jobs=jobs, results=results, dead_letters=dead_letters)
 
     for url in (jobs, results, dead_letters):
         await sqs.delete_queue(QueueUrl=url)
-
-
-async def _depth(sqs: Any, queue: str) -> tuple[int, int]:
-    """``(visible, invisible)`` — the queue's own count of what is waiting."""
-    response = await sqs.get_queue_attributes(
-        QueueUrl=queue,
-        AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
-    )
-    attributes = response["Attributes"]
-    return (
-        int(attributes["ApproximateNumberOfMessages"]),
-        int(attributes["ApproximateNumberOfMessagesNotVisible"]),
-    )
-
-
-async def _drain(sqs: Any, queue: str, **kwargs: Any) -> list[dict[str, Any]]:
-    """Everything currently visible on ``queue``, read and taken off it."""
-    response = await sqs.receive_message(
-        QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0, **kwargs
-    )
-    return response.get("Messages", [])
 
 
 async def _await_messages(sqs: Any, queue: str, *, timeout: float = 8.0) -> list[dict[str, Any]]:
@@ -333,7 +298,7 @@ async def _await_messages(sqs: Any, queue: str, *, timeout: float = 8.0) -> list
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        messages = await _drain(sqs, queue)
+        messages = await drain_queue(sqs, queue)
         if messages:
             return messages
         await asyncio.sleep(0.2)
@@ -362,7 +327,7 @@ async def _await_dead_letter(
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        arrived = await _drain(sqs, queues.dead_letters)
+        arrived = await drain_queue(sqs, queues.dead_letters)
         if arrived:
             return arrived[0]
         await sqs.receive_message(
@@ -459,7 +424,7 @@ async def test_one_batch_settles_each_polarity_its_own_way(
 
     # The other two are still on the queue, invisible and undeleted: nothing was
     # acknowledged for either.
-    assert await _depth(sqs, queues.jobs) == (0, 2)
+    assert await queue_depth(sqs, queues.jobs) == (0, 2)
 
     # The ledger says the same: terminal for the one that published, in flight for
     # the one being retried, nothing at all for the body that never became a job.
@@ -514,8 +479,8 @@ async def test_a_terminal_failure_that_cannot_be_announced_goes_to_the_dlq(
 
     # Nothing was announced anywhere, and the message is still this delivery's:
     # received, invisible and undeleted, which is the state redrive acts on.
-    assert await _drain(sqs, queues.results) == []
-    assert await _depth(sqs, queues.jobs) == (0, 1)
+    assert await drain_queue(sqs, queues.results) == []
+    assert await queue_depth(sqs, queues.jobs) == (0, 1)
     assert consumer.counters.published == 0
     assert consumer.counters.retried == 1, "a result that could not be sent is retried, not refused"
     row = await _row(session_factory, job.job_key)
@@ -529,7 +494,7 @@ async def test_a_terminal_failure_that_cannot_be_announced_goes_to_the_dlq(
     await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
 
     assert consumer.counters.dlq_events == 1
-    assert await _drain(sqs, queues.results) == []
+    assert await drain_queue(sqs, queues.results) == []
     retried_row = await _row(session_factory, job.job_key)
     assert retried_row is not None
     assert retried_row.status is JobStatus.PROCESSING
@@ -537,7 +502,7 @@ async def test_a_terminal_failure_that_cannot_be_announced_goes_to_the_dlq(
     arrived = await _await_dead_letter(sqs, queues)
     assert arrived is not None, "the message never reached the dead-letter queue"
     assert arrived["Body"] == job.model_dump_json(), "the DLQ kept something other than the job"
-    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
 
 
 # ── The engine's own failure, through the real stage ──────────────────────────
@@ -574,8 +539,8 @@ async def test_an_inference_failure_is_retried_and_its_code_is_published_last(
 
     assert await consumer.poll_once() == 1
 
-    assert await _drain(sqs, queues.results) == []
-    assert await _depth(sqs, queues.jobs) == (0, 1)
+    assert await drain_queue(sqs, queues.results) == []
+    assert await queue_depth(sqs, queues.jobs) == (0, 1)
     assert consumer.counters.retried == 1
     row = await _row(session_factory, job.job_key)
     assert row is not None
@@ -598,7 +563,7 @@ async def test_an_inference_failure_is_retried_and_its_code_is_published_last(
     assert terminal.status is JobStatus.FAILED
     assert terminal.result_id == messages[0]["MessageId"]
     assert consumer.counters.dlq_events == 1
-    assert await _depth(sqs, queues.jobs) == (0, 1), "the evidence must stay for redrive"
+    assert await queue_depth(sqs, queues.jobs) == (0, 1), "the evidence must stay for redrive"
     assert await _await_dead_letter(sqs, queues) is not None
 
 
@@ -608,13 +573,13 @@ async def test_an_inference_failure_is_retried_and_its_code_is_published_last(
 async def _ensure_queue(client: Any, url: Any, *, attributes: dict[str, str] | None = None) -> str:
     """Create the queue ``url`` names if it is not there, and apply ``attributes``.
 
-    ``create_queue`` is idempotent only while the attributes match: against a
-    queue that was created earlier with different ones it is refused with
-    ``QueueNameExists``. So the creation is tolerated and the attributes are then
-    *set*, which lands whatever the queue's current state is — the same two steps
-    a deployment performs, and the reason this is not simply ``create_queue``
-    with ``Attributes=`` (which would leave an existing queue unshaped and the
-    check below vacuous).
+    Botocore's own ``create_queue`` is idempotent only while the attributes
+    match: against a queue that was created earlier with different ones it is
+    refused with ``QueueNameExists``. So the creation is tolerated and the
+    attributes are then *set*, which lands whatever the queue's current state is
+    — the same two steps a deployment performs, and the reason this is not a
+    single ``create_queue`` call with ``Attributes=`` (which would leave an
+    existing queue unshaped and the check below vacuous).
     """
     name = str(url).rstrip("/").rsplit("/", 1)[-1]
     try:
@@ -765,7 +730,7 @@ async def test_the_deployment_can_walk_its_own_queues(
         # queue's own counts are what say the delete landed, and they are read
         # before and after so a probe left *invisible* — received, then not
         # acknowledged, which a visible-only read cannot see — is still caught.
-        baseline = await _depth(client, jobs_url)
+        baseline = await queue_depth(client, jobs_url)
         settled = _job()
         async with session_factory() as session:
             assert await claim_job(
@@ -787,11 +752,11 @@ async def test_the_deployment_can_walk_its_own_queues(
                 f"the deployment's job queue answered nothing the consumer recognised "
                 f"({consumer.counters})"
             )
-            left = await _drain(client, jobs_url, VisibilityTimeout=0)
+            left = await drain_queue(client, jobs_url, VisibilityTimeout=0)
             assert all(settled.job_key not in message["Body"] for message in left), (
                 "the acknowledged probe is still on the deployment's job queue"
             )
-            visible, invisible = await _depth(client, jobs_url)
+            visible, invisible = await queue_depth(client, jobs_url)
             assert visible <= baseline[0] and invisible <= baseline[1], (
                 f"the probe left something on the deployment's job queue: "
                 f"{(visible, invisible)} against a baseline of {baseline}"
@@ -849,7 +814,7 @@ async def test_the_deployment_can_walk_its_own_queues(
                 for _ in range(_PROBE_RECOVERY_ATTEMPTS):
                     in_flight = [
                         message
-                        for message in await _drain(client, jobs_url, VisibilityTimeout=0)
+                        for message in await drain_queue(client, jobs_url, VisibilityTimeout=0)
                         if settled.job_key in message["Body"]
                     ]
                     if in_flight:
@@ -949,6 +914,11 @@ async def test_the_deployment_can_read_its_own_bucket_and_logs_no_secret(
                 await storage.download_image(f"s3://{bucket}/smoke/missing-{uuid4().hex}.bin")
         finally:
             await s3.delete_object(Bucket=bucket, Key=key)
+
+    # The adapter keeps one client for as long as it is used, so a test that
+    # built one gives it back: the client owns an aiohttp session, and leaving
+    # it open would leave connections to LocalStack alive past this module.
+    await storage.aclose()
 
     for secret in _secrets_to_search_for():
         assert secret not in caplog.text, f"a configured secret reached a log record: {secret}"

@@ -41,9 +41,7 @@ from uuid import uuid4
 import aiobotocore.session
 import numpy as np
 import pytest
-from alembic import command
-from alembic.config import Config as AlembicConfig
-from sqlalchemy import create_engine as create_sync_engine
+from conftest import build_schema_from_scratch, create_queue, drain_queue, queue_depth
 from sqlalchemy import func, select, text
 
 from config import Config, config
@@ -92,6 +90,40 @@ _BUCKET = "smartdrive-event-photos"
 # provoked in about a second instead of a minute.
 _VISIBILITY_SECONDS = 1
 _MAX_RECEIVE_COUNT = 2
+
+# The queue's *own* visibility timeout, which the consumer overrides on every
+# receive. It is deliberately nowhere near the value the consumer is configured
+# with: a consumer that stopped sending its own timeout would otherwise fall
+# back to a value that happens to be the right one, and the test that measures
+# the window could not tell the two apart. Long enough that no test here waits
+# it out.
+_QUEUE_DEFAULT_VISIBILITY_SECONDS = 300
+
+# The window the tests that cannot use the module's one second run with. That
+# second is the right value when its expiry is the state being *waited for*; it
+# is the wrong one wherever the window has to outlast something slower than
+# itself, and both of those are races against SQS's timer that a loaded runner
+# loses:
+#
+# * reading a held message. It is invisible only while the window runs and
+#   visible again once it has, so a reading that lands a second late reads the
+#   opposite and is reported as a product defect.
+# * a redelivery meeting work already done. A message that comes back while the
+#   job it belongs to is still running either finds the claim fresh (and is left
+#   to come back on a timer that may never come) or, worse, finds it stale and
+#   runs the photo a second time.
+#
+# Ten seconds is not a measurement of anything; it is the margin that makes both
+# readings deterministic, and it is still short enough that the tests which wait
+# the window out do not wait long.
+_LONG_VISIBILITY_SECONDS = 10
+
+# The bound every wait in this module runs under. Generous on purpose: a wait
+# that ends because the machine was busy must not be possible, so the deadline
+# is far past anything the rule under test takes and exists only to fail a rule
+# that is actually broken. A loaded runner should make these tests slower, never
+# red.
+_POLL_TIMEOUT = 60.0
 
 # Enough matches for a result body to pass SQS's 256 KiB cap while the job
 # message that produced it stays well inside it. The premise is asserted in the
@@ -162,8 +194,6 @@ class StubDetector:
     def __call__(self, image_bytes: bytes, *, engine: Any, settings: Any) -> list[DetectedFace]:
         return [
             DetectedFace(
-                index=index,
-                bbox=(0, 10, 20, 30),
                 embedding=np.ones(EMBEDDING_DIM, dtype=np.float32),
             )
             for index in range(self.faces)
@@ -175,16 +205,8 @@ class StubDetector:
 
 @pytest.fixture(scope="module", autouse=True)
 def migrated() -> None:
-    """Build the schema from an empty database, as the other integration modules do."""
-    engine = create_sync_engine(str(config.postgres_dsn))
-    with engine.begin() as connection:
-        connection.execute(text("DROP SCHEMA public CASCADE"))
-        connection.execute(text("CREATE SCHEMA public"))
-    engine.dispose()
-
-    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
-    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
-    command.upgrade(alembic_config, "head")
+    """Build the schema from an empty database — see ``tests/conftest.py``."""
+    build_schema_from_scratch()
 
 
 @pytest.fixture
@@ -230,10 +252,6 @@ async def sqs() -> AsyncIterator[Any]:
         yield client
 
 
-async def _create_queue(sqs: Any, name: str, *, attributes: dict[str, str] | None = None) -> str:
-    return (await sqs.create_queue(QueueName=name, Attributes=attributes or {}))["QueueUrl"]
-
-
 @pytest.fixture
 async def queues(sqs: Any) -> AsyncIterator[Queues]:
     """A job queue with a DLQ, and a results queue, created for this test alone.
@@ -243,20 +261,24 @@ async def queues(sqs: Any) -> AsyncIterator[Queues]:
     suite depend on what a previous one configured.
     """
     name = f"sqs-consumer-{uuid4().hex[:12]}"
-    dead_letters = await _create_queue(sqs, f"{name}-dlq")
+    dead_letters = await create_queue(sqs, f"{name}-dlq")
     arn = (await sqs.get_queue_attributes(QueueUrl=dead_letters, AttributeNames=["QueueArn"]))[
         "Attributes"
     ]["QueueArn"]
     policy = json.dumps({"deadLetterTargetArn": arn, "maxReceiveCount": str(_MAX_RECEIVE_COUNT)})
-    jobs = await _create_queue(
+    jobs = await create_queue(
         sqs,
         name,
         attributes={
-            "VisibilityTimeout": str(_VISIBILITY_SECONDS),
+            # The queue's own default, deliberately not the value the consumer
+            # is configured with: see _QUEUE_DEFAULT_VISIBILITY_SECONDS. The
+            # consumer names its own timeout on every receive, so nothing here
+            # ever waits this one out.
+            "VisibilityTimeout": str(_QUEUE_DEFAULT_VISIBILITY_SECONDS),
             "RedrivePolicy": policy,
         },
     )
-    results = await _create_queue(sqs, f"{name}-results")
+    results = await create_queue(sqs, f"{name}-results")
 
     yield Queues(jobs=jobs, results=results, dead_letters=dead_letters)
 
@@ -264,56 +286,55 @@ async def queues(sqs: Any) -> AsyncIterator[Queues]:
         await sqs.delete_queue(QueueUrl=url)
 
 
-async def _depth(sqs: Any, queue: str) -> tuple[int, int]:
-    """``(visible, invisible)`` — the queue's own count of what is waiting."""
-    response = await sqs.get_queue_attributes(
-        QueueUrl=queue,
-        AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
-    )
-    attributes = response["Attributes"]
-    return (
-        int(attributes["ApproximateNumberOfMessages"]),
-        int(attributes["ApproximateNumberOfMessagesNotVisible"]),
-    )
-
-
-async def _drain(sqs: Any, queue: str) -> list[dict[str, Any]]:
-    """Everything currently visible on ``queue``, read and taken off it.
-
-    No attributes are asked for: what the assertions read off these messages is
-    their body and their id. A DLQ copy's receive count starts fresh anyway, so
-    it would say nothing about how many times the source queue delivered the
-    message.
-    """
-    response = await sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0)
-    return response.get("Messages", [])
-
-
-async def _await_message(sqs: Any, queue: str, *, timeout: float = 8.0) -> dict[str, Any] | None:
+async def _await_message(
+    sqs: Any, queue: str, *, timeout: float = _POLL_TIMEOUT
+) -> dict[str, Any] | None:
     """The next message to appear on ``queue``, or ``None`` if none does.
 
     Redrive and visibility expiry are SQS's own timers, so waiting for them is
     the price of asserting on them; the loop is bounded so a broken rule fails
-    the test rather than hanging it.
+    the test rather than hanging it, and the bound is the generous one
+    ``_POLL_TIMEOUT`` describes: it exists to catch a broken rule, not to
+    measure the machine it ran on.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        messages = await _drain(sqs, queue)
+        messages = await drain_queue(sqs, queue)
         if messages:
             return messages[0]
         await asyncio.sleep(0.2)
     return None
 
 
+async def _await_visible(sqs: Any, queue: str, *, timeout: float = _POLL_TIMEOUT) -> None:
+    """Wait until a message is visible on ``queue`` again, or fail the test.
+
+    The window a received message is held out of sight for is SQS's timer, so a
+    test that asserts on it has to wait it out — but for the *state* and not for
+    a duration: this returns the moment the message is back, so a loaded runner
+    only makes it slower, never wrong. It reads the queue's counts rather than
+    receiving, because a receive is what would take the message and spend one of
+    its delivery attempts, which is the one thing a test measuring the window
+    must not do.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (await queue_depth(sqs, queue))[0] >= 1:
+            return
+        await asyncio.sleep(0.25)
+    pytest.fail(f"nothing was visible on the queue within {timeout:.0f}s")
+
+
 async def _poll_until_delivered(
-    consumer: JobConsumer, deliveries: int, *, timeout: float = 10.0
+    consumer: JobConsumer, deliveries: int, *, timeout: float = _POLL_TIMEOUT
 ) -> None:
     """Poll until the consumer has received ``deliveries`` messages in total.
 
     The visibility timeout ends when it ends — measured at a little over the
     configured second, because SQS expires it in its own sweeps — so a
     redelivery is waited *for* rather than slept at. Polling an empty queue costs
-    nothing and touches nothing.
+    nothing and touches nothing, and each poll is a receive attempt, so the loop
+    stops as soon as the count is reached rather than polling to a deadline.
     """
     deadline = time.monotonic() + timeout
     while consumer.counters.received < deliveries and time.monotonic() < deadline:
@@ -323,7 +344,7 @@ async def _poll_until_delivered(
 
 
 async def _poll_until_published(
-    sqs: Any, queues: Queues, consumer: JobConsumer, *, timeout: float = 10.0
+    sqs: Any, queues: Queues, consumer: JobConsumer, *, timeout: float = _POLL_TIMEOUT
 ) -> dict[str, Any] | None:
     """Poll until a result reaches the results queue, or give up.
 
@@ -336,7 +357,7 @@ async def _poll_until_published(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         await consumer.poll_once()
-        messages = await _drain(sqs, queues.results)
+        messages = await drain_queue(sqs, queues.results)
         if messages:
             return messages[0]
         await asyncio.sleep(0.25)
@@ -344,7 +365,7 @@ async def _poll_until_published(
 
 
 async def _await_dead_letter(
-    sqs: Any, queues: Queues, *, timeout: float = 12.0
+    sqs: Any, queues: Queues, *, timeout: float = _POLL_TIMEOUT
 ) -> dict[str, Any] | None:
     """The message redrive carries to the DLQ, waited for while driving the source queue.
 
@@ -355,7 +376,7 @@ async def _await_dead_letter(
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        arrived = await _drain(sqs, queues.dead_letters)
+        arrived = await drain_queue(sqs, queues.dead_letters)
         if arrived:
             return arrived[0]
         await sqs.receive_message(
@@ -410,6 +431,32 @@ def session_factory(engine: AsyncEngine) -> Any:
     return create_session_factory(engine)
 
 
+def _with_window(
+    sqs: Any,
+    settings: Config,
+    storage: StubStorage,
+    session_factory: Any,
+    *,
+    seconds: int,
+) -> JobConsumer:
+    """The ``consumer`` fixture's consumer, configured with this window.
+
+    A test uses this when the module's one second is too short for what it has
+    to observe — a held message read back, or a redelivery meeting work already
+    done — and the value it passes is ``_LONG_VISIBILITY_SECONDS``, which says
+    why. Everything else about the consumer is the fixture's: the same storage
+    double, the same ledger sessions, the same real matcher under the same
+    doubles.
+    """
+    return JobConsumer(
+        client=sqs,
+        settings=settings.model_copy(update={"sqs_visibility_timeout_seconds": seconds}),
+        storage=storage,
+        engine=object(),
+        session_factory=session_factory,
+    )
+
+
 @pytest.fixture
 def consumer(
     sqs: Any,
@@ -418,13 +465,14 @@ def consumer(
     detector: StubDetector,
     session_factory: Any,
 ) -> JobConsumer:
-    """The real consumer, the real ledger and the real matcher; dlib and B2 doubled."""
-    return JobConsumer(
-        client=sqs,
-        settings=settings,
-        storage=storage,
-        engine=object(),
-        session_factory=session_factory,
+    """The real consumer, the real ledger and the real matcher; dlib and B2 doubled.
+
+    The window is the module's own second, which is what makes a redelivery
+    provokable in about that long. A test that has to *read* the held state
+    needs the longer one: :func:`_with_window` builds the same consumer with it.
+    """
+    return _with_window(
+        sqs, settings, storage, session_factory, seconds=settings.sqs_visibility_timeout_seconds
     )
 
 
@@ -601,6 +649,42 @@ async def test_a_result_id_is_recorded_with_the_terminal_state(session: AsyncSes
     assert await session.scalar(select(func.count()).select_from(ProcessedJob)) == 1
 
 
+async def test_a_terminal_row_with_no_result_id_is_fenced_all_the_same(
+    session: AsyncSession,
+) -> None:
+    """What the fence is written on is the status, and this is the case that proves it.
+
+    ``result_id`` is NULL in two different situations — nothing has been
+    published yet, and the queue accepted the result but answered without a
+    ``MessageId`` — so NULL does not mean "not finished". ``database/models.py``
+    says exactly that of the column, and this is the row it describes.
+
+    A fence written as ``result_id IS NULL`` rather than
+    ``status = 'processing'`` passes every other test in this module, because
+    every other one finishes with an id. It fails here: the row is ``completed``
+    and a displaced worker's ``failed`` would overwrite it. That is the
+    contradiction the fence exists to prevent — the ledger holding a verdict
+    Events was never sent — and the redelivery that followed would be judged
+    against it. Every other test in this module would still pass, which is why
+    this one is here: the mechanism is what is pinned, not its effect on the
+    cases that happen to carry an id.
+    """
+    await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    # The publish succeeded and the queue answered no MessageId.
+    await mark_job_completed(session, _JOB_KEY, result_id=None)
+
+    # A worker this one displaced, whose pipeline outlived the visibility
+    # window, reaches its own terminal write — with the opposite verdict.
+    await mark_job_failed(session, _JOB_KEY, result_id="msg-b")
+
+    row = (
+        await session.execute(select(ProcessedJob).where(ProcessedJob.job_key == _JOB_KEY))
+    ).scalar_one()
+    assert row.status is JobStatus.COMPLETED
+    assert row.result_id is None
+    assert row.completed_at is not None
+
+
 # ── The consumer over a real queue ────────────────────────────────────────────
 
 
@@ -629,7 +713,7 @@ async def test_a_job_is_run_its_result_published_and_its_message_deleted(
     assert result.matches == []
     assert result.error is None
 
-    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
     assert await consumer.poll_once() == 0
 
     row = await _row(session_factory)
@@ -652,28 +736,42 @@ async def test_a_permanent_failure_publishes_a_terminal_result_and_deletes_the_m
     assert result.status == "failed"
     assert result.error == "object_not_found"
 
-    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
     row = await _row(session_factory)
     assert row.status is JobStatus.FAILED
     assert row.result_id == published["MessageId"]
 
 
 async def test_a_transient_failure_leaves_the_message_invisible_and_undeleted(
-    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage, session_factory: Any
+    sqs: Any, queues: Queues, settings: Config, storage: StubStorage, session_factory: Any
 ) -> None:
     """Nothing is published and nothing is acknowledged: SQS holds the message.
 
     The queue's own count says so: the message is not visible (the receive
     claimed it for the configured visibility timeout) and it has not been
     deleted, which is the state redrive exists to act on.
+
+    The window this test runs with is the longer one, and that is the whole
+    reason it does not use the ``consumer`` fixture: "invisible" is true only
+    while the window runs — the same reading a second later says the opposite —
+    so at the module's one-second window this assertion is a race against SQS's
+    timer, and a loaded runner loses it and reports a product defect. See
+    ``_LONG_VISIBILITY_SECONDS``.
     """
+    consumer = _with_window(
+        sqs,
+        settings,
+        storage,
+        session_factory,
+        seconds=_LONG_VISIBILITY_SECONDS,
+    )
     storage.failure = TransientStorageError("b2 said 503")
     await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
 
     assert await consumer.poll_once() == 1
 
-    assert await _depth(sqs, queues.jobs) == (0, 1)
-    assert await _drain(sqs, queues.results) == []
+    assert await queue_depth(sqs, queues.jobs) == (0, 1)
+    assert await drain_queue(sqs, queues.results) == []
     row = await _row(session_factory)
     assert row.status is JobStatus.PROCESSING
     assert consumer.counters.retried == 1
@@ -697,7 +795,7 @@ async def test_a_redelivered_job_is_retried_and_can_succeed(
 
     assert published is not None, "the retry never published a result"
     assert parse_result_message(published["Body"]).status == "completed"
-    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
     assert consumer.counters.published == 1
     assert consumer.counters.retried == 1
     assert consumer.counters.received >= 2, "the job was never redelivered"
@@ -759,10 +857,10 @@ async def test_a_second_delivery_of_a_finished_job_is_acknowledged_without_a_sec
 
     assert await consumer.poll_once() == 1
 
-    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
     assert consumer.counters.duplicates == 1
     assert consumer.counters.published == 1
-    assert len(await _drain(sqs, queues.results)) == 1
+    assert len(await drain_queue(sqs, queues.results)) == 1
 
 
 async def test_a_database_outage_costs_the_message_the_dlq_and_an_alarm_line(
@@ -795,7 +893,7 @@ async def test_a_database_outage_costs_the_message_the_dlq_and_an_alarm_line(
 
     arrived = await _await_dead_letter(sqs, queues)
     assert arrived is not None, "the message never reached the dead-letter queue"
-    assert await _drain(sqs, queues.results) == []
+    assert await drain_queue(sqs, queues.results) == []
     await unreachable.dispose()
 
 
@@ -822,14 +920,24 @@ async def test_a_job_key_reused_for_another_photo_is_left_on_the_queue(
     assert consumer.counters.reused_keys == 1
     assert consumer.counters.duplicates == 0
     assert consumer.counters.published == 1
-    assert len(await _drain(sqs, queues.results)) == 1
+    assert len(await drain_queue(sqs, queues.results)) == 1
     # The second message is not deleted: it is still on the queue, waiting to be
-    # delivered again (or collected, if this was its last attempt).
-    assert (await _depth(sqs, queues.jobs))[1] == 1
+    # delivered again (or collected, if this was its last attempt). Which of the
+    # two waiting states the reading lands on is how far into the visibility
+    # window it happens to fall — this window is the module's one second, so the
+    # delivery's own timer decides — and what matters is that the message was
+    # not acknowledged at all.
+    held = await queue_depth(sqs, queues.jobs)
+    assert sum(held) == 1, f"the second message was acknowledged: {held}"
 
 
 async def test_two_deliveries_of_one_job_in_a_batch_produce_one_result(
-    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage
+    sqs: Any,
+    queues: Queues,
+    settings: Config,
+    storage: StubStorage,
+    detector: StubDetector,
+    session_factory: Any,
 ) -> None:
     """Two messages for one job_key arriving together: one runs, one waits.
 
@@ -837,18 +945,45 @@ async def test_two_deliveries_of_one_job_in_a_batch_produce_one_result(
     rather than acknowledged — deleting it would drop the job if the first
     worker died. It comes back after the visibility timeout, finds the row
     terminal, and is acknowledged then.
+
+    The window is the longer one (``_LONG_VISIBILITY_SECONDS``), and that is
+    what keeps this test about the rule rather than about the clock: the
+    redelivery is only the duplicate this test is about if the row it meets is
+    terminal, and it meets one only if the batch finished inside the window —
+    a fact about the machine rather than about the consumer. A one-second window
+    makes that a bet, and this test lost it once in a full-suite run under
+    concurrent load, the second delivery meeting work still in flight; the bet
+    is not one the rule requires, because nothing here waits for the window's
+    length, only for its expiry.
+
+    ``detector`` is asked for by name, as it is by the ``consumer`` fixture this
+    test builds its consumer in place of: without it the real dlib runs over
+    this module's stub image bytes, the job is refused as ``invalid_image``, and
+    the two deliveries are of a *failed* job — every assertion below still
+    passes, which is why the result's status is read back as well.
     """
+    consumer = _with_window(
+        sqs,
+        settings,
+        storage,
+        session_factory,
+        seconds=_LONG_VISIBILITY_SECONDS,
+    )
     await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
     await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
 
     assert await consumer.poll_once() == 2
 
     assert consumer.counters.published == 1
-    assert len(await _drain(sqs, queues.results)) == 1
+    drained = await drain_queue(sqs, queues.results)
+    assert len(drained) == 1
+    # The job that ran succeeded, so what the duplicate was judged against is a
+    # completed row rather than a failure this test would otherwise read past.
+    assert parse_result_message(drained[0]["Body"]).status == "completed"
 
     await _poll_until_delivered(consumer, 3)
 
-    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
     assert consumer.counters.published == 1
     assert consumer.counters.duplicates == 1
 
@@ -870,7 +1005,12 @@ async def test_an_unparseable_message_is_left_for_redrive_reaches_the_dlq(
 
     assert await consumer.poll_once() == 1
     assert consumer.counters.refused == 1
-    assert await _depth(sqs, queues.jobs) == (0, 1)
+    # Undeleted. The window here is the module's one second — the redelivery
+    # waited for below needs it short — so which of the two waiting states this
+    # reading lands on is the delivery's timer, not something about the
+    # consumer; the redelivery that follows is what proves it is still SQS's.
+    held = await queue_depth(sqs, queues.jobs)
+    assert sum(held) == 1, f"the message was acknowledged: {held}"
 
     await _poll_until_delivered(consumer, _MAX_RECEIVE_COUNT)
     assert consumer.counters.dlq_events == 1, "the last delivery was not counted as a DLQ event"
@@ -885,8 +1025,8 @@ async def test_an_unparseable_message_is_left_for_redrive_reaches_the_dlq(
     # SQS's business — the DLQ copy's own receive count starts fresh, so it
     # cannot testify to it — and the delivery *at* the maximum is what the
     # escalation test measures, by publishing where a lower one would not.
-    assert await _depth(sqs, queues.jobs) == (0, 0)
-    assert await _drain(sqs, queues.results) == []
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
+    assert await drain_queue(sqs, queues.results) == []
 
 
 async def test_the_last_delivery_publishes_a_terminal_result_but_does_not_delete(
@@ -903,7 +1043,7 @@ async def test_the_last_delivery_publishes_a_terminal_result_but_does_not_delete
     await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
 
     assert await consumer.poll_once() == 1
-    assert await _drain(sqs, queues.results) == []
+    assert await drain_queue(sqs, queues.results) == []
 
     # The first delivery was short of the maximum and was retried; the second is
     # the one redrive will not repeat, and it is the one that publishes.
@@ -923,7 +1063,7 @@ async def test_the_last_delivery_publishes_a_terminal_result_but_does_not_delete
 
     arrived = await _await_dead_letter(sqs, queues)
     assert arrived is not None, "the message never reached the dead-letter queue"
-    assert await _depth(sqs, queues.jobs) == (0, 0)
+    assert await queue_depth(sqs, queues.jobs) == (0, 0)
 
 
 async def test_a_job_whose_result_is_too_large_goes_to_the_dlq_unpublished(
@@ -957,31 +1097,53 @@ async def test_a_job_whose_result_is_too_large_goes_to_the_dlq_unpublished(
     assert await consumer.poll_once() == 1
     assert consumer.counters.refused == 1, "an over-long result is permanent, not a retry"
     assert consumer.counters.retried == 0
-    assert await _depth(sqs, queues.jobs) == (0, 1), "the message must not be acknowledged"
+    # Left on the queue, whichever side of the visibility window the reading
+    # lands on: the message must not be acknowledged. The window is the module's
+    # one second here because the redelivery this test goes on to wait for needs
+    # it short.
+    held = await queue_depth(sqs, queues.jobs)
+    assert sum(held) == 1, f"the message was acknowledged: {held}"
 
     await _poll_until_delivered(consumer, 2)
 
     arrived = await _await_dead_letter(sqs, queues)
     assert arrived is not None, "the message never reached the dead-letter queue"
-    assert await _drain(sqs, queues.results) == []
+    assert await drain_queue(sqs, queues.results) == []
 
 
 async def test_a_visible_message_is_received_for_the_configured_visibility_timeout(
-    sqs: Any, queues: Queues, consumer: JobConsumer, storage: StubStorage
+    sqs: Any, queues: Queues, settings: Config, storage: StubStorage, session_factory: Any
 ) -> None:
     """The timeout on the receive is the configured one, measured on the queue.
 
     The consumer overrides the queue's own default, so the deployment's setting
     decides how long a claimed message stays out of every other consumer's
     reach — and, with it, how long a crashed worker's job waits before its
-    redelivery can be claimed.
+    redelivery can be claimed. Both halves are measured rather than assumed: the
+    queue's own default is five minutes (``_QUEUE_DEFAULT_VISIBILITY_SECONDS``),
+    so a consumer that stopped naming its own timeout is caught here instead of
+    silently falling back to a value that happens to be right, and the window
+    this test configures is long enough that reading the held state is not a
+    race against it (:data:`_LONG_VISIBILITY_SECONDS`). The return is waited
+    for rather than slept at, so a loaded runner only makes this slower.
     """
+    consumer = _with_window(
+        sqs,
+        settings,
+        storage,
+        session_factory,
+        seconds=_LONG_VISIBILITY_SECONDS,
+    )
     storage.failure = TransientStorageError("b2 said 503")
     await sqs.send_message(QueueUrl=queues.jobs, MessageBody=_job_body())
 
     assert await consumer.poll_once() == 1
 
-    # Invisible now, and visible again once the window has passed.
-    assert await _depth(sqs, queues.jobs) == (0, 1)
-    await asyncio.sleep(_VISIBILITY_SECONDS + 1.0)
-    assert (await _depth(sqs, queues.jobs))[0] == 1
+    # Invisible now, and for the configured window rather than the queue's own:
+    # the receive named the timeout it was made with.
+    assert await queue_depth(sqs, queues.jobs) == (0, 1)
+
+    # And visible again once that window has passed. Nothing receives it in the
+    # meantime — the counts only read — so the delivery attempt the message
+    # spends is the one the consumer made.
+    await _await_visible(sqs, queues.jobs)

@@ -246,8 +246,6 @@ def face(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
     """One detected face whose embedding no other seed reproduces."""
     vector = np.random.RandomState(seed).randn(dim)
     return DetectedFace(
-        index=0,
-        bbox=(0, 0, 0, 0),
         embedding=(vector / np.linalg.norm(vector)).astype(np.float32),
     )
 
@@ -347,6 +345,41 @@ def test_the_recorded_preprocessing_version_composes_the_base_with_the_knobs() -
     )
 
     assert moved.recorded_preprocessing_version == "2.0+det=cnn+jit=3"
+
+
+def test_the_upgrade_document_states_the_identity_change_this_release_makes() -> None:
+    """The one sentence an operator has to act on for this release is written down.
+
+    Deriving the recorded preprocessing version moves every existing row's
+    identity from ``1.0`` to ``1.0+det=hog+jit=1``, so landing this release is
+    itself an identity change even though no vector moved: matching finds no row
+    of the deployed identity, the first jobs holding a face fail permanently with
+    ``incompatible_vector``, and every user has to register again. That is a
+    deployment procedure, not a footnote — and nothing bound it, so the whole
+    section could have been deleted with every test still green, leaving the
+    operator to discover it from a failing queue.
+
+    The two values are not typed into the assertion: the base and the derived
+    string are read from settings built with the shipped defaults, which is where
+    the document says they come from. Asserting the section's heading as well as
+    the sentence is what makes deleting it a failure rather than a smaller match.
+    """
+    document = (SERVICE_ROOT / "docs" / "model-upgrade.md").read_text(encoding="utf-8")
+    shipped = Config(
+        _env_file=None,
+        jwks_url="http://auth/.well-known/jwks.json",
+        match_max_distance=0.6,
+        match_neighbours=5,
+        s3_allowed_buckets=["smartdrive-photos"],
+        sqs_job_queue_url="http://sqs/jobs",
+        sqs_results_queue_url="http://sqs/results",
+    )
+
+    assert "### One-time note" in document
+    assert (
+        f'from `"{shipped.face_preprocessing_version}"` '
+        f'to `"{shipped.recorded_preprocessing_version}"`'
+    ) in document
 
 
 @pytest.mark.parametrize(

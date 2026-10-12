@@ -39,6 +39,17 @@ services:
     volumes:
       - "${LOCALSTACK_VOLUME_DIR:-./volume}:/var/lib/localstack"
       - "/var/run/docker.sock:/var/run/docker.sock"
+    # The same probe, the same numbers and the same image as the CI job's
+    # service container, so the flow a developer runs here is gated on the same
+    # thing CI is. Without it this file health-gates Postgres and nothing else,
+    # and `docker compose -f docker-compose.test.yml up` returns while LocalStack
+    # is still starting: the first test that creates a queue races the service it
+    # is aimed at, and only CI was protected from that.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   pgdata:
