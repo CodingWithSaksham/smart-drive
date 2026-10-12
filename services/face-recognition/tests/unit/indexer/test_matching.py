@@ -312,6 +312,12 @@ async def test_the_configured_model_identity_is_sent_to_the_query(
     carries by default: a stage that hard-coded the defaults instead of reading
     the settings would match against vectors from an encoding the deployment did
     not ask for, and a test using the defaults would not notice.
+
+    The preprocessing version is the *derived* one — the configured base with the
+    two settings that move the encoding composed onto it — so the value here is
+    the base the fixture set plus the knobs it left at their defaults, and a
+    stage that asked for the raw base would be querying an identity no
+    registration writes (``tests/unit/test_vector_compatibility.py``).
     """
     face = _face(seed=1)
 
@@ -320,7 +326,8 @@ async def test_the_configured_model_identity_is_sent_to_the_query(
     (call,) = repository.calls
     assert call.model_name == settings.face_model_name == "test-model"
     assert call.model_version == settings.face_model_version == "9.9"
-    assert call.preprocessing_version == settings.face_preprocessing_version == "7.7"
+    assert call.preprocessing_version == settings.recorded_preprocessing_version
+    assert call.preprocessing_version == "7.7+det=hog+jit=1"
 
 
 def test_settings_is_required_with_no_default() -> None:

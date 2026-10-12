@@ -11,7 +11,11 @@ already does both, in SQL: it restricts the index to the requested
 ``model_name``/``model_version``/``preprocessing_version`` identity, orders by
 cosine distance, keeps the ``k`` nearest and drops rows past ``max_distance``.
 This module passes the deployment's configured values through to it and takes
-the answer as given. A second ``<=`` or a second ``.limit()`` here would be a
+the answer as given. The preprocessing version among them is the *derived* one
+(``Config.recorded_preprocessing_version``), so the detection model and jitter
+settings that move the encoding are part of the identity this stage asks for —
+a second place that composed its own would be the drift the derivation exists to
+remove. A second ``<=`` or a second ``.limit()`` here would be a
 guard that never fires against the current repository — and the day the
 repository's own behaviour changed, that guard would hide it. The values come
 from the injected settings and from nowhere else: ``match_max_distance`` and
@@ -91,8 +95,10 @@ async def match_faces(
     ``faces`` is the previous stage's output type, so the two stages share one
     vocabulary and no caller has to strip vectors out before asking. The
     configured neighbour count, distance cap and model identity are forwarded
-    unchanged; ``session`` is used only to run the query. A failure from the
-    query ends the job without a partial result; see the module docstring for
+    unchanged — the identity's preprocessing version being the derived
+    ``Config.recorded_preprocessing_version``, which is the one the registration
+    flow writes — and ``session`` is used only to run the query. A failure from
+    the query ends the job without a partial result; see the module docstring for
     which failures those are and why none of them is renamed.
     """
     closest: dict[UUID, float] = {}
@@ -102,7 +108,7 @@ async def match_faces(
             face.embedding,
             model_name=settings.face_model_name,
             model_version=settings.face_model_version,
-            preprocessing_version=settings.face_preprocessing_version,
+            preprocessing_version=settings.recorded_preprocessing_version,
             k=settings.match_neighbours,
             max_distance=settings.match_max_distance,
         )

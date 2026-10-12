@@ -74,7 +74,10 @@ class RegistrationResult:
     index, and what leaves this service is the user id plus the identity of the
     vector stored under it. The triple is what the row now records, so a client
     can tell that a re-registration is needed after a model or preprocessing
-    change.
+    change. ``preprocessing_version`` is the derived
+    ``Config.recorded_preprocessing_version`` rather than the raw setting: it
+    names the two knobs that move the encoding, so a client comparing it against
+    the deployment's is comparing whole pipelines.
     """
 
     user_id: UUID
@@ -121,7 +124,7 @@ async def register_face(
         user_id=user_id,
         model_name=settings.face_model_name,
         model_version=settings.face_model_version,
-        preprocessing_version=settings.face_preprocessing_version,
+        preprocessing_version=settings.recorded_preprocessing_version,
     )
 
 
@@ -236,6 +239,11 @@ async def _store(
     replacement rather than a duplicate. Nothing is wrapped around it: an outer
     transaction would turn the returned success into a promise about a commit
     that has not happened yet.
+
+    The identity written is the same one ``indexer/matching.py`` queries with,
+    both read from the settings: the triple's preprocessing version is the
+    derived ``recorded_preprocessing_version``, so the detector and jitter
+    settings that move the encoding move the recorded identity with them.
     """
     try:
         await upsert_embedding(
@@ -244,7 +252,7 @@ async def _store(
             embedding,
             model_name=settings.face_model_name,
             model_version=settings.face_model_version,
-            preprocessing_version=settings.face_preprocessing_version,
+            preprocessing_version=settings.recorded_preprocessing_version,
         )
     except SQLAlchemyError as exc:
         raise PersistenceFailedError("the embedding could not be stored") from exc

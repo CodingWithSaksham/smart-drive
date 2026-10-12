@@ -720,7 +720,7 @@ async def test_a_valid_registration_answers_201_and_the_row_is_committed_when_it
         "user_id": str(user_id),
         "model_name": config.face_model_name,
         "model_version": config.face_model_version,
-        "preprocessing_version": config.face_preprocessing_version,
+        "preprocessing_version": config.recorded_preprocessing_version,
     }
 
     row = await _stored_row(verifier, user_id)
@@ -733,7 +733,7 @@ async def test_a_valid_registration_answers_201_and_the_row_is_committed_when_it
     assert (row["model_name"], row["model_version"], row["preprocessing_version"]) == (
         config.face_model_name,
         config.face_model_version,
-        config.face_preprocessing_version,
+        config.recorded_preprocessing_version,
     )
 
 

@@ -120,6 +120,13 @@ _BUCKET = "smartdrive-event-photos"
 # nothing about the path.
 _JITTERS = 50
 
+# What the child worker will record and query with: this process's settings with
+# the jitter count the child's environment carries. The identity a row is written
+# under includes that count, so seeding the index from the wrong object would put
+# the row and the worker's query on two different identities — and the job would
+# fail with ``incompatible_vector`` rather than match.
+_CHILD_SETTINGS = config.model_copy(update={"num_jitters": _JITTERS})
+
 # The visibility timeout the queue and the child are both given. It is also the
 # window after which the consumer presumes a claim abandoned, so the two must
 # agree — and it has to outlast the job, or the message could be redelivered
@@ -466,15 +473,19 @@ async def registered(session: AsyncSession, embedding: np.ndarray) -> AsyncItera
     by earlier runs crowd the current one out of its own query. Measured, not
     assumed — five accumulated rows of the same portrait pushed the sixth out of
     ``k=5`` and a run that should have matched its own user matched nobody.
+
+    The identity written is the child's own — ``_CHILD_SETTINGS`` carries the
+    jitter count the worker is started with — so the row and the query are one
+    pipeline by construction rather than by two settings happening to agree.
     """
     user_id = uuid4()
     await upsert_embedding(
         session,
         user_id,
         embedding,
-        model_name=config.face_model_name,
-        model_version=config.face_model_version,
-        preprocessing_version=config.face_preprocessing_version,
+        model_name=_CHILD_SETTINGS.face_model_name,
+        model_version=_CHILD_SETTINGS.face_model_version,
+        preprocessing_version=_CHILD_SETTINGS.recorded_preprocessing_version,
     )
     yield user_id
 

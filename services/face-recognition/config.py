@@ -89,6 +89,9 @@ class Config(BaseSettings):
     # change can be re-indexed deliberately rather than mixed in.
     face_model_name: str = "dlib_face_recognition_resnet_model_v1"
     face_model_version: str = "1.0"
+    # The operator's own expression of a preprocessing change. What a row records
+    # is `recorded_preprocessing_version` below, which composes this base with the
+    # two settings that move the encoding on their own.
     face_preprocessing_version: str = "1.0"
     face_detection_model: Literal["hog", "cnn"] = "hog"
     num_jitters: int = Field(default=1, ge=1)
@@ -136,6 +139,39 @@ class Config(BaseSettings):
         if level not in logging.getLevelNamesMapping():
             raise ValueError(f"unknown logging level {value!r}")
         return level
+
+    @property
+    def recorded_preprocessing_version(self) -> str:
+        """The preprocessing version recorded with every vector and queried with every face.
+
+        ``face_detection_model`` and ``num_jitters`` move the encoding as surely
+        as a different model does — the detector decides which pixels are cropped,
+        the jitter count decides how the encoder averages its answer — and neither
+        was part of what a row recorded. A deployment could change either one,
+        keep the recorded version, and have vectors from two pipelines compared as
+        though one had produced them: every distance still lands in ``[0, 2]``,
+        and nothing fails.
+
+        So the version that is recorded is derived, here and nowhere else, from
+        the configured base plus those two settings. Both record sites —
+        ``api/signup.py`` when it registers, ``indexer/matching.py`` when it
+        queries — read this one property, so a second place that formatted its
+        own string would be the same defect in a new shape.
+
+        The base remains the operator's. The decode, the colour order and the
+        encoding's alignment model move the vector too and have no setting behind
+        them, so a change there is still expressed by hand: the composed value
+        keeps that expression in front of the two knobs rather than replacing it.
+
+        Deriving this changed the value from ``"1.0"`` to ``"1.0+det=hog+jit=1"``,
+        which is an identity change in its own right: every row written before it
+        is from another identity and has to be re-registered. See
+        ``docs/model-upgrade.md``.
+        """
+        return (
+            f"{self.face_preprocessing_version}+det={self.face_detection_model}"
+            f"+jit={self.num_jitters}"
+        )
 
     def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:
         """Redact the DSN's password, so ``repr(config)`` is safe to log."""

@@ -767,7 +767,15 @@ async def test_only_the_embedding_is_handed_to_persistence(
 async def test_the_embedding_identity_is_recorded_from_config_on_every_write(
     engine: StubEngine, repository: StubRepository, session: AsyncMock
 ) -> None:
-    """The triple describes the vector actually stored, so a re-index is a choice."""
+    """The triple describes the vector actually stored, so a re-index is a choice.
+
+    What is recorded for the preprocessing version is the **derived** one: the
+    configured base with the detection model and jitter count composed onto it,
+    because those two settings move the encoding and would otherwise change the
+    vectors while the recorded identity stood still. The base the fixture set is
+    kept in front of them, so a change with no knob behind it is still
+    expressible.
+    """
     settings = config.model_copy(
         update={
             "face_model_name": "dlib_face_recognition_resnet_model_v1",
@@ -782,7 +790,8 @@ async def test_the_embedding_identity_is_recorded_from_config_on_every_write(
     call = repository.calls[0]
     assert call["model_name"] == settings.face_model_name
     assert call["model_version"] == settings.face_model_version
-    assert call["preprocessing_version"] == settings.face_preprocessing_version
+    assert call["preprocessing_version"] == settings.recorded_preprocessing_version
+    assert call["preprocessing_version"] == "2.0+det=hog+jit=1"
 
 
 # ── Privacy ───────────────────────────────────────────────────────────────────

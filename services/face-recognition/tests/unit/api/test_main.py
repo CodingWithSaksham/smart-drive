@@ -336,7 +336,9 @@ def test_a_valid_image_and_token_registers_the_face_and_answers_201(
         "user_id": _SUB,
         "model_name": settings.face_model_name,
         "model_version": "9.9",
-        "preprocessing_version": "2.0",
+        # The base the settings carry with the two encoding knobs composed onto
+        # it: the response names the whole pipeline, not only the typed setting.
+        "preprocessing_version": "2.0+det=hog+jit=1",
     }
     # The flow commits its own write (ruling R26), so a 201 is a promise about a
     # durable row — one the stub only made durable after the write completed.

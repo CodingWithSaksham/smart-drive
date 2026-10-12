@@ -213,28 +213,26 @@ def engine() -> StubEngine:
     return StubEngine()
 
 
-def settings_for(identity: tuple[str, str, str]) -> Config:
-    """The deployment's settings with the identity triple this test chose.
+def settings_for(updates: dict[str, Any]) -> Config:
+    """The deployment's settings with this test's identity — and knobs — set on them.
 
     Built from the process ``config``, as the app's own settings are, so every
     other setting stays the one the service runs with.
     """
-    model_name, model_version, preprocessing_version = identity
-    return config.model_copy(
-        update={
-            "face_model_name": model_name,
-            "face_model_version": model_version,
-            "face_preprocessing_version": preprocessing_version,
-        }
-    )
+    return config.model_copy(update=updates)
 
 
-def configured_identity(settings: Config) -> tuple[str, str, str]:
-    """The triple ``settings`` states, in the order a row records it."""
+def recorded_identity(settings: Config) -> tuple[str, str, str]:
+    """The triple a row is recorded under, as ``settings`` states it.
+
+    The preprocessing version is the derived one, not the raw setting: what a row
+    carries is ``recorded_preprocessing_version``, and the base is only an input
+    to it.
+    """
     return (
         settings.face_model_name,
         settings.face_model_version,
-        settings.face_preprocessing_version,
+        settings.recorded_preprocessing_version,
     )
 
 
@@ -258,34 +256,60 @@ def face(*, seed: int = 0, dim: int = EMBEDDING_DIM) -> DetectedFace:
 
 
 @pytest.mark.parametrize(
-    "identity",
+    ("configured", "identity"),
     [
-        pytest.param(("arcface_r100", "3.1", "2.0"), id="another-model"),
-        pytest.param(("dlib_face_recognition_resnet_model_v1", "2.0", "1.1"), id="bumped-version"),
+        pytest.param(
+            {
+                "face_model_name": "arcface_r100",
+                "face_model_version": "3.1",
+                "face_preprocessing_version": "2.0",
+            },
+            ("arcface_r100", "3.1", "2.0+det=hog+jit=1"),
+            id="another-model",
+        ),
+        pytest.param(
+            {
+                "face_model_name": "dlib_face_recognition_resnet_model_v1",
+                "face_model_version": "2.0",
+                "face_preprocessing_version": "1.1",
+                "face_detection_model": "cnn",
+                "num_jitters": 4,
+            },
+            ("dlib_face_recognition_resnet_model_v1", "2.0", "1.1+det=cnn+jit=4"),
+            id="bumped-version-and-knobs",
+        ),
     ],
 )
 async def test_registration_and_the_event_path_read_one_identity(
-    identity: tuple[str, str, str], index: RecordingIndex, engine: StubEngine
+    configured: dict[str, Any],
+    identity: tuple[str, str, str],
+    index: RecordingIndex,
+    engine: StubEngine,
 ) -> None:
     """The triple written at registration is the triple the event path queries with.
 
     Both sides are run for real — the registration flow over the sample photo,
     and the matching stage with the repository stubbed — against one settings
     object, and the recorded write and the recorded query must be the same three
-    strings that object carries. The values are this test's, not the process
+    strings that object states. The values are this test's, not the process
     config's, so a literal in either place fails rather than agreeing by luck
     with the defaults; the precondition below says so out loud.
+
+    The record carries the **derived** preprocessing version, and the second
+    parameter set moves both encoding knobs, so a site that composed its own
+    string — or composed only part of it — is a different string here rather than
+    a silent second derivation site.
 
     The returned :class:`~api.signup.RegistrationResult` is compared too: it is
     what the client is told was stored, and an operator deciding whether a user
     must register again reads it.
     """
-    settings = settings_for(identity)
+    settings = settings_for(configured)
     engine.faces = [face(seed=1)]
     session = object()
 
-    assert configured_identity(settings) == identity
-    assert identity != configured_identity(config)
+    assert recorded_identity(settings) == identity
+    assert identity != recorded_identity(config)
 
     registration = await register_face(
         upload(), user_id=_USER_ID, engine=engine, session=session, settings=settings
@@ -299,6 +323,75 @@ async def test_registration_and_the_event_path_read_one_identity(
         registration.model_version,
         registration.preprocessing_version,
     ) == identity
+
+
+def test_the_recorded_preprocessing_version_composes_the_base_with_the_knobs() -> None:
+    """The string a row records is the base *plus* the two settings that move the encoding.
+
+    A replacement rather than a composition would throw away the operator's own
+    expression of a change nothing else covers — the decode, the colour order and
+    the encoding's alignment model have no setting behind them — so the configured
+    base survives in front of the two knobs, and the knobs are named in the string
+    so a row says which pipeline produced it.
+    """
+    settings = settings_for({"face_preprocessing_version": "2.0"})
+
+    assert settings.recorded_preprocessing_version == "2.0+det=hog+jit=1"
+
+    moved = settings_for(
+        {
+            "face_preprocessing_version": "2.0",
+            "face_detection_model": "cnn",
+            "num_jitters": 3,
+        }
+    )
+
+    assert moved.recorded_preprocessing_version == "2.0+det=cnn+jit=3"
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param({"num_jitters": 1}, {"num_jitters": 3}, id="jitter-count"),
+        pytest.param(
+            {"face_detection_model": "hog"}, {"face_detection_model": "cnn"}, id="detector"
+        ),
+    ],
+)
+async def test_a_knob_that_moves_the_encoding_moves_the_recorded_identity(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    index: RecordingIndex,
+    engine: StubEngine,
+) -> None:
+    """Either knob is a different vector space, so it is a different identity on the row.
+
+    The detector decides which pixels are cropped and the jitter count decides how
+    the encoder averages its answer, and both move the embedding without touching
+    the configured version. A registration made before either change and a query
+    made after it would be compared as though one pipeline had produced both:
+    distances that look ordinary and mean nothing, with nothing failing.
+
+    The base is the test's own and does not move between the two registrations, so
+    the difference asserted here can only come from the knob.
+    """
+    engine.faces = [face(seed=1)]
+    session = object()
+
+    for updates in (before, after):
+        await register_face(
+            upload(),
+            user_id=_USER_ID,
+            engine=engine,
+            session=session,
+            settings=settings_for({"face_preprocessing_version": "2.0", **updates}),
+        )
+
+    first, second = index.writes
+    assert (first.model_name, first.model_version) == (second.model_name, second.model_version)
+    assert first.preprocessing_version.startswith("2.0")
+    assert second.preprocessing_version.startswith("2.0")
+    assert first.preprocessing_version != second.preprocessing_version
 
 
 # ── One width, decided once ───────────────────────────────────────────────────
@@ -462,14 +555,16 @@ def test_the_job_path_and_the_flow_keep_their_own_invalid_embedding() -> None:
 def test_the_upgrade_document_states_the_decisions_this_task_owns() -> None:
     """The procedure an operator follows is a deliverable, and it is in the tree.
 
-    Two statements are the ones nothing else in the service can make for an
-    operator: that existing users must re-register because nothing here rebuilds
-    a stored vector, and that a filtered HNSW scan can return fewer rows than
-    ``k`` while the table holds two identities. The sentence is asserted as it is
-    written, so deleting the decision is what fails — rewording it is a change to
-    this assertion, which is the point of it existing.
+    Three statements are the ones nothing else in the service can make for an
+    operator: that the version a row records is derived rather than typed, that
+    existing users must re-register because nothing here rebuilds a stored
+    vector, and that a filtered HNSW scan can return fewer rows than ``k`` while
+    the table holds two identities. Each sentence is asserted as it is written, so
+    deleting a decision is what fails — rewording one is a change to this
+    assertion, which is the point of it existing.
     """
     text = UPGRADE_DOCUMENT.read_text(encoding="utf-8")
 
+    assert "derived from the base and the two knobs" in text
     assert "No automatic re-embedding pipeline is built here." in text
     assert "hnsw" in text.lower()
