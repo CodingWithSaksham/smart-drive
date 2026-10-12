@@ -49,7 +49,10 @@ func (s PhotoStatus) CanTransitionTo(next PhotoStatus) bool {
 	case PhotoStatusPending:
 		return next == PhotoStatusUploaded || next == PhotoStatusFailed
 	case PhotoStatusUploaded:
-		return next == PhotoStatusQueued || next == PhotoStatusFailed
+		// Completed as well as queued: the job is published before the status
+		// that records it, so a fast peer can answer while the photo still reads
+		// `uploaded`. Refusing that would discard the answer permanently.
+		return next == PhotoStatusQueued || next == PhotoStatusCompleted || next == PhotoStatusFailed
 	case PhotoStatusQueued:
 		return next == PhotoStatusCompleted || next == PhotoStatusFailed
 	case PhotoStatusFailed:

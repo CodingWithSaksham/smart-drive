@@ -155,7 +155,7 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 		return false, fmt.Errorf("publish job for photo %s: %w", photo.ID, err)
 	}
 
-	if err := s.photos.MarkQueued(ctx, photo.ID, job.JobKey); err != nil {
+	if err := s.photos.MarkQueued(ctx, photo.ID); err != nil {
 		// The job is on the queue, so the work is not lost; the row is what is
 		// out of step, and the next pass sees the photo still `uploaded` and
 		// republishes the same key, which the peer ignores.

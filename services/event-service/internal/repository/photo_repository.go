@@ -127,11 +127,14 @@ func (r *PhotoRepository) MarkUploaded(ctx context.Context, id uuid.UUID) error 
 }
 
 /*
-MarkQueued records that a job was published, together with its idempotency key.
+MarkQueued records that a job was published.
+
+It does not write job_key: the key is derived from the photo's own ids and is set
+when the row is created, so a result that overtakes the publish can still find
+the row it belongs to.
 */
-func (r *PhotoRepository) MarkQueued(ctx context.Context, id uuid.UUID, jobKey string) error {
+func (r *PhotoRepository) MarkQueued(ctx context.Context, id uuid.UUID) error {
 	return r.mark(ctx, id, models.PhotoStatusQueued, map[string]any{
-		"job_key":      jobKey,
 		"queued_at":    time.Now(),
 		"failure_code": "",
 	})

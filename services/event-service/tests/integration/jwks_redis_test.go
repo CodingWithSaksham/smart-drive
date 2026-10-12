@@ -74,7 +74,7 @@ func jwksServer(t *testing.T) (*httptest.Server, string) {
 func newRedis(t *testing.T) *redis.Client {
 	t.Helper()
 
-	client := redis.NewClient(&redis.Options{Addr: mustAddr(t, redisURL(t))})
+	client := redis.NewClient(redisOptions(t))
 	t.Cleanup(func() { _ = client.Close() })
 
 	if err := client.Ping(context.Background()).Err(); err != nil {
@@ -83,14 +83,20 @@ func newRedis(t *testing.T) *redis.Client {
 	return client
 }
 
-func mustAddr(t *testing.T, url string) string {
+// redisOptions parses the whole URL rather than only its address.
+//
+// The compose test profile points REDIS_URL at database 1 so a test run cannot
+// touch a developer's database 0, and the index is exactly the part an
+// address-only client drops — along with any password and TLS setting, which
+// would turn a misconfiguration into a skipped test rather than a failure.
+func redisOptions(t *testing.T) *redis.Options {
 	t.Helper()
 
-	options, err := redis.ParseURL(url)
+	options, err := redis.ParseURL(redisURL(t))
 	if err != nil {
 		t.Fatalf("parse REDIS_URL: %v", err)
 	}
-	return options.Addr
+	return options
 }
 
 // TestRefreshCachesAKeySetThatCanBeReadBack is the regression test for a write

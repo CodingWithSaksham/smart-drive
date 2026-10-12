@@ -108,7 +108,7 @@ func (s Settings) validate() error {
 	case s.Region == "":
 		return errors.New("queue: region is required")
 	case s.WaitTimeSeconds < 1 || s.WaitTimeSeconds > maxWaitSeconds:
-		return fmt.Errorf("queue: wait time seconds must be between 0 and %d, got %d",
+		return fmt.Errorf("queue: wait time seconds must be between 1 and %d, got %d",
 			maxWaitSeconds, s.WaitTimeSeconds)
 	case s.VisibilityTimeout <= 0:
 		return errors.New("queue: visibility timeout must be positive")

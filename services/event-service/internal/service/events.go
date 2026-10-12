@@ -348,7 +348,12 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 			// The key is built from ids, never from anything the client sent:
 			// a caller-supplied name is what lets one upload overwrite another.
 			ObjectKey: photoObjectKey(eventID, photoID, defaultObjectExtension),
-			Status:    models.PhotoStatusPending,
+			// Set now rather than when the job is published. A result is
+			// correlated by this key, and a fast peer can answer before the
+			// publish that would have written it returns — the result would find
+			// no row, be refused as permanently unappliable, and be deleted.
+			JobKey: contract.JobKey(eventID, photoID),
+			Status: models.PhotoStatusPending,
 		})
 	}
 
@@ -474,7 +479,16 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 		return photo, nil
 	}
 
-	if err := s.photos.MarkQueued(ctx, photo.ID, job.JobKey); err != nil {
+	if err := s.photos.MarkQueued(ctx, photo.ID); err != nil {
+		if errors.Is(err, interfaces.ErrIllegalTransition) {
+			// A result overtook the confirmation — the photo has already moved
+			// past `queued`, which is the race this ordering exists to survive.
+			// There is nothing left to record, and failing the request would
+			// report an error for work that was done correctly.
+			if current, readErr := s.photos.FindByID(ctx, photo.ID); readErr == nil {
+				return current, nil
+			}
+		}
 		return nil, err
 	}
 	photo.Status = models.PhotoStatusQueued

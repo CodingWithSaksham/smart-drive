@@ -106,6 +106,12 @@ points at nothing.
 LocalStack stands in for Backblaze B2 and SQS. `localstack/init-aws.sh` creates the photos bucket and
 the job/results queues with their dead-letter queues, so a fresh stack has somewhere to upload to.
 
+The image is pinned to the **4.x** line deliberately. LocalStack consolidated its two images into one
+on 2026-03-23 and now requires `LOCALSTACK_AUTH_TOKEN` to start — including in CI — with releases
+after that using calendar versions. `4` resolves to the last release that starts without a token.
+Bumping to `latest`, `stable` or any `2026.x` tag means passing a token in, or the container exits at
+startup and every presigned URL points at nothing.
+
 Copy `.env.example` to `.env` for the full variable list. Six are required and the service refuses
 to start without them: `DATABASE_URL`, `JWKS_URL`, `B2_BUCKET`, `S3_ALLOWED_BUCKETS`,
 `SQS_JOB_QUEUE_URL` and `SQS_RESULTS_QUEUE_URL`.

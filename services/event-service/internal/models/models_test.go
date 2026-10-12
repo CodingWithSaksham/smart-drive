@@ -7,6 +7,42 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+// TestAResultMayOvertakeTheQueuedStatus pins the lifecycle edge that makes the
+// publish ordering safe.
+//
+// A job is published before the status that records it, so a peer that answers
+// quickly finds the photo still `uploaded`. Refusing that move loses the answer
+// for good: the job key is already on the row, so every redelivery is judged a
+// duplicate against the ledger, and republishing produces nothing because the
+// peer acknowledges a key it has already recorded. The photo would sit at
+// `queued` forever with its matches discarded.
+func TestAResultMayOvertakeTheQueuedStatus(t *testing.T) {
+	tests := []struct {
+		from   PhotoStatus
+		to     PhotoStatus
+		legal  bool
+		reason string
+	}{
+		{PhotoStatusUploaded, PhotoStatusCompleted, true, "a result can arrive before the queued status lands"},
+		{PhotoStatusUploaded, PhotoStatusQueued, true, "the ordinary path"},
+		{PhotoStatusQueued, PhotoStatusCompleted, true, "the ordinary path"},
+		// No job is ever published for a photo whose upload was never confirmed,
+		// so a result naming one is a message about something else.
+		{PhotoStatusPending, PhotoStatusCompleted, false, "nothing is published for an unconfirmed photo"},
+		// Completion is terminal.
+		{PhotoStatusCompleted, PhotoStatusQueued, false, "completion cannot be undone"},
+		{PhotoStatusCompleted, PhotoStatusFailed, false, "completion cannot be undone"},
+	}
+
+	for _, test := range tests {
+		t.Run(string(test.from)+" to "+string(test.to), func(t *testing.T) {
+			if got := test.from.CanTransitionTo(test.to); got != test.legal {
+				t.Errorf("%s -> %s = %v, want %v: %s", test.from, test.to, got, test.legal, test.reason)
+			}
+		})
+	}
+}
+
 // TestComputedFieldsAreReadableWithoutBeingColumns pins the tag on every field
 // this package computes in SQL rather than stores.
 //

@@ -68,7 +68,7 @@ type PhotoRepository interface {
 	CountByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error)
 
 	MarkUploaded(ctx context.Context, id uuid.UUID) error
-	MarkQueued(ctx context.Context, id uuid.UUID, jobKey string) error
+	MarkQueued(ctx context.Context, id uuid.UUID) error
 	MarkCompleted(ctx context.Context, id uuid.UUID, facesDetected int) error
 	MarkFailed(ctx context.Context, id uuid.UUID, code string) error
 }

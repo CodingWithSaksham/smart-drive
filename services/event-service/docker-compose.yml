@@ -77,6 +77,14 @@ services:
   # `127.0.0.1 localstack` to /etc/hosts — the same trick the Caddyfile asks for
   # with api.smartdrive.app. Without it uploads fail with a DNS error rather
   # than anything that points at the cause.
+  # Pinned to the 4.x line on purpose, and it must not be bumped casually.
+  #
+  # LocalStack consolidated localstack/localstack and -pro into one image on
+  # 2026-03-23 and began requiring LOCALSTACK_AUTH_TOKEN to start, including in
+  # CI; releases after that use calendar versions (2026.MM.patch). `4` resolves
+  # to the last semver release, which still starts without a token. Moving to
+  # `latest`, `stable` or any 2026.x tag means supplying a token here, or the
+  # container exits at startup and every presigned URL points at nothing.
   localstack:
     image: localstack/localstack:4
     restart: unless-stopped

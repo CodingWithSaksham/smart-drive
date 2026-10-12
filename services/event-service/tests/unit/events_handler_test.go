@@ -294,7 +294,7 @@ func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
-func (f *fakePhotos) MarkQueued(_ context.Context, id uuid.UUID, _ string) error {
+func (f *fakePhotos) MarkQueued(_ context.Context, id uuid.UUID) error {
 	if f.markErr != nil {
 		return f.markErr
 	}
