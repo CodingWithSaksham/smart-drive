@@ -18,10 +18,26 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+# libpq waits indefinitely for a connection unless it is told otherwise, and a
+# host that accepts and then stays silent is not a refused connection but a
+# hung one: the OS will not give up for minutes. Every user of an engine waits
+# there — a request session, the worker, and the readiness probe, which owes a
+# load balancer an answer rather than silence — so the ceiling lives here, at
+# the one place an engine is built, rather than in whichever caller noticed.
+# Three seconds matches the JWKS fetch's own ceiling in ``auth.jwks`` and is far
+# above a database on the same network, which connects in milliseconds. libpq
+# enforces a two-second floor: 1 is read as 2.
+CONNECT_TIMEOUT_SECONDS = 3
+
 
 def create_engine(dsn: str) -> AsyncEngine:
-    """An engine for ``dsn``, which must name the async driver (psycopg 3)."""
-    return create_async_engine(dsn)
+    """An engine for ``dsn``, which must name the async driver (psycopg 3).
+
+    ``connect_timeout`` is passed through to libpq, so a connection attempt is
+    bounded at :data:`CONNECT_TIMEOUT_SECONDS` rather than waiting on the
+    operating system's own timeout — see that constant for why.
+    """
+    return create_async_engine(dsn, connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS})
 
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

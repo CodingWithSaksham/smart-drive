@@ -39,6 +39,8 @@ together with the worker's own answer, which is not an HTTP one.
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -47,6 +49,8 @@ from sqlalchemy import text
 # builds the app, so these aliases in a type-checking block would leave every
 # parameter unresolved.
 from api.deps import EngineDep, FaceEngineDep  # noqa: TC001
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["health"])
 
@@ -113,10 +117,17 @@ async def _database_is_reachable(engine: EngineDep) -> bool:
     are one answer to a probe — not ready — and none of them may escape as a 500
     from the probe itself. The failure's own text is rendered nowhere: it names
     the host, the user and sometimes the password, and this body is public.
+
+    What the log gets instead is the failure's type, and only that. Without it,
+    every reason this check can fail is one word in one response — an
+    ``AttributeError`` from the wrong object sitting on ``app.state`` and a
+    database that is genuinely down both read as ``"database": false`` — and an
+    operator has nothing to tell a deployment fault from a probe bug.
     """
     try:
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
-    except Exception:
+    except Exception as exc:
+        logger.warning("readiness: the database check failed with %s", type(exc).__name__)
         return False
     return True

@@ -24,12 +24,18 @@ needs, exactly as ``tests/unit/api/test_main.py`` does.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import importlib.util
+import logging
+import socket
 import sys
+import time
 import types
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -39,6 +45,7 @@ import config as config_module
 import main
 from auth.middleware import UNAUTHENTICATED_PATHS
 from config import config
+from database.session import CONNECT_TIMEOUT_SECONDS, create_engine
 from indexer.inference import InferenceEngine
 
 if TYPE_CHECKING:
@@ -357,11 +364,80 @@ def test_ready_probes_again_on_every_request(
     assert client.get(_READY).status_code == 200
 
 
+# How long this test waits before declaring that the probe never gave up. Only a
+# backstop: what is supposed to end the wait is the engine's own ceiling, and the
+# assertion below names it. Set wide enough that a pass cannot be this number.
+_HANG_BOUND_SECONDS = 8.0
+
+
+async def test_ready_gives_up_on_a_host_that_accepts_and_never_speaks(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database that never answers must become a 503, not silence.
+
+    "Unreachable" has two shapes, and only one of them fails fast. A refused
+    connection raises immediately; a host that completes the handshake and then
+    says nothing — a wedged server, a dropped-packet network, a black-holed
+    address — leaves libpq waiting indefinitely unless it was told otherwise.
+    Then the probe produces no answer at all, which a load balancer cannot tell
+    apart from a dead listener, and the endpoint that exists to take this
+    process out of rotation is itself the thing that stops answering.
+
+    The engine here is the real one ``database.session.create_engine`` builds,
+    so the ceiling that ends the wait is the service's own; the listener is a
+    real socket with nothing behind it, because the kernel completes the
+    handshake from the backlog — the client connects, sends its startup packet
+    and waits for a reply no process will ever send.
+    """
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    engine = create_engine(
+        f"postgresql+psycopg://probe:probe@127.0.0.1:{listener.getsockname()[1]}/probe"
+    )
+    face_engine = InferenceEngine()
+    _initialized(face_engine, monkeypatch)
+    app.state.face_engine = face_engine
+    app.state.engine = engine
+
+    started = time.monotonic()
+    try:
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://probe") as probe:
+            try:
+                response = await asyncio.wait_for(probe.get(_READY), _HANG_BOUND_SECONDS)
+            except TimeoutError:
+                pytest.fail(
+                    f"the probe had not answered after {_HANG_BOUND_SECONDS}s: a host that "
+                    f"never speaks has to become a 503, because a probe that does not answer "
+                    f"is worse for a load balancer than one that says it is not ready"
+                )
+    finally:
+        listener.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(engine.dispose(), 5)
+
+    elapsed = time.monotonic() - started
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unavailable",
+        "checks": {"model": True, "database": False},
+    }
+    # The engine's ceiling ended this, not the wait_for above: a probe that
+    # answered for some other reason (or was cut off by the backstop) would not
+    # have got this far, and a ceiling that drifted far above the constant
+    # would fail here.
+    assert elapsed < CONNECT_TIMEOUT_SECONDS + 2, f"the answer took {elapsed:.1f}s"
+
+
 # ── What the bodies may carry ─────────────────────────────────────────────────
 
 
 def test_a_failing_probe_carries_no_credential_no_connection_string_and_no_model(
-    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    client: TestClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The 503 is where the leak would be: an exception's own text names the host.
 
@@ -378,11 +454,18 @@ def test_a_failing_probe_carries_no_credential_no_connection_string_and_no_model
         )
     )
 
-    response = client.get(_READY)
+    with caplog.at_level(logging.WARNING):
+        response = client.get(_READY)
 
     assert response.status_code == 503
     for needle in _SECRETS:
         assert needle not in response.text, f"the body carries {needle!r}"
+        assert needle not in caplog.text, f"a log line carries {needle!r}"
+    # What the log does say, and the reason it exists: the failure's type, which
+    # is the one fact separating "the database is down" from "the probe itself
+    # is broken". The type name only — never the exception's text, which is
+    # where the DSN above lives.
+    assert "OperationalError" in caplog.text
     # The liveness body cannot leak either, and saying so is one assertion:
     # it is a constant, so the only question is whether it stayed one.
     assert client.get(_HEALTHZ).text == '{"status":"ok"}'

@@ -26,6 +26,14 @@ if TYPE_CHECKING:
 # thing that calls them — an orchestrator's liveness check, a load balancer's
 # readiness check — holds no token and could hold none: a probe that has to
 # authenticate can only report on the auth path.
+#
+# Adding a member is a security decision nothing here can measure the width of:
+# the tests assert containment rather than equality, so that the next task can
+# extend this set without editing them, and a path added by mistake therefore
+# leaves every test green. What limits the damage is the route behind it — the
+# only route under `/faces` takes `CurrentUserIdDep` and refuses an empty id on
+# its own — so a path whose handler carries no user dependency of its own must
+# not be listed here.
 UNAUTHENTICATED_PATHS: frozenset[str] = frozenset({"/healthz", "/ready"})
 
 

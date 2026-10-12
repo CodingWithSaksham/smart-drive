@@ -40,6 +40,13 @@ a credential, a connection string, a host name, a user or a word about the model
 beyond whether it is loaded — the failure behind a `503` is precisely where all
 of those would otherwise leak, and it is reduced to `false`.
 
+Exact also means exact in spelling. `/ready/`, `//ready` and `/Ready` are not
+members of that set, and the gate runs before routing, so they answer `401`
+rather than `404` or a redirect. It fails safe — the probe stays out of
+rotation — but a probe configured with a trailing slash is told it has an
+authentication problem when what it has is a path typo, so configure the path
+exactly as it is written above.
+
 ## The worker — no HTTP server
 
 The worker runs no HTTP server: it has no port, so nothing can probe it over
@@ -79,3 +86,13 @@ fails the job that needed the photo — a bounded, per-job failure with a retry
 and redrive policy (`docs/contracts.md`) — rather than the process, and a probe
 that took a process out of rotation over it would take out the registrations
 that never touch a bucket.
+
+**auth-service is not part of either probe, deliberately.** Its signing keys are
+fetched lazily — not at startup — and cached for 300 seconds (`auth/jwks.py`),
+so a process that has never fetched them reports `200` here while refusing every
+authenticated request with a `503` whose body says authentication is
+unavailable; after a fetch, an auth-service outage shows up only once that cache
+expires. Readiness here means *this process's own dependencies can be used*, not
+*every service it calls is up*: an auth-service outage is answered per request,
+with a `detail` that names it, instead of taking every face-recognition instance
+out of rotation at once.
