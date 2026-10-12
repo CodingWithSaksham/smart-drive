@@ -32,8 +32,13 @@ func newApplyFixture() *applyFixture {
 	jobs := &fakeJobs{}
 	blobs := &fakeBlobs{}
 
+	svc, err := service.NewEventService(&fakeEvents{}, photos, faces, results, blobs, jobs, eventsSettings())
+	if err != nil {
+		panic(err)
+	}
+
 	return &applyFixture{
-		svc:     service.NewEventService(&fakeEvents{}, photos, faces, results, blobs, jobs, eventsSettings()),
+		svc:     svc,
 		photos:  photos,
 		faces:   faces,
 		results: results,

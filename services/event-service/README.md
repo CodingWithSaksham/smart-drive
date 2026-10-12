@@ -101,10 +101,11 @@ is what lets one upload overwrite another photo's object.
 GET /api/v1/events/{eventID}/photos/stale?since=<RFC3339>&after=<photo_id>&limit=<n>
 ```
 
-The cursor is a **pair**, and `after` is not optional in practice: a batch is inserted in one
-statement and every row of it carries the same timestamp, so a time alone cannot say where one page
-ended. Page with it by sending back the `next` field of the previous response — an absent `after` is
-the first poll. `since` defaults to a few minutes back when omitted.
+The cursor is a **pair** and both halves matter: a batch is inserted in one statement and every row
+of it carries the same timestamp, so a time alone cannot say where one page ended — and an id alone,
+against an unchanged `since`, would re-serve every row whose timestamp is later. Page by sending back
+the previous response's `next_since` as `since` and its `next_after` as `after`. An absent `after` is
+the first poll; `since` defaults to a few minutes back when omitted.
 
 ### Accepted formats
 

@@ -104,15 +104,22 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 	// is not recoverable by queueing work that cannot fetch it — the peer would
 	// fetch, fail, and publish a terminal failure — so the photo is marked
 	// failed here, where the reason is known, instead of one round trip later.
-	if _, err := s.blobs.Stat(ctx, photo.Bucket, photo.ObjectKey); err != nil {
-		if errors.Is(err, interfaces.ErrObjectNotFound) {
+	// Bounded like a request's: the reconciler runs on the process context, which
+	// has no deadline, so a bucket that accepts a connection and then stalls
+	// would block this goroutine for good and no later tick would ever run.
+	statCtx, cancelStat := storageCtx(ctx)
+	_, statErr := s.blobs.Stat(statCtx, photo.Bucket, photo.ObjectKey)
+	cancelStat()
+
+	if statErr != nil {
+		if errors.Is(statErr, interfaces.ErrObjectNotFound) {
 			log.Printf("reconcile: photo %s has no object at %q; marking it failed", photo.ID, photo.ObjectKey)
 			if markErr := s.photos.MarkFailed(ctx, photo.ID, reasonObjectMissing); markErr != nil {
 				return false, fmt.Errorf("mark photo %s failed: %w", photo.ID, markErr)
 			}
 			return false, nil
 		}
-		return false, fmt.Errorf("stat object %q: %w", photo.ObjectKey, err)
+		return false, fmt.Errorf("stat object %q: %w", photo.ObjectKey, statErr)
 	}
 
 	// The same key the confirmation would have used, so a job that did reach the
@@ -126,7 +133,10 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 		ObjectKey:     photo.ObjectKey,
 		EnqueuedAt:    time.Now().Unix(),
 	}
-	if err := s.jobs.PublishJob(ctx, job); err != nil {
+	publishCtx, cancelPublish := storageCtx(ctx)
+	err := s.jobs.PublishJob(publishCtx, job)
+	cancelPublish()
+	if err != nil {
 		return false, fmt.Errorf("publish job for photo %s: %w", photo.ID, err)
 	}
 

@@ -210,6 +210,14 @@ type EventService struct {
 	settings ServiceSettings
 }
 
+// NewEventService wires the service.
+//
+// It returns an error rather than a ready service when the settings are ones the
+// service cannot work from, because the alternative is what happened here: a
+// bucket that was never passed left every photo stored against no bucket, every
+// job refused by the contract for carrying an empty location, and nothing
+// failing until the first upload — while the unit tests, which supply their own
+// bucket, stayed green.
 func NewEventService(
 	events interfaces.EventRepository,
 	photos interfaces.PhotoRepository,
@@ -218,7 +226,11 @@ func NewEventService(
 	blobs interfaces.Blobs,
 	jobs interfaces.JobPublisher,
 	settings ServiceSettings,
-) *EventService {
+) (*EventService, error) {
+	if settings.Bucket == "" {
+		return nil, errors.New("event-service: a bucket is required")
+	}
+
 	return &EventService{
 		events:   events,
 		photos:   photos,
@@ -227,7 +239,7 @@ func NewEventService(
 		blobs:    blobs,
 		jobs:     jobs,
 		settings: settings.withDefaults(),
-	}
+	}, nil
 }
 
 // Create adds an event, owned by ownerID.
@@ -795,7 +807,7 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID, callerID uuid.U
 		return ErrNotOwner
 	}
 
-	keys, err := s.events.ListObjectKeys(ctx, eventID)
+	objects, err := s.events.ListObjectKeys(ctx, eventID)
 	if err != nil {
 		return err
 	}
@@ -804,8 +816,16 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID, callerID uuid.U
 		return translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
 	}
 
-	if len(keys) == 0 {
+	if len(objects) == 0 {
 		return nil
+	}
+
+	// Grouped by the bucket each object was actually stored in, because that is
+	// the bucket the job told the peer to fetch from — not whichever one
+	// configuration points at today.
+	byBucket := make(map[string][]string, 1)
+	for _, object := range objects {
+		byBucket[object.Bucket] = append(byBucket[object.Bucket], object.Key)
 	}
 
 	// One batch rather than one request per object: an event of five hundred
@@ -814,8 +834,10 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID, callerID uuid.U
 	deleteCtx, cancelDelete := storageCtx(ctx)
 	defer cancelDelete()
 
-	if err := s.blobs.DeleteMany(deleteCtx, s.settings.Bucket, keys); err != nil {
-		log.Printf("delete event %s: %v", eventID, err)
+	for bucket, keys := range byBucket {
+		if err := s.blobs.DeleteMany(deleteCtx, bucket, keys); err != nil {
+			log.Printf("delete event %s: delete from %q: %v", eventID, bucket, err)
+		}
 	}
 
 	return nil

@@ -112,7 +112,7 @@ func run() error {
 		return fmt.Errorf("initialize queues: %w", err)
 	}
 
-	eventService := service.NewEventService(
+	eventService, err := service.NewEventService(
 		repository.NewEventRepository(db),
 		repository.NewPhotoRepository(db),
 		repository.NewPhotoFaceRepository(db),
@@ -120,11 +120,15 @@ func run() error {
 		blobs,
 		queues,
 		service.ServiceSettings{
+			Bucket:         cfg.B2Bucket,
 			MaxUploadBytes: int64(cfg.MaxImageSizeMB) << 20,
 			UploadURLTTL:   cfg.UploadURLTTL,
 			MaxBatchSize:   cfg.MaxUploadBatch,
 		},
 	)
+	if err != nil {
+		return fmt.Errorf("initialize event service: %w", err)
+	}
 
 	app := fiber.New(fiber.Config{
 		AppName:      "Event Microservice",

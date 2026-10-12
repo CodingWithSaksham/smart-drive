@@ -64,12 +64,19 @@ func (r *ProcessedResultRepository) Record(ctx context.Context, jobKey string, p
 			// finish, the next delivery knows to try again.
 			"applied_at": gorm.Expr("NULL"),
 		}),
-		// The guard is the whole mechanism. A write lands when this result is
-		// newer than what is recorded, *or* when the recorded one was claimed
-		// and never applied — which is what makes a crashed attempt retryable
-		// rather than mistaken for a finished one.
+		// The guard is the whole mechanism, and both branches are needed for
+		// different reasons.
+		//
+		// The first admits a strictly newer result, which is a reprocess. The
+		// second admits a claim that was never applied, which is what makes a
+		// crashed attempt retryable rather than mistaken for a finished one —
+		// but only for a result that is not *older* than the claim. Without the
+		// second half of that condition, an older result being redelivered would
+		// find the unapplied claim, take it, and overwrite a newer result's
+		// work: the roll-back this ledger exists to prevent.
 		Where: clause.Where{Exprs: []clause.Expression{
-			gorm.Expr("processed_results.processed_at < ? OR processed_results.applied_at IS NULL", entry.ProcessedAt),
+			gorm.Expr("processed_results.processed_at < ? OR (processed_results.applied_at IS NULL AND processed_results.processed_at <= ?)",
+				entry.ProcessedAt, entry.ProcessedAt),
 		}},
 	}).Create(&entry)
 	if result.Error != nil {

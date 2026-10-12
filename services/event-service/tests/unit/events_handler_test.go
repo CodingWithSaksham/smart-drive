@@ -181,12 +181,16 @@ func (f *fakeEvents) OwnsEvent(_ context.Context, _, _ uuid.UUID) (bool, error) 
 	return f.owns, f.ownsErr
 }
 
-func (f *fakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]string, error) {
-	f.keyLookups++
+func (f *fakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {
 	if f.keysErr != nil {
 		return nil, f.keysErr
 	}
-	return f.keys, nil
+
+	refs := make([]interfaces.ObjectRef, 0, len(f.keys))
+	for _, key := range f.keys {
+		refs = append(refs, interfaces.ObjectRef{Bucket: "test-bucket", Key: key})
+	}
+	return refs, nil
 }
 
 type fakePhotos struct {
@@ -441,7 +445,11 @@ func newEventsFixture(t *testing.T, userID string) *eventsFixture {
 	results := &fakeResults{}
 	blobs := &fakeBlobs{prefix: pngSignature}
 	jobs := &fakeJobs{}
-	handler := handlers.NewEventHandler(service.NewEventService(events, photos, faces, results, blobs, jobs, eventsSettings()))
+	eventService, err := service.NewEventService(events, photos, faces, results, blobs, jobs, eventsSettings())
+	if err != nil {
+		t.Fatalf("NewEventService: %v", err)
+	}
+	handler := handlers.NewEventHandler(eventService)
 
 	app := fiber.New()
 	// A stand-in for middleware.JWT: it sets the same local the real middleware
@@ -1337,7 +1345,10 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 	t.Run("the next cursor is the last photo of the page", func(t *testing.T) {
 		fixture := newEventsFixture(t, callerID.String())
 		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
-		fixture.photos.changed = []models.Photo{{ID: last, EventID: eventID, ObjectKey: "events/x/a.jpg"}}
+		fixture.photos.changed = []models.Photo{{
+			ID: last, EventID: eventID, ObjectKey: "events/x/a.jpg",
+			UpdatedAt: time.Now(),
+		}}
 
 		response := send(t, fixture.app, http.MethodGet,
 			"/events/"+eventID.String()+"/photos/stale", "")
@@ -1347,11 +1358,17 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 		}
 
 		var body struct {
-			Next uuid.UUID `json:"next"`
+			NextAfter uuid.UUID `json:"next_after"`
+			NextSince time.Time `json:"next_since"`
 		}
 		decodeResponse(t, response, &body)
-		if body.Next != last {
-			t.Errorf("next = %s, want the last photo %s", body.Next, last)
+		if body.NextAfter != last {
+			t.Errorf("next_after = %s, want the last photo %s", body.NextAfter, last)
+		}
+		// Both halves, because they are compared as a row: the id alone against
+		// an unchanged `since` re-serves every row with a later timestamp.
+		if body.NextSince.IsZero() {
+			t.Error("the page carried no time half, so the cursor cannot advance")
 		}
 	})
 

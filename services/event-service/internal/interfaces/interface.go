@@ -32,6 +32,18 @@ var (
 	ErrIllegalTransition = errors.New("illegal photo status transition")
 )
 
+// ObjectRef names one stored object: the bucket it lives in and its key there.
+//
+// The two travel together because the bucket is a property of the object, not of
+// the process — a photo records the bucket it was stored against, and the job
+// tells the peer to fetch from that one. Reaching for the configured bucket
+// instead would delete from wherever configuration points today, which is a
+// different place the moment it changes.
+type ObjectRef struct {
+	Bucket string
+	Key    string
+}
+
 // EventRepository is the event catalogue contract used by the handlers.
 type EventRepository interface {
 	Create(ctx context.Context, event *models.Event) error
@@ -45,9 +57,9 @@ type EventRepository interface {
 	// only its owner may change it.
 	OwnsEvent(ctx context.Context, id, userID uuid.UUID) (bool, error)
 
-	// ListObjectKeys returns every object key in an event, so storage can be
+	// ListObjectKeys returns every object an event owns, so storage can be
 	// cleaned up after the rows are gone.
-	ListObjectKeys(ctx context.Context, id uuid.UUID) ([]string, error)
+	ListObjectKeys(ctx context.Context, id uuid.UUID) ([]ObjectRef, error)
 }
 
 // PhotoRepository is the lifecycle contract for photos.

@@ -87,10 +87,12 @@ type photoListResponse struct {
 // ever changed is not a fact the poller can use.
 type changedPhotosResponse struct {
 	Photos []service.PhotoView `json:"photos"`
-	// Next is the cursor for the following poll, present when the page was not
-	// empty. It is the id half of the (since, after) pair — the time half is
-	// whatever the client already sent.
-	Next uuid.UUID `json:"next,omitempty"`
+	// NextAfter and NextSince are the cursor for the following poll, present
+	// when the page was not empty. Both are needed: they are compared as a row,
+	// so sending back the id against an unchanged `since` would re-serve every
+	// row whose timestamp is later than it.
+	NextAfter uuid.UUID `json:"next_after,omitempty"`
+	NextSince time.Time `json:"next_since,omitempty"`
 }
 
 // Create handles POST / — an admin creates an event and becomes its owner.
@@ -300,11 +302,15 @@ func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	// The cursor to send back with the next poll, so the client does not have to
-	// know how this list is ordered.
+	// Both halves of the cursor, from the last row of this page. Sending back
+	// only the id would leave the client re-sending its original `since`, and
+	// `(updated_at, id) > (since, lastID)` is decided by the *first* element — so
+	// every row with a later timestamp would be served again on every poll and
+	// the stream would never advance past its first page.
 	response := changedPhotosResponse{Photos: photos}
-	if len(photos) > 0 {
-		response.Next = photos[len(photos)-1].ID
+	if last := len(photos) - 1; last >= 0 {
+		response.NextAfter = photos[last].ID
+		response.NextSince = photos[last].UpdatedAt
 	}
 
 	return utils.SuccessResponse(c, fiber.StatusOK, response)

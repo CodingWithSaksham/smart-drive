@@ -26,7 +26,13 @@ type Event struct {
 	// field from the schema altogether, so GORM has nothing to scan the selected
 	// alias into and every event reports zero. `->` means read-only: the field is
 	// written by no INSERT or UPDATE, and a selected column still lands in it.
-	PhotoCount int `json:"photo_count" gorm:"->"`
+	//
+	// `-:migration` is the other half, and it is not decoration. Read-only still
+	// creates a real column, which stays NULL forever — and then `events.*` in
+	// the counting query returns that column alongside the subquery's alias,
+	// leaving the reported number up to which of two identically named columns
+	// GORM happens to scan last.
+	PhotoCount int `json:"photo_count" gorm:"->;-:migration"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

@@ -95,26 +95,27 @@ func (r *EventRepository) OwnsEvent(ctx context.Context, id, userID uuid.UUID) (
 // The thumbnails matter as much as the originals and are easier to forget: once
 // the cascade has removed the rows, the key in thumbnail_key is the only thing
 // that names them.
-func (r *EventRepository) ListObjectKeys(ctx context.Context, id uuid.UUID) ([]string, error) {
+func (r *EventRepository) ListObjectKeys(ctx context.Context, id uuid.UUID) ([]interfaces.ObjectRef, error) {
 	var rows []struct {
+		Bucket       string
 		ObjectKey    string
 		ThumbnailKey string
 	}
 	err := r.db.WithContext(ctx).
 		Model(&models.Photo{}).
-		Select("object_key", "thumbnail_key").
+		Select("bucket", "object_key", "thumbnail_key").
 		Where("event_id = ?", id).
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
 
-	keys := make([]string, 0, len(rows)*2)
+	refs := make([]interfaces.ObjectRef, 0, len(rows)*2)
 	for _, row := range rows {
-		keys = append(keys, row.ObjectKey)
+		refs = append(refs, interfaces.ObjectRef{Bucket: row.Bucket, Key: row.ObjectKey})
 		if row.ThumbnailKey != "" {
-			keys = append(keys, row.ThumbnailKey)
+			refs = append(refs, interfaces.ObjectRef{Bucket: row.Bucket, Key: row.ThumbnailKey})
 		}
 	}
-	return keys, nil
+	return refs, nil
 }
