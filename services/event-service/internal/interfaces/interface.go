@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 
 	"github.com/google/uuid"
@@ -90,6 +91,14 @@ type ProcessedResultRepository interface {
 	// database at all, and a write that only reports "not newer" afterwards has
 	// already done the damage it was meant to prevent.
 	Latest(ctx context.Context, jobKey string) (processedAt time.Time, ok bool, err error)
+}
+
+// JobPublisher enqueues one photo-processing job.
+//
+// It takes the contract's own message rather than a photo, so the layer that
+// knows what a job is decides its contents and the transport only carries it.
+type JobPublisher interface {
+	PublishJob(ctx context.Context, job contract.Job) error
 }
 
 // KeyStore supplies the public key that verifies a token's signature.

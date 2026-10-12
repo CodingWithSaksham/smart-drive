@@ -3,6 +3,7 @@ package unit_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -32,7 +34,23 @@ var (
 	_ interfaces.PhotoFaceRepository       = (*fakeFaces)(nil)
 	_ interfaces.ProcessedResultRepository = (*fakeResults)(nil)
 	_ interfaces.Blobs                     = (*fakeBlobs)(nil)
+	_ interfaces.JobPublisher              = (*fakeJobs)(nil)
 )
+
+// fakeJobs records what was published, so a test can assert the message rather
+// than only that something was sent.
+type fakeJobs struct {
+	err     error
+	publish []contract.Job
+}
+
+func (f *fakeJobs) PublishJob(_ context.Context, job contract.Job) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.publish = append(f.publish, job)
+	return nil
+}
 
 // fakeFaces records what a result asked to store, which is how a test asserts
 // that matches were replaced rather than appended.
@@ -353,6 +371,7 @@ type eventsFixture struct {
 	faces   *fakeFaces
 	results *fakeResults
 	blobs   *fakeBlobs
+	jobs    *fakeJobs
 	app     *fiber.App
 }
 
@@ -367,7 +386,8 @@ func newEventsFixture(t *testing.T, userID string) *eventsFixture {
 	faces := &fakeFaces{}
 	results := &fakeResults{}
 	blobs := &fakeBlobs{prefix: pngSignature}
-	handler := handlers.NewEventHandler(service.NewEventService(events, photos, faces, results, blobs, eventsSettings()))
+	jobs := &fakeJobs{}
+	handler := handlers.NewEventHandler(service.NewEventService(events, photos, faces, results, blobs, jobs, eventsSettings()))
 
 	app := fiber.New()
 	// A stand-in for middleware.JWT: it sets the same local the real middleware
@@ -387,7 +407,7 @@ func newEventsFixture(t *testing.T, userID string) *eventsFixture {
 	api.Get("/:eventID/photos", handler.ListPhotos)
 	api.Get("/:eventID/photos/stale", handler.StalePhotos)
 
-	return &eventsFixture{events: events, photos: photos, blobs: blobs, app: app}
+	return &eventsFixture{events: events, photos: photos, faces: faces, results: results, blobs: blobs, jobs: jobs, app: app}
 }
 
 // The leading bytes of a real PNG, and of a zip archive wearing an image name.
@@ -711,16 +731,21 @@ func TestCompleteUpload(t *testing.T) {
 		statErr    error
 		prefix     []byte
 		uploadErr  error
+		publishErr error
 		wantStatus int
 		wantCode   string
 		wantReason string
 		wantDelete bool
+		// wantQueued is whether the photo should have reached `queued` — true
+		// when a job was published, false when the publish failed and the photo
+		// is left for the reconciler.
+		wantQueued bool
 	}{
 		{
 			name:       "a stranger cannot confirm an upload",
 			userID:     strangerID.String(),
 			owns:       false,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
 			statSize:   1024,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusNotFound,
@@ -730,7 +755,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a photo of another event is not found",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: otherEventID, ObjectKey: fmt.Sprintf("events/%s/%s.jpg", otherEventID, photoID)},
+			photo:      &models.Photo{ID: photoID, EventID: otherEventID, Bucket: "test-bucket", ObjectKey: fmt.Sprintf("events/%s/%s.jpg", otherEventID, photoID)},
 			statSize:   1024,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusNotFound,
@@ -740,7 +765,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "an oversized object is rejected and deleted",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
 			statSize:   1<<20 + 1,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusUnprocessableEntity,
@@ -752,7 +777,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a zip wearing a .jpg name is rejected and deleted",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
 			statSize:   1024,
 			prefix:     zipSignature,
 			wantStatus: fiber.StatusUnprocessableEntity,
@@ -764,10 +789,26 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a png is accepted",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
 			statSize:   1024,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusOK,
+			wantQueued: true,
+		},
+		{
+			// Publishing failed, so the photo stays where the reconciler will
+			// find it. Failing the confirmation instead would tell the client to
+			// send bytes that are already stored, and reporting `queued` would
+			// claim a job nothing enqueued.
+			name:       "a publish failure leaves the photo uploaded",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			statSize:   1024,
+			prefix:     pngSignature,
+			publishErr: errors.New("the queue is unreachable"),
+			wantStatus: fiber.StatusOK,
+			wantQueued: false,
 		},
 		{
 			// The client confirmed an upload that never landed: it raced its own
@@ -778,7 +819,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a confirmation for an object that is not there",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
 			statErr:    interfaces.ErrObjectNotFound,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusUnprocessableEntity,
@@ -793,7 +834,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "confirming a photo that already moved on is a conflict",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
 			statSize:   1024,
 			prefix:     pngSignature,
 			uploadErr:  interfaces.ErrIllegalTransition,
@@ -812,6 +853,7 @@ func TestCompleteUpload(t *testing.T) {
 			fixture.blobs.statErr = test.statErr
 			fixture.blobs.prefix = test.prefix
 			fixture.photos.uploadErr = test.uploadErr
+			fixture.jobs.err = test.publishErr
 
 			response := send(t, fixture.app, http.MethodPost,
 				fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
@@ -831,8 +873,36 @@ func TestCompleteUpload(t *testing.T) {
 			} else {
 				var photo models.Photo
 				decodeResponse(t, response, &photo)
-				if photo.Status != models.PhotoStatusUploaded {
-					t.Errorf("status = %q, want uploaded", photo.Status)
+
+				want := models.PhotoStatusUploaded
+				if test.wantQueued {
+					want = models.PhotoStatusQueued
+				}
+				if photo.Status != want {
+					t.Errorf("status = %q, want %q", photo.Status, want)
+				}
+
+				if test.wantQueued {
+					if len(fixture.jobs.publish) != 1 {
+						t.Fatalf("published %d jobs, want 1", len(fixture.jobs.publish))
+					}
+					job := fixture.jobs.publish[0]
+					// The message has to name the object that was confirmed, and
+					// its key has to be the one a result will be correlated by.
+					if job.PhotoID != photoID || job.EventID != eventID {
+						t.Errorf("job names photo %s of event %s, want %s of %s", job.PhotoID, job.EventID, photoID, eventID)
+					}
+					if job.ObjectKey != objectKey {
+						t.Errorf("job object key = %q, want %q", job.ObjectKey, objectKey)
+					}
+					if job.JobKey != contract.JobKey(eventID, photoID) {
+						t.Errorf("job key = %q, want %q", job.JobKey, contract.JobKey(eventID, photoID))
+					}
+					if job.Bucket == "" {
+						t.Error("job carries no bucket, so the peer cannot fetch the object")
+					}
+				} else if len(fixture.jobs.publish) != 0 {
+					t.Errorf("published %v despite the publish failing", fixture.jobs.publish)
 				}
 			}
 

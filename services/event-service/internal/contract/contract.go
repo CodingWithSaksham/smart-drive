@@ -526,6 +526,12 @@ func checkJobKey(key string, eventID, photoID uuid.UUID) *Error {
 // points, so the allow-list downstream is not the only thing standing in its
 // way.
 func checkBare(name, value string) *Error {
+	// Present but empty is still no location. The field is required, and a job
+	// naming no bucket would be fetched from nowhere — the peer cannot read a
+	// message that says "somewhere".
+	if value == "" {
+		return refuse(name, "must not be empty")
+	}
 	if strings.Contains(value, urlScheme) {
 		return refuse(name, "must be a bare value, not a URL with a scheme")
 	}

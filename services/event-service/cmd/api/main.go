@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os/signal"
@@ -9,9 +10,11 @@ import (
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/config"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/database"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/middleware"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/queue"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/storage"
@@ -87,12 +90,26 @@ func run() error {
 		return fmt.Errorf("initialize object storage: %w", err)
 	}
 
+	queues, err := queue.New(ctx, queue.Settings{
+		Endpoint:          cfg.SQSEndpointURL,
+		Region:            cfg.SQSRegion,
+		JobQueueURL:       cfg.SQSJobQueueURL,
+		ResultsQueueURL:   cfg.SQSResultsQueueURL,
+		MaxMessages:       cfg.SQSMaxMessages,
+		WaitTimeSeconds:   cfg.SQSWaitTimeSeconds,
+		VisibilityTimeout: cfg.SQSVisibilityTimeout,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize queues: %w", err)
+	}
+
 	eventService := service.NewEventService(
 		repository.NewEventRepository(db),
 		repository.NewPhotoRepository(db),
 		repository.NewPhotoFaceRepository(db),
 		repository.NewProcessedResultRepository(db),
 		blobs,
+		queues,
 		service.ServiceSettings{
 			Bucket:         cfg.B2Bucket,
 			MaxUploadBytes: int64(cfg.MaxImageSizeMB) << 20,
@@ -112,6 +129,19 @@ func run() error {
 	app.Use(logger.New(logger.Config{
 		Format: "[${time}] ${requestid} ${status} - ${method} ${path} (${latency})\n",
 	}))
+
+	// The results consumer runs for the life of the process. The queue owns the
+	// decision to acknowledge a message and everything about redelivery, so the
+	// service is handed only the outcome: it says what a result means, and the
+	// transport decides what happens to the message that carried it.
+	go func() {
+		handle := func(ctx context.Context, result contract.Result, _ queue.Delivery) error {
+			return eventService.ApplyResult(ctx, result)
+		}
+		if err := queues.ConsumeResults(ctx, handle); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("queue: the results consumer stopped: %v", err)
+		}
+	}()
 
 	healthHandler := handlers.NewHealthHandler(cfg.ServiceName, handlers.HealthProbes{
 		Database: handlers.PostgresProbe(db),

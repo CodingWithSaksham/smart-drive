@@ -700,6 +700,24 @@ func TestEncodeJobRefusesAJobItWouldNotConsume(t *testing.T) {
 
 // ── the fixtures and this module stay in step ─────────────────────────────────
 
+func TestAnEmptyLocationIsRefused(t *testing.T) {
+	// A required field that is present but empty is the one shape a presence
+	// check alone lets through, and it is the shape that produces a job nobody
+	// can act on: the peer is told to fetch an object from no bucket.
+	for _, field := range []string{"bucket", "object_key"} {
+		t.Run(field+" is empty", func(t *testing.T) {
+			body := mutate(t, "job_valid.json", func(job map[string]any) {
+				job[field] = ""
+			})
+
+			refusal := mustRefusal(t, decodeJob(body))
+			if refusal.Field != field {
+				t.Errorf("refusal names %q, want %q", refusal.Field, field)
+			}
+		})
+	}
+}
+
 func TestEveryFixtureIsCoveredByThisModule(t *testing.T) {
 	// A fixture nothing reads is a claim nothing checks — and the reverse: a
 	// case naming a file that is not there is a test that never runs.

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/imagefmt"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -206,6 +207,7 @@ type EventService struct {
 	faces    interfaces.PhotoFaceRepository
 	results  interfaces.ProcessedResultRepository
 	blobs    interfaces.Blobs
+	jobs     interfaces.JobPublisher
 	settings ServiceSettings
 }
 
@@ -215,6 +217,7 @@ func NewEventService(
 	faces interfaces.PhotoFaceRepository,
 	results interfaces.ProcessedResultRepository,
 	blobs interfaces.Blobs,
+	jobs interfaces.JobPublisher,
 	settings ServiceSettings,
 ) *EventService {
 	return &EventService{
@@ -223,6 +226,7 @@ func NewEventService(
 		faces:    faces,
 		results:  results,
 		blobs:    blobs,
+		jobs:     jobs,
 		settings: settings.withDefaults(),
 	}
 }
@@ -444,6 +448,33 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	// The row is the authority, but the repository only moves the stored status;
 	// the caller gets the photo as it now is, not as it was read.
 	photo.Status = models.PhotoStatusUploaded
+
+	// The job is published only now: the object exists and the row is committed,
+	// so a message on the queue always names something that can be fetched.
+	job := contract.Job{
+		SchemaVersion: contract.SchemaVersion,
+		JobKey:        contract.JobKey(photo.EventID, photo.ID),
+		EventID:       photo.EventID,
+		PhotoID:       photo.ID,
+		Bucket:        photo.Bucket,
+		ObjectKey:     photo.ObjectKey,
+		EnqueuedAt:    time.Now().Unix(),
+	}
+	if err := s.jobs.PublishJob(ctx, job); err != nil {
+		// A publish failure is not the client's problem and not a reason to fail
+		// the confirmation: the bytes are stored and the row is committed, and
+		// asking for a re-upload would send them again for nothing. The photo
+		// stays `uploaded`, which is exactly the state the reconciler sweeps —
+		// so the work is delayed, not lost, and the response says uploaded
+		// rather than claiming it is queued.
+		log.Printf("complete upload: publish job for photo %s: %v", photo.ID, err)
+		return photo, nil
+	}
+
+	if err := s.photos.MarkQueued(ctx, photo.ID, job.JobKey); err != nil {
+		return nil, err
+	}
+	photo.Status = models.PhotoStatusQueued
 
 	return photo, nil
 }

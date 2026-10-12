@@ -29,7 +29,7 @@ func newApplyFixture() *applyFixture {
 	results := &fakeResults{}
 
 	return &applyFixture{
-		svc:     service.NewEventService(&fakeEvents{}, photos, faces, results, &fakeBlobs{}, eventsSettings()),
+		svc:     service.NewEventService(&fakeEvents{}, photos, faces, results, &fakeBlobs{}, &fakeJobs{}, eventsSettings()),
 		photos:  photos,
 		faces:   faces,
 		results: results,
