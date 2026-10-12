@@ -9,6 +9,7 @@ issuer. Refresh tokens are marked ``type: "refresh"`` and are not access tokens.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -80,6 +81,11 @@ class JWKSProvider:
         self._fetched_at = 0.0
         self._fail_until = 0.0
         self._refetch_after = 0.0
+        # Serialises the miss path — see :meth:`_refetch_for`. Constructed here
+        # and not bound to a loop: the provider is built by the lifespan inside
+        # the running loop, and by tests inside theirs, and asyncio binds a lock
+        # to the loop that first waits on it.
+        self._refetch_lock = asyncio.Lock()
 
     async def _fetch(self) -> None:
         try:
@@ -105,20 +111,32 @@ class JWKSProvider:
 
         Called on a miss, which is what a rotation looks like from here: the
         signer is using a key this process has not seen, and the cached document
-        — still fresh by TTL — will not grow it. The cooldown is armed *before*
-        the await, so the requests that arrive while one refetch is in flight
-        wait for its answer instead of starting their own.
+        — still fresh by TTL — will not grow it.
+
+        The lock is held across the fetch, and the look-up is repeated inside it.
+        A fetch is a network round trip, and without the lock every request that
+        arrives inside it answers from the document the fetch is replacing —
+        "invalid token" for tokens signed with the key that is arriving. Holding
+        it, those requests wait for the answer and then find the key in the
+        document it produced. The cooldown is what applies *after* the lock is
+        released: it is armed before the await, so a miss that follows the fetch
+        does not start another one — one refetch per rotation, never one per
+        token.
 
         A refetch that cannot reach auth-service raises
         :class:`JWKSUnavailableError`, as :meth:`_fetch` does everywhere else: no
         key was checked, so nothing has been said about the token either way.
         """
-        now = time.monotonic()
-        if now < self._refetch_after:
-            return None
-        self._refetch_after = now + _FAILURE_BACKOFF_SECONDS
-        await self._fetch()
-        return self._keys.get(kid)
+        async with self._refetch_lock:
+            key = self._keys.get(kid)
+            if key is not None:
+                return key
+            now = time.monotonic()
+            if now < self._refetch_after:
+                return None
+            self._refetch_after = now + _FAILURE_BACKOFF_SECONDS
+            await self._fetch()
+            return self._keys.get(kid)
 
     async def get_key(self, kid: str | None) -> RSAPublicKey | None:
         """The key that should have signed the token, or None if no known key can have.

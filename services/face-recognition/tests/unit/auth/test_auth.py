@@ -9,6 +9,7 @@ so no test needs the network or a running Auth service.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -110,15 +111,22 @@ def _bearer(token: str) -> dict[str, str]:
 
 
 class _JwksServer:
-    """MockTransport handler standing in for auth-service; ``mode`` simulates failures."""
+    """MockTransport handler standing in for auth-service; ``mode`` simulates failures.
+
+    ``gate`` holds a fetch open until the test opens it, so a test can put
+    requests behind one that is in flight rather than hoping they arrive there.
+    """
 
     def __init__(self, jwks: dict) -> None:
         self.jwks = jwks
         self.fetches = 0
         self.mode = "ok"
+        self.gate: asyncio.Event | None = None
 
-    def handle(self, request: httpx.Request) -> httpx.Response:
+    async def handle(self, request: httpx.Request) -> httpx.Response:
         self.fetches += 1
+        if self.gate is not None:
+            await self.gate.wait()
         if self.mode == "down":
             return httpx.Response(503, request=request)
         return httpx.Response(200, json=self.jwks, request=request)
@@ -282,6 +290,43 @@ async def test_a_rotated_key_is_refetched_on_a_miss(client, rsa_keys):
 
     assert response.status_code == 200
     assert server.fetches == 2
+
+    # And the key is now the cached one, so the next token signed with it is
+    # served without another fetch: the refetch is per rotation, not per token.
+    again = await http.get("/me", headers=_bearer(sign_token(rotated, kid="rotated")))
+    assert again.status_code == 200
+    assert server.fetches == 2
+
+
+async def test_a_rotation_is_one_refetch_for_every_token_waiting_on_it(client, rsa_keys):
+    """Requests arriving while the rotation is being fetched are served, not refused.
+
+    The refetch is a network round trip, and answering from the document it is
+    about to replace is what the miss path exists to stop: during a rotation,
+    every token signed with the arriving key would be told it is invalid. The
+    gate below holds the fetch open, so the window is a fact of this test rather
+    than a race it hopes to win.
+    """
+    _, http, server = client
+    private_key, _ = rsa_keys
+    assert (await http.get("/me", headers=_bearer(sign_token(private_key)))).status_code == 200
+
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server.jwks = jwks_for(rotated.public_key(), kid="rotated")
+    server.gate = asyncio.Event()
+    tokens = [_bearer(sign_token(rotated, kid="rotated")) for _ in range(3)]
+
+    pending = [asyncio.create_task(http.get("/me", headers=token)) for token in tokens]
+    while server.fetches < 2:  # the warm fetch was the first; this is the refetch
+        await asyncio.sleep(0)
+    for _ in range(50):  # let the other two reach the miss and wait behind it
+        await asyncio.sleep(0)
+    server.gate.set()
+
+    responses = await asyncio.gather(*pending)
+
+    assert [response.status_code for response in responses] == [200, 200, 200]
+    assert server.fetches == 2, "one refetch for the burst, not one per token"
 
 
 async def test_a_key_that_stays_unknown_is_not_refetched_per_request(client, rsa_keys):

@@ -425,6 +425,16 @@ class JobConsumer:
         timed out finishes into a result nobody reads; what the bound buys is
         that this process starts its next poll.
 
+        The bound and the paragraph above meet in one corner, and it is named
+        rather than claimed away: the bound covers the whole job, so it can fire
+        in the milliseconds between the publish returning and the terminal mark
+        committing. A job in that corner has had its result sent, and this
+        clause then reports it as one nothing was announced for — an over-count
+        of one delivery, and a DLQ event for a job Events has heard about. The
+        bound is deliberately not narrowed to the stages before the publish:
+        an unbounded publish is the stall this paragraph exists to prevent, and
+        a duplicate result is what the contract already tells Events to expect.
+
         ``received_at`` is the instant this batch was received, carried to the
         claim because that is where the window SQS measures starts.
         """
