@@ -59,14 +59,11 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 )
 
-// The bounds SQS itself puts on a receive call. A value outside them is refused
-// here rather than by the service, so a typo in configuration is a startup
-// failure with a name rather than a rejected poll in a loop.
-const (
-	minMaxMessages = 1
-	maxMaxMessages = 10
-	maxWaitSeconds = 20
-)
+// The bound SQS itself puts on a long poll. A value outside it is refused here
+// rather than by the service, so a typo in configuration is a startup failure
+// with a name rather than a rejected poll in a loop. Zero is refused too: it
+// turns long polling off, and an idle queue then answers instantly with nothing.
+const maxWaitSeconds = 20
 
 // How long the loop waits after a failed receive before trying again. The first
 // failure costs a second and each further one doubles, up to the cap; a
@@ -95,8 +92,7 @@ type Settings struct {
 	ResultsQueueURL   string // SQS_RESULTS_QUEUE_URL
 	AccessKeyID       string // empty means the SDK credential chain (LocalStack/tests)
 	SecretAccessKey   string
-	MaxMessages       int           // 1..10
-	WaitTimeSeconds   int           // 0..20 — long polling
+	WaitTimeSeconds   int           // 1..20 — long polling
 	VisibilityTimeout time.Duration // how long a received message stays hidden
 }
 
@@ -111,10 +107,7 @@ func (s Settings) validate() error {
 		return errors.New("queue: results queue URL is required")
 	case s.Region == "":
 		return errors.New("queue: region is required")
-	case s.MaxMessages < minMaxMessages || s.MaxMessages > maxMaxMessages:
-		return fmt.Errorf("queue: max messages must be between %d and %d, got %d",
-			minMaxMessages, maxMaxMessages, s.MaxMessages)
-	case s.WaitTimeSeconds < 0 || s.WaitTimeSeconds > maxWaitSeconds:
+	case s.WaitTimeSeconds < 1 || s.WaitTimeSeconds > maxWaitSeconds:
 		return fmt.Errorf("queue: wait time seconds must be between 0 and %d, got %d",
 			maxWaitSeconds, s.WaitTimeSeconds)
 	case s.VisibilityTimeout <= 0:
@@ -240,7 +233,6 @@ func newWithAPI(settings Settings, api sqsAPI) (*Client, error) {
 		api:             api,
 		jobQueueURL:     settings.JobQueueURL,
 		resultsQueueURL: settings.ResultsQueueURL,
-		maxMessages:     int32(settings.MaxMessages),
 		waitTimeSeconds: int32(settings.WaitTimeSeconds),
 		visibility:      int32(settings.VisibilityTimeout / time.Second),
 	}, nil
@@ -337,9 +329,15 @@ func (c *Client) ConsumeResults(ctx context.Context, handle ResultHandler) error
 			return err
 		}
 
+		// One message per receive, because this loop handles them one at a time.
+		// Asking for ten starts every message's visibility countdown at the same
+		// instant while nine of them wait their turn, so a slow handler has the
+		// later ones redelivered — to this replica or another — while their first
+		// copy is still in flight, and each expiry is counted as a failed attempt
+		// against the redrive maximum.
 		out, err := c.api.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 			QueueUrl:            aws.String(c.resultsQueueURL),
-			MaxNumberOfMessages: c.maxMessages,
+			MaxNumberOfMessages: 1,
 			WaitTimeSeconds:     c.waitTimeSeconds,
 			VisibilityTimeout:   c.visibility,
 			// Both spellings, for the reason the method comment gives. The
@@ -617,7 +615,23 @@ func outcomeOf(err error) string {
 		}
 		return "permanent_error"
 	default:
-		return fmt.Sprintf("%T", err)
+		return fmt.Sprintf("%T", rootCause(err))
+	}
+}
+
+// rootCause unwraps to the error at the bottom of the chain.
+//
+// The type of the error the handler returned is *fmt.wrapError for everything
+// this service builds with fmt.Errorf("%w", ...) — one word for a database that
+// is down, object storage that is unreachable and a key store that refused, on
+// the line an operator is meant to read the dependency off.
+func rootCause(err error) error {
+	for {
+		next := errors.Unwrap(err)
+		if next == nil {
+			return err
+		}
+		err = next
 	}
 }
 

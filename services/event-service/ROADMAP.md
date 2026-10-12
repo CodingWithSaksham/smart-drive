@@ -31,10 +31,10 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
 | 41 | Validate uploaded image type, size and limits | **done** | a signed `Content-Length` bounds the body before it lands, the stored size and its magic bytes are checked after, and a refused upload is deleted |
 | 42 | Clean up event-photo objects on deletion | **done** | rows cascade; objects are deleted best-effort so a storage failure cannot resurrect an event |
 | 43 | Add event-photo processing observability | **partial** | request ids on every access log line, a single JSON error contract, liveness split from readiness, a readiness check that reports an empty key set, and a log line per publish, per applied result and per dead-letter event; counters and queue-depth metrics still to come |
-| 44 | Integration tests for B2 uploads and SQS jobs | **todo** | |
-| 45 | Integration tests for result consumption | **todo** | |
+| 44 | Integration tests for B2 uploads and SQS jobs | **partial** | the JWKS cache is covered against a real Redis under the compose test profile; storage and queue integration tests are still to come |
+| 45 | Integration tests for result consumption | **partial** | the applier is covered by unit tests over fakes, including duplicate, stale and out-of-order deliveries; a test against real SQS and Postgres is still to come |
 | 46 | Document local development and queue setup | **done** | `README.md` (routes, ownership, upload flow, formats, the `/etc/hosts` entry presigned URLs need), `.env.example`, and a LocalStack init script that creates the bucket and the queues with their dead-letter queues |
-| 47 | Reconciliation for photos stuck before or during processing | **todo** | |
+| 47 | Reconciliation for photos stuck before or during processing | **done** | a bounded sweeper republishes photos left `uploaded`; it verifies the object still exists and marks failed rather than queueing work that cannot fetch. It deliberately does not sweep `queued`: a queued photo whose result was lost cannot be recovered by republishing, because the peer acknowledges a job key it has already recorded |
 | 48 | Define deletion and retention policy | **partial** | delete semantics implemented; a time-based retention policy is a product decision nobody has made yet |
 
 ## Deliberate deviations

@@ -30,13 +30,14 @@ import (
 //     sent, so a message naming a photo of a different event is forged or
 //     corrupt, and applying it would attach matches to a photo they do not
 //     belong to.
-//  3. Decide staleness *before* writing anything. A replay of an older result
-//     must not reach the database at all — applying it and then noticing would
-//     already have rolled the photo backwards.
-//  4. Apply, then advance the ledger. The writes in step 4 are idempotent by
-//     construction (matches are replaced rather than appended, and the status
-//     moves through a guarded transition), so a crash between applying and
-//     recording leaves a message that is safe to redeliver.
+//  3. Claim the result in the ledger, which is what decides staleness. The claim
+//     is one conditional upsert, so of two deliveries racing on one job key
+//     exactly one proceeds; a read taken before the write would let both.
+//  4. Apply. The writes here are idempotent by construction — matches are
+//     replaced rather than appended, and the status moves through a guarded
+//     transition — so a redelivery of a claimed result is harmless. A failure
+//     withdraws the claim, because a claim with no outcome behind it would make
+//     every redelivery look stale.
 func (s *EventService) ApplyResult(ctx context.Context, result contract.Result) error {
 	photo, err := s.photos.FindByJobKey(ctx, result.JobKey)
 	if err != nil {
@@ -54,22 +55,33 @@ func (s *EventService) ApplyResult(ctx context.Context, result contract.Result) 
 
 	processedAt := time.Unix(result.ProcessedAt, 0).UTC()
 
-	latest, seen, err := s.results.Latest(ctx, result.JobKey)
+	// The ledger decides first, and it decides atomically: Record advances only
+	// when this result is newer than what has been applied, so of two deliveries
+	// racing on one job key exactly one is told to proceed.
+	//
+	// Reading the ledger and writing it later — which is what this did — let
+	// both racers pass the read and both apply, and the older of the two then
+	// overwrote the newer ranking. The staleness guard has to be the write
+	// itself, not a read taken before it.
+	applied, err := s.results.Record(ctx, result.JobKey, result.PhotoID, processedAt)
 	if err != nil {
-		return fmt.Errorf("read result ledger for job %q: %w", result.JobKey, err)
+		return fmt.Errorf("record result for job %q: %w", result.JobKey, err)
 	}
-	if seen && !processedAt.After(latest) {
+	if !applied {
 		// A duplicate delivery or a replay. Acknowledge it without applying:
 		// this is the delivery the ledger exists to make free.
 		return nil
 	}
 
 	if err := s.applyOutcome(ctx, photo, result); err != nil {
+		// The ledger has advanced but the outcome did not land, and leaving it
+		// that way would make every redelivery look stale — the photo would stay
+		// queued with nothing able to move it. Undoing the entry costs the
+		// watermark, which the next result to arrive restores.
+		if forgetErr := s.results.Forget(ctx, result.JobKey); forgetErr != nil {
+			log.Printf("result: job %q could not be applied and its ledger entry could not be withdrawn, so a redelivery will be judged stale: %v", result.JobKey, forgetErr)
+		}
 		return err
-	}
-
-	if _, err := s.results.Record(ctx, result.JobKey, result.PhotoID, processedAt); err != nil {
-		return fmt.Errorf("record result for job %q: %w", result.JobKey, err)
 	}
 
 	return nil

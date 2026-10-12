@@ -34,7 +34,6 @@ var envVars = []string{
 	"SQS_RESULTS_QUEUE_URL",
 	"SQS_REGION",
 	"SQS_ENDPOINT_URL",
-	"SQS_MAX_MESSAGES",
 	"SQS_WAIT_TIME_SECONDS",
 	"SQS_VISIBILITY_TIMEOUT",
 }
@@ -153,7 +152,6 @@ func TestLoadOverrides(t *testing.T) {
 		{"SQSResultsQueueURL", cfg.SQSResultsQueueURL, "https://sqs.us-east-1.amazonaws.com/1/results"},
 		{"SQSRegion", cfg.SQSRegion, "eu-west-1"},
 		{"SQSEndpointURL", cfg.SQSEndpointURL, "http://localstack:4566"},
-		{"SQSMaxMessages", cfg.SQSMaxMessages, 5},
 		{"SQSWaitTimeSeconds", cfg.SQSWaitTimeSeconds, 10},
 		{"SQSVisibilityTimeout", cfg.SQSVisibilityTimeout, 45 * time.Second},
 	}
@@ -270,16 +268,31 @@ func TestLoadErrors(t *testing.T) {
 			wantErr:   "SQS_RESULTS_QUEUE_URL",
 		},
 		{
-			// SQS's own ceiling. A larger batch is rejected by the service, so
-			// failing at startup names the variable instead of the request.
-			name:      "SQS_MAX_MESSAGES above the SQS ceiling",
-			overrides: map[string]string{"SQS_MAX_MESSAGES": "11"},
-			wantErr:   "SQS_MAX_MESSAGES",
+			// Zero disables long polling, and an idle queue then returns an
+			// empty batch immediately — a poll per network round trip.
+			name:      "SQS_WAIT_TIME_SECONDS that disables long polling",
+			overrides: map[string]string{"SQS_WAIT_TIME_SECONDS": "0"},
+			wantErr:   "SQS_WAIT_TIME_SECONDS",
 		},
 		{
-			name:      "SQS_MAX_MESSAGES below one",
-			overrides: map[string]string{"SQS_MAX_MESSAGES": "0"},
-			wantErr:   "SQS_MAX_MESSAGES",
+			// Above a second, or the value truncates to zero and SQS reads it as
+			// "use the queue default", silently ignoring the setting.
+			name:      "SQS_VISIBILITY_TIMEOUT under a second",
+			overrides: map[string]string{"SQS_VISIBILITY_TIMEOUT": "500ms"},
+			wantErr:   "SQS_VISIBILITY_TIMEOUT",
+		},
+		{
+			// SQS refuses a receive whose visibility exceeds twelve hours.
+			name:      "SQS_VISIBILITY_TIMEOUT past the SQS maximum",
+			overrides: map[string]string{"SQS_VISIBILITY_TIMEOUT": "24h"},
+			wantErr:   "SQS_VISIBILITY_TIMEOUT",
+		},
+		{
+			// SigV4 refuses a signature that lives longer than seven days, and
+			// refuses it at the storage service.
+			name:      "UPLOAD_URL_TTL past the SigV4 maximum",
+			overrides: map[string]string{"UPLOAD_URL_TTL": "720h"},
+			wantErr:   "UPLOAD_URL_TTL",
 		},
 		{
 			name:      "SQS_WAIT_TIME_SECONDS above the SQS ceiling",

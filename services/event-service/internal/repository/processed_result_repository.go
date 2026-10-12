@@ -2,7 +2,6 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -18,18 +17,11 @@ func NewProcessedResultRepository(db *gorm.DB) *ProcessedResultRepository {
 	return &ProcessedResultRepository{db: db}
 }
 
-// Latest returns when the peer processed the newest result already applied for a
-// job key. A missing row is not an error: it means nothing has been applied yet.
-func (r *ProcessedResultRepository) Latest(ctx context.Context, jobKey string) (time.Time, bool, error) {
-	var entry models.ProcessedResult
-	err := r.db.WithContext(ctx).First(&entry, "job_key = ?", jobKey).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return time.Time{}, false, nil
-	}
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	return entry.ProcessedAt, true, nil
+// Forget removes a ledger row. It is the compensating action for a result whose
+// entry was recorded and whose outcome then failed to land.
+func (r *ProcessedResultRepository) Forget(ctx context.Context, jobKey string) error {
+	return r.db.WithContext(ctx).
+		Delete(&models.ProcessedResult{}, "job_key = ?", jobKey).Error
 }
 
 // Record advances the ledger for a result and reports whether it should be

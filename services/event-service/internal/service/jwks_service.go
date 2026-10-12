@@ -141,7 +141,13 @@ func (s *JWKSService) Refresh(ctx context.Context) error {
 		return errors.New("JWKS contains no keys")
 	}
 
-	values := make(map[string][]byte, len(document.Keys))
+	// map[string]string, not map[string][]byte: go-redis expands only
+	// map[string]interface{} and map[string]string, and anything else reaches
+	// the writer's default case, which refuses it — "can't marshal
+	// map[string][]uint8". The whole transaction then fails, no key is ever
+	// cached, and every request 401s. The keys and values of a Redis hash are
+	// strings on the wire in any case.
+	values := make(map[string]string, len(document.Keys))
 	for _, key := range document.Keys {
 		if err := validateKey(key); err != nil {
 			// One unusable key does not invalidate the set. Refusing the whole
@@ -154,7 +160,7 @@ func (s *JWKSService) Refresh(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("encode key %q: %w", key.Kid, err)
 		}
-		values[key.Kid] = encoded
+		values[key.Kid] = string(encoded)
 	}
 	if len(values) == 0 {
 		return errors.New("JWKS contains no usable RS256 keys")

@@ -40,16 +40,22 @@ var (
 // fakeJobs records what was published, so a test can assert the message rather
 // than only that something was sent.
 type fakeJobs struct {
-	err     error
-	publish []contract.Job
+	err error
+	// errOnCall fails a chosen attempt by its 1-based number, so a test can fail
+	// one photo in a sweep without failing the rest.
+	errOnCall func(attempt int) error
+	publish   []contract.Job
 }
 
 func (f *fakeJobs) PublishJob(_ context.Context, job contract.Job) error {
-	if f.err != nil {
-		return f.err
-	}
 	f.publish = append(f.publish, job)
-	return nil
+
+	if f.errOnCall != nil {
+		if err := f.errOnCall(len(f.publish)); err != nil {
+			return err
+		}
+	}
+	return f.err
 }
 
 // fakeFaces records what a result asked to store, which is how a test asserts
@@ -82,16 +88,24 @@ func (f *fakeFaces) ListByPhoto(_ context.Context, _ uuid.UUID) ([]models.PhotoF
 type fakeResults struct {
 	latest    time.Time
 	seen      bool
-	latestErr error
 	recordErr error
+	forgetErr error
 	recorded  []string
 }
 
-func (f *fakeResults) Latest(_ context.Context, _ string) (time.Time, bool, error) {
-	if f.latestErr != nil {
-		return time.Time{}, false, f.latestErr
+func (f *fakeResults) Forget(_ context.Context, jobKey string) error {
+	if f.forgetErr != nil {
+		return f.forgetErr
 	}
-	return f.latest, f.seen, nil
+	f.seen = false
+	f.latest = time.Time{}
+	for i, key := range f.recorded {
+		if key == jobKey {
+			f.recorded = append(f.recorded[:i], f.recorded[i+1:]...)
+			break
+		}
+	}
+	return nil
 }
 
 func (f *fakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, processedAt time.Time) (bool, error) {
@@ -205,6 +219,13 @@ type fakePhotos struct {
 	failed          map[uuid.UUID]string
 	completed       []uuid.UUID
 	facesDetected   int
+	queued          []uuid.UUID
+
+	// the reconciler's work queue
+	stale         []models.Photo
+	staleErr      error
+	staleStatuses []models.PhotoStatus
+	staleCutoff   time.Time
 }
 
 func (f *fakePhotos) CountByEvent(_ context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error) {
@@ -265,10 +286,6 @@ func (f *fakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time
 	return f.changed, nil
 }
 
-func (f *fakePhotos) ListStale(_ context.Context, _ []models.PhotoStatus, _ time.Time, _ int) ([]models.Photo, error) {
-	return nil, nil
-}
-
 func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
 	if f.uploadErr != nil {
 		return f.uploadErr
@@ -277,7 +294,22 @@ func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
-func (f *fakePhotos) MarkQueued(_ context.Context, _ uuid.UUID, _ string) error { return f.markErr }
+func (f *fakePhotos) MarkQueued(_ context.Context, id uuid.UUID, _ string) error {
+	if f.markErr != nil {
+		return f.markErr
+	}
+	f.queued = append(f.queued, id)
+	return nil
+}
+
+func (f *fakePhotos) ListStale(_ context.Context, statuses []models.PhotoStatus, cutoff time.Time, _ int) ([]models.Photo, error) {
+	f.staleStatuses = statuses
+	f.staleCutoff = cutoff
+	if f.staleErr != nil {
+		return nil, f.staleErr
+	}
+	return f.stale, nil
+}
 
 func (f *fakePhotos) MarkCompleted(_ context.Context, id uuid.UUID, facesDetected int) error {
 	if f.markErr != nil {
@@ -901,8 +933,15 @@ func TestCompleteUpload(t *testing.T) {
 					if job.Bucket == "" {
 						t.Error("job carries no bucket, so the peer cannot fetch the object")
 					}
-				} else if len(fixture.jobs.publish) != 0 {
-					t.Errorf("published %v despite the publish failing", fixture.jobs.publish)
+				} else {
+					// The attempt is what has to happen; the status above is what
+					// has to reflect that it failed.
+					if len(fixture.jobs.publish) == 0 {
+						t.Error("nothing was published, so this case proves nothing about a failed publish")
+					}
+					if len(fixture.photos.queued) != 0 {
+						t.Errorf("a failed publish still marked the photo queued: %v", fixture.photos.queued)
+					}
 				}
 			}
 
@@ -1036,9 +1075,15 @@ func TestListPhotos(t *testing.T) {
 
 func TestStalePhotos(t *testing.T) {
 	eventID := uuid.New()
+	// The route answers for an event, so it reads one first — a client polling a
+	// deleted event has to be told it is gone rather than left waiting forever.
+	existing := func(f *eventsFixture) {
+		f.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+	}
 
 	t.Run("an absent since looks back a short window", func(t *testing.T) {
 		fixture := newEventsFixture(t, callerID.String())
+		existing(fixture)
 		before := time.Now()
 
 		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos/stale", "")
@@ -1057,8 +1102,30 @@ func TestStalePhotos(t *testing.T) {
 		}
 	})
 
+	t.Run("an event that does not exist is not a short window", func(t *testing.T) {
+		// Without reading the event first, this route answers 200 with an empty
+		// list forever, and a client polling a deleted event waits for progress
+		// on something that is gone. Every other route naming an event answers
+		// 404 for a missing one.
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.event = nil
+
+		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos/stale", "")
+
+		if response.StatusCode != fiber.StatusNotFound {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusNotFound)
+		}
+		if code := errorBody(t, response).Error; code != "event_not_found" {
+			t.Fatalf("error code = %q, want event_not_found", code)
+		}
+		if fixture.photos.changedLimit != 0 {
+			t.Error("a missing event still queried its photos")
+		}
+	})
+
 	t.Run("a since that is not a timestamp is refused", func(t *testing.T) {
 		fixture := newEventsFixture(t, callerID.String())
+		existing(fixture)
 
 		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos/stale?since=yesterday", "")
 

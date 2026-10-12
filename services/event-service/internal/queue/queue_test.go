@@ -145,7 +145,6 @@ func settings() Settings {
 		JobQueueURL:       "http://queue/job",
 		ResultsQueueURL:   "http://queue/results",
 		Region:            "us-east-1",
-		MaxMessages:       10,
 		WaitTimeSeconds:   20,
 		VisibilityTimeout: 60 * time.Second,
 	}
@@ -344,9 +343,10 @@ func TestNewRejectsUnusableSettings(t *testing.T) {
 		{"no region", func(s *Settings) { s.Region = "" }, "region"},
 		{"no job queue", func(s *Settings) { s.JobQueueURL = "" }, "job queue"},
 		{"no results queue", func(s *Settings) { s.ResultsQueueURL = "" }, "results queue"},
-		{"no messages per batch", func(s *Settings) { s.MaxMessages = 0 }, "max messages"},
-		{"too many messages per batch", func(s *Settings) { s.MaxMessages = 11 }, "max messages"},
 		{"negative wait", func(s *Settings) { s.WaitTimeSeconds = -1 }, "wait time"},
+		// Zero turns long polling off, so an idle queue answers instantly and
+		// the consumer polls as fast as the network allows.
+		{"no wait, which disables long polling", func(s *Settings) { s.WaitTimeSeconds = 0 }, "wait time"},
 		{"wait past the long-poll maximum", func(s *Settings) { s.WaitTimeSeconds = 21 }, "wait time"},
 		{"no visibility timeout", func(s *Settings) { s.VisibilityTimeout = 0 }, "visibility timeout"},
 	}
@@ -765,8 +765,12 @@ func TestReceiveAsksForTheReceiveCount(t *testing.T) {
 	if !containsQueueNames(request.AttributeNames, wanted) {
 		t.Fatalf("the receive did not ask for %s by its superseded name: %v", wanted, request.AttributeNames)
 	}
-	if request.WaitTimeSeconds != 20 || request.MaxNumberOfMessages != 10 || request.VisibilityTimeout != 60 {
-		t.Fatalf("the receive carried wait=%d max=%d visibility=%d, want the configured 20/10/60",
+	// MaxNumberOfMessages is one rather than the configured value: this loop
+	// handles each message to completion before taking the next, so asking for a
+	// batch would start every message's visibility countdown at once and have the
+	// later ones redelivered while their first copy was still in flight.
+	if request.WaitTimeSeconds != 20 || request.MaxNumberOfMessages != 1 || request.VisibilityTimeout != 60 {
+		t.Fatalf("the receive carried wait=%d max=%d visibility=%d, want 20/1/60 — one message per receive, because the loop handles them one at a time",
 			request.WaitTimeSeconds, request.MaxNumberOfMessages, request.VisibilityTimeout)
 	}
 }

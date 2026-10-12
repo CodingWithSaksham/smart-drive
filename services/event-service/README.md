@@ -34,10 +34,13 @@ browser                     event-service                  object storage       
 Uploads never pass through this service: the browser sends the bytes straight to storage, because
 proxying them would bill every byte twice and make the API the bandwidth bottleneck.
 
-**Not yet implemented:** reconciliation. A photo whose job never reached the queue — because the
-publish failed, or the service died between committing the row and sending it — stays `uploaded`
-until something sweeps it. That sweeper is the remaining piece, and `ROADMAP.md` tracks it along with
-the queue-depth metrics and the LocalStack integration tests.
+A **reconciler** sweeps photos left `uploaded` by a publish that failed, checking the object is
+still there before republishing the same job key. It deliberately does not sweep `queued`: a queued
+photo whose result was lost cannot be recovered by republishing, because the peer acknowledges a job
+key it has already recorded.
+
+**Still outstanding:** queue-depth and processing counters, and integration tests against LocalStack
+for the storage and queue paths. `ROADMAP.md` tracks both.
 
 ## Routes
 
@@ -103,8 +106,9 @@ points at nothing.
 LocalStack stands in for Backblaze B2 and SQS. `localstack/init-aws.sh` creates the photos bucket and
 the job/results queues with their dead-letter queues, so a fresh stack has somewhere to upload to.
 
-Copy `.env.example` to `.env` for the full variable list; the required ones are `DATABASE_URL`,
-`JWKS_URL`, `B2_BUCKET` and `S3_ALLOWED_BUCKETS`, and the service refuses to start without them.
+Copy `.env.example` to `.env` for the full variable list. Six are required and the service refuses
+to start without them: `DATABASE_URL`, `JWKS_URL`, `B2_BUCKET`, `S3_ALLOWED_BUCKETS`,
+`SQS_JOB_QUEUE_URL` and `SQS_RESULTS_QUEUE_URL`.
 
 ### Schema
 

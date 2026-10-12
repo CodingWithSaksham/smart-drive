@@ -10,6 +10,18 @@ import (
 	"time"
 )
 
+// The ceilings the services behind these settings actually enforce. Each one is
+// a value that would sign, start and then fail at the first request.
+const (
+	// maxUploadURLTTL is SigV4's limit on a presigned URL's lifetime.
+	maxUploadURLTTL = 7 * 24 * time.Hour
+	// minVisibilityTimeout and maxVisibilityTimeout are SQS's documented bounds.
+	minVisibilityTimeout = time.Second
+	maxVisibilityTimeout = 12 * time.Hour
+	// maxWaitTimeSeconds is SQS's ceiling on a long poll.
+	maxWaitTimeSeconds = 20
+)
+
 type Config struct {
 	Port                string
 	Environment         string
@@ -47,10 +59,8 @@ type Config struct {
 	SQSRegion          string
 	// SQSEndpointURL is unset against real AWS; LocalStack needs the override.
 	SQSEndpointURL string
-	// SQSMaxMessages and SQSWaitTimeSeconds are bounded by SQS itself — ten
-	// messages and twenty seconds are the service's ceilings, so a value outside
-	// them is refused here rather than by a runtime error.
-	SQSMaxMessages       int
+	// SQSWaitTimeSeconds is bounded by SQS itself, so a value outside SQS's
+	// range is refused here rather than by a runtime error.
 	SQSWaitTimeSeconds   int
 	SQSVisibilityTimeout time.Duration
 }
@@ -77,11 +87,6 @@ func Load() (*Config, error) {
 	visibilityTimeout, err := time.ParseDuration(getEnv("SQS_VISIBILITY_TIMEOUT", "60s"))
 	if err != nil {
 		return nil, fmt.Errorf("invalid SQS_VISIBILITY_TIMEOUT: %w", err)
-	}
-
-	sqsMaxMessages, err := getEnvInt("SQS_MAX_MESSAGES", 10)
-	if err != nil {
-		return nil, err
 	}
 
 	sqsWaitTime, err := getEnvInt("SQS_WAIT_TIME_SECONDS", 20)
@@ -133,7 +138,6 @@ func Load() (*Config, error) {
 		SQSResultsQueueURL:   getEnv("SQS_RESULTS_QUEUE_URL", ""),
 		SQSRegion:            getEnv("SQS_REGION", "us-east-1"),
 		SQSEndpointURL:       getEnv("SQS_ENDPOINT_URL", ""),
-		SQSMaxMessages:       sqsMaxMessages,
 		SQSWaitTimeSeconds:   sqsWaitTime,
 		SQSVisibilityTimeout: visibilityTimeout,
 	}
@@ -189,6 +193,14 @@ func (c *Config) validate() error {
 	if c.UploadURLTTL <= 0 {
 		return fmt.Errorf("invalid UPLOAD_URL_TTL: must be positive")
 	}
+	// SigV4 refuses a presigned URL whose lifetime exceeds seven days, and it
+	// refuses it at the storage service — so the SDK signs happily, every
+	// upload and every listing then fails with an authorization error, and
+	// nothing in this process says why. The cap belongs here, where the value
+	// has a name.
+	if c.UploadURLTTL > maxUploadURLTTL {
+		return fmt.Errorf("invalid UPLOAD_URL_TTL: must be at most %s, the longest a SigV4 signature may live", maxUploadURLTTL)
+	}
 
 	if c.SQSJobQueueURL == "" {
 		return fmt.Errorf("SQS_JOB_QUEUE_URL is required")
@@ -198,14 +210,19 @@ func (c *Config) validate() error {
 	}
 	// These are SQS's own ceilings, not preferences: a larger batch or a longer
 	// wait is rejected by the service, and failing here says which variable.
-	if c.SQSMaxMessages < 1 || c.SQSMaxMessages > 10 {
-		return fmt.Errorf("invalid SQS_MAX_MESSAGES: must be between 1 and 10")
+	// At least one second: zero turns long polling off, and an idle queue then
+	// returns an empty batch immediately, so the consumer polls as fast as the
+	// network allows.
+	if c.SQSWaitTimeSeconds < 1 || c.SQSWaitTimeSeconds > maxWaitTimeSeconds {
+		return fmt.Errorf("invalid SQS_WAIT_TIME_SECONDS: must be between 1 and %d", maxWaitTimeSeconds)
 	}
-	if c.SQSWaitTimeSeconds < 0 || c.SQSWaitTimeSeconds > 20 {
-		return fmt.Errorf("invalid SQS_WAIT_TIME_SECONDS: must be between 0 and 20")
-	}
-	if c.SQSVisibilityTimeout <= 0 {
-		return fmt.Errorf("invalid SQS_VISIBILITY_TIMEOUT: must be positive")
+	// SQS's own bounds, for the same reason as the batch size above. Below a
+	// second the value truncates to zero, which SQS reads as "use the queue
+	// default" and the setting is silently ignored; above twelve hours every
+	// receive is refused.
+	if c.SQSVisibilityTimeout < minVisibilityTimeout || c.SQSVisibilityTimeout > maxVisibilityTimeout {
+		return fmt.Errorf("invalid SQS_VISIBILITY_TIMEOUT: must be between %s and %s",
+			minVisibilityTimeout, maxVisibilityTimeout)
 	}
 
 	return nil

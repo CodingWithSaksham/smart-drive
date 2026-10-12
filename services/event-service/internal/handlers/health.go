@@ -130,7 +130,14 @@ func (h *HealthHandler) Check(c fiber.Ctx) error {
 	// Keys are their own concern rather than folded into the Redis check: a
 	// reachable Redis holding no key set leaves this service unable to
 	// authenticate anything, and a ping cannot tell the difference.
-	cached, err := h.probes.Keys.KeysCached(c.Context())
+	// Bounded like the other two. A Redis that answers PING and then stalls on
+	// the hash leaves this check running to the client's own read timeout, and a
+	// probe that outlives its documented bound is killed by the orchestrator and
+	// reports nothing — which is what the bound exists to prevent.
+	keysCtx, cancelKeys := context.WithTimeout(c.Context(), pingTimeout)
+	defer cancelKeys()
+
+	cached, err := h.probes.Keys.KeysCached(keysCtx)
 	switch {
 	case err != nil:
 		log.Printf("health: key store unreadable: %v", err)

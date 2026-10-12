@@ -31,6 +31,10 @@ import (
 // sends SIGKILL, which skips every deferred Close below.
 const shutdownTimeout = 10 * time.Second
 
+// queueSetupTimeout bounds the one advisory call the queue client makes while
+// the service is starting.
+const queueSetupTimeout = 5 * time.Second
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatalf("event service: %v", err)
@@ -90,12 +94,19 @@ func run() error {
 		return fmt.Errorf("initialize object storage: %w", err)
 	}
 
-	queues, err := queue.New(ctx, queue.Settings{
+	// A bounded context: queue.New reads the queue's redrive policy, and that
+	// read is advisory — it logs on failure and the consumer resolves it again
+	// when it starts. On the boot path with no deadline, a black-holed endpoint
+	// would hold run() before app.Listen, so /healthz never answers and the
+	// orchestrator restart-loops a pod that has nothing wrong with it.
+	queueCtx, cancelQueue := context.WithTimeout(ctx, queueSetupTimeout)
+	defer cancelQueue()
+
+	queues, err := queue.New(queueCtx, queue.Settings{
 		Endpoint:          cfg.SQSEndpointURL,
 		Region:            cfg.SQSRegion,
 		JobQueueURL:       cfg.SQSJobQueueURL,
 		ResultsQueueURL:   cfg.SQSResultsQueueURL,
-		MaxMessages:       cfg.SQSMaxMessages,
 		WaitTimeSeconds:   cfg.SQSWaitTimeSeconds,
 		VisibilityTimeout: cfg.SQSVisibilityTimeout,
 	})
@@ -142,6 +153,11 @@ func run() error {
 			log.Printf("queue: the results consumer stopped: %v", err)
 		}
 	}()
+
+	// The sweeper recovers what the confirmation path can lose without losing the
+	// photo: a publish that failed leaves the row `uploaded`, and this is the only
+	// thing that comes back for it.
+	eventService.StartReconciler(ctx, service.ReconcileSettings{})
 
 	healthHandler := handlers.NewHealthHandler(cfg.ServiceName, handlers.HealthProbes{
 		Database: handlers.PostgresProbe(db),

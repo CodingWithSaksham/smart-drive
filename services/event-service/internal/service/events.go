@@ -49,6 +49,9 @@ const (
 	reasonUnsupportedFormat = "unsupported_format"
 	// reasonNotUploaded is the object the client confirmed is not in storage.
 	reasonNotUploaded = "not_uploaded"
+	// reasonObjectMissing is a photo whose object has gone since it was
+	// confirmed, found by the reconciler rather than by a request.
+	reasonObjectMissing = "object_missing"
 )
 
 // The service's sentinel errors are its contract with the handlers: each one is
@@ -569,6 +572,14 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 // stream ordered by the change itself, and a row that changes between two polls
 // would otherwise be skipped or serve twice.
 func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since time.Time, page Page) ([]PhotoView, error) {
+	// The event is read first for the same reason the listing reads it: without
+	// this, polling a deleted event answers 200 with an empty list forever and a
+	// client waits for progress on something that no longer exists. Every other
+	// route that names an event answers 404 for a missing one.
+	if _, err := s.events.FindByID(ctx, eventID); err != nil {
+		return nil, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
+	}
+
 	page = page.Normalize(s.settings.DefaultPageSize, s.settings.MaxPageSize)
 
 	photos, err := s.photos.ListChangedSince(ctx, eventID, since, page.Limit)

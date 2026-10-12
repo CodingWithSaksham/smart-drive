@@ -375,7 +375,11 @@ func mapServiceError(c fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrNotOwner), errors.Is(err, service.ErrEventNotFound):
 		return utils.NotFoundError(c, "event_not_found")
 
-	case errors.Is(err, service.ErrPhotoNotFound):
+	// Both sentinels: the service's own, and the repository's, which surfaces
+	// when a guarded UPDATE matched no row because the photo was deleted while
+	// the request was in flight. Mapping only one of them answered 500 to a
+	// client that had done nothing wrong and could do nothing about it.
+	case errors.Is(err, service.ErrPhotoNotFound), errors.Is(err, interfaces.ErrPhotoNotFound):
 		return utils.NotFoundError(c, "photo_not_found")
 
 	case errors.Is(err, service.ErrUploadRejected):

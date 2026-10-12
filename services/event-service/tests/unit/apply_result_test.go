@@ -21,18 +21,24 @@ type applyFixture struct {
 	photos  *fakePhotos
 	faces   *fakeFaces
 	results *fakeResults
+	jobs    *fakeJobs
+	blobs   *fakeBlobs
 }
 
 func newApplyFixture() *applyFixture {
 	photos := &fakePhotos{}
 	faces := &fakeFaces{}
 	results := &fakeResults{}
+	jobs := &fakeJobs{}
+	blobs := &fakeBlobs{}
 
 	return &applyFixture{
-		svc:     service.NewEventService(&fakeEvents{}, photos, faces, results, &fakeBlobs{}, &fakeJobs{}, eventsSettings()),
+		svc:     service.NewEventService(&fakeEvents{}, photos, faces, results, blobs, jobs, eventsSettings()),
 		photos:  photos,
 		faces:   faces,
 		results: results,
+		jobs:    jobs,
+		blobs:   blobs,
 	}
 }
 
@@ -239,7 +245,9 @@ func TestApplyResultSkipsADuplicateOrStaleDelivery(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture, _, _, result := resultFixture(t)
-			// Something newer has already been applied for this job key.
+			// Something newer has already been applied for this job key. The
+			// fake's Record applies the ledger's own rule, so a result that is
+			// not newer is refused the claim.
 			fixture.results.seen = true
 			fixture.results.latest = time.Unix(result.ProcessedAt, 0).UTC()
 			result.ProcessedAt = test.processed(result.ProcessedAt)
@@ -255,7 +263,7 @@ func TestApplyResultSkipsADuplicateOrStaleDelivery(t *testing.T) {
 				t.Error("a duplicate delivery moved the photo")
 			}
 			if len(fixture.results.recorded) != 0 {
-				t.Error("a duplicate delivery advanced the ledger")
+				t.Error("a duplicate delivery claimed a ledger entry")
 			}
 		})
 	}
@@ -287,10 +295,20 @@ func TestApplyResultLeavesTransientFailuresForRedelivery(t *testing.T) {
 		name   string
 		mutate func(*applyFixture)
 	}{
-		{name: "reading the ledger fails", mutate: func(f *applyFixture) { f.results.latestErr = errors.New("connection refused") }},
+		{name: "claiming the result in the ledger fails", mutate: func(f *applyFixture) { f.results.recordErr = errors.New("connection refused") }},
 		{name: "writing the matches fails", mutate: func(f *applyFixture) { f.faces.replaceErr = errors.New("connection refused") }},
 		{name: "moving the photo fails", mutate: func(f *applyFixture) { f.photos.markErr = errors.New("connection refused") }},
-		{name: "advancing the ledger fails", mutate: func(f *applyFixture) { f.results.recordErr = errors.New("connection refused") }},
+		{
+			// The outcome failed *and* the claim could not be withdrawn. The
+			// original failure is still what the caller sees — the withdrawal is
+			// a repair, and a repair that failed is worth a log line rather than
+			// replacing the reason the work stopped.
+			name: "withdrawing the claim fails",
+			mutate: func(f *applyFixture) {
+				f.photos.markErr = errors.New("connection refused")
+				f.results.forgetErr = errors.New("connection refused")
+			},
+		},
 	}
 
 	for _, test := range tests {

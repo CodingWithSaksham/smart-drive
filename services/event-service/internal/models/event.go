@@ -21,7 +21,12 @@ type Event struct {
 	// has to be kept true by every writer — including the ones that fail, the
 	// cascade deletes and the retries — and a counter that drifts is worse than
 	// no counter, because the API reports a smaller number with full confidence.
-	PhotoCount int `json:"photo_count" gorm:"-"`
+	//
+	// The tag is `->`, not `-`. Both look like "not a column", but `-` drops the
+	// field from the schema altogether, so GORM has nothing to scan the selected
+	// alias into and every event reports zero. `->` means read-only: the field is
+	// written by no INSERT or UPDATE, and a selected column still lands in it.
+	PhotoCount int `json:"photo_count" gorm:"->"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
