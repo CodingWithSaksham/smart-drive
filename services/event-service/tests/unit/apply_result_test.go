@@ -1,0 +1,312 @@
+package unit_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
+
+	"github.com/google/uuid"
+)
+
+// applyFixture is the service on its own, without the HTTP layer: these are the
+// rules a delivered result is held to, and none of them are about HTTP.
+type applyFixture struct {
+	svc     *service.EventService
+	photos  *fakePhotos
+	faces   *fakeFaces
+	results *fakeResults
+}
+
+func newApplyFixture() *applyFixture {
+	photos := &fakePhotos{}
+	faces := &fakeFaces{}
+	results := &fakeResults{}
+
+	return &applyFixture{
+		svc:     service.NewEventService(&fakeEvents{}, photos, faces, results, &fakeBlobs{}, eventsSettings()),
+		photos:  photos,
+		faces:   faces,
+		results: results,
+	}
+}
+
+// resultFixture is one photo mid-pipeline, and a result naming it.
+func resultFixture(t *testing.T) (*applyFixture, uuid.UUID, uuid.UUID, contract.Result) {
+	t.Helper()
+
+	eventID := uuid.New()
+	photoID := uuid.New()
+	jobKey := contract.JobKey(eventID, photoID)
+
+	fixture := newApplyFixture()
+	fixture.photos.photo = &models.Photo{
+		ID:      photoID,
+		EventID: eventID,
+		JobKey:  jobKey,
+		Status:  models.PhotoStatusQueued,
+	}
+
+	result := contract.Result{
+		SchemaVersion: contract.SchemaVersion,
+		JobKey:        jobKey,
+		EventID:       eventID,
+		PhotoID:       photoID,
+		Status:        contract.StatusCompleted,
+		FacesDetected: 2,
+		Matches: []contract.Match{
+			{UserID: uuid.New(), Distance: 0.18},
+			{UserID: uuid.New(), Distance: 0.42},
+		},
+		ProcessedAt: time.Now().Unix(),
+	}
+
+	return fixture, eventID, photoID, result
+}
+
+func TestApplyResultStoresAMatch(t *testing.T) {
+	fixture, eventID, photoID, result := resultFixture(t)
+
+	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+		t.Fatalf("ApplyResult: %v", err)
+	}
+
+	if fixture.faces.replaceCalls != 1 {
+		t.Fatalf("ReplaceMatches called %d times, want 1", fixture.faces.replaceCalls)
+	}
+	if fixture.faces.replacePhotoID != photoID || fixture.faces.replaceEventID != eventID {
+		t.Errorf("matches stored against photo %s of event %s, want %s of %s",
+			fixture.faces.replacePhotoID, fixture.faces.replaceEventID, photoID, eventID)
+	}
+	if len(fixture.faces.replaced) != 2 {
+		t.Fatalf("stored %d matches, want 2", len(fixture.faces.replaced))
+	}
+	// The distance is carried through untouched: it is a cosine distance where
+	// lower is better, and any arithmetic here would invert the ranking.
+	if fixture.faces.replaced[0].Distance != 0.18 {
+		t.Errorf("first distance = %v, want 0.18", fixture.faces.replaced[0].Distance)
+	}
+
+	if len(fixture.photos.completed) != 1 || fixture.photos.completed[0] != photoID {
+		t.Errorf("completed = %v, want [%s]", fixture.photos.completed, photoID)
+	}
+	if fixture.photos.facesDetected != 2 {
+		t.Errorf("faces detected = %d, want 2", fixture.photos.facesDetected)
+	}
+	if len(fixture.results.recorded) != 1 {
+		t.Errorf("ledger recorded %v, want the job key once", fixture.results.recorded)
+	}
+}
+
+func TestApplyResultTreatsAnEmptyMatchListAsSuccess(t *testing.T) {
+	// "Processed, nothing found" is how the peer distinguishes a photo nobody
+	// matched from one still pending. Refusing it, or leaving the photo queued,
+	// leaves the client waiting forever on a photo that will never change.
+	fixture, _, photoID, result := resultFixture(t)
+	result.Matches = nil
+	result.FacesDetected = 0
+
+	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+		t.Fatalf("ApplyResult: %v", err)
+	}
+
+	if fixture.faces.replaceCalls != 1 {
+		t.Errorf("ReplaceMatches called %d times, want 1 — an empty list still replaces", fixture.faces.replaceCalls)
+	}
+	if len(fixture.faces.replaced) != 0 {
+		t.Errorf("stored %d matches, want none", len(fixture.faces.replaced))
+	}
+	if len(fixture.photos.completed) != 1 || fixture.photos.completed[0] != photoID {
+		t.Errorf("completed = %v, want [%s]", fixture.photos.completed, photoID)
+	}
+}
+
+func TestApplyResultStoresAFailure(t *testing.T) {
+	fixture, _, photoID, result := resultFixture(t)
+	code := "undecodable_image"
+	result.Status = contract.StatusFailed
+	result.Matches = nil
+	result.Error = &code
+
+	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+		t.Fatalf("ApplyResult: %v", err)
+	}
+
+	if len(fixture.photos.failed) != 1 || fixture.photos.failed[photoID] != code {
+		t.Errorf("failed = %v, want %s -> %q", fixture.photos.failed, photoID, code)
+	}
+	if fixture.faces.replaceCalls != 0 {
+		t.Error("a failed result wrote matches")
+	}
+	if len(fixture.photos.completed) != 0 {
+		t.Error("a failed result marked the photo completed")
+	}
+}
+
+func TestApplyResultRefusesWhatItCanNeverApply(t *testing.T) {
+	// Each of these is a permanent refusal: redelivering the same message cannot
+	// change the outcome, so the queue must stop rather than cycle it.
+	tests := []struct {
+		name     string
+		mutate   func(*applyFixture, *contract.Result)
+		wantCode string
+	}{
+		{
+			name: "a job key nothing knows",
+			mutate: func(f *applyFixture, _ *contract.Result) {
+				f.photos.findErr = interfaces.ErrPhotoNotFound
+			},
+			wantCode: "unknown_job_key",
+		},
+		{
+			// The identifiers are the peer's copy of what this service sent. A
+			// mismatch means forged or corrupt, and applying it would attach
+			// matches to a photo they do not belong to.
+			name: "a photo id that is not the one the job names",
+			mutate: func(_ *applyFixture, r *contract.Result) {
+				r.PhotoID = uuid.New()
+			},
+			wantCode: "identifier_mismatch",
+		},
+		{
+			name: "an event id that is not the one the photo belongs to",
+			mutate: func(_ *applyFixture, r *contract.Result) {
+				r.EventID = uuid.New()
+			},
+			wantCode: "identifier_mismatch",
+		},
+		{
+			// The row is in a state the transition table will not move it out
+			// of, and no number of redeliveries changes what the row is.
+			name: "a lifecycle that refuses the move",
+			mutate: func(f *applyFixture, _ *contract.Result) {
+				f.photos.markErr = interfaces.ErrIllegalTransition
+			},
+			wantCode: "illegal_transition",
+		},
+		{
+			name: "a status that is neither terminal state",
+			mutate: func(_ *applyFixture, r *contract.Result) {
+				r.Status = "processing"
+			},
+			wantCode: "unknown_status",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, _, _, result := resultFixture(t)
+			test.mutate(fixture, &result)
+
+			err := fixture.svc.ApplyResult(context.Background(), result)
+			if err == nil {
+				t.Fatal("ApplyResult returned nil, want a refusal")
+			}
+
+			var refusal *contract.Error
+			if !errors.As(err, &refusal) {
+				t.Fatalf("error = %v (%T), want a *contract.Error", err, err)
+			}
+			if refusal.Code != test.wantCode {
+				t.Errorf("code = %q, want %q", refusal.Code, test.wantCode)
+			}
+			if !refusal.Permanent {
+				t.Error("refusal is not marked permanent, so the queue would redeliver it forever")
+			}
+			// A refused result must not advance the ledger, whatever else it
+			// managed to touch: the ledger is what makes the refusal final.
+			if len(fixture.results.recorded) != 0 {
+				t.Errorf("a refused result advanced the ledger: %v", fixture.results.recorded)
+			}
+		})
+	}
+}
+
+func TestApplyResultSkipsADuplicateOrStaleDelivery(t *testing.T) {
+	tests := []struct {
+		name      string
+		processed func(base int64) int64
+	}{
+		{name: "the same result delivered twice", processed: func(base int64) int64 { return base }},
+		{name: "a replay older than what was applied", processed: func(base int64) int64 { return base - 60 }},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, _, _, result := resultFixture(t)
+			// Something newer has already been applied for this job key.
+			fixture.results.seen = true
+			fixture.results.latest = time.Unix(result.ProcessedAt, 0).UTC()
+			result.ProcessedAt = test.processed(result.ProcessedAt)
+
+			if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+				t.Fatalf("ApplyResult: %v — a duplicate is acknowledged, not refused", err)
+			}
+
+			if fixture.faces.replaceCalls != 0 {
+				t.Error("a duplicate delivery rewrote the matches")
+			}
+			if len(fixture.photos.completed) != 0 {
+				t.Error("a duplicate delivery moved the photo")
+			}
+			if len(fixture.results.recorded) != 0 {
+				t.Error("a duplicate delivery advanced the ledger")
+			}
+		})
+	}
+}
+
+func TestApplyResultAppliesANewerReprocess(t *testing.T) {
+	// A reprocessed photo keeps the same job key by design, so a "have I seen
+	// this key" check would refuse exactly the result that should be applied.
+	fixture, _, _, result := resultFixture(t)
+	fixture.results.seen = true
+	fixture.results.latest = time.Unix(result.ProcessedAt-60, 0).UTC()
+
+	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+		t.Fatalf("ApplyResult: %v", err)
+	}
+
+	if fixture.faces.replaceCalls != 1 {
+		t.Errorf("ReplaceMatches called %d times, want 1", fixture.faces.replaceCalls)
+	}
+	if len(fixture.photos.completed) != 1 {
+		t.Error("a newer reprocess did not move the photo")
+	}
+}
+
+func TestApplyResultLeavesTransientFailuresForRedelivery(t *testing.T) {
+	// The polarity matters more than the value: a plain error tells the queue
+	// the work might succeed later, and the message must survive to be retried.
+	tests := []struct {
+		name   string
+		mutate func(*applyFixture)
+	}{
+		{name: "reading the ledger fails", mutate: func(f *applyFixture) { f.results.latestErr = errors.New("connection refused") }},
+		{name: "writing the matches fails", mutate: func(f *applyFixture) { f.faces.replaceErr = errors.New("connection refused") }},
+		{name: "moving the photo fails", mutate: func(f *applyFixture) { f.photos.markErr = errors.New("connection refused") }},
+		{name: "advancing the ledger fails", mutate: func(f *applyFixture) { f.results.recordErr = errors.New("connection refused") }},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, _, _, result := resultFixture(t)
+			test.mutate(fixture)
+
+			err := fixture.svc.ApplyResult(context.Background(), result)
+			if err == nil {
+				t.Fatal("ApplyResult returned nil, want an error")
+			}
+
+			var refusal *contract.Error
+			if errors.As(err, &refusal) && refusal.Permanent {
+				t.Fatalf("error %v is marked permanent, so a retryable failure would be dropped", err)
+			}
+		})
+	}
+}

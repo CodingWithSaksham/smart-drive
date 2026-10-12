@@ -42,6 +42,13 @@ services:
       MAX_IMAGE_SIZE_MB: "20"
       UPLOAD_URL_TTL: 15m
       MAX_UPLOAD_BATCH: "100"
+      SQS_REGION: us-east-1
+      SQS_ENDPOINT_URL: http://localstack:4566
+      SQS_JOB_QUEUE_URL: http://localstack:4566/000000000000/job-queue
+      SQS_RESULTS_QUEUE_URL: http://localstack:4566/000000000000/results-queue
+      SQS_MAX_MESSAGES: "10"
+      SQS_WAIT_TIME_SECONDS: "20"
+      SQS_VISIBILITY_TIMEOUT: 60s
 
   # Full suite: unit plus anything that can reach the stack below. `make test`
   # runs the same thing without a container.
@@ -60,6 +67,8 @@ services:
       JWKS_URL: http://auth-service:8081/jwks
       B2_BUCKET: smartdrive-event-photos
       S3_ALLOWED_BUCKETS: '["smartdrive-event-photos"]'
+      SQS_JOB_QUEUE_URL: http://localstack:4566/000000000000/job-queue
+      SQS_RESULTS_QUEUE_URL: http://localstack:4566/000000000000/results-queue
     command: go test ./... -race -count=1
 
   # ---- object storage and queue emulator for local development ----

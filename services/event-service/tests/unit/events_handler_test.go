@@ -27,10 +27,68 @@ import (
 // need — and the compile-time assertions keep a fake honest when an interface
 // grows a method.
 var (
-	_ interfaces.EventRepository = (*fakeEvents)(nil)
-	_ interfaces.PhotoRepository = (*fakePhotos)(nil)
-	_ interfaces.Blobs           = (*fakeBlobs)(nil)
+	_ interfaces.EventRepository           = (*fakeEvents)(nil)
+	_ interfaces.PhotoRepository           = (*fakePhotos)(nil)
+	_ interfaces.PhotoFaceRepository       = (*fakeFaces)(nil)
+	_ interfaces.ProcessedResultRepository = (*fakeResults)(nil)
+	_ interfaces.Blobs                     = (*fakeBlobs)(nil)
 )
+
+// fakeFaces records what a result asked to store, which is how a test asserts
+// that matches were replaced rather than appended.
+type fakeFaces struct {
+	replaceErr     error
+	replaceCalls   int
+	replacePhotoID uuid.UUID
+	replaceEventID uuid.UUID
+	replaced       []models.Match
+}
+
+func (f *fakeFaces) ReplaceMatches(_ context.Context, photoID, eventID uuid.UUID, matches []models.Match) error {
+	f.replaceCalls++
+	f.replacePhotoID = photoID
+	f.replaceEventID = eventID
+	if f.replaceErr != nil {
+		return f.replaceErr
+	}
+	f.replaced = matches
+	return nil
+}
+
+func (f *fakeFaces) ListByPhoto(_ context.Context, _ uuid.UUID) ([]models.PhotoFace, error) {
+	return nil, nil
+}
+
+// fakeResults is the delivery ledger: it keeps one timestamp per job key, which
+// is exactly the rule the real one enforces in SQL.
+type fakeResults struct {
+	latest    time.Time
+	seen      bool
+	latestErr error
+	recordErr error
+	recorded  []string
+}
+
+func (f *fakeResults) Latest(_ context.Context, _ string) (time.Time, bool, error) {
+	if f.latestErr != nil {
+		return time.Time{}, false, f.latestErr
+	}
+	return f.latest, f.seen, nil
+}
+
+func (f *fakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, processedAt time.Time) (bool, error) {
+	if f.recordErr != nil {
+		return false, f.recordErr
+	}
+	// Only a newer result lands, which is the conditional upsert's rule.
+	if f.seen && !processedAt.After(f.latest) {
+		return false, nil
+	}
+	f.seen = true
+	f.latest = processedAt
+	f.recorded = append(f.recorded, jobKey)
+	return true, nil
+}
 
 type fakeEvents struct {
 	createErr error
@@ -127,6 +185,8 @@ type fakePhotos struct {
 	changedLimit    int
 	uploaded        []uuid.UUID
 	failed          map[uuid.UUID]string
+	completed       []uuid.UUID
+	facesDetected   int
 }
 
 func (f *fakePhotos) CountByEvent(_ context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error) {
@@ -201,7 +261,14 @@ func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
 
 func (f *fakePhotos) MarkQueued(_ context.Context, _ uuid.UUID, _ string) error { return f.markErr }
 
-func (f *fakePhotos) MarkCompleted(_ context.Context, _ uuid.UUID, _ int) error { return f.markErr }
+func (f *fakePhotos) MarkCompleted(_ context.Context, id uuid.UUID, facesDetected int) error {
+	if f.markErr != nil {
+		return f.markErr
+	}
+	f.completed = append(f.completed, id)
+	f.facesDetected = facesDetected
+	return nil
+}
 
 func (f *fakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) error {
 	if f.failed == nil {
@@ -281,10 +348,12 @@ func eventsSettings() service.ServiceSettings {
 // eventsFixture wires the handler under test to its fakes, over the routes the
 // service actually registers.
 type eventsFixture struct {
-	events *fakeEvents
-	photos *fakePhotos
-	blobs  *fakeBlobs
-	app    *fiber.App
+	events  *fakeEvents
+	photos  *fakePhotos
+	faces   *fakeFaces
+	results *fakeResults
+	blobs   *fakeBlobs
+	app     *fiber.App
 }
 
 // newEventsFixture builds the app with userID as the authenticated caller; an
@@ -295,8 +364,10 @@ func newEventsFixture(t *testing.T, userID string) *eventsFixture {
 
 	events := &fakeEvents{}
 	photos := &fakePhotos{}
+	faces := &fakeFaces{}
+	results := &fakeResults{}
 	blobs := &fakeBlobs{prefix: pngSignature}
-	handler := handlers.NewEventHandler(service.NewEventService(events, photos, blobs, eventsSettings()))
+	handler := handlers.NewEventHandler(service.NewEventService(events, photos, faces, results, blobs, eventsSettings()))
 
 	app := fiber.New()
 	// A stand-in for middleware.JWT: it sets the same local the real middleware

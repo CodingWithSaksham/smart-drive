@@ -201,14 +201,25 @@ func (s ServiceSettings) withDefaults() ServiceSettings {
 type EventService struct {
 	events   interfaces.EventRepository
 	photos   interfaces.PhotoRepository
+	faces    interfaces.PhotoFaceRepository
+	results  interfaces.ProcessedResultRepository
 	blobs    interfaces.Blobs
 	settings ServiceSettings
 }
 
-func NewEventService(events interfaces.EventRepository, photos interfaces.PhotoRepository, blobs interfaces.Blobs, settings ServiceSettings) *EventService {
+func NewEventService(
+	events interfaces.EventRepository,
+	photos interfaces.PhotoRepository,
+	faces interfaces.PhotoFaceRepository,
+	results interfaces.ProcessedResultRepository,
+	blobs interfaces.Blobs,
+	settings ServiceSettings,
+) *EventService {
 	return &EventService{
 		events:   events,
 		photos:   photos,
+		faces:    faces,
+		results:  results,
 		blobs:    blobs,
 		settings: settings.withDefaults(),
 	}

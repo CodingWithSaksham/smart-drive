@@ -39,6 +39,20 @@ type Config struct {
 	UploadURLTTL time.Duration
 	// MaxUploadBatch bounds one batch of presigned URLs.
 	MaxUploadBatch int
+
+	// Queues. The peer service reads these under the same names, so one
+	// deployment can describe both sides of the contract.
+	SQSJobQueueURL     string
+	SQSResultsQueueURL string
+	SQSRegion          string
+	// SQSEndpointURL is unset against real AWS; LocalStack needs the override.
+	SQSEndpointURL string
+	// SQSMaxMessages and SQSWaitTimeSeconds are bounded by SQS itself — ten
+	// messages and twenty seconds are the service's ceilings, so a value outside
+	// them is refused here rather than by a runtime error.
+	SQSMaxMessages       int
+	SQSWaitTimeSeconds   int
+	SQSVisibilityTimeout time.Duration
 }
 
 /*
@@ -58,6 +72,21 @@ func Load() (*Config, error) {
 	uploadTTL, err := time.ParseDuration(getEnv("UPLOAD_URL_TTL", "15m"))
 	if err != nil {
 		return nil, fmt.Errorf("invalid UPLOAD_URL_TTL: %w", err)
+	}
+
+	visibilityTimeout, err := time.ParseDuration(getEnv("SQS_VISIBILITY_TIMEOUT", "60s"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid SQS_VISIBILITY_TIMEOUT: %w", err)
+	}
+
+	sqsMaxMessages, err := getEnvInt("SQS_MAX_MESSAGES", 10)
+	if err != nil {
+		return nil, err
+	}
+
+	sqsWaitTime, err := getEnvInt("SQS_WAIT_TIME_SECONDS", 20)
+	if err != nil {
+		return nil, err
 	}
 
 	maxImageSizeMB, err := getEnvInt("MAX_IMAGE_SIZE_MB", 20)
@@ -99,6 +128,14 @@ func Load() (*Config, error) {
 		MaxImageSizeMB:    maxImageSizeMB,
 		UploadURLTTL:      uploadTTL,
 		MaxUploadBatch:    maxUploadBatch,
+
+		SQSJobQueueURL:       getEnv("SQS_JOB_QUEUE_URL", ""),
+		SQSResultsQueueURL:   getEnv("SQS_RESULTS_QUEUE_URL", ""),
+		SQSRegion:            getEnv("SQS_REGION", "us-east-1"),
+		SQSEndpointURL:       getEnv("SQS_ENDPOINT_URL", ""),
+		SQSMaxMessages:       sqsMaxMessages,
+		SQSWaitTimeSeconds:   sqsWaitTime,
+		SQSVisibilityTimeout: visibilityTimeout,
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -151,6 +188,24 @@ func (c *Config) validate() error {
 	}
 	if c.UploadURLTTL <= 0 {
 		return fmt.Errorf("invalid UPLOAD_URL_TTL: must be positive")
+	}
+
+	if c.SQSJobQueueURL == "" {
+		return fmt.Errorf("SQS_JOB_QUEUE_URL is required")
+	}
+	if c.SQSResultsQueueURL == "" {
+		return fmt.Errorf("SQS_RESULTS_QUEUE_URL is required")
+	}
+	// These are SQS's own ceilings, not preferences: a larger batch or a longer
+	// wait is rejected by the service, and failing here says which variable.
+	if c.SQSMaxMessages < 1 || c.SQSMaxMessages > 10 {
+		return fmt.Errorf("invalid SQS_MAX_MESSAGES: must be between 1 and 10")
+	}
+	if c.SQSWaitTimeSeconds < 0 || c.SQSWaitTimeSeconds > 20 {
+		return fmt.Errorf("invalid SQS_WAIT_TIME_SECONDS: must be between 0 and 20")
+	}
+	if c.SQSVisibilityTimeout <= 0 {
+		return fmt.Errorf("invalid SQS_VISIBILITY_TIMEOUT: must be positive")
 	}
 
 	return nil

@@ -71,6 +71,15 @@ const (
 	statusFailed    = "failed"
 )
 
+// The message statuses, exported for the callers that switch on them. There are
+// only two, and Status is a plain string on the wire rather than an enum this
+// package owns: a body carrying anything else is refused at decode time, so a
+// consumer's switch has no third case to write.
+const (
+	StatusCompleted = statusCompleted
+	StatusFailed    = statusFailed
+)
+
 // urlScheme is the one thing a bare bucket name or object key cannot carry. A
 // signed URL looks legitimate *inside* a legitimate field, so the unknown-field
 // check passes it straight through; this is the separate guard that refuses it.
@@ -232,13 +241,13 @@ func DecodeJob(body []byte) (Job, error) {
 	if job.JobKey, err = field[string](obj, "job_key"); err != nil {
 		return Job{}, err
 	}
-	if err = checkJobKey(job.JobKey); err != nil {
-		return Job{}, err
-	}
 	if job.EventID, err = id(obj, "event_id"); err != nil {
 		return Job{}, err
 	}
 	if job.PhotoID, err = id(obj, "photo_id"); err != nil {
+		return Job{}, err
+	}
+	if err = checkJobKey(job.JobKey, job.EventID, job.PhotoID); err != nil {
 		return Job{}, err
 	}
 	if job.Bucket, err = field[string](obj, "bucket"); err != nil {
@@ -277,13 +286,13 @@ func DecodeResult(body []byte) (Result, error) {
 	if result.JobKey, err = field[string](obj, "job_key"); err != nil {
 		return Result{}, err
 	}
-	if err = checkJobKey(result.JobKey); err != nil {
-		return Result{}, err
-	}
 	if result.EventID, err = id(obj, "event_id"); err != nil {
 		return Result{}, err
 	}
 	if result.PhotoID, err = id(obj, "photo_id"); err != nil {
+		return Result{}, err
+	}
+	if err = checkJobKey(result.JobKey, result.EventID, result.PhotoID); err != nil {
 		return Result{}, err
 	}
 	if result.Status, err = field[string](obj, "status"); err != nil {
@@ -496,25 +505,17 @@ func id(obj map[string]json.RawMessage, name string) (uuid.UUID, *Error) {
 	return parsed, nil
 }
 
-// checkJobKey holds job_key to the spelling this service mints it with.
+// checkJobKey holds job_key to the key this message's own two ids build.
 //
-// The contract records that spelling as a producer convention rather than a
-// rule, and the peer accepts any string; this side is stricter on purpose,
-// because every job_key in the system is one this service built through
-// JobKey: a key that does not parse is a key that was not built here.
-func checkJobKey(key string) *Error {
-	rest, ok := strings.CutPrefix(key, "evt:")
-	if !ok {
-		return refuse("job_key", jobKeyReason)
-	}
-	event, photo, ok := strings.Cut(rest, "/photo:")
-	if !ok {
-		return refuse("job_key", jobKeyReason)
-	}
-	if _, err := uuid.Parse(event); err != nil {
-		return refuse("job_key", jobKeyReason)
-	}
-	if _, err := uuid.Parse(photo); err != nil {
+// contracts.md records that spelling as a producer convention and does not
+// enforce it, and the peer accepts any string; this side is stricter on
+// purpose, because every job_key in the system is one JobKey built and a
+// consumer resolves the photo behind a result by looking that key up. Anything
+// else — another spelling of the same UUID, a key naming a different photo than
+// the message does — would be recorded under one string and looked up under
+// another, and the result would land with no photo to apply it to.
+func checkJobKey(key string, eventID, photoID uuid.UUID) *Error {
+	if key != JobKey(eventID, photoID) {
 		return refuse("job_key", jobKeyReason)
 	}
 	return nil

@@ -78,6 +78,14 @@ type PhotoFaceRepository interface {
 // whether an incoming result is newer than what has already been applied.
 type ProcessedResultRepository interface {
 	Record(ctx context.Context, jobKey string, photoID uuid.UUID, processedAt time.Time) (bool, error)
+	// Latest returns when the peer processed the newest result already applied
+	// for a job key. ok is false when none has been.
+	//
+	// It is a read rather than a fold into Record because the caller has to
+	// decide *before* writing anything: a stale replay must not reach the
+	// database at all, and a write that only reports "not newer" afterwards has
+	// already done the damage it was meant to prevent.
+	Latest(ctx context.Context, jobKey string) (processedAt time.Time, ok bool, err error)
 }
 
 // KeyStore supplies the public key that verifies a token's signature.

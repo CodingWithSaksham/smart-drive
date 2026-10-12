@@ -90,6 +90,8 @@ func run() error {
 	eventService := service.NewEventService(
 		repository.NewEventRepository(db),
 		repository.NewPhotoRepository(db),
+		repository.NewPhotoFaceRepository(db),
+		repository.NewProcessedResultRepository(db),
 		blobs,
 		service.ServiceSettings{
 			Bucket:         cfg.B2Bucket,

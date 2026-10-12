@@ -30,14 +30,23 @@ var envVars = []string{
 	"MAX_IMAGE_SIZE_MB",
 	"UPLOAD_URL_TTL",
 	"MAX_UPLOAD_BATCH",
+	"SQS_JOB_QUEUE_URL",
+	"SQS_RESULTS_QUEUE_URL",
+	"SQS_REGION",
+	"SQS_ENDPOINT_URL",
+	"SQS_MAX_MESSAGES",
+	"SQS_WAIT_TIME_SECONDS",
+	"SQS_VISIBILITY_TIMEOUT",
 }
 
 // requiredEnv are the variables Load fails closed without.
 var requiredEnv = map[string]string{
-	"DATABASE_URL":       "postgres://smartdrive:smartdrive@postgres:5432/smartdrive?sslmode=disable",
-	"JWKS_URL":           "http://auth-service:8081/jwks",
-	"B2_BUCKET":          "smartdrive-event-photos",
-	"S3_ALLOWED_BUCKETS": `["smartdrive-event-photos"]`,
+	"DATABASE_URL":          "postgres://smartdrive:smartdrive@postgres:5432/smartdrive?sslmode=disable",
+	"JWKS_URL":              "http://auth-service:8081/jwks",
+	"B2_BUCKET":             "smartdrive-event-photos",
+	"S3_ALLOWED_BUCKETS":    `["smartdrive-event-photos"]`,
+	"SQS_JOB_QUEUE_URL":     "http://localstack:4566/000000000000/job-queue",
+	"SQS_RESULTS_QUEUE_URL": "http://localstack:4566/000000000000/results-queue",
 }
 
 // setEnv blanks every variable Load reads, then applies overrides; a "" value
@@ -90,22 +99,29 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	setEnv(t, map[string]string{
-		"PORT":                  "9999",
-		"ENVIRONMENT":           "production",
-		"SERVICE_NAME":          "events",
-		"DATABASE_URL":          "postgres://user:pass@db:5432/other?sslmode=require",
-		"REDIS_URL":             "redis://cache:6379",
-		"JWKS_REDIS_KEY":        "custom:jwks",
-		"JWKS_URL":              "https://auth.smartdrive.app/.well-known/jwks.json",
-		"JWKS_REFRESH_INTERVAL": "90s",
-		"FRONTEND_URL":          "https://smartdrive.app",
-		"B2_BUCKET":             "smartdrive-event-photos",
-		"S3_ALLOWED_BUCKETS":    `["smartdrive-event-photos","smartdrive-thumbnails"]`,
-		"B2_ENDPOINT_URL":       "https://s3.us-west-004.backblazeb2.com",
-		"B2_REGION":             "us-west-004",
-		"MAX_IMAGE_SIZE_MB":     "50",
-		"UPLOAD_URL_TTL":        "5m",
-		"MAX_UPLOAD_BATCH":      "25",
+		"PORT":                   "9999",
+		"ENVIRONMENT":            "production",
+		"SERVICE_NAME":           "events",
+		"DATABASE_URL":           "postgres://user:pass@db:5432/other?sslmode=require",
+		"REDIS_URL":              "redis://cache:6379",
+		"JWKS_REDIS_KEY":         "custom:jwks",
+		"JWKS_URL":               "https://auth.smartdrive.app/.well-known/jwks.json",
+		"JWKS_REFRESH_INTERVAL":  "90s",
+		"FRONTEND_URL":           "https://smartdrive.app",
+		"B2_BUCKET":              "smartdrive-event-photos",
+		"S3_ALLOWED_BUCKETS":     `["smartdrive-event-photos","smartdrive-thumbnails"]`,
+		"B2_ENDPOINT_URL":        "https://s3.us-west-004.backblazeb2.com",
+		"B2_REGION":              "us-west-004",
+		"MAX_IMAGE_SIZE_MB":      "50",
+		"UPLOAD_URL_TTL":         "5m",
+		"MAX_UPLOAD_BATCH":       "25",
+		"SQS_JOB_QUEUE_URL":      "https://sqs.us-east-1.amazonaws.com/1/jobs",
+		"SQS_RESULTS_QUEUE_URL":  "https://sqs.us-east-1.amazonaws.com/1/results",
+		"SQS_REGION":             "eu-west-1",
+		"SQS_ENDPOINT_URL":       "http://localstack:4566",
+		"SQS_MAX_MESSAGES":       "5",
+		"SQS_WAIT_TIME_SECONDS":  "10",
+		"SQS_VISIBILITY_TIMEOUT": "45s",
 	})
 
 	cfg, err := config.Load()
@@ -133,6 +149,13 @@ func TestLoadOverrides(t *testing.T) {
 		{"MaxImageSizeMB", cfg.MaxImageSizeMB, 50},
 		{"UploadURLTTL", cfg.UploadURLTTL, 5 * time.Minute},
 		{"MaxUploadBatch", cfg.MaxUploadBatch, 25},
+		{"SQSJobQueueURL", cfg.SQSJobQueueURL, "https://sqs.us-east-1.amazonaws.com/1/jobs"},
+		{"SQSResultsQueueURL", cfg.SQSResultsQueueURL, "https://sqs.us-east-1.amazonaws.com/1/results"},
+		{"SQSRegion", cfg.SQSRegion, "eu-west-1"},
+		{"SQSEndpointURL", cfg.SQSEndpointURL, "http://localstack:4566"},
+		{"SQSMaxMessages", cfg.SQSMaxMessages, 5},
+		{"SQSWaitTimeSeconds", cfg.SQSWaitTimeSeconds, 10},
+		{"SQSVisibilityTimeout", cfg.SQSVisibilityTimeout, 45 * time.Second},
 	}
 
 	for _, check := range checks {
@@ -235,6 +258,38 @@ func TestLoadErrors(t *testing.T) {
 			name:      "UPLOAD_URL_TTL is not a duration",
 			overrides: map[string]string{"UPLOAD_URL_TTL": "soon"},
 			wantErr:   "UPLOAD_URL_TTL",
+		},
+		{
+			name:      "missing SQS_JOB_QUEUE_URL",
+			overrides: map[string]string{"SQS_JOB_QUEUE_URL": ""},
+			wantErr:   "SQS_JOB_QUEUE_URL",
+		},
+		{
+			name:      "missing SQS_RESULTS_QUEUE_URL",
+			overrides: map[string]string{"SQS_RESULTS_QUEUE_URL": ""},
+			wantErr:   "SQS_RESULTS_QUEUE_URL",
+		},
+		{
+			// SQS's own ceiling. A larger batch is rejected by the service, so
+			// failing at startup names the variable instead of the request.
+			name:      "SQS_MAX_MESSAGES above the SQS ceiling",
+			overrides: map[string]string{"SQS_MAX_MESSAGES": "11"},
+			wantErr:   "SQS_MAX_MESSAGES",
+		},
+		{
+			name:      "SQS_MAX_MESSAGES below one",
+			overrides: map[string]string{"SQS_MAX_MESSAGES": "0"},
+			wantErr:   "SQS_MAX_MESSAGES",
+		},
+		{
+			name:      "SQS_WAIT_TIME_SECONDS above the SQS ceiling",
+			overrides: map[string]string{"SQS_WAIT_TIME_SECONDS": "21"},
+			wantErr:   "SQS_WAIT_TIME_SECONDS",
+		},
+		{
+			name:      "SQS_VISIBILITY_TIMEOUT is zero",
+			overrides: map[string]string{"SQS_VISIBILITY_TIMEOUT": "0s"},
+			wantErr:   "SQS_VISIBILITY_TIMEOUT",
 		},
 		{
 			name:      "UPLOAD_URL_TTL is zero",
