@@ -208,6 +208,19 @@ func (s *JWKSService) PublicKey(ctx context.Context, kid string) (*rsa.PublicKey
 	return parseRSAPublicKey(encoded)
 }
 
+// KeysCached reports how many verification keys are cached.
+//
+// Readiness asks this rather than pinging Redis: a reachable Redis holding no key
+// set leaves this service unable to authenticate anything, and a ping cannot see
+// the difference.
+func (s *JWKSService) KeysCached(ctx context.Context) (int, error) {
+	keys, err := s.cachedKeys(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(keys), nil
+}
+
 func (s *JWKSService) cachedKeys(ctx context.Context) (map[string]string, error) {
 	values, err := s.redis.HGetAll(ctx, s.key).Result()
 	if err != nil {

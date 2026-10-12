@@ -111,7 +111,15 @@ func run() error {
 		Format: "[${time}] ${requestid} ${status} - ${method} ${path} (${latency})\n",
 	}))
 
-	healthHandler := handlers.NewHealthHandler(db, redisClient)
+	healthHandler := handlers.NewHealthHandler(cfg.ServiceName, handlers.HealthProbes{
+		Database: handlers.PostgresProbe(db),
+		Redis:    handlers.RedisProbe(redisClient),
+		Keys:     jwksService,
+	})
+	// Liveness and readiness are different questions: /healthz answers whether
+	// the process is up, and /health whether it can serve, so a dependency's bad
+	// minute does not get every replica restarted.
+	app.Get("/healthz", healthHandler.Live)
 	app.Get("/health", healthHandler.Check)
 
 	eventHandler := handlers.NewEventHandler(eventService)

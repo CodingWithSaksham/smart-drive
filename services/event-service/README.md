@@ -1,0 +1,127 @@
+# event-service
+
+Owns events, the photos uploaded to them, and the face matches found in those photos. It is one half
+of the photo pipeline; a separate face-recognition service does the detection, embedding and matching.
+
+**The boundary.** This service owns event and photo metadata, object references and match results. The
+CV service owns embeddings and inference. Neither reads the other's database. They exchange two SQS
+messages, specified in `services/face-recognition/docs/contracts.md`, and this document does not
+restate that contract — read it there.
+
+## How a photo gets processed
+
+```
+browser                     event-service                  object storage        CV service
+   │                             │                              │                    │
+   ├─ POST /:id/uploads ────────►│  create rows (pending)       │                    │
+   │  {"photos":[{"size_bytes"}]}│  sign one PUT per photo ────►│                    │
+   │◄── {url, method, headers} ──┤                              │                    │
+   │                             │                              │                    │
+   ├─ PUT bytes ─────────────────┼─────────────────────────────►│                    │
+   │                             │                              │                    │
+   ├─ POST /photos/:pid/complete ►│  HEAD for size,             │                    │
+   │                             │  ranged GET for magic bytes ►│                    │
+   │                             │  pending → uploaded          │                    │
+   │                             │  publish job ────────────────┼───────────────────►│
+   │                             │                              │  fetch, detect,    │
+   │                             │                              │◄── match ──────────┤
+   │                             │◄── result ───────────────────┼────────────────────┤
+   │                             │  upsert matches, → completed │                    │
+   ├─ GET /photos?mine=true ────►│                              │                    │
+   │◄── only your photos ────────┤                              │                    │
+```
+
+Uploads never pass through this service: the browser sends the bytes straight to storage, because
+proxying them would bill every byte twice and make the API the bandwidth bottleneck.
+
+**Not yet implemented:** the two queue steps above (job publication and result consumption). The
+ingest path — routes, storage, ownership and the upload gate — is complete. `ROADMAP.md` tracks each
+tracker issue and where it stands.
+
+## Routes
+
+All are behind `Authorization: Bearer <token>`, where the token is one auth-service issued. Routes are
+mounted under `/api/v1/events`.
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| POST | `/` | any authenticated user | create an event; the caller becomes its owner |
+| GET | `/` | any authenticated user | list events, newest first (`?limit`, `?offset`) |
+| GET | `/:eventID` | any authenticated user | one event |
+| DELETE | `/:eventID` | **owner** | delete the event, its photos and their objects |
+| POST | `/:eventID/uploads` | **owner** | create a batch of photos and return one presigned upload each |
+| POST | `/:eventID/photos/:photoID/complete` | **owner** | confirm an upload landed and passed the format gate |
+| GET | `/:eventID/photos` | any authenticated user | list photos; `?mine=true` narrows to yours |
+| GET | `/:eventID/photos/stale` | any authenticated user | photos changed since `?since=<RFC3339>`, for progress polling |
+| GET | `/healthz` | none | liveness: is the process serving, checked against nothing else |
+| GET | `/health` | none | readiness: database, Redis and a populated key set |
+
+### The ownership rule
+
+An **admin** creates an event and owns it. Only the owner may add photos, confirm uploads, or delete
+the event. **Any** authenticated user may view an event and its photos. A viewer asking for
+`mine=true` sees only the photos they appear in, and nothing in that response says who else is in a
+photo.
+
+A caller who does not own an event gets **404**, not 403: confirming that an event exists but belongs
+to someone else is itself a disclosure.
+
+### Requesting uploads
+
+```jsonc
+// POST /api/v1/events/{eventID}/uploads
+{"photos": [{"size_bytes": 5242880}, {"size_bytes": 4194304}]}
+```
+
+One entry per photo. **The size is required** because the upload is a presigned PUT: Backblaze B2 does
+not support browser uploads to a presigned POST, and a PUT carries no policy document, so the content
+length is signed into the URL instead — it is the only bound enforced before the bytes land. The size
+is checked again against the object that actually arrives.
+
+The response carries one `{photo_id, object_key, upload:{url, method, headers}}` per photo. Send the
+bytes with exactly that method and those headers; they are part of the signature.
+
+### Accepted formats
+
+JPEG, PNG, WebP and GIF — decided by sniffing the **stored bytes**, not by filename or `Content-Type`.
+The set is "what the browser can display *and* the CV service can decode"; HEIC, AVIF, TIFF and BMP are
+converted client-side before upload, and RAW is refused. `ROADMAP.md` explains why, and what the
+frontend has to do.
+
+## Local development
+
+```bash
+make up                       # postgres, redis, localstack, and this service
+```
+
+Add `127.0.0.1 localstack` to `/etc/hosts`. Presigned URLs are handed to the **browser**, so the host
+in them has to resolve from your machine and not only from inside the compose network — the same trick
+the Caddyfile asks for with `api.smartdrive.app`. Without it, uploads fail with a DNS error that
+points at nothing.
+
+LocalStack stands in for Backblaze B2 and SQS. `localstack/init-aws.sh` creates the photos bucket and
+the job/results queues with their dead-letter queues, so a fresh stack has somewhere to upload to.
+
+Copy `.env.example` to `.env` for the full variable list; the required ones are `DATABASE_URL`,
+`JWKS_URL`, `B2_BUCKET` and `S3_ALLOWED_BUCKETS`, and the service refuses to start without them.
+
+### Schema
+
+`AutoMigrate` in `internal/database/postgres.go` **is** the schema history — there are no migration
+files. It cannot rename a column or drop a table, so a database created by an earlier revision is not
+migrated by starting the service. `ROADMAP.md` has the reset and what a database with real data would
+need.
+
+## Tests
+
+```bash
+cd services/event-service && go test ./... -race -count=1
+```
+
+Stdlib `testing` only — table-driven, with hand-written fakes that implement the `internal/interfaces`
+contracts. There is no mocking framework, and new tests should not add one.
+
+The contract fixtures under `tests/testdata/contract/` are copied from
+`services/face-recognition/schemas/fixtures/`, which is their source of truth. The Python suite and
+this one assert the same bytes, so a contract change that lands on one side and not the other fails
+here rather than in production.
