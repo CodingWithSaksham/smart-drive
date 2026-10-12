@@ -33,7 +33,7 @@ Pre-commit runs ruff (lint+fix+format), commitizen, pytest unit-only (`-n 2`), a
 
 ## Architecture
 
-Polyglot monorepo: **Go 1.25 microservices** (workspace at `go.work`: auth-service, payment-service, anti-virus-service) + **Python CV/ML service** (`services/model`, requires-python ≥3.11). `services/event-service` is a placeholder (compose file only — Caddy routes 502 until it ships).
+Polyglot monorepo: **Go 1.25 microservices** (workspace at `go.work`: auth-service, payment-service, anti-virus-service) + **Python CV/ML service** (`services/model`, requires-python ≥3.11). `services/event-service` owns events, their photos and the face matches found in them; it talks to the CV service over two SQS queues defined in `services/face-recognition/docs/contracts.md`, and its own `README.md` covers the routes and the upload flow.
 
 ### Request flow
 

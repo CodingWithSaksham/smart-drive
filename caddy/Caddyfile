@@ -8,10 +8,14 @@
 #   /api/auth/       -> auth-service:8081
 #   /api/payments/   -> payment-service:8082
 #   /api/av/         -> anti-virus-service:8083
-#   /api/events/     -> event-service:8084   (placeholder upstream, 502 until it ships)
+#   /api/events/     -> event-service:8084
 #   /api/model/      -> model-gateway:8000
-#   /ws/             -> event-service:8084   (websockets upgrade automatically)
 #   :50052 (gRPC)    -> query-service:50052  (h2c passthrough)
+#
+# Note on the two /api/v1 services: the prefix above is stripped, so a client
+# path is /api/events/api/v1/events/... and /api/auth/api/v1/auth/... — the
+# doubling is real and both services have it. Left alone because they agree;
+# changing one alone would make them disagree.
 #
 # Dev TLS: `tls internal` generates a self-signed cert on first start —
 # no cert files needed. Point api.smartdrive.app at 127.0.0.1 in /etc/hosts.
