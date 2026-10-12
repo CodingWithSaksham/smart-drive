@@ -16,6 +16,11 @@ from typing import Any, Literal
 from pydantic import AnyHttpUrl, Field, PostgresDsn, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# One megabyte, for the settings that are expressed in them and applied as byte
+# counts. Named rather than multiplied out at each use, so the two readers of an
+# image's bytes cannot disagree about how big a megabyte is.
+_BYTES_PER_MB = 1024 * 1024
+
 
 def _redacted_dsn(dsn: PostgresDsn) -> str:
     """``postgresql+psycopg://user:**********@host:5432/db`` — safe to log."""
@@ -50,6 +55,16 @@ class Config(BaseSettings):
 
     # Worker
     worker_concurrency: int = Field(default=4, ge=1)
+    # The longest one job may run before this worker gives up on it and lets the
+    # queue decide. Without it a job that never returns holds the batch's
+    # ``gather`` open for ever: ``poll_once`` never returns, the loop never polls
+    # again, and the process keeps answering its metrics port with an "up" alert
+    # that stays green while it consumes nothing. There is no zero: "no bound" is
+    # the state this setting exists to remove. Twice the default visibility
+    # timeout, so the bound is the backstop for a job that never returns rather
+    # than a limit shorter than the window SQS is already measuring — a
+    # deployment that lengthens one should lengthen the other.
+    job_timeout_seconds: int = Field(default=120, ge=1)
     # The level this process's own records are written at, named rather than free
     # text because `logging` accepts the names it defines and nothing else: a
     # deployment that spelled one wrong used to reach the logging call and die
@@ -172,6 +187,24 @@ class Config(BaseSettings):
             f"{self.face_preprocessing_version}+det={self.face_detection_model}"
             f"+jit={self.num_jitters}"
         )
+
+    @property
+    def max_image_size_bytes(self) -> int:
+        """``max_image_size_mb`` as a byte count — the one number the byte caps use.
+
+        Two processes read image bytes and each has a seam for the cap: the
+        signup upload stops reading one byte past the limit, and the storage
+        adapter refuses an object whose declared size is past its own. Both have
+        to be told the *same* number, and they were not: the upload read this
+        setting while the adapter carried a literal no entrypoint ever
+        overrode, so an operator who raised the setting to 50 MB got the API
+        accepting a 30 MB photo that the worker refused — permanently, since an
+        object past the cap is a terminal failure and the message is deleted.
+
+        The conversion lives here, in the setting's own words, so a second place
+        that multiplied by 1024 twice is a place that can disagree with this one.
+        """
+        return self.max_image_size_mb * _BYTES_PER_MB
 
     def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:
         """Redact the DSN's password, so ``repr(config)`` is safe to log."""

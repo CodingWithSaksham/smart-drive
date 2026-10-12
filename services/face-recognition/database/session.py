@@ -7,6 +7,14 @@ global.
 
 ``create_async_engine`` is lazy: it opens no connection until something is
 queried, so an engine can be built before the database is reachable.
+
+Two ceilings are set here, and both are this module's business because this is
+the one place an engine is built: how long a connection attempt may take and how
+long a statement may run. Neither is per call site — an unreachable database and
+a query that never returns are the same problem seen twice, and a caller that has
+to remember to bound its own statement is one that will not. Both are libpq
+connection options, so the driver applies them for every statement on every
+connection and nothing can opt out by accident.
 """
 
 from __future__ import annotations
@@ -29,15 +37,39 @@ from sqlalchemy.ext.asyncio import (
 # enforces a two-second floor: 1 is read as 2.
 CONNECT_TIMEOUT_SECONDS = 3
 
+# The same ceiling for a statement, and for the same reason: a query that never
+# returns holds whatever is awaiting it — a request, a job, the readiness probe
+# — and nothing else in this service bounds one. libpq takes it as a connection
+# option, so it is set here rather than at each call site, and it covers every
+# statement the engine runs including the ones the driver issues itself. The
+# value is a backstop rather than a limit anyone should meet: the slowest
+# statement this service has is a pgvector search over the embedding index,
+# which is milliseconds at any size that fits in this database, so a deployment
+# that ever sees this fire has a lock, a plan or a load problem rather than a
+# query that legitimately takes fifteen seconds. Migrations build their own
+# engine (``migrations/env.py``) and are deliberately not bounded by it: an
+# index build may take as long as it takes.
+STATEMENT_TIMEOUT_SECONDS = 15
 
-def create_engine(dsn: str) -> AsyncEngine:
+
+def create_engine(
+    dsn: str, *, statement_timeout_seconds: int = STATEMENT_TIMEOUT_SECONDS
+) -> AsyncEngine:
     """An engine for ``dsn``, which must name the async driver (psycopg 3).
 
-    ``connect_timeout`` is passed through to libpq, so a connection attempt is
-    bounded at :data:`CONNECT_TIMEOUT_SECONDS` rather than waiting on the
-    operating system's own timeout — see that constant for why.
+    Both ceilings are passed through to libpq, so a connection attempt is
+    bounded at :data:`CONNECT_TIMEOUT_SECONDS` and any statement at
+    ``statement_timeout_seconds`` — see those constants for why. The statement
+    timeout is a parameter so that a caller with a genuinely slow statement can
+    raise it, and so that a test can lower it far enough to watch it fire.
     """
-    return create_async_engine(dsn, connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS})
+    return create_async_engine(
+        dsn,
+        connect_args={
+            "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+            "options": f"-c statement_timeout={statement_timeout_seconds * 1000}",
+        },
+    )
 
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

@@ -257,10 +257,27 @@ async def _finish_job(
     the row durable rather than pending — the same rule the registration follows.
     There is deliberately no function here that writes ``processing``: that state
     is only ever the result of a claim, which is what carries the staleness rule.
+
+    The write only lands while the row is still ``processing``, which is what
+    keeps two workers from contradicting each other about one job. A job whose
+    pipeline outlives the visibility window is claimed a second time — that is
+    what the window is for — so both workers can reach this statement, and a
+    result has been published by both by the time either gets here. An
+    unconditional update would keep whichever landed last, so the ledger could
+    end up holding ``failed`` for a job another worker's ``completed`` was
+    published for, and a redelivery would be judged against a state that
+    contradicts what Events was told. Fenced, the first terminal write wins:
+    the row is terminal from then on, and the second worker's write is refused.
+
+    A refused write is not a failure to report. It means the row is already
+    terminal — someone has published a result for this job — so the caller's
+    message is still a delivery whose work is done, and acknowledging it stays
+    right. Nothing here returns how many rows were written: the rule is "the
+    row is terminal when this returns", and that holds either way.
     """
     await session.execute(
         update(ProcessedJob)
-        .where(ProcessedJob.job_key == job_key)
+        .where(ProcessedJob.job_key == job_key, ProcessedJob.status == JobStatus.PROCESSING)
         .values(status=status, result_id=result_id, completed_at=func.now())
     )
     await session.commit()

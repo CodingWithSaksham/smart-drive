@@ -155,21 +155,25 @@ def _parse_reference(storage_reference: str) -> tuple[str, str]:
     """The bucket and key a reference names, or a permanent refusal.
 
     A reference is caller text and may carry a credential: ``s3://KEY:SECRET@bucket/key``
-    parses with the pair in its netloc, so nothing from the reference is echoed
-    into the failure or the log record — the reason is named and the value is not.
-    The allow-list is checked against the whole netloc, so a reference with
-    userinfo in it is refused here rather than having a part of it read as a
-    bucket. A reference ``urlparse`` refuses to split — an unbalanced bracket in
-    the netloc is one — is refused here too, and its exception is dropped rather
-    than chained for the same reason: one of its messages quotes the netloc
-    verbatim.
+    puts the pair where the bucket belongs, so nothing from the reference is
+    echoed into the failure or the log record — the reason is named and the value
+    is not. The bucket is taken literally, which is what makes the allow-list
+    check below a statement about the name that is actually requested: there is
+    no normalisation between the check and the call, so nothing a caller writes
+    can be read one way here and another way there. A reference ``urlparse``
+    refuses to split — an unbalanced bracket in the netloc is one — is refused
+    here too, and its exception is dropped rather than chained for the same
+    reason: one of its messages quotes the netloc verbatim.
     """
     if not storage_reference.startswith("s3://"):
         logger.error("Unsupported storage reference format. Only s3:// is supported.")
         raise InvalidReference("Unsupported storage reference format.")
 
     try:
-        parsed = urlparse(storage_reference)
+        # Asked only so that text no URL parser can split is refused as
+        # unparseable. Nothing below reads the result: the parse it would offer
+        # cannot express the key (see the note on the key itself).
+        urlparse(storage_reference)
     except ValueError:
         # The parser's own refusal is this module's class of failure: text that
         # will not parse now will not parse on a redelivery either, so it is
@@ -178,10 +182,19 @@ def _parse_reference(storage_reference: str) -> tuple[str, str]:
         # netloc is where a reference's userinfo lives.
         logger.error("The storage reference could not be parsed.")
         raise InvalidReference("Unparseable storage reference.") from None
-    bucket = parsed.netloc
-    # Only the first slash separates the bucket from the key; the key itself
-    # is taken literally (like the AWS CLI), so no percent-decoding.
-    key = parsed.path.removeprefix("/")
+
+    # The bucket is the text up to the first slash; the key is everything after
+    # it, taken literally (like the AWS CLI), so no percent-decoding. That one
+    # split is the whole rule, and it is deliberately not `parsed.path`:
+    # ``urlparse`` splits a query (``?``) and a fragment (``#``) off the path
+    # and strips tabs and newlines out of it, while an object key may legally
+    # contain any of those — the contract that carries it refuses only a scheme.
+    # A key taken from ``parsed.path`` is therefore cut at the first such
+    # character and the fetch targets a *different* object than the message
+    # named, silently: `events/1/photo@2x.jpg?raw` would become
+    # `events/1/photo@2x.jpg`. Only the first slash separates bucket from key,
+    # so a key that begins with one — `s3://bucket//nested/image.jpg` — keeps it.
+    bucket, _, key = storage_reference[len("s3://") :].partition("/")
 
     if not bucket or not key:
         logger.error("The storage reference names no bucket, or no key.")

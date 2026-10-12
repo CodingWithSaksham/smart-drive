@@ -220,8 +220,17 @@ def _checked_faces(faces: list[DetectedFace]) -> list[DetectedFace]:
         if not np.isfinite(vector).all():
             raise InvalidEmbeddingError("the engine returned a non-finite embedding")
         # A zero vector has no direction, so cosine distance against it is
-        # undefined: the index must never hold one.
-        if not vector.any():
+        # undefined: the index must never hold one. The check is on the value
+        # the column will hold, float32 — not on the float64 the numbers arrived
+        # as — because a vector whose elements all underflow on that cast is a
+        # zero vector as far as pgvector is concerned, and cosine distance
+        # against it is NaN, which the matcher then drops without a word.
+        # `not vector.any()` on the float64 misses exactly that case (measured:
+        # `float64(1e-50) != 0` while `float32(1e-50) == 0`), which is why the
+        # test runs after the cast — the same rule
+        # ``indexer.inference._checked_vector`` applies before it normalises.
+        stored = vector.astype(np.float32)
+        if not stored.any():
             raise InvalidEmbeddingError("the engine returned a zero-norm embedding")
 
     return faces

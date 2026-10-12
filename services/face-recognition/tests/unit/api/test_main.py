@@ -788,12 +788,34 @@ async def test_the_lifespan_builds_the_process_singletons(built_engine: StubEngi
         assert isinstance(app.state.session_factory, async_sessionmaker)
         assert isinstance(app.state.face_engine, StubEngine)
         assert isinstance(app.state.storage, S3Storage)
+        # The byte cap is the deployment's setting, not the adapter's own default.
+        assert app.state.storage.max_size_bytes == config.max_image_size_bytes
         assert isinstance(app.state.jwks, JWKSProvider)
         assert built_engine.initialized is True
         assert built_engine.arguments == {
             "detection_model": config.face_detection_model,
             "num_jitters": config.num_jitters,
         }
+
+
+async def test_the_lifespan_bounds_storage_by_the_configured_image_size(
+    built_engine: StubEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The storage adapter is handed the deployment's cap, not a literal of its own.
+
+    The setting this runs with is deliberately not the one that ships: the
+    adapter's own default and ``MAX_IMAGE_SIZE_MB``'s default are the same
+    number, so a test that compared the two as they are would pass whether the
+    entrypoint read the configuration or not. The deployment's number is the one
+    that decides — the worker is handed the same setting, and an object the API
+    accepts must be an object the worker will fetch.
+    """
+    tuned = config.model_copy(update={"max_image_size_mb": 3})
+    monkeypatch.setattr(main, "config", tuned)
+    app = FastAPI()
+
+    async with main.lifespan(app):
+        assert app.state.storage.max_size_bytes == 3 * _BYTES_PER_MB
 
 
 async def test_the_lifespan_fails_startup_when_the_face_model_will_not_load(

@@ -10,6 +10,12 @@ reading, the decode and the pixel cap come next, and the engine is not reached
 until the bytes are known to be an image of an acceptable size — a rejected
 upload costs one read, not a detection pass.
 
+The two expensive steps are blocking calls into C — ``cv2.imdecode`` and dlib's
+detector — and this module runs both on a thread rather than on the event loop.
+This process answers the deployment's probes on that loop, and a registration
+that held it would make every other request wait for one photo, including the
+probe whose timeout can restart the container.
+
 Nothing here belongs to a web layer: the flow takes an ``UploadFile`` and a user
 id and answers with a :class:`RegistrationResult`, or raises a
 :class:`SignupError` carrying a machine-readable ``code`` for the route to map.
@@ -22,6 +28,7 @@ reads it, so it is the thing that releases it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -62,8 +69,6 @@ if TYPE_CHECKING:
     from indexer.inference import DetectedFace, InferenceEngine
 
 logger = logging.getLogger(__name__)
-
-_BYTES_PER_MB = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -112,8 +117,17 @@ async def register_face(
     """
     try:
         data = await _read_within_limit(upload, settings)
-        image = _decode_rgb(data, settings)
-        face = _one_face(engine, image)
+        # Both of the calls below block, and neither yields: `cv2.imdecode` runs
+        # a decoder and dlib runs a detector, both in C, on this thread until
+        # they finish. Left on the event loop they would stop this process from
+        # doing anything else — including answering ``/healthz`` and ``/ready``,
+        # which the deployment probes with a ten-second timeout, so a large
+        # photo could get the container restarted while it was being decoded,
+        # mid-write. They run on a thread for the reason the consumer already
+        # does the same work that way (``indexer/sqs.py``): a slow photo must not
+        # stop the process from taking the next one.
+        image = await asyncio.to_thread(_decode_rgb, data, settings)
+        face = await asyncio.to_thread(_one_face, engine, image)
         embedding = _checked_embedding(face.embedding)
         await _store(session, user_id, embedding, settings)
     finally:
@@ -134,9 +148,10 @@ async def _read_within_limit(upload: UploadFile, settings: Config) -> bytes:
     The bound is what makes the size check a refusal rather than a measurement:
     an upload of several gigabytes is never pulled into memory to be told it is
     too big, and the single byte read past the limit is enough to know it is
-    over.
+    over. The number is ``Config.max_image_size_bytes`` — the same one the
+    storage adapter is built with, since the worker reads image bytes too.
     """
-    limit = settings.max_image_size_mb * _BYTES_PER_MB
+    limit = settings.max_image_size_bytes
     data = await upload.read(limit + 1)
     if len(data) > limit:
         raise ImageTooLargeError(
@@ -223,7 +238,19 @@ def _checked_embedding(embedding: Any) -> np.ndarray:
     # undefined: the index must never hold one. The engine refuses it at its own
     # boundary for the same reason; this flow cannot assume it was the engine's
     # guard that ran.
-    if not vector.any():
+    #
+    # The check is on the value the column will hold, which is the float32 the
+    # cast below produces — not on the float64 the numbers arrived as. A vector
+    # whose elements all underflow on that cast is stored as an all-zero vector,
+    # and pgvector's cosine distance against one is NaN: every match query
+    # against it returns nothing, silently, forever. `not vector.any()` on the
+    # float64 misses exactly that case (measured: `float64(1e-50) != 0` while
+    # `float32(1e-50) == 0`), so the test runs after the cast. An all-zero
+    # float32 vector *is* a zero-norm one — the sum of its squares is zero in
+    # any precision — which is what makes this the same rule
+    # ``indexer.inference._checked_vector`` applies before it normalises.
+    stored = vector.astype(np.float32)
+    if not stored.any():
         raise InvalidEmbeddingError("the engine returned a zero-norm embedding")
 
     return vector

@@ -16,6 +16,7 @@ import asyncio
 import builtins
 import io
 import logging
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -134,15 +135,17 @@ class StubEngine(InferenceEngine):
     A real engine, minus the model: it is constructed the same way and overrides
     nothing but the two calls that would import dlib. ``detect`` records every
     image it is handed — that record is what the RGB test and the "rejected
-    before the engine ran" assertions read. ``embed`` is not part of this flow:
-    ``detect`` already embeds what it finds, so encoding the same face a second
-    time would be wasted work, and reaching for it is an error rather than a
-    slower path.
+    before the engine ran" assertions read — and the thread it ran on, which is
+    what the test that pins the flow's blocking work off the event loop reads.
+    ``embed`` is not part of this flow: ``detect`` already embeds what it finds,
+    so encoding the same face a second time would be wasted work, and reaching
+    for it is an error rather than a slower path.
     """
 
     faces: list[DetectedFace] = field(default_factory=list)
     failure: Exception | None = None
     images: list[np.ndarray] = field(default_factory=list)
+    threads: list[int | None] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -152,6 +155,7 @@ class StubEngine(InferenceEngine):
 
     def detect(self, image: np.ndarray) -> list[DetectedFace]:
         self.images.append(image)
+        self.threads.append(threading.current_thread().ident)
         if self.failure is not None:
             raise self.failure
         return list(self.faces)
@@ -519,6 +523,46 @@ async def test_the_engine_receives_the_decoded_image_as_rgb(
     assert received[0, 0].tolist() == [200, 20, 30]
 
 
+async def test_the_blocking_work_runs_off_the_event_loop(
+    engine: StubEngine,
+    repository: StubRepository,
+    session: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The decode and the detection run on a thread, not on the loop that serves the probes.
+
+    Both are C calls that do not yield — ``cv2.imdecode`` and dlib's detector —
+    and this process answers ``/healthz`` and ``/ready`` on the same event loop
+    it runs registrations on, with a ten-second probe timeout: work left on the
+    loop makes every other request wait for one photo, and a large upload can
+    get the container restarted while it is being decoded, mid-write. The
+    consumer runs this same work on a thread for the same reason
+    (``indexer/sqs.py``), so the two paths are one rule applied twice.
+
+    The thread is recorded rather than timed. How long the loop was held is a
+    property of the scheduler this test cannot measure without a clock and a
+    flake budget; which thread a call ran on is the fact the fix is about.
+    """
+    loop_thread = threading.current_thread().ident
+    decode_threads: list[int | None] = []
+    real_decode = signup._decode_rgb
+
+    def recording_decode(data: bytes, settings: Config) -> np.ndarray:
+        decode_threads.append(threading.current_thread().ident)
+        return real_decode(data, settings)
+
+    monkeypatch.setattr(signup, "_decode_rgb", recording_decode)
+    engine.faces = [_face(seed=1)]
+
+    await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
+
+    assert decode_threads, "the decode was never reached"
+    assert decode_threads[0] != loop_thread, "the decode ran on the event loop"
+    assert engine.threads, "the detection was never reached"
+    assert engine.threads[0] != loop_thread, "the detection ran on the event loop"
+    assert len(repository.calls) == 1
+
+
 async def test_the_upload_is_closed_when_the_registration_succeeds(
     engine: StubEngine, repository: StubRepository, session: AsyncMock
 ) -> None:
@@ -707,6 +751,34 @@ async def test_a_zero_norm_vector_is_rejected_before_persistence(
     engine.faces = [
         DetectedFace(index=0, bbox=_BOX, embedding=np.zeros(EMBEDDING_DIM, dtype=np.float32))
     ]
+
+    with pytest.raises(InvalidEmbeddingError) as caught:
+        await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
+
+    assert caught.value.code == "invalid_embedding"
+    assert repository.calls == []
+
+
+async def test_a_vector_that_stores_as_all_zeros_is_rejected_before_persistence(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """The guard is on what the column stores — float32 — not on the float64 that arrived.
+
+    Every element of this vector is non-zero as a float64 and zero as the
+    float32 the ``vector(128)`` column holds, so a test written before the cast
+    passes it and the row is stored as an all-zero vector. pgvector's cosine
+    distance against one is NaN, and ``nearest_users`` drops a NaN silently
+    (``row.distance <= max_distance`` is false for it): the registration would
+    succeed and the user would never match anything, with no failed job, no
+    error and no dead-letter entry to say so.
+    """
+    underflowing = np.full(EMBEDDING_DIM, 1e-50)  # float64, as an engine may hand it over
+    # The premise, measured here rather than assumed: this is a vector the
+    # float64 test calls non-zero and the stored value calls zero.
+    assert underflowing.any(), "every element must be non-zero before the cast"
+    assert not underflowing.astype(np.float32).any(), "and all of them must underflow"
+
+    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=underflowing)]
 
     with pytest.raises(InvalidEmbeddingError) as caught:
         await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)

@@ -681,6 +681,47 @@ async def test_a_signal_mid_flight_leaves_the_job_unacknowledged_and_finishes_it
     assert await _drain(aws.sqs, queues.jobs) == []
 
 
+async def test_the_worker_refuses_an_object_past_the_configured_image_size(
+    aws: Clients,
+    queues: Queues,
+    session: AsyncSession,
+    job: JobMessage,
+    tmp_path: Path,
+) -> None:
+    """``MAX_IMAGE_SIZE_MB`` bounds this process's fetch, as it bounds the API's upload.
+
+    One setting, two processes that read image bytes, and each has its own seam
+    for it: the upload stops reading one byte past the limit and the storage
+    adapter refuses an object whose declared size is past its own. When only the
+    upload was wired to the setting, the adapter's own default decided — so an
+    operator who raised the limit got the API accepting a photo this worker then
+    refused *permanently*: an over-large object is a terminal failure, so the
+    message is deleted and the photo is dropped.
+
+    The failure's code is what separates the two halves of the wiring. The object
+    here is over the limit the worker is started with and is not an image at all,
+    so a worker that fetched it would fail the job as undecodable
+    (``invalid_image``); the cap refuses it as ``object_too_large`` before a byte
+    of it is read.
+    """
+    await _upload(aws.s3, job.object_key, b"\x00" * (2 * 1024 * 1024))
+    await _send(aws.sqs, queues.jobs, job)
+
+    async with _worker_process(
+        queues, tmp_path, env_overrides={"MAX_IMAGE_SIZE_MB": "1"}
+    ) as worker:
+        delivered = await _await_result(aws.sqs, queues.results)
+
+    assert delivered is not None, f"the refusal never reached the results queue\n{worker.log()}"
+    result = parse_result_message(delivered["Body"])
+    assert result.status == "failed"
+    assert result.error == "object_too_large", result.error
+
+    row = await _job_row(session, job.job_key)
+    assert row is not None
+    assert row.status is JobStatus.FAILED
+
+
 async def test_a_model_that_will_not_load_exits_non_zero_without_taking_the_job(
     aws: Clients,
     queues: Queues,

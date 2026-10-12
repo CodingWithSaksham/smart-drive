@@ -524,6 +524,40 @@ async def test_a_terminal_row_is_never_claimed_again(
     assert row.completed_at is not None
 
 
+async def test_a_claim_taken_over_cannot_have_its_result_overwritten(
+    session: AsyncSession,
+) -> None:
+    """Two workers of one job must not leave the ledger holding two verdicts.
+
+    A pipeline that outlives the visibility window is claimed a second time —
+    that is what the window is for — so the displaced worker and the one that
+    took the claim over both reach their terminal write, and both have already
+    published a result by then. One says ``completed``, the other ``failed``,
+    and an unconditional update would keep whichever landed last: the ledger
+    would hold a state that contradicts one of the two results Events was sent,
+    and every later delivery would be judged against it. Fenced on the row
+    still being ``processing``, the first terminal write wins and the second
+    is refused.
+    """
+    await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    # The window the first claim was given expires while its pipeline is still
+    # running, and the next delivery takes the claim over.
+    await session.execute(text("UPDATE processed_jobs SET received_at = now() - interval '1 hour'"))
+    await session.commit()
+    assert await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+
+    # Worker B takes the claim over, finishes, and writes its verdict...
+    await mark_job_failed(session, _JOB_KEY, result_id="msg-b")
+    # ...and only then does worker A, which it displaced, write its own.
+    await mark_job_completed(session, _JOB_KEY, result_id="msg-a")
+
+    row = (
+        await session.execute(select(ProcessedJob).where(ProcessedJob.job_key == _JOB_KEY))
+    ).scalar_one()
+    assert row.status is JobStatus.FAILED
+    assert row.result_id == "msg-b"
+
+
 async def test_existing_job_reports_each_state_and_nothing_for_an_unknown_key(
     session: AsyncSession,
 ) -> None:

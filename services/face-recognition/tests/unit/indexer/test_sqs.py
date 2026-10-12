@@ -51,7 +51,7 @@ from s3.storage import AccessDenied, ObjectNotFound, TransientStorageError
 from schemas.messages import SCHEMA_VERSION, JobMessage, Match, parse_result_message
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
 pytestmark = pytest.mark.unit
 
@@ -126,6 +126,52 @@ def _fail_at(
 
 
 # ── Doubles ───────────────────────────────────────────────────────────────────
+
+
+class _Clock:
+    """A monotonic clock the test moves by hand, standing in for ``indexer.sqs``'s.
+
+    The consumer reads ``time.monotonic`` through the stdlib module it imported,
+    so replacing that name *inside the module* leaves asyncio's own reference —
+    and the loop's timers — untouched. Anything the module asks of it that this
+    does not answer is forwarded to the real module.
+    """
+
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """The consumer's clock, moved by hand — see :class:`_Clock`."""
+    clock = _Clock()
+    monkeypatch.setattr(indexer_sqs, "time", clock)
+    return clock
+
+
+def _gap_before_the_claim(monkeypatch: pytest.MonkeyPatch, clock: _Clock, seconds: float) -> None:
+    """Make the time between this delivery's receive and its claim ``seconds``.
+
+    ``parse_job_message`` is one of the steps that really sits in that gap — the
+    others are opening a session and waiting for a concurrency slot — so moving
+    the clock there models the gap without adding a seam to the module for it.
+    """
+    real_parse = indexer_sqs.parse_job_message
+
+    def slow_parse(body: Any) -> Any:
+        clock.now += seconds
+        return real_parse(body)
+
+    monkeypatch.setattr(indexer_sqs, "parse_job_message", slow_parse)
 
 
 class FakeSqsClient:
@@ -204,6 +250,11 @@ class FakeLedger:
     the row has been ``processing`` for longer than the window it is handed, and
     a terminal row is never re-claimed. What the SQL does with the same rules is
     the integration suite's subject.
+
+    ``clock`` is the ledger's own notion of now — ``time.monotonic`` unless a test
+    hands it a hand-moved one, which the tests about the window's anchor do: they
+    are about where a window is measured from, and real microseconds are the
+    difference between the two answers.
     """
 
     def __init__(self, log: list[str]) -> None:
@@ -211,6 +262,7 @@ class FakeLedger:
         self.claims: list[tuple[str, str, str, float]] = []
         self.completed: list[tuple[str, str | None]] = []
         self.failed: list[tuple[str, str | None]] = []
+        self.clock: Callable[[], float] = time.monotonic
         self._log = log
 
     def seed(
@@ -232,7 +284,7 @@ class FakeLedger:
             status=status,
             event_id=event_id,
             photo_id=photo_id,
-            received_at=time.monotonic() - age_seconds,
+            received_at=self.clock() - age_seconds,
         )
 
     async def claim_job(
@@ -248,13 +300,13 @@ class FakeLedger:
         self.claims.append((job_key, event_id, photo_id, stale_after_seconds))
         row = self.rows.get(job_key)
         if row is None:
-            self.rows[job_key] = LedgerRow()
+            self.rows[job_key] = LedgerRow(received_at=self.clock())
             return True
         if row.status is not JobStatus.PROCESSING:
             return False
-        if time.monotonic() - row.received_at <= stale_after_seconds:
+        if self.clock() - row.received_at <= stale_after_seconds:
             return False
-        self.rows[job_key] = LedgerRow()
+        self.rows[job_key] = LedgerRow(received_at=self.clock())
         return True
 
     async def existing_job(self, session: AsyncSession, job_key: str) -> LedgerRow | None:
@@ -403,8 +455,11 @@ def settings() -> Config:
     """Configuration whose values are all distinct from the code's defaults.
 
     Every value the consumer reads is set somewhere a literal would not be: a
-    module that had hard-coded a batch size, a wait, a visibility timeout or a
-    concurrency would fail the assertions below rather than pass on a default.
+    module that had hard-coded a batch size, a wait, a visibility timeout, a
+    concurrency or a job bound would fail the assertions below rather than pass
+    on a default. The bound is nine seconds rather than the default's two
+    minutes so that no test here runs under a clock it cannot see; the test that
+    watches the bound fire lowers it again, to one.
     """
     return Config(
         sqs_job_queue_url="http://localhost:4566/000000000000/jobs-under-test",
@@ -413,6 +468,7 @@ def settings() -> Config:
         sqs_wait_time_seconds=7,
         sqs_visibility_timeout_seconds=11,
         worker_concurrency=2,
+        job_timeout_seconds=9,
         match_max_distance=0.6,
         match_neighbours=5,
         s3_allowed_buckets=[_BUCKET],
@@ -989,7 +1045,12 @@ async def test_a_job_still_in_flight_elsewhere_is_left_on_the_queue(
     assert client.deleted == []
     assert client.sent == []
     assert storage.references == []
-    assert ledger.claims == [(_JOB_KEY, _EVENT_ID, _PHOTO_ID, 11.0)]
+    # The window is the deployment's visibility timeout, not the code's default
+    # of 60 — read now from the configuration rather than as a literal, and
+    # reduced by the gap between this delivery's receive and its claim (the
+    # tests above pin that arithmetic exactly).
+    ((_, _, _, window),) = ledger.claims
+    assert window == pytest.approx(11.0, abs=0.5)
 
 
 async def test_a_skipped_in_flight_delivery_at_the_redrive_limit_is_a_dlq_event(
@@ -1056,9 +1117,72 @@ async def test_an_in_flight_row_older_than_the_visibility_window_is_reprocessed(
 
     await consumer.poll_once()
 
-    assert ledger.claims == [(_JOB_KEY, _EVENT_ID, _PHOTO_ID, 11.0)]
+    assert ledger.claims[0][:3] == (_JOB_KEY, _EVENT_ID, _PHOTO_ID)
+    assert ledger.claims[0][3] == pytest.approx(11.0, abs=0.5)
     assert len(client.sent) == 1
     assert client.deleted == ["rh-1"]
+
+
+async def test_a_redelivery_one_visibility_window_after_the_receive_is_claimed(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The instant SQS may redeliver is the instant the claim must stop protecting the job.
+
+    SQS measures the visibility window from the receive; the claim is written
+    later — a parse, a session, and in a wide batch a wait for a slot — so a
+    window measured from the claim runs long by that gap. A redelivery arriving
+    exactly one window after the receive then finds a row that still looks
+    fresh, is refused as "in flight", and spends one of the deliveries the
+    redrive policy allows; at an even ``maxReceiveCount`` the last delivery is
+    spent here and the job never runs again.
+
+    The row is seeded exactly one window old at the moment this delivery claims
+    it, and the gap is moved by hand: real microseconds are the whole difference
+    between the two rules, so a test that let them be real would be a coin flip
+    rather than a test.
+    """
+    ledger.clock = clock.monotonic
+    _gap_before_the_claim(monkeypatch, clock, seconds=0.75)
+    ledger.seed(_JOB_KEY, JobStatus.PROCESSING, age_seconds=11.0 - 0.75)
+    client.script([_message(_body(), receive_count=2)])
+
+    await consumer.poll_once()
+
+    ((job_key, event_id, photo_id, window),) = ledger.claims
+    assert (job_key, event_id, photo_id) == (_JOB_KEY, _EVENT_ID, _PHOTO_ID)
+    # The visibility timeout less the gap: the window SQS is measuring, anchored
+    # where SQS anchors it. The literal 11.0 is the settings fixture's.
+    assert window == pytest.approx(11.0 - 0.75)
+    # And the claim is taken, which is what the arithmetic is for: the redelivery
+    # runs the job rather than being turned away as someone else's.
+    assert len(client.sent) == 1
+    assert client.deleted == ["rh-1"]
+
+
+async def test_a_claim_made_past_the_visibility_window_protects_nothing(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message that waited longer than the window for a slot has no protection left.
+
+    SQS's window started when it handed the message over, which is *before* that
+    wait, so by the time this claim is written SQS is already entitled to
+    redeliver it. The window handed on is zero rather than negative — the same
+    statement, without an interval that runs backwards.
+    """
+    _gap_before_the_claim(monkeypatch, clock, seconds=20.0)
+    client.script([_message(_body())])
+
+    await consumer.poll_once()
+
+    assert ledger.claims[0][3] == 0.0
 
 
 async def test_the_claim_is_taken_before_the_photo_is_fetched(
@@ -1378,6 +1502,63 @@ async def test_detection_runs_off_the_event_loop(
 
     assert detector.threads
     assert all(ident != loop_thread for ident in detector.threads)
+
+
+async def test_a_job_that_never_returns_is_abandoned_and_the_poll_returns(
+    client: FakeSqsClient,
+    storage: StubStorage,
+    engine: object,
+    sessions: StubSessionFactory,
+    detector: StubDetector,
+    matcher: StubMatcher,
+    settings: Config,
+) -> None:
+    """One job cannot hold the batch open: the bound is what keeps this worker receiving.
+
+    A batch is one ``gather``, so a job that never comes back would leave
+    ``poll_once`` — and the loop above it — waiting for ever. The process would
+    go on answering its metrics port while consuming nothing, and no alert would
+    move: the scrape target's ``up`` stays green, and ``stop`` cannot interrupt a
+    job, being a flag read between polls. Under the bound the job is abandoned,
+    nothing is published for it and nothing is acknowledged, and the next poll
+    happens.
+
+    The bound here is one second against a retrieval that would sleep thirty, so
+    the assertion is about the poll returning rather than about a stopwatch.
+    """
+    consumer = JobConsumer(
+        client=client,
+        settings=settings.model_copy(update={"job_timeout_seconds": 1}),
+        storage=storage,
+        engine=engine,
+        session_factory=sessions,
+    )
+    storage.delay = 30.0
+    client.script([_message(_body())], [])
+
+    started = time.monotonic()
+    assert await consumer.poll_once() == 1
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 5.0, f"the poll waited {elapsed:.1f}s for a job bound at 1s"
+    assert consumer.counters.retried == 1
+    assert client.sent == [], "a job nobody finished must not be reported as done"
+    assert client.deleted == [], "and its message stays for redelivery"
+    # Still receiving: the loop's next poll is served from the queue.
+    assert await consumer.poll_once() == 0
+
+
+def test_a_timed_out_job_has_a_category_of_its_own_and_is_retryable() -> None:
+    """``job_timeout``, not ``unclassified_error``: the bound is anticipated.
+
+    An operator reading the failure split needs to know how often the bound is
+    what ended a job — that is the number that says the bound is too short, or a
+    dependency is too slow — and a job that ran out of time is worth another
+    delivery for the same reason an inference failure is.
+    """
+    assert indexer_sqs.classify_failure(TimeoutError()) == indexer_sqs.Failure(
+        "job_timeout", permanent=False
+    )
 
 
 def test_each_job_is_published_through_its_own_publisher_object(consumer: JobConsumer) -> None:

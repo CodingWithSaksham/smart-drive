@@ -94,6 +94,19 @@ def test_image_limits_are_positive(field: str, expected: int) -> None:
     assert limit == expected
 
 
+def test_the_image_size_limit_is_the_same_number_in_bytes() -> None:
+    """The API's upload and the worker's fetch are bounded by one setting.
+
+    Both read image bytes and both apply a cap; the cap is expressed here once so
+    the two cannot be given different numbers, which is exactly what happened
+    when the storage adapter carried its own literal.
+    """
+    cfg = build_config(max_image_size_mb=50)
+
+    assert cfg.max_image_size_bytes == 50 * 1024 * 1024
+    assert build_config().max_image_size_bytes == 20 * 1024 * 1024
+
+
 def test_secret_settings_are_secret_and_absent_from_repr() -> None:
     cfg = build_config(b2_secret_access_key="application-key-value")  # noqa: S106
 

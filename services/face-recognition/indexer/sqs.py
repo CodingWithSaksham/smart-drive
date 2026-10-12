@@ -80,6 +80,20 @@ pushed to a thread, so a batch of slow photos does not stop the consumer from
 receiving. Both are configuration, never literals: the batch size, the long-poll
 wait and the visibility timeout all come from ``config``.
 
+**The visibility timeout is used as SQS uses it.** SQS measures the window that
+decides when a message comes back from the instant it handed the message over,
+and the claim this consumer writes is stamped later than that by however long the
+message spent waiting for its turn. The window the claim gets is therefore the
+visibility timeout *less that gap* (:func:`_staleness_window`), so a delivery SQS
+is allowed to make is one the claim allows too — rather than one that is turned
+away as "in flight", spends a delivery attempt, and at an even
+``maxReceiveCount`` is never made again at all.
+
+**One job cannot stop the consumer.** Each job runs under ``job_timeout_seconds``
+(:meth:`JobConsumer._handle`), because a batch is one ``gather``: a job that never
+returns would leave this process polling nothing while its metrics port went on
+answering and its scrape target stayed green.
+
 The counters on :class:`JobConsumer` are what an operator watches — messages
 received, results published, duplicates acknowledged, jobs deferred for
 redelivery, jobs refused outright, deliveries that reached their last attempt,
@@ -203,6 +217,13 @@ def classify_failure(exc: BaseException) -> Failure:
     than the photo, and a retry may well succeed. ``IncompatibleVectorError`` is
     permanent: no redelivery changes which vectors are stored.
 
+    ``TimeoutError`` is named for the same reason and with the same polarity: it
+    is what the per-job bound raises (:meth:`JobConsumer._handle`), and like
+    inference it says something about this attempt rather than about the photo —
+    a job that timed out on a loaded worker may finish on an idle one. The name
+    is distinct so that an operator can see how often the bound is what ended a
+    job, rather than reading it as an unclassified failure.
+
     Everything that is not recognised is transient, which is the stance
     ``s3/storage.py`` documents for the same reason — a permanent mark would
     discard the photo silently, while a retry that cannot succeed ends in the
@@ -212,6 +233,8 @@ def classify_failure(exc: BaseException) -> Failure:
         return Failure("incompatible_vector", permanent=True)
     if isinstance(exc, InferenceError):
         return Failure("inference_error", permanent=False)
+    if isinstance(exc, TimeoutError):
+        return Failure("job_timeout", permanent=False)
     if isinstance(exc, (ResultTooLargeError, StorageError, PipelineError)):
         return Failure(exc.code, permanent=exc.permanent)
     if isinstance(exc, SQLAlchemyError):
@@ -347,10 +370,11 @@ class JobConsumer:
         with a batch larger than that bound its later messages wait for a slot
         with their visibility already running. That is safe — a message waiting
         here is not claimed, so a redelivery of it is simply handled by whichever
-        worker claims it first — but it costs delivery attempts: the deployment
-        should keep ``sqs_visibility_timeout_seconds`` above the time a whole
-        batch takes, or a message can spend every delivery it is allowed without
-        a worker ever starting it.
+        worker claims it first — but it costs delivery attempts, and the claim's
+        staleness window is what pays for it: see :func:`_staleness_window`,
+        which measures the window from the instant below rather than from the
+        claim, so a message that waited for a slot is not protected past the
+        moment SQS may redeliver it.
         """
         response = await self._client.receive_message(
             QueueUrl=self._queue_url,
@@ -359,14 +383,20 @@ class JobConsumer:
             VisibilityTimeout=self._settings.sqs_visibility_timeout_seconds,
             AttributeNames=[_RECEIVE_COUNT_ATTRIBUTE, _SENT_TIMESTAMP_ATTRIBUTE],
         )
+        # The instant SQS started each message's visibility window, as this
+        # process saw it: one reading for the batch, because they were handed
+        # over together. Everything in a message's claim that happens after this
+        # — the parse, the session, the wait for a slot — is inside the gap the
+        # window is reduced by.
+        received_at = time.monotonic()
         messages = response.get("Messages") or []
         self.counters.received += len(messages)
         _observe_queue_age(messages)
         if messages:
-            await asyncio.gather(*(self._handle(message) for message in messages))
+            await asyncio.gather(*(self._handle(message, received_at) for message in messages))
         return len(messages)
 
-    async def _handle(self, message: Mapping[str, Any]) -> None:
+    async def _handle(self, message: Mapping[str, Any], received_at: float) -> None:
         """Run one message under the concurrency bound, and never let it raise.
 
         The catch-all is deliberate: one job's failure must not take down the
@@ -380,10 +410,28 @@ class JobConsumer:
         That is what makes this clause's DLQ event honest — a failure arriving
         here happened before anything was announced for the job, so a delivery at
         the redrive limit is one redrive will collect with nobody told.
+
+        **The job is bounded in time, and that bound is what keeps this consumer
+        receiving.** A job that never returns would hold the batch's ``gather``
+        open for ever, so ``poll_once`` would never return and ``run`` would
+        never poll again: the process keeps answering its metrics port, the
+        scrape target's ``up`` alert stays green, and nothing it says names the
+        stall — ``stop`` cannot help either, being a flag read between polls.
+        ``job_timeout_seconds`` is that bound, and the failure it produces is
+        classified like any other: the message is left for redelivery, the claim
+        stays where it is (stale in its own time, and re-claimable then), and a
+        delivery at the redrive limit is counted as the DLQ event it is. Work
+        already handed to a thread cannot be interrupted, so a detection that
+        timed out finishes into a result nobody reads; what the bound buys is
+        that this process starts its next poll.
+
+        ``received_at`` is the instant this batch was received, carried to the
+        claim because that is where the window SQS measures starts.
         """
         async with self._jobs:
             try:
-                await self._process(message)
+                async with asyncio.timeout(self._settings.job_timeout_seconds):
+                    await self._process(message, received_at)
             except Exception as exc:
                 failure = classify_failure(exc)
                 self.counters.retried += 1
@@ -396,7 +444,7 @@ class JobConsumer:
                 )
                 await self._note_if_last_delivery(message, failure.code)
 
-    async def _process(self, message: Mapping[str, Any]) -> None:
+    async def _process(self, message: Mapping[str, Any], received_at: float) -> None:
         """From a queue message to whatever it deserves: a result, or redelivery."""
         body = message.get("Body")
         if not isinstance(body, (str, bytes)):
@@ -446,7 +494,9 @@ class JobConsumer:
                     job.job_key,
                     job.event_id,
                     job.photo_id,
-                    stale_after_seconds=self._settings.sqs_visibility_timeout_seconds,
+                    stale_after_seconds=_staleness_window(
+                        self._settings.sqs_visibility_timeout_seconds, received_at
+                    ),
                 )
                 if not claimed:
                     await self._settle_duplicate(session, message, job)
@@ -854,6 +904,42 @@ class JobConsumer:
             _receive_count(message),
             _bounded(job_key) if job_key is not None else "an unparsed message",
         )
+
+
+def _staleness_window(visibility_timeout: float, received_at: float) -> float:
+    """The window a claim is handed, measured from the receive rather than the claim.
+
+    ``claim_job`` stamps the row when it runs and judges the next delivery's
+    against the window it is given, and SQS measures that same window from the
+    moment it *handed the message over* — earlier than the claim by everything in
+    between: the parse, opening a session, and, in a batch wider than
+    ``worker_concurrency``, the wait for a slot. Passing the whole visibility
+    timeout therefore measures a later window than the one SQS enforces, and a
+    claim written ``d`` after the receive still looks fresh at ``receive + T``.
+    That is the exact instant SQS may redeliver the message, so the redelivery
+    is refused as "someone else is on it" and spends one of the deliveries the
+    redrive policy allows; at an even ``maxReceiveCount`` the last delivery is
+    spent that way, no terminal result is ever published, and the DLQ alarm
+    fires carrying a code that is not the failure.
+
+    The measured gap is subtracted, rather than the window being widened by a
+    margin, and the choice is about what the gap can be. It is not a constant:
+    the wait for a concurrency slot is part of it, which in a batch of slow
+    photos is seconds, so any constant small enough to be safe is one the gap
+    can exceed — and one large enough to cover the worst case would keep a dead
+    worker's claim alive far past the moment SQS redelivered its message. The
+    gap measured here is the one that actually happened, taken from this
+    process's monotonic clock, so it is a duration rather than an instant and
+    cannot be skewed by a clock that disagrees with the database's; the
+    comparison itself still happens in the SQL, between the row's ``received_at``
+    and PostgreSQL's own ``now()``, which is what stops a worker from declaring
+    another's fresh claim abandoned.
+
+    Clamped at zero, because a gap longer than the window means SQS is already
+    entitled to redeliver this message: such a claim protects nothing, and a
+    negative window would say the same thing less clearly.
+    """
+    return max(0.0, visibility_timeout - (time.monotonic() - received_at))
 
 
 def _correlation_of(job: JobMessage) -> tuple[str, str, str]:

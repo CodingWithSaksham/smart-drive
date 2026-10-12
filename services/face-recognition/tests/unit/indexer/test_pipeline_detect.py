@@ -393,6 +393,30 @@ def test_a_zero_embedding_fails_the_job(engine: StubEngine, settings: Config) ->
         detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
 
 
+def test_an_embedding_that_stores_as_all_zeros_fails_the_job(
+    engine: StubEngine, settings: Config
+) -> None:
+    """The check is on the stored value — float32 — not on the float64 that arrived.
+
+    Every element here is non-zero as a float64 and zero as the float32 the
+    ``vector(128)`` column holds, so a check made before the cast calls it a
+    usable vector. Stored, it is an all-zero one: pgvector's cosine distance
+    against it is NaN, and the matcher drops a NaN without a word, so every face
+    would silently match nobody.
+    """
+    underflowing = np.full(EMBEDDING_DIM, 1e-50)  # float64, as an engine may hand it over
+    # The premise, measured here rather than assumed.
+    assert underflowing.any(), "every element must be non-zero before the cast"
+    assert not underflowing.astype(np.float32).any(), "and all of them must underflow"
+
+    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=underflowing)]
+
+    with pytest.raises(InvalidEmbeddingError) as caught:
+        detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
+
+    assert caught.value.code == "invalid_embedding"
+
+
 def test_an_embedding_that_is_not_a_vector_fails_the_job(
     engine: StubEngine, settings: Config
 ) -> None:

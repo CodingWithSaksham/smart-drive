@@ -37,7 +37,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     )
     face_engine.initialize()
     app.state.face_engine = face_engine
-    app.state.storage = S3Storage()
+    app.state.storage = S3Storage(max_size_bytes=config.max_image_size_bytes)
     app.state.jwks = JWKSProvider(str(config.jwks_url))
 
     yield

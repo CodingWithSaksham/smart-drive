@@ -30,11 +30,12 @@ from alembic import command
 from alembic.config import Config as AlembicConfig
 from sqlalchemy import create_engine as create_sync_engine
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from config import config
 from database.models import UserFaceEmbedding
 from database.repositories import IncompatibleVectorError, nearest_users, upsert_embedding
-from database.session import create_engine, create_session_factory
+from database.session import STATEMENT_TIMEOUT_SECONDS, create_engine, create_session_factory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -352,3 +353,51 @@ async def test_rows_all_beyond_max_distance_return_no_matches(session: AsyncSess
     await register(session, uuid4(), OPPOSITE)
 
     assert await matches(session, max_distance=0.5) == []
+
+
+# ── the engine's ceilings ─────────────────────────────────────────────────────
+
+
+async def test_a_statement_that_outlives_the_timeout_is_cut_off(engine: AsyncEngine) -> None:
+    """Every statement the engine runs is bounded, and the bound reaches the driver.
+
+    A query that never returns holds whatever is awaiting it — a request, a job,
+    the readiness probe — and nothing else in this service bounds one. The
+    ceiling is a libpq connection option, so it is applied by the driver to every
+    statement on every connection rather than remembered at each call site; what
+    this measures is that it is really on the wire, not that a keyword was
+    passed. The failure is a ``SQLAlchemyError``, which is the class the worker
+    classifies as transient: the message goes back on the queue rather than being
+    dropped by a job that could not finish.
+
+    The engine is built with a one-second ceiling against a three-second sleep,
+    so the assertion costs a second instead of the fifteen the shipped default
+    would need.
+    """
+    bounded = create_engine(str(config.postgres_dsn), statement_timeout_seconds=1)
+    try:
+        async with bounded.connect() as connection:
+            with pytest.raises(SQLAlchemyError, match="statement timeout"):
+                await connection.execute(text("SELECT pg_sleep(3)"))
+    finally:
+        await bounded.dispose()
+
+
+async def test_the_engine_the_service_builds_carries_the_timeout(
+    engine: AsyncEngine,
+) -> None:
+    """The shipped ceiling is on by default, because both entrypoints build bare engines.
+
+    ``main.lifespan`` and ``worker._serve_jobs`` both call ``create_engine(dsn)``
+    with no ceiling of their own, so a default here is not a convenience: it is
+    the only thing standing between a hung statement and a worker that never
+    polls again. Read back from the connection's own settings rather than from
+    the argument that produced it.
+    """
+    async with engine.connect() as connection:
+        setting = await connection.scalar(
+            text("SELECT setting FROM pg_settings WHERE name = 'statement_timeout'")
+        )
+
+    assert setting == str(STATEMENT_TIMEOUT_SECONDS * 1000)
+    assert setting != "0", "zero is no timeout at all"

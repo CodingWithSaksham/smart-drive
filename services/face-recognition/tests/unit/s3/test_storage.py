@@ -240,17 +240,37 @@ async def test_client_is_configured_for_backblaze_b2(storage, s3_mocks):
     assert kwargs["config"].s3 == {"addressing_style": "path"}
 
 
-async def test_download_image_preserves_leading_slash_in_key(storage, s3_mocks):
-    # In s3://bucket//key only the first slash separates bucket from key, so the
-    # key here is "/nested/image.jpg" — lstrip("/") would have requested the wrong object.
+@pytest.mark.parametrize(
+    ("reference", "key"),
+    [
+        # Only the first slash separates bucket from key, so the key here is
+        # "/nested/image.jpg" — lstrip("/") would have requested the wrong object.
+        pytest.param("s3://my-bucket//nested/image.jpg", "/nested/image.jpg", id="doubled-slash"),
+        # urlparse splits a query off the path, and the contract carrying the key
+        # refuses nothing but a scheme: these are keys a producer may send.
+        pytest.param("s3://my-bucket/events/1/p.jpg?raw=1", "events/1/p.jpg?raw=1", id="query"),
+        pytest.param("s3://my-bucket/events/1/p#1.jpg", "events/1/p#1.jpg", id="fragment"),
+        pytest.param("s3://my-bucket/events/1/a\tb.jpg", "events/1/a\tb.jpg", id="tab"),
+    ],
+)
+async def test_the_key_is_everything_after_the_bucket_taken_literally(
+    storage, s3_mocks, reference, key
+):
+    """The key is what the message named, character for character.
+
+    ``urlparse`` does not merely split the query and the fragment off the path —
+    it strips tabs and newlines out of it too — so a key read back out of
+    ``parsed.path`` is cut at the first such character and the fetch silently
+    targets a *different* object than the message named. Only the first slash
+    separates the bucket from the key, which is what keeps a key that begins
+    with one intact.
+    """
     s3_mocks.client.head_object.return_value = {"ContentLength": 50}
     s3_mocks.client.get_object.return_value = {"Body": _body(b"image_data")}
 
-    await storage.download_image("s3://my-bucket//nested/image.jpg")
+    await storage.download_image(reference)
 
-    s3_mocks.client.head_object.assert_awaited_once_with(
-        Bucket="my-bucket", Key="/nested/image.jpg"
-    )
+    s3_mocks.client.head_object.assert_awaited_once_with(Bucket="my-bucket", Key=key)
 
 
 # --- one class per trigger, each with the polarity the consumer acts on -------

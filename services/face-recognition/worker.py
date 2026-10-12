@@ -225,7 +225,11 @@ async def _serve_jobs() -> int:
             consumer = JobConsumer(
                 client=client,
                 settings=config,
-                storage=S3Storage(),
+                # The byte cap is the deployment's ``MAX_IMAGE_SIZE_MB``, the same
+                # setting the API's upload is bounded by — an object past it is a
+                # terminal failure, so a worker that carried a literal of its own
+                # would refuse photos this deployment had said were acceptable.
+                storage=S3Storage(max_size_bytes=config.max_image_size_bytes),
                 engine=engine,
                 session_factory=create_session_factory(database),
             )

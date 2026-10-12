@@ -42,6 +42,27 @@ class JWKSProvider:
     every test read it from there, so a test hands over its own provider instead
     of patching module state. Nothing is fetched until the first token arrives,
     which lets the service start before auth-service does.
+
+    Two things about a cache of *signing keys* are decisions rather than details,
+    and both are about what the failure looks like to a caller whose token may be
+    perfectly good.
+
+    **A key that is not in the cached document is a miss, and a miss refetches.**
+    The TTL alone would leave a rotation invisible for its whole length: the
+    document would be fresh, the new ``kid`` would be absent, and every request
+    signed with the new key would be answered "invalid token" — a credential
+    verdict about a credential that is fine. The refetch is behind a cooldown
+    armed before the fetch, so a flood of such requests collapses into one call
+    to auth-service instead of one call each.
+
+    **A keyless token against a document holding more than one key is an
+    availability failure, not a bad token.** Auth's tokens carry no ``kid``, so
+    the key can only be chosen when the document holds exactly one; during a
+    rotation overlap it holds two, and there is no way to tell which signed the
+    token. The answer is :class:`JWKSUnavailableError` — 503, "try again", which
+    is true — rather than a 401 telling the client its token is bad when nothing
+    about the token was checked. The next fetch after the overlap ends recovers
+    on its own, so this is a window, not a state to be repaired by hand.
     """
 
     def __init__(
@@ -58,6 +79,7 @@ class JWKSProvider:
         self._keys: dict[str, RSAPublicKey] = {}
         self._fetched_at = 0.0
         self._fail_until = 0.0
+        self._refetch_after = 0.0
 
     async def _fetch(self) -> None:
         try:
@@ -78,11 +100,38 @@ class JWKSProvider:
         self._keys = keys
         self._fetched_at = time.monotonic()
 
+    async def _refetch_for(self, kid: str) -> RSAPublicKey | None:
+        """One refetch for a key the cached document does not hold, or ``None``.
+
+        Called on a miss, which is what a rotation looks like from here: the
+        signer is using a key this process has not seen, and the cached document
+        — still fresh by TTL — will not grow it. The cooldown is armed *before*
+        the await, so the requests that arrive while one refetch is in flight
+        wait for its answer instead of starting their own.
+
+        A refetch that cannot reach auth-service raises
+        :class:`JWKSUnavailableError`, as :meth:`_fetch` does everywhere else: no
+        key was checked, so nothing has been said about the token either way.
+        """
+        now = time.monotonic()
+        if now < self._refetch_after:
+            return None
+        self._refetch_after = now + _FAILURE_BACKOFF_SECONDS
+        await self._fetch()
+        return self._keys.get(kid)
+
     async def get_key(self, kid: str | None) -> RSAPublicKey | None:
         """The key that should have signed the token, or None if no known key can have.
 
         ``kid`` is absent from every token auth-service issues today, so a
-        single-key JWKS is unambiguous and is used as the fallback.
+        single-key JWKS is unambiguous and is used as the fallback. A ``kid``
+        the cached document does not hold is refetched once — that is what a
+        rotation looks like — and only then, still absent, is it a token no known
+        key can have signed.
+
+        Raises :class:`JWKSUnavailableError` when the question cannot be answered
+        at all: auth-service unreachable, or a keyless token against a document
+        holding more than one key.
         """
         now = time.monotonic()
         if not (self._keys and now - self._fetched_at < self._ttl):
@@ -90,9 +139,20 @@ class JWKSProvider:
                 raise JWKSUnavailableError("auth-service is unreachable (backing off)")
             await self._fetch()
 
-        if kid is None and len(self._keys) == 1:
+        if kid is not None:
+            key = self._keys.get(kid)
+            return key if key is not None else await self._refetch_for(kid)
+
+        if len(self._keys) == 1:
             return next(iter(self._keys.values()))
-        return self._keys.get(kid)
+
+        # More than one key and no kid to choose with: an overlapping rotation
+        # rather than a bad token. Which of them signed is unknowable here, so
+        # the answer is "try again" — and the next fetch after the overlap ends
+        # picks the surviving key up on its own.
+        raise JWKSUnavailableError(
+            f"auth-service's JWKS holds {len(self._keys)} keys and the token carries no kid"
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()

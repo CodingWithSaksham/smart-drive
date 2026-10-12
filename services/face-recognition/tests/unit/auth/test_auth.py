@@ -238,7 +238,16 @@ async def test_a_header_naming_the_jwks_kid_also_resolves(client, rsa_keys):
     assert response.status_code == 200
 
 
-async def test_a_keyless_token_is_rejected_when_the_jwks_holds_several_keys(client, rsa_keys):
+async def test_a_keyless_token_is_unavailable_when_the_jwks_holds_several_keys(client, rsa_keys):
+    """An overlapping rotation cannot be told apart from a bad token, so it is not called one.
+
+    Auth's tokens carry no ``kid``, so a document holding two keys leaves the
+    verifying key unknowable: nothing about the token was checked, and answering
+    401 would tell a client whose token is perfectly good that it is not. The
+    honest answer is that authentication is unavailable — and it is a window
+    rather than a dead end, since the key set is refetched after each TTL and the
+    overlap is how a rotation is done.
+    """
     _, http, server = client
     private_key, public_key = rsa_keys
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -246,7 +255,54 @@ async def test_a_keyless_token_is_rejected_when_the_jwks_holds_several_keys(clie
 
     response = await http.get("/me", headers=_bearer(sign_token(private_key)))
 
-    assert response.status_code == 401
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Authentication is unavailable"}
+
+
+async def test_a_rotated_key_is_refetched_on_a_miss(client, rsa_keys):
+    """A key this process has not seen refetches the document instead of rejecting the token.
+
+    The cached document is fresh by TTL, so nothing else would make this process
+    look again: every request signed with a key it does not hold would be
+    answered "invalid token" — a credential verdict on a credential that is
+    fine — for the rest of the TTL, which is five minutes by default.
+    """
+    _, http, server = client
+    private_key, _ = rsa_keys
+    # Warm the cache with the key that is current, so the rotation below is a
+    # miss against a document that is still fresh.
+    warmed = await http.get("/me", headers=_bearer(sign_token(private_key)))
+    assert warmed.status_code == 200
+    assert server.fetches == 1
+
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server.jwks = jwks_for(rotated.public_key(), kid="rotated")
+
+    response = await http.get("/me", headers=_bearer(sign_token(rotated, kid="rotated")))
+
+    assert response.status_code == 200
+    assert server.fetches == 2
+
+
+async def test_a_key_that_stays_unknown_is_not_refetched_per_request(client, rsa_keys):
+    """One refetch per rotation, not one per token: the cooldown is armed before the fetch.
+
+    A flood of tokens naming a key this JWKS does not have must not become a
+    flood of calls to auth-service — the reason the failure backoff exists at all
+    — while the verdict stays a credential one: the token names a key a freshly
+    fetched document does not hold.
+    """
+    _, http, server = client
+    private_key, _ = rsa_keys
+    assert (await http.get("/me", headers=_bearer(sign_token(private_key)))).status_code == 200
+
+    for _ in range(3):
+        response = await http.get(
+            "/me", headers=_bearer(sign_token(private_key, kid="rotated-away"))
+        )
+        assert response.status_code == 401
+
+    assert server.fetches == 2  # the warm fetch, and one refetch for the miss
 
 
 async def test_an_unknown_kid_is_rejected(client, rsa_keys):
