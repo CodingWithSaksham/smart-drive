@@ -88,13 +88,33 @@ func (r *EventRepository) OwnsEvent(ctx context.Context, id, userID uuid.UUID) (
 	return count > 0, nil
 }
 
-// ListObjectKeys returns every object key in the event, so a delete can clean up
-// storage after the rows are gone.
+// ListObjectKeys returns every object key in the event — each photo's original
+// and its thumbnail, where it has one — so a delete can clean up storage after
+// the rows are gone.
+//
+// The thumbnails matter as much as the originals and are easier to forget: once
+// the cascade has removed the rows, the key in thumbnail_key is the only thing
+// that names them.
 func (r *EventRepository) ListObjectKeys(ctx context.Context, id uuid.UUID) ([]string, error) {
-	keys := make([]string, 0)
+	var rows []struct {
+		ObjectKey    string
+		ThumbnailKey string
+	}
 	err := r.db.WithContext(ctx).
 		Model(&models.Photo{}).
+		Select("object_key", "thumbnail_key").
 		Where("event_id = ?", id).
-		Pluck("object_key", &keys).Error
-	return keys, err
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+
+	keys := make([]string, 0, len(rows)*2)
+	for _, row := range rows {
+		keys = append(keys, row.ObjectKey)
+		if row.ThumbnailKey != "" {
+			keys = append(keys, row.ThumbnailKey)
+		}
+	}
+	return keys, nil
 }

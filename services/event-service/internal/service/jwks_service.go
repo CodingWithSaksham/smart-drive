@@ -81,6 +81,12 @@ type JWKSService struct {
 
 	mu          sync.Mutex
 	lastAttempt time.Time
+
+	// refreshing serialises the refresh a key miss triggers. Without it every
+	// caller that arrives during a rotation misses the cache, declines to
+	// refresh because the floor has just been stamped, and is told its token is
+	// invalid — while the one caller that did refresh is still fetching.
+	refreshing sync.Mutex
 }
 
 var _ interfaces.KeyStore = (*JWKSService)(nil)
@@ -184,6 +190,16 @@ func (s *JWKSService) Refresh(ctx context.Context) error {
 	return nil
 }
 
+// errNoKeysCached reports that no key set has been fetched at all.
+//
+// It is deliberately not interfaces.ErrKeyNotFound. That sentinel is a fact
+// about the token — it named a key this service does not hold — and the
+// middleware answers 401 for it. This is a fact about the service: it has never
+// reached the key endpoint, so every request will fail the same way until it
+// does, and a client told 401 would discard a good session and go and
+// re-authenticate against the dependency that is already broken.
+var errNoKeysCached = errors.New("no signing keys are cached")
+
 // PublicKey returns the public key that verifies a token's signature.
 //
 // A token with no kid resolves only while exactly one key is cached, which is
@@ -194,23 +210,42 @@ func (s *JWKSService) PublicKey(ctx context.Context, kid string) (*rsa.PublicKey
 	if err != nil {
 		return nil, err
 	}
+	if len(keys) == 0 {
+		return nil, errNoKeysCached
+	}
+
+	if encoded, missErr := selectKey(keys, kid); missErr == nil {
+		return parseRSAPublicKey(encoded)
+	}
+
+	// The miss may be a rotation rather than a bad token, so refresh once and
+	// look again.
+	//
+	// The lock is what makes that work for everyone who missed at the same
+	// moment: they wait for the refresh instead of each declining it — the floor
+	// was stamped moments ago — and answering 401 to a token whose key is about
+	// to arrive. Serialised, so one fetch serves them all.
+	s.refreshing.Lock()
+	defer s.refreshing.Unlock()
+
+	if refreshErr := s.refreshIfDue(ctx); refreshErr != nil {
+		log.Printf("jwks: refresh after a key miss: %v", refreshErr)
+	}
+
+	// Re-read whether or not this caller refreshed: another may have done it
+	// while this one waited on the lock.
+	keys, err = s.cachedKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, errNoKeysCached
+	}
 
 	encoded, err := selectKey(keys, kid)
 	if err != nil {
-		// The key may have rotated since the last refresh, so sync once and look
-		// again before reporting a miss.
-		if refreshErr := s.refreshIfDue(ctx); refreshErr != nil {
-			log.Printf("jwks: refresh after key miss: %v", refreshErr)
-		}
-		if keys, err = s.cachedKeys(ctx); err != nil {
-			return nil, err
-		}
-		encoded, err = selectKey(keys, kid)
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
-
 	return parseRSAPublicKey(encoded)
 }
 

@@ -83,7 +83,6 @@ func run() error {
 	blobs, err := storage.New(ctx, storage.Settings{
 		Endpoint:        cfg.B2EndpointURL,
 		Region:          cfg.B2Region,
-		Bucket:          cfg.B2Bucket,
 		AccessKeyID:     cfg.B2AccessKeyID,
 		SecretAccessKey: cfg.B2SecretAccessKey,
 		UploadURLTTL:    cfg.UploadURLTTL,
@@ -121,7 +120,6 @@ func run() error {
 		blobs,
 		queues,
 		service.ServiceSettings{
-			Bucket:         cfg.B2Bucket,
 			MaxUploadBytes: int64(cfg.MaxImageSizeMB) << 20,
 			UploadURLTTL:   cfg.UploadURLTTL,
 			MaxBatchSize:   cfg.MaxUploadBatch,
@@ -133,6 +131,10 @@ func run() error {
 		ErrorHandler: customErrorHandler,
 	})
 	app.Use(recover.New())
+	// Before everything that touches a dependency: the request context carries
+	// no deadline of its own, so without this a stalled read has nothing to stop
+	// it and the connection behind it is never released.
+	app.Use(middleware.RequestTimeout())
 	app.Use(requestid.New())
 	// ${requestid} is a tag requestid.New registers with the logger; it is not a
 	// local, so ${locals:requestid} would silently render an empty field.

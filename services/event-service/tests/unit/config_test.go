@@ -42,7 +42,6 @@ var requiredEnv = map[string]string{
 	"DATABASE_URL":          "postgres://smartdrive:smartdrive@postgres:5432/smartdrive?sslmode=disable",
 	"JWKS_URL":              "http://auth-service:8081/jwks",
 	"B2_BUCKET":             "smartdrive-event-photos",
-	"S3_ALLOWED_BUCKETS":    `["smartdrive-event-photos"]`,
 	"SQS_JOB_QUEUE_URL":     "http://localstack:4566/000000000000/job-queue",
 	"SQS_RESULTS_QUEUE_URL": "http://localstack:4566/000000000000/results-queue",
 }
@@ -107,7 +106,6 @@ func TestLoadOverrides(t *testing.T) {
 		"JWKS_REFRESH_INTERVAL":  "90s",
 		"FRONTEND_URL":           "https://smartdrive.app",
 		"B2_BUCKET":              "smartdrive-event-photos",
-		"S3_ALLOWED_BUCKETS":     `["smartdrive-event-photos","smartdrive-thumbnails"]`,
 		"B2_ENDPOINT_URL":        "https://s3.us-west-004.backblazeb2.com",
 		"B2_REGION":              "us-west-004",
 		"MAX_IMAGE_SIZE_MB":      "50",
@@ -172,6 +170,20 @@ func TestLoadErrors(t *testing.T) {
 			name:      "missing DATABASE_URL",
 			overrides: map[string]string{"DATABASE_URL": ""},
 			wantErr:   "DATABASE_URL",
+		},
+		{
+			// A bucket spelled as a URL is signed into every job, and the peer's
+			// contract refuses a location carrying a scheme — so nothing would
+			// ever be publishable, and the failure would surface at the first
+			// upload rather than here.
+			name:      "B2_BUCKET is a URL rather than a name",
+			overrides: map[string]string{"B2_BUCKET": "https://s3.example.com/bucket"},
+			wantErr:   "B2_BUCKET",
+		},
+		{
+			name:      "B2_BUCKET carries a path",
+			overrides: map[string]string{"B2_BUCKET": "events/photos"},
+			wantErr:   "B2_BUCKET",
 		},
 		{
 			name:      "missing JWKS_URL",

@@ -24,6 +24,13 @@ type ProcessedResult struct {
 	// when a message is late and the two disagree.
 	RecordedAt time.Time `json:"recorded_at"`
 
+	// AppliedAt is when the outcome reached the database, and it is the whole
+	// difference between "this result has been dealt with" and "something
+	// claimed it and then died". A null here means a redelivery should try
+	// again; without it, a crashed attempt would look like a finished one and
+	// the result would be dropped on the floor.
+	AppliedAt *time.Time `json:"applied_at,omitempty"`
+
 	// The association is here for the cascade: a ledger row is scoped to the
 	// photo it describes, and outliving it would leave rows nothing can reach.
 	Photo *Photo `json:"-" gorm:"foreignKey:PhotoID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`

@@ -26,7 +26,7 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
 | 36 | Validate event and photo ownership before accepting results | **partial** | HTTP write authorization is implemented; result correlation will resolve photos through Events-owned rows only |
 | 37 | Handle duplicate and out-of-order results | **done** | the ledger advances only for a newer `processed_at`, so a duplicate is a no-op and a replay cannot roll a photo back |
 | 38 | Configure SQS retry, visibility and dead-letter behaviour | **done** | `SQS_*` settings; the redrive maximum is read from the queue itself, and the LocalStack init script creates the dead-letter queues |
-| 39 | Secure access to event-photo object references | **done** | bucket allow-list, short-lived presigned GETs, and no credentials or URLs in any message |
+| 39 | Secure access to event-photo object references | **done** | private objects behind short-lived presigned GETs, and no credentials or URLs in any message. There is no bucket allow-list: every read acts on the one bucket this service is configured with, and no bucket name arrives from outside it |
 | 40 | Add APIs for event photo upload and listing | **done** | the eight routes in `README.md`, with ownership enforced and covered by tests |
 | 41 | Validate uploaded image type, size and limits | **done** | a signed `Content-Length` bounds the body before it lands, the stored size and its magic bytes are checked after, and a refused upload is deleted |
 | 42 | Clean up event-photo objects on deletion | **done** | rows cascade; objects are deleted best-effort so a storage failure cannot resurrect an event |

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -160,6 +161,13 @@ func (c *Config) validate() error {
 
 	if c.B2Bucket == "" {
 		return fmt.Errorf("B2_BUCKET is required")
+	}
+	// It is signed into every job and read by the peer, and the contract refuses
+	// a location carrying a scheme or a separator. A bucket spelled as a URL
+	// would make every job unpublishable — a failure that would otherwise appear
+	// at the first upload rather than at startup.
+	if strings.ContainsAny(c.B2Bucket, ":/") {
+		return fmt.Errorf("invalid B2_BUCKET: must be a bare bucket name, not a URL or a path")
 	}
 	if c.MaxImageSizeMB <= 0 {
 		return fmt.Errorf("invalid MAX_IMAGE_SIZE_MB: must be positive")

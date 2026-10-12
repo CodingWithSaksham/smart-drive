@@ -137,7 +137,6 @@ func newTestStore(t *testing.T, endpoint string) *Store {
 	store, err := New(context.Background(), Settings{
 		Endpoint:        endpoint,
 		Region:          testRegion,
-		Bucket:          testBucket,
 		AccessKeyID:     "test-access-key",
 		SecretAccessKey: "test-secret-key",
 		UploadURLTTL:    15 * time.Minute,
@@ -152,7 +151,6 @@ func newTestStore(t *testing.T, endpoint string) *Store {
 func TestNewValidatesSettings(t *testing.T) {
 	valid := Settings{
 		Region:          testRegion,
-		Bucket:          testBucket,
 		AccessKeyID:     "test-access-key",
 		SecretAccessKey: "test-secret-key",
 		UploadURLTTL:    time.Minute,
@@ -164,7 +162,6 @@ func TestNewValidatesSettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"valid", func(*Settings) {}, false},
-		{"missing bucket", func(s *Settings) { s.Bucket = "" }, true},
 		{"missing region", func(s *Settings) { s.Region = "" }, true},
 		{"missing ttl", func(s *Settings) { s.UploadURLTTL = 0 }, true},
 	}
@@ -184,7 +181,7 @@ func TestPresignUploadReturnsAPutWithASignedLength(t *testing.T) {
 	store := newTestStore(t, testEndpoint)
 	const contentLength = int64(5 << 20)
 
-	upload, err := store.PresignUpload(context.Background(), testKey, contentLength)
+	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, contentLength)
 	if err != nil {
 		t.Fatalf("PresignUpload: %v", err)
 	}
@@ -226,21 +223,21 @@ func TestPresignUploadRefusesALengthAboveTheLimit(t *testing.T) {
 
 	// The store is configured for 10 MiB; nothing larger may be signed, because
 	// a signed length is the only thing stopping it from being stored.
-	if _, err := store.PresignUpload(context.Background(), testKey, 10<<20+1); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 10<<20+1); err == nil {
 		t.Fatal("PresignUpload above the configured limit returned no error")
 	}
 }
 
 func TestPresignUploadRejectsBadArguments(t *testing.T) {
-	store := &Store{bucket: testBucket, uploadURLTTL: time.Minute}
+	store := &Store{uploadURLTTL: time.Minute}
 
-	if _, err := store.PresignUpload(context.Background(), "", 1024); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, "", 1024); err == nil {
 		t.Fatal("PresignUpload with an empty key returned no error")
 	}
-	if _, err := store.PresignUpload(context.Background(), testKey, 0); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 0); err == nil {
 		t.Fatal("PresignUpload with a zero length returned no error")
 	}
-	if _, err := store.PresignUpload(context.Background(), testKey, -1); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, -1); err == nil {
 		t.Fatal("PresignUpload with a negative length returned no error")
 	}
 }
@@ -248,7 +245,7 @@ func TestPresignUploadRejectsBadArguments(t *testing.T) {
 func TestPresignDownload(t *testing.T) {
 	store := newTestStore(t, testEndpoint)
 
-	url, err := store.PresignDownload(context.Background(), testKey, 5*time.Minute)
+	url, err := store.PresignDownload(context.Background(), testBucket, testKey, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("PresignDownload: %v", err)
 	}
@@ -268,7 +265,7 @@ func TestStat(t *testing.T) {
 	body := []byte("0123456789abcdef")
 	store, _ := newStoreWithServer(t, fakeS3Objects(testKey, body))
 
-	size, err := store.Stat(context.Background(), testKey)
+	size, err := store.Stat(context.Background(), testBucket, testKey)
 	if err != nil {
 		t.Fatalf("Stat: %v", err)
 	}
@@ -280,7 +277,7 @@ func TestStat(t *testing.T) {
 func TestStatNotFound(t *testing.T) {
 	store, _ := newStoreWithServer(t, nil)
 
-	_, err := store.Stat(context.Background(), "events/evt-1/missing.jpg")
+	_, err := store.Stat(context.Background(), testBucket, "events/evt-1/missing.jpg")
 	if !errors.Is(err, ErrObjectNotFound) {
 		t.Fatalf("Stat of a missing object error = %v, want ErrObjectNotFound", err)
 	}
@@ -291,7 +288,7 @@ func TestReadPrefixSendsRangeAndReturnsPrefix(t *testing.T) {
 	body := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R', 0x00, 0x00, 0x01, 0x00}
 	store, server := newStoreWithServer(t, fakeS3Objects(testKey, body))
 
-	prefix, err := store.ReadPrefix(context.Background(), testKey, 12)
+	prefix, err := store.ReadPrefix(context.Background(), testBucket, testKey, 12)
 	if err != nil {
 		t.Fatalf("ReadPrefix: %v", err)
 	}
@@ -311,7 +308,7 @@ func TestReadPrefixShorterThanRequested(t *testing.T) {
 	body := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00}
 	store, server := newStoreWithServer(t, fakeS3Objects(testKey, body))
 
-	prefix, err := store.ReadPrefix(context.Background(), testKey, 12)
+	prefix, err := store.ReadPrefix(context.Background(), testBucket, testKey, 12)
 	if err != nil {
 		t.Fatalf("ReadPrefix of a short object: %v", err)
 	}
@@ -327,7 +324,7 @@ func TestReadPrefixShorterThanRequested(t *testing.T) {
 func TestReadPrefixNotFound(t *testing.T) {
 	store, _ := newStoreWithServer(t, nil)
 
-	_, err := store.ReadPrefix(context.Background(), "events/evt-1/missing.jpg", 12)
+	_, err := store.ReadPrefix(context.Background(), testBucket, "events/evt-1/missing.jpg", 12)
 	if !errors.Is(err, ErrObjectNotFound) {
 		t.Fatalf("ReadPrefix of a missing object error = %v, want ErrObjectNotFound", err)
 	}
@@ -336,7 +333,7 @@ func TestReadPrefixNotFound(t *testing.T) {
 func TestDelete(t *testing.T) {
 	store, server := newStoreWithServer(t, fakeS3Objects(testKey, []byte("junk")))
 
-	if err := store.Delete(context.Background(), testKey); err != nil {
+	if err := store.Delete(context.Background(), testBucket, testKey); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
@@ -349,7 +346,7 @@ func TestDelete(t *testing.T) {
 func TestDeleteEmptyKey(t *testing.T) {
 	store, _ := newStoreWithServer(t, nil)
 
-	if err := store.Delete(context.Background(), ""); err == nil {
+	if err := store.Delete(context.Background(), testBucket, ""); err == nil {
 		t.Fatal("Delete with an empty key returned no error")
 	}
 }

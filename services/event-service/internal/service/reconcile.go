@@ -104,7 +104,7 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 	// is not recoverable by queueing work that cannot fetch it — the peer would
 	// fetch, fail, and publish a terminal failure — so the photo is marked
 	// failed here, where the reason is known, instead of one round trip later.
-	if _, err := s.blobs.Stat(ctx, photo.ObjectKey); err != nil {
+	if _, err := s.blobs.Stat(ctx, photo.Bucket, photo.ObjectKey); err != nil {
 		if errors.Is(err, interfaces.ErrObjectNotFound) {
 			log.Printf("reconcile: photo %s has no object at %q; marking it failed", photo.ID, photo.ObjectKey)
 			if markErr := s.photos.MarkFailed(ctx, photo.ID, reasonObjectMissing); markErr != nil {

@@ -74,14 +74,17 @@ func (s *EventService) ApplyResult(ctx context.Context, result contract.Result) 
 	}
 
 	if err := s.applyOutcome(ctx, photo, result); err != nil {
-		// The ledger has advanced but the outcome did not land, and leaving it
-		// that way would make every redelivery look stale — the photo would stay
-		// queued with nothing able to move it. Undoing the entry costs the
-		// watermark, which the next result to arrive restores.
-		if forgetErr := s.results.Forget(ctx, result.JobKey); forgetErr != nil {
-			log.Printf("result: job %q could not be applied and its ledger entry could not be withdrawn, so a redelivery will be judged stale: %v", result.JobKey, forgetErr)
-		}
+		// The claim stays unapplied, so the next delivery lands and tries again.
+		// Nothing has to be undone: that is the point of recording the claim and
+		// its completion separately.
 		return err
+	}
+
+	if err := s.results.MarkApplied(ctx, result.JobKey); err != nil {
+		// The outcome is durable; only its marker is missing, and an unmarked
+		// claim is one a redelivery re-applies — which the writes above are
+		// idempotent enough to survive.
+		log.Printf("result: job %q applied but its ledger entry was not marked, so a redelivery will apply it again: %v", result.JobKey, err)
 	}
 
 	return nil
@@ -94,6 +97,15 @@ func (s *EventService) applyOutcome(ctx context.Context, photo *models.Photo, re
 		matches := make([]models.Match, 0, len(result.Matches))
 		for _, match := range result.Matches {
 			matches = append(matches, models.Match{UserID: match.UserID, Distance: match.Distance})
+		}
+
+		// Checked before anything is written. The guarded UPDATE would refuse the
+		// move anyway, but by then the matches are stored — and a photo the table
+		// will not complete would be left holding this result's matches, which
+		// nothing removes.
+		if !photo.Status.CanTransitionTo(models.PhotoStatusCompleted) {
+			log.Printf("result: photo %s is %s and cannot complete; refusing", photo.ID, photo.Status)
+			return refusal("illegal_transition", "status")
 		}
 
 		// Replaced, not appended. A rerun is the authoritative answer for the

@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
@@ -40,7 +41,6 @@ var ErrObjectNotFound = interfaces.ErrObjectNotFound
 type Settings struct {
 	Endpoint        string // B2_ENDPOINT_URL; empty means the AWS default chain
 	Region          string // B2_REGION
-	Bucket          string // B2_BUCKET — the bucket uploads go to
 	AccessKeyID     string // empty means the SDK credential chain (LocalStack/tests)
 	SecretAccessKey string
 	UploadURLTTL    time.Duration
@@ -60,7 +60,6 @@ var _ interfaces.Blobs = (*Store)(nil)
 type Store struct {
 	client         *s3.Client
 	presign        *s3.PresignClient
-	bucket         string
 	uploadURLTTL   time.Duration
 	maxUploadBytes int64
 }
@@ -79,9 +78,6 @@ Returns:
 	error: Configuration or credential-chain error
 */
 func New(ctx context.Context, settings Settings) (*Store, error) {
-	if settings.Bucket == "" {
-		return nil, errors.New("storage: bucket is required")
-	}
 	if settings.Region == "" {
 		return nil, errors.New("storage: region is required")
 	}
@@ -115,20 +111,11 @@ func New(ctx context.Context, settings Settings) (*Store, error) {
 	return &Store{
 		client:         client,
 		presign:        s3.NewPresignClient(client),
-		bucket:         settings.Bucket,
 		uploadURLTTL:   settings.UploadURLTTL,
 		maxUploadBytes: settings.MaxUploadBytes,
 	}, nil
 }
 
-/*
-AllowedBucket reports whether a bucket name may be read from.
-
-The read methods below take an object key, not a bucket, because a job's
-bucket plus object key arrive as a pair from the face-recognition contract; the
-caller checks the bucket half here before it hands the key to Stat, ReadPrefix
-or PresignDownload. An empty allow-list denies everything.
-*/
 /*
 PresignUpload returns a presigned POST the browser uploads to directly.
 
@@ -152,7 +139,7 @@ Returns:
 	*PresignedUpload: URL, method and the headers the client must send
 	error: Presign failure
 */
-func (s *Store) PresignUpload(ctx context.Context, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
 	if objectKey == "" {
 		return nil, errors.New("presign upload: object key is required")
 	}
@@ -164,7 +151,7 @@ func (s *Store) PresignUpload(ctx context.Context, objectKey string, contentLeng
 	}
 
 	presigned, err := s.presign.PresignPutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(s.bucket),
+		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 		// Set so the presigner signs it: the storage service then rejects any
 		// body whose length differs, which is what bounds an upload before it
@@ -207,7 +194,7 @@ Returns:
 	string: Signed URL, a secret that must not be logged
 	error: Presign failure
 */
-func (s *Store) PresignDownload(ctx context.Context, objectKey string, ttl time.Duration) (string, error) {
+func (s *Store) PresignDownload(ctx context.Context, bucket, objectKey string, ttl time.Duration) (string, error) {
 	if objectKey == "" {
 		return "", errors.New("presign download: object key is required")
 	}
@@ -216,7 +203,7 @@ func (s *Store) PresignDownload(ctx context.Context, objectKey string, ttl time.
 	}
 
 	presigned, err := s.presign.PresignGetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
+		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 	}, func(o *s3.PresignOptions) {
 		o.Expires = ttl
@@ -241,13 +228,13 @@ Returns:
 	int64: Size in bytes
 	error: ErrObjectNotFound if the object is gone, otherwise the request error
 */
-func (s *Store) Stat(ctx context.Context, objectKey string) (int64, error) {
+func (s *Store) Stat(ctx context.Context, bucket, objectKey string) (int64, error) {
 	if objectKey == "" {
 		return 0, errors.New("stat: object key is required")
 	}
 
 	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
+		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 	})
 	if err != nil {
@@ -275,7 +262,7 @@ Returns:
 	[]byte: Up to n bytes; fewer if the object is shorter
 	error: ErrObjectNotFound if the object is gone, otherwise the request error
 */
-func (s *Store) ReadPrefix(ctx context.Context, objectKey string, n int) ([]byte, error) {
+func (s *Store) ReadPrefix(ctx context.Context, bucket, objectKey string, n int) ([]byte, error) {
 	if objectKey == "" {
 		return nil, errors.New("read prefix: object key is required")
 	}
@@ -284,7 +271,7 @@ func (s *Store) ReadPrefix(ctx context.Context, objectKey string, n int) ([]byte
 	}
 
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
+		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 		Range:  aws.String(fmt.Sprintf("bytes=0-%d", n-1)),
 	})
@@ -315,13 +302,13 @@ Returns:
 
 	error: ErrObjectNotFound if the object is gone, otherwise the request error
 */
-func (s *Store) Delete(ctx context.Context, objectKey string) error {
-	if objectKey == "" {
-		return errors.New("delete: object key is required")
+func (s *Store) Delete(ctx context.Context, bucket, objectKey string) error {
+	if bucket == "" || objectKey == "" {
+		return errors.New("delete: bucket and object key are required")
 	}
 
 	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(s.bucket),
+		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 	}); err != nil {
 		return wrapError("delete", objectKey, err)
@@ -333,6 +320,47 @@ func (s *Store) Delete(ctx context.Context, objectKey string) error {
 // wrapError annotates an SDK error with the operation and key, and maps a
 // missing object onto ErrObjectNotFound so callers can tell 404 from a real
 // failure without importing the SDK.
+// DeleteMany removes up to deleteBatch keys per request.
+//
+// The SDK's batch call is what the event cleanup needs: one request per thousand
+// objects rather than one per object, so deleting a five-hundred-photo event is
+// not five hundred sequential round trips held inside one request. A key the
+// store does not have is not a failure — the call is a no-op for it, which is
+// what makes a retried cleanup safe.
+func (s *Store) DeleteMany(ctx context.Context, bucket string, objectKeys []string) error {
+	if bucket == "" {
+		return errors.New("delete many: bucket is required")
+	}
+
+	for start := 0; start < len(objectKeys); start += deleteBatch {
+		end := min(start+deleteBatch, len(objectKeys))
+
+		identifiers := make([]types.ObjectIdentifier, 0, end-start)
+		for _, key := range objectKeys[start:end] {
+			identifiers = append(identifiers, types.ObjectIdentifier{Key: aws.String(key)})
+		}
+
+		out, err := s.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucket),
+			Delete: &types.Delete{Objects: identifiers, Quiet: aws.Bool(true)},
+		})
+		if err != nil {
+			return wrapError("delete many", bucket, err)
+		}
+		// A batch call answers 200 with a per-key error list, so a partial
+		// failure is not visible in the status.
+		if len(out.Errors) > 0 {
+			return fmt.Errorf("delete many in %q: %d of %d keys failed, first: %s",
+				bucket, len(out.Errors), len(identifiers), aws.ToString(out.Errors[0].Message))
+		}
+	}
+
+	return nil
+}
+
+// deleteBatch is S3's own ceiling on one delete request.
+const deleteBatch = 1000
+
 func wrapError(op, objectKey string, err error) error {
 	if isNotFound(err) {
 		return fmt.Errorf("%s %q: %w", op, objectKey, ErrObjectNotFound)

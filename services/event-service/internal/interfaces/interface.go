@@ -84,11 +84,8 @@ type PhotoFaceRepository interface {
 // whether an incoming result is newer than what has already been applied.
 type ProcessedResultRepository interface {
 	Record(ctx context.Context, jobKey string, photoID uuid.UUID, processedAt time.Time) (bool, error)
-	// Forget removes a ledger row, and exists for one caller: a result whose
-	// ledger entry was written and whose outcome then failed to land. Without
-	// it, the entry would make every redelivery look stale and the photo would
-	// stay where it is with nothing able to move it.
-	Forget(ctx context.Context, jobKey string) error
+	// MarkApplied records that the outcome behind a claim reached the database.
+	MarkApplied(ctx context.Context, jobKey string) error
 }
 
 // JobPublisher enqueues one photo-processing job.
@@ -127,8 +124,10 @@ type PresignedUpload struct {
 
 // Blobs is the object-storage surface the service uses.
 //
-// Every method takes a bare object key: the bucket is configuration, and the
-// contract's rule that a location must not be expressible as a URL starts here.
+// Every method takes a bucket and a bare object key, never a URL — and the
+// bucket is the photo's own stored reference rather than a second reading of the
+// configuration, so the place this service writes, reads and deletes is always
+// the place the job told the peer to fetch from.
 type Blobs interface {
 	// PresignUpload returns a presigned PUT that accepts exactly contentLength
 	// bytes.
@@ -137,14 +136,16 @@ type Blobs interface {
 	// service itself refuse a body of any other size — a presigned PUT carries no
 	// policy document, so this is the only bound that applies before the bytes
 	// land. It is why a caller has to know each upload's size up front.
-	PresignUpload(ctx context.Context, objectKey string, contentLength int64) (*PresignedUpload, error)
+	PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64) (*PresignedUpload, error)
 	// PresignDownload returns a short-lived GET URL for a private object.
-	PresignDownload(ctx context.Context, objectKey string, ttl time.Duration) (string, error)
+	PresignDownload(ctx context.Context, bucket, objectKey string, ttl time.Duration) (string, error)
 	// Stat returns an object's size without reading it.
-	Stat(ctx context.Context, objectKey string) (int64, error)
+	Stat(ctx context.Context, bucket, objectKey string) (int64, error)
 	// ReadPrefix returns at most n leading bytes, so a format check does not
 	// pay for the whole photo.
-	ReadPrefix(ctx context.Context, objectKey string, n int) ([]byte, error)
-	// Delete removes an object.
-	Delete(ctx context.Context, objectKey string) error
+	ReadPrefix(ctx context.Context, bucket, objectKey string, n int) ([]byte, error)
+	// Delete removes an object, and DeleteMany removes a batch of them in one
+	// request per thousand rather than one per object.
+	Delete(ctx context.Context, bucket, objectKey string) error
+	DeleteMany(ctx context.Context, bucket string, objectKeys []string) error
 }

@@ -53,6 +53,16 @@ const (
 	// reasonObjectMissing is a photo whose object has gone since it was
 	// confirmed, found by the reconciler rather than by a request.
 	reasonObjectMissing = "object_missing"
+
+	// storageTimeout bounds every call to the object store from a request.
+	//
+	// The request context cannot do it: fiber v3's Ctx.Context() returns a bare
+	// context.Background() unless something has called SetContext, and nothing
+	// here does. A bucket that accepts a connection and then stalls would pin
+	// the handler goroutine and its connection for good — and enough of those
+	// exhaust the database pool behind them, at which point the service stops
+	// answering anything at all.
+	storageTimeout = 15 * time.Second
 )
 
 // The service's sentinel errors are its contract with the handlers: each one is
@@ -347,6 +357,16 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 		}
 	}
 
+	// Presigning comes first, and the batch is only written once every URL has
+	// been signed. The other order leaves rows behind when a presign fails —
+	// rows in `pending` that no client can confirm, because it was never given
+	// their ids, and that the reconciler does not sweep.
+	batch := &UploadBatch{
+		BatchID: uuid.New(),
+		EventID: eventID,
+		Uploads: make([]UploadTarget, 0, len(sizes)),
+	}
+
 	photos := make([]models.Photo, 0, len(sizes))
 	for range sizes {
 		photoID := uuid.New()
@@ -366,22 +386,10 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 		})
 	}
 
-	// One statement for the whole batch. A half-created batch would hand out
-	// URLs for rows that do not exist, and no upload could ever confirm them.
-	if err := s.photos.CreateBatch(ctx, photos); err != nil {
-		return nil, err
-	}
-
-	batch := &UploadBatch{
-		BatchID: uuid.New(),
-		EventID: eventID,
-		Uploads: make([]UploadTarget, 0, len(photos)),
-	}
 	for i, photo := range photos {
-		// The presign is deliberately after the insert: a URL is only useful
-		// for a row that exists. A failure here leaves the rows pending, which
-		// is the state the reconciler already sweeps.
-		upload, err := s.blobs.PresignUpload(ctx, photo.ObjectKey, sizes[i].SizeBytes)
+		presignCtx, cancelPresign := storageCtx(ctx)
+		upload, err := s.blobs.PresignUpload(presignCtx, photo.Bucket, photo.ObjectKey, sizes[i].SizeBytes)
+		cancelPresign()
 		if err != nil {
 			return nil, err
 		}
@@ -394,7 +402,9 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 
 		if sizes[i].ThumbnailBytes > 0 {
 			thumbnailKey := thumbnailObjectKey(eventID, photo.ID)
-			thumbnail, err := s.blobs.PresignUpload(ctx, thumbnailKey, sizes[i].ThumbnailBytes)
+			thumbnailCtx, cancelThumbnail := storageCtx(ctx)
+			thumbnail, err := s.blobs.PresignUpload(thumbnailCtx, photo.Bucket, thumbnailKey, sizes[i].ThumbnailBytes)
+			cancelThumbnail()
 			if err != nil {
 				return nil, err
 			}
@@ -403,6 +413,14 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 		}
 
 		batch.Uploads = append(batch.Uploads, target)
+	}
+
+	// One statement for the whole batch, and the last thing that happens: a
+	// half-created batch would hand out URLs for rows that do not exist, and a
+	// batch created for URLs that were never signed is a set of rows nothing
+	// can ever confirm.
+	if err := s.photos.CreateBatch(ctx, photos); err != nil {
+		return nil, err
 	}
 
 	return batch, nil
@@ -437,7 +455,9 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	// The size check that sees what actually landed. The presign signed the
 	// length the client declared; this is the object that exists, so a client
 	// that lied about it is caught here rather than downstream.
-	size, err := s.blobs.Stat(ctx, photo.ObjectKey)
+	statCtx, cancelStat := storageCtx(ctx)
+	size, err := s.blobs.Stat(statCtx, photo.Bucket, photo.ObjectKey)
+	cancelStat()
 	if err != nil {
 		if errors.Is(err, interfaces.ErrObjectNotFound) {
 			// The client confirmed an upload that never landed — it raced its
@@ -456,7 +476,9 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	// A ranged read of the head, not a download: the gate is here to refuse a
 	// non-image before a job is queued, and the peer is the authority on whether
 	// the bytes decode.
-	prefix, err := s.blobs.ReadPrefix(ctx, photo.ObjectKey, signatureBytes)
+	readCtx, cancelRead := storageCtx(ctx)
+	prefix, err := s.blobs.ReadPrefix(readCtx, photo.Bucket, photo.ObjectKey, signatureBytes)
+	cancelRead()
 	if err != nil {
 		return nil, fmt.Errorf("read object prefix %q: %w", photo.ObjectKey, err)
 	}
@@ -466,14 +488,72 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 		return nil, s.rejectUpload(ctx, photo, reasonUnsupportedFormat)
 	}
 
-	if err := s.photos.MarkUploaded(ctx, photo.ID); err != nil {
+	// Looked for before the status moves, so a failure here leaves the photo
+	// confirmable again rather than recording a confirmation for a thumbnail
+	// that was dropped. A thumbnail is optional, and its absence is not a
+	// failure: the grid view falls back to the original.
+	thumbnailKey := thumbnailObjectKey(photo.EventID, photo.ID)
+	present, err := thumbnailPresent(ctx, s.blobs, photo.Bucket, thumbnailKey, s.settings.MaxUploadBytes)
+	if err != nil {
 		return nil, err
 	}
 
-	// A thumbnail is optional, and its absence is not a failure: the grid view
-	// falls back to the original. It is recorded only if it actually landed, so
-	// a listing never signs a URL for an object that is not there.
-	if thumbnailKey := thumbnailObjectKey(photo.EventID, photo.ID); thumbnailPresent(ctx, s.blobs, thumbnailKey, s.settings.MaxUploadBytes) {
+	if err := s.photos.MarkUploaded(ctx, photo.ID); err != nil {
+		if !errors.Is(err, interfaces.ErrIllegalTransition) {
+			return nil, err
+		}
+
+		// The row has already moved past what this transition requires, which
+		// for a confirmation means it already succeeded — the client is retrying
+		// a request whose response it lost, and that retry is the one it is most
+		// likely to make. Answering a conflict would report a failure for work
+		// that is done, and no later call could re-confirm it.
+		current, readErr := s.photos.FindByID(ctx, photo.ID)
+		if readErr != nil {
+			return nil, err
+		}
+		if current.Status == models.PhotoStatusFailed {
+			// A rejected upload is not a success to report, so the refusal
+			// stands.
+			return nil, err
+		}
+
+		// Finish what the first attempt did not get to before its response was
+		// lost, which is only ever the thumbnail.
+		if present && current.ThumbnailKey == "" {
+			if setErr := s.photos.SetThumbnail(ctx, photo.ID, thumbnailKey); setErr != nil {
+				return nil, setErr
+			}
+			current.ThumbnailKey = thumbnailKey
+		}
+		return current, nil
+	}
+
+	if present {
+		// The thumbnail is an object in the same bucket and passes the same gate.
+		// Without this the one format check in the pipeline is the one a client
+		// skips by declaring a thumbnail, and the bucket ends up holding bytes
+		// the README says are decided by sniffing.
+		thumbCtx, cancelThumb := storageCtx(ctx)
+		thumbPrefix, readErr := s.blobs.ReadPrefix(thumbCtx, photo.Bucket, thumbnailKey, signatureBytes)
+		cancelThumb()
+		if readErr != nil {
+			return nil, fmt.Errorf("read thumbnail prefix %q: %w", thumbnailKey, readErr)
+		}
+
+		if !acceptedImage(thumbPrefix) {
+			log.Printf("complete upload: thumbnail %q holds %s; dropping it",
+				thumbnailKey, http.DetectContentType(thumbPrefix))
+			dropCtx, cancelDrop := storageCtx(ctx)
+			if delErr := s.blobs.Delete(dropCtx, photo.Bucket, thumbnailKey); delErr != nil {
+				log.Printf("complete upload: delete rejected thumbnail %q: %v", thumbnailKey, delErr)
+			}
+			cancelDrop()
+			present = false
+		}
+	}
+
+	if present {
 		if err := s.photos.SetThumbnail(ctx, photo.ID, thumbnailKey); err != nil {
 			return nil, err
 		}
@@ -522,6 +602,13 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	return photo, nil
 }
 
+// storageCtx bounds one object-store call. Every caller cancels it rather than
+// deferring inside a loop, so a batch of a hundred photos holds one timer at a
+// time rather than a hundred.
+func storageCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, storageTimeout)
+}
+
 // signatureBytes is how much of an object's head the format check reads.
 //
 // http.DetectContentType needs no more than the longest signature it knows, and
@@ -552,19 +639,26 @@ func acceptedImage(prefix []byte) bool {
 // downscaled copy — so a lookup failure of any kind means "no thumbnail" rather
 // than an error the caller has to handle. An oversized one is deleted, for the
 // same reason a rejected original is.
-func thumbnailPresent(ctx context.Context, blobs interfaces.Blobs, key string, maxBytes int64) bool {
-	size, err := blobs.Stat(ctx, key)
-	if err != nil {
-		return false
-	}
-	if size > maxBytes {
+func thumbnailPresent(ctx context.Context, blobs interfaces.Blobs, bucket, key string, maxBytes int64) (bool, error) {
+	size, err := blobs.Stat(ctx, bucket, key)
+	switch {
+	case errors.Is(err, interfaces.ErrObjectNotFound):
+		// The ordinary case: a client is not obliged to send a downscaled copy.
+		return false, nil
+	case err != nil:
+		// A bucket that refused or timed out is not a thumbnail that is absent.
+		// Treating it as absent drops bytes that did land, and nothing later
+		// goes looking for them: the key is derived, so no row records it.
+		return false, fmt.Errorf("look up thumbnail %q: %w", key, err)
+	case size > maxBytes:
 		log.Printf("complete upload: thumbnail %q is %d bytes, over the limit; deleting it", key, size)
-		if err := blobs.Delete(ctx, key); err != nil {
+		if err := blobs.Delete(ctx, bucket, key); err != nil {
 			log.Printf("complete upload: delete oversized thumbnail %q: %v", key, err)
 		}
-		return false
+		return false, nil
+	default:
+		return true, nil
 	}
-	return true
 }
 
 // rejectUpload removes an object that failed the gate and records why.
@@ -573,11 +667,20 @@ func thumbnailPresent(ctx context.Context, blobs interfaces.Blobs, key string, m
 // still points at its key, so bytes nothing will ever process would otherwise
 // stay in the bucket, invisible to the API and paid for forever.
 func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, reason string) error {
-	if err := s.blobs.Delete(ctx, photo.ObjectKey); err != nil {
-		// Best effort. The upload is refused either way, and failing the request
-		// here would leave the object behind anyway — it only turns a clear
-		// rejection into a 500 the client can do nothing with.
-		log.Printf("complete upload: delete rejected object %q: %v", photo.ObjectKey, err)
+	// Both objects. The client PUT the thumbnail as well as the original, and
+	// the thumbnail's key is derived rather than stored, so this is the only
+	// place that knows to remove it — the row never recorded it, and nothing
+	// enumerating stored keys would find it.
+	for _, key := range []string{photo.ObjectKey, thumbnailObjectKey(photo.EventID, photo.ID)} {
+		deleteCtx, cancelDelete := storageCtx(ctx)
+		if err := s.blobs.Delete(deleteCtx, photo.Bucket, key); err != nil {
+			cancelDelete()
+			// Best effort. The upload is refused either way, and failing the
+			// request here would leave the object behind anyway — it only turns
+			// a clear rejection into a 500 the client can do nothing with.
+			log.Printf("complete upload: delete rejected object %q: %v", key, err)
+		}
+		cancelDelete()
 	}
 	if err := s.photos.MarkFailed(ctx, photo.ID, reason); err != nil {
 		// The client is told the truth — the upload was refused — even when the
@@ -701,10 +804,18 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID, callerID uuid.U
 		return translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
 	}
 
-	for _, key := range keys {
-		if err := s.blobs.Delete(ctx, key); err != nil {
-			log.Printf("delete event %s: delete object %q: %v", eventID, key, err)
-		}
+	if len(keys) == 0 {
+		return nil
+	}
+
+	// One batch rather than one request per object: an event of five hundred
+	// photos would otherwise be five hundred sequential round trips, held
+	// inside a request the client is waiting on and has long since given up.
+	deleteCtx, cancelDelete := storageCtx(ctx)
+	defer cancelDelete()
+
+	if err := s.blobs.DeleteMany(deleteCtx, s.settings.Bucket, keys); err != nil {
+		log.Printf("delete event %s: %v", eventID, err)
 	}
 
 	return nil
@@ -720,7 +831,9 @@ func (s *EventService) photoViews(ctx context.Context, photos []models.Photo) ([
 	views := make([]PhotoView, 0, len(photos))
 
 	for _, photo := range photos {
-		url, err := s.blobs.PresignDownload(ctx, photo.ObjectKey, s.settings.UploadURLTTL)
+		signCtx, cancelSign := storageCtx(ctx)
+		url, err := s.blobs.PresignDownload(signCtx, photo.Bucket, photo.ObjectKey, s.settings.UploadURLTTL)
+		cancelSign()
 		if err != nil {
 			return nil, fmt.Errorf("sign download for photo %s: %w", photo.ID, err)
 		}
@@ -737,7 +850,9 @@ func (s *EventService) photoViews(ctx context.Context, photos []models.Photo) ([
 		}
 
 		if photo.ThumbnailKey != "" {
-			thumbnailURL, err := s.blobs.PresignDownload(ctx, photo.ThumbnailKey, s.settings.UploadURLTTL)
+			thumbnailCtx, cancelThumbnail := storageCtx(ctx)
+			thumbnailURL, err := s.blobs.PresignDownload(thumbnailCtx, photo.Bucket, photo.ThumbnailKey, s.settings.UploadURLTTL)
+			cancelThumbnail()
 			if err != nil {
 				return nil, fmt.Errorf("sign thumbnail download for photo %s: %w", photo.ID, err)
 			}

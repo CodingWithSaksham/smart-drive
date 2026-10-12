@@ -366,9 +366,10 @@ func mapServiceError(c fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrInvalidBatch):
 		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size, and the batch must not be empty or larger than the maximum batch")
 
-	// The row already moved on — a second `complete` on a photo that is already
-	// uploaded, say. The request was well formed and the state refused it, which
-	// is a conflict rather than the 500 an unmapped error would produce.
+	// The row is in a state that refuses the move — a photo whose upload was
+	// rejected, say, or one deleted while the request was in flight. A retried
+	// confirmation is not this case: the service answers that one with the row it
+	// already has, because the state it reached is the one the caller wanted.
 	case errors.Is(err, interfaces.ErrIllegalTransition):
 		return utils.ConflictError(c, "illegal_transition", "the photo is not in a state that allows this")
 

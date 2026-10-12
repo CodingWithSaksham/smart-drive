@@ -224,10 +224,12 @@ func TestApplyResultRefusesWhatItCanNeverApply(t *testing.T) {
 			if !refusal.Permanent {
 				t.Error("refusal is not marked permanent, so the queue would redeliver it forever")
 			}
-			// A refused result must not advance the ledger, whatever else it
-			// managed to touch: the ledger is what makes the refusal final.
-			if len(fixture.results.recorded) != 0 {
-				t.Errorf("a refused result advanced the ledger: %v", fixture.results.recorded)
+			// A refusal may still have claimed the ledger — the claim is taken
+			// before the outcome is applied, and that ordering is what makes a
+			// crashed attempt retryable. What must not happen is an *applied*
+			// marker, which would tell a redelivery there is nothing to do.
+			for _, jobKey := range fixture.results.applied {
+				t.Errorf("a refused result was marked applied: %q", jobKey)
 			}
 		})
 	}
@@ -306,7 +308,7 @@ func TestApplyResultLeavesTransientFailuresForRedelivery(t *testing.T) {
 			name: "withdrawing the claim fails",
 			mutate: func(f *applyFixture) {
 				f.photos.markErr = errors.New("connection refused")
-				f.results.forgetErr = errors.New("connection refused")
+				f.results.markErr = errors.New("connection refused")
 			},
 		},
 	}

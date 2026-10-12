@@ -84,23 +84,18 @@ func (f *fakeFaces) ReplaceMatches(_ context.Context, photoID, eventID uuid.UUID
 type fakeResults struct {
 	latest    time.Time
 	seen      bool
+	unapplied bool
 	recordErr error
-	forgetErr error
+	markErr   error
+	applied   []string
 	recorded  []string
 }
 
-func (f *fakeResults) Forget(_ context.Context, jobKey string) error {
-	if f.forgetErr != nil {
-		return f.forgetErr
+func (f *fakeResults) MarkApplied(_ context.Context, jobKey string) error {
+	if f.markErr != nil {
+		return f.markErr
 	}
-	f.seen = false
-	f.latest = time.Time{}
-	for i, key := range f.recorded {
-		if key == jobKey {
-			f.recorded = append(f.recorded[:i], f.recorded[i+1:]...)
-			break
-		}
-	}
+	f.applied = append(f.applied, jobKey)
 	return nil
 }
 
@@ -108,13 +103,19 @@ func (f *fakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, proc
 	if f.recordErr != nil {
 		return false, f.recordErr
 	}
-	// Only a newer result lands, which is the conditional upsert's rule.
-	if f.seen && !processedAt.After(f.latest) {
+	// A write lands when the result is newer than what is recorded, or when the
+	// recorded one was claimed and never applied. That second half is the whole
+	// point: it is what makes a crashed attempt retryable.
+	if f.seen && !processedAt.After(f.latest) && !f.unapplied {
 		return false, nil
 	}
 	f.seen = true
 	f.latest = processedAt
 	f.recorded = append(f.recorded, jobKey)
+	// A fresh claim is unapplied, so a redelivery of it lands again — which is
+	// what makes a crashed attempt retryable rather than mistaken for a
+	// finished one.
+	f.unapplied = true
 	return true, nil
 }
 
@@ -356,7 +357,7 @@ type fakeBlobs struct {
 	deleted        []string
 }
 
-func (f *fakeBlobs) PresignUpload(_ context.Context, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+func (f *fakeBlobs) PresignUpload(_ context.Context, _, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
 	if f.presignErr != nil {
 		return nil, f.presignErr
 	}
@@ -369,11 +370,16 @@ func (f *fakeBlobs) PresignUpload(_ context.Context, objectKey string, contentLe
 	}, nil
 }
 
-func (f *fakeBlobs) PresignDownload(_ context.Context, objectKey string, _ time.Duration) (string, error) {
+func (f *fakeBlobs) DeleteMany(_ context.Context, _ string, objectKeys []string) error {
+	f.deleted = append(f.deleted, objectKeys...)
+	return f.deleteErr
+}
+
+func (f *fakeBlobs) PresignDownload(_ context.Context, _, objectKey string, _ time.Duration) (string, error) {
 	return "https://storage.test/download/" + objectKey, nil
 }
 
-func (f *fakeBlobs) Stat(_ context.Context, key string) (int64, error) {
+func (f *fakeBlobs) Stat(_ context.Context, _, key string) (int64, error) {
 	f.statCalls++
 	if f.statErrOnCall != nil {
 		if err := f.statErrOnCall(f.statCalls, key); err != nil {
@@ -383,17 +389,15 @@ func (f *fakeBlobs) Stat(_ context.Context, key string) (int64, error) {
 	return f.statSize, f.statErr
 }
 
-func (f *fakeBlobs) ReadPrefix(_ context.Context, _ string, n int) ([]byte, error) {
+func (f *fakeBlobs) ReadPrefix(_ context.Context, _, _ string, n int) ([]byte, error) {
 	f.prefixN = n
 	return f.prefix, f.prefixErr
 }
 
-func (f *fakeBlobs) Delete(_ context.Context, objectKey string) error {
+func (f *fakeBlobs) Delete(_ context.Context, _, objectKey string) error {
 	f.deleted = append(f.deleted, objectKey)
 	return f.deleteErr
 }
-
-func (f *fakeBlobs) AllowedBucket(_ string) bool { return true }
 
 // The caller every test authenticates as, and one who owns nothing.
 var (
@@ -876,14 +880,12 @@ func TestCompleteUpload(t *testing.T) {
 			wantReason: "not_uploaded",
 		},
 		{
-			// The row already moved on — a second confirmation of a photo that is
-			// already uploaded, say. The request was well formed and the stored
-			// state refused it, which is a conflict; unmapped it surfaced as a 500
-			// and told the client to try again at nothing.
-			name:       "confirming a photo that already moved on is a conflict",
+			// A rejected upload is not a success to report, so the refusal stands
+			// even when the move is retried.
+			name:       "confirming a photo whose upload was rejected is a conflict",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusFailed},
 			statSize:   1024,
 			prefix:     pngSignature,
 			uploadErr:  interfaces.ErrIllegalTransition,
@@ -966,8 +968,15 @@ func TestCompleteUpload(t *testing.T) {
 			// the key, so bytes nothing will ever process would stay in the
 			// bucket forever.
 			if test.wantDelete {
-				if !reflect.DeepEqual(fixture.blobs.deleted, []string{test.photo.ObjectKey}) {
-					t.Errorf("deleted = %v, want [%s]", fixture.blobs.deleted, test.photo.ObjectKey)
+				// Both objects: the client PUT the thumbnail as well as the
+				// original, and the thumbnail's key is derived rather than
+				// stored, so this is the only place that knows to remove it.
+				want := []string{
+					test.photo.ObjectKey,
+					fmt.Sprintf("events/%s/thumbnails/%s.jpg", test.photo.EventID, test.photo.ID),
+				}
+				if !reflect.DeepEqual(fixture.blobs.deleted, want) {
+					t.Errorf("deleted = %v, want %v", fixture.blobs.deleted, want)
 				}
 				if reason := fixture.photos.failed[photoID]; reason != test.wantReason {
 					t.Errorf("failure code = %q, want %q", reason, test.wantReason)
@@ -1259,5 +1268,40 @@ func TestMalformedPathIDs(t *testing.T) {
 				t.Fatalf("error code = %q, want validation_error", code)
 			}
 		})
+	}
+}
+
+func TestARetriedConfirmationIsNotAConflict(t *testing.T) {
+	// The client POSTs complete, the service does the work, and the response is
+	// lost to a proxy timeout. The retry is the request a client is most likely
+	// to make, and the row it names is now `queued` — past the state the
+	// confirmation moves out of. Answering a conflict would report a failure for
+	// work that is done, and nothing could re-confirm it afterwards.
+	eventID := uuid.New()
+	photoID := uuid.New()
+
+	fixture := newEventsFixture(t, callerID.String())
+	fixture.events.owns = true
+	fixture.photos.photo = &models.Photo{
+		ID: photoID, EventID: eventID, Bucket: "test-bucket",
+		ObjectKey: fmt.Sprintf("events/%s/%s.jpg", eventID, photoID),
+		Status:    models.PhotoStatusQueued,
+	}
+	fixture.blobs.statSize = 1024
+	fixture.blobs.prefix = pngSignature
+	fixture.photos.uploadErr = interfaces.ErrIllegalTransition
+
+	response := send(t, fixture.app, http.MethodPost,
+		fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
+
+	if response.StatusCode != fiber.StatusOK {
+		t.Fatalf("status = %d, want %d — a retried confirmation is a success, not a conflict",
+			response.StatusCode, fiber.StatusOK)
+	}
+
+	var photo models.Photo
+	decodeResponse(t, response, &photo)
+	if photo.Status != models.PhotoStatusQueued {
+		t.Errorf("status = %q, want the row the service already has", photo.Status)
 	}
 }
