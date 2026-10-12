@@ -20,7 +20,7 @@ services:
     ports:
       - "4566:4566"
     environment:
-      - SERVICES=sqs
+      - SERVICES=sqs,s3
       - DEBUG=1
       - DOCKER_HOST=unix:///var/run/docker.sock
     volumes:
