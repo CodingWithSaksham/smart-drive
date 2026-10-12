@@ -279,9 +279,17 @@ def real_engine() -> InferenceEngine:
 # ── Fixtures: the app, the database and the gate ──────────────────────────────
 
 
+# What this module's in-process migration did to the process's logging,
+# recorded by the ``migrated`` fixture for the test below. Pytest's own logging
+# plugin owns the root level while a test runs — it puts it at ``WARNING`` — so
+# a test body cannot see what the migration left behind; the fixture, which
+# runs the migration, is the only vantage point that can.
+_LOGGING_ACROSS_MIGRATION: dict[str, Any] = {}
+
+
 @pytest.fixture(scope="module", autouse=True)
 def migrated() -> None:
-    """Bring the schema to head without dropping it, and keep this process's logging on.
+    """Bring the schema to head without dropping it.
 
     Idempotent, like the worker's end-to-end module: this one runs against the
     same database other suites use, so it neither empties it nor depends on
@@ -289,27 +297,55 @@ def migrated() -> None:
     (which empties the schema) still works — ``upgrade head`` builds the schema
     from nothing.
 
-    **The upgrade silences this process's loggers, and that has to be undone.**
-    ``migrations/env.py`` hands ``alembic.ini`` to ``logging.config.fileConfig``,
-    whose documented default is ``disable_existing_loggers=True``. Measured: the
-    moment the upgrade returns, ``api.signup``, ``api.routes.health``,
-    ``auth.jwks``, ``indexer.inference`` and ``s3.storage`` are all ``disabled``,
-    and a ``logger.info`` from the flow then creates no record at all. Left
-    alone, that makes the log-privacy probe below vacuous — it passed against a
-    mutation that interpolated the whole upload into the success line, with its
-    positive control satisfied by PIL's own records. A freshly started process
-    has no disabled loggers, so that state is restored here, once, for the
-    module — and it has to be restored here rather than in the module that
-    caused it, because an earlier integration module's own in-process upgrade
-    leaves the same damage behind for this one.
-    """
-    alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
-    alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
-    command.upgrade(alembic_config, "head")
+    **This upgrade used to silence the process it ran in, and the fix is in
+    ``migrations/env.py``, not here.** ``logging.config.fileConfig``'s
+    ``disable_existing_loggers`` default is ``True``, so the in-process upgrade
+    measured every service logger ``disabled`` — ``api.signup`` among them —
+    and it also moves the root logger to alembic.ini's ``WARN``. Either one
+    leaves the signup flow's ``INFO`` line unwritten: the log-privacy probe
+    below passed vacuously against a mutation that interpolated the whole
+    upload into the success line, with its positive control satisfied by PIL's
+    records. ``env.py`` now passes the flag explicitly and restores the level,
+    and this fixture records both so the test below can tell; undoing the
+    damage here instead would have hidden which of the two files was broken.
 
-    for logger in logging.root.manager.loggerDict.values():
-        if isinstance(logger, logging.Logger):
-            logger.disabled = False
+    The level is raised to ``INFO`` — what ``install_logging`` sets at import
+    in the API and the worker, and therefore what a hosting process has when it
+    migrates — because pytest leaves the root at ``WARNING``, which is also
+    what alembic.ini asks for: without this the two are indistinguishable, and
+    the process's own level is restored before the test body runs.
+    """
+    root = logging.getLogger()
+    level_before = root.level
+    root.setLevel(logging.INFO)
+    try:
+        alembic_config = AlembicConfig(str(SERVICE_ROOT / "alembic.ini"))
+        alembic_config.set_main_option("script_location", str(SERVICE_ROOT / "migrations"))
+        command.upgrade(alembic_config, "head")
+
+        _LOGGING_ACROSS_MIGRATION["level_after"] = root.level
+        _LOGGING_ACROSS_MIGRATION["disabled_after"] = sorted(
+            name
+            for name, logger in logging.root.manager.loggerDict.items()
+            if isinstance(logger, logging.Logger) and logger.disabled
+        )
+    finally:
+        root.setLevel(level_before)
+
+
+def test_the_in_process_migration_leaves_the_processes_logging_on() -> None:
+    """The upgrade this module ran must not silence the process it ran in.
+
+    Both halves are asserted, because both were measured to lose records when
+    ``migrations/env.py`` called ``fileConfig`` with its defaults: every
+    existing logger — ``api.signup`` included — left ``disabled``, and the root
+    logger moved from the process's configured level to the ini's ``WARN``.
+    The log-privacy probe below is the other, behavioural half of this: it
+    requires a record from the flow's own logger, so a regression fails it
+    loudly rather than letting it pass over a silenced process.
+    """
+    assert _LOGGING_ACROSS_MIGRATION["level_after"] == logging.INFO
+    assert _LOGGING_ACROSS_MIGRATION["disabled_after"] == []
 
 
 @pytest.fixture(scope="module")
