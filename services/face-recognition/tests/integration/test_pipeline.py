@@ -675,7 +675,10 @@ async def test_the_deployment_can_walk_its_own_queues(
         # Receive, claim, read the policy and acknowledge — without running the
         # pipeline: the job is already terminal in this test's ledger, so the
         # delivery is a duplicate and the consumer's only work is the delete. The
-        # queue's own count is what says the delete landed.
+        # queue's own counts are what say the delete landed, and they are read
+        # before and after so a probe left *invisible* — received, then not
+        # acknowledged, which a visible-only read cannot see — is still caught.
+        baseline = await _depth(client, jobs_url)
         settled = _job()
         async with session_factory() as session:
             assert await claim_job(
@@ -686,8 +689,10 @@ async def test_the_deployment_can_walk_its_own_queues(
                 stale_after_seconds=60,
             )
             await mark_job_completed(session, settled.job_key, result_id="smoke-probe")
+        sent = False
         try:
             await client.send_message(QueueUrl=jobs_url, MessageBody=settled.model_dump_json())
+            sent = True
 
             await consumer.poll_once()
 
@@ -698,6 +703,11 @@ async def test_the_deployment_can_walk_its_own_queues(
             left = await _drain(client, jobs_url, VisibilityTimeout=0)
             assert all(settled.job_key not in message["Body"] for message in left), (
                 "the acknowledged probe is still on the deployment's job queue"
+            )
+            visible, invisible = await _depth(client, jobs_url)
+            assert visible <= baseline[0] and invisible <= baseline[1], (
+                f"the probe left something on the deployment's job queue: "
+                f"{(visible, invisible)} against a baseline of {baseline}"
             )
 
             # Send, through the same publisher the worker uses, and read it back
@@ -720,14 +730,36 @@ async def test_the_deployment_can_walk_its_own_queues(
                 QueueUrl=results_queue, ReceiptHandle=delivered[0]["ReceiptHandle"]
             )
         finally:
-            # Leave the deployment's ledger as it was found, whether the walk
-            # above passed or failed: the row is this test's, and the rule that
-            # a written row comes back by primary key holds on both paths.
-            async with session_factory() as session:
-                await session.execute(
-                    delete(ProcessedJob).where(ProcessedJob.job_key == settled.job_key)
+            # Leave both surfaces as they were found, whether the walk above
+            # passed or failed — and in the order that keeps them consistent,
+            # because the pairing is the ledger's whole point: a row deleted
+            # while its message is still deliverable is a probe the deployment's
+            # own worker would run as a real job. So the message goes first, and
+            # the row goes once no message of the probe can be delivered again.
+            # A message that is invisible at this instant — the walk failed
+            # inside ``poll_once``, after the receive and before the delete —
+            # cannot be read back until its visibility lapses, so its row stays
+            # and the redelivery finds a duplicate; this module's next run
+            # truncates the ledger before it starts.
+            in_flight = [
+                message
+                for message in await _drain(client, jobs_url, VisibilityTimeout=0)
+                if settled.job_key in message["Body"]
+            ]
+            for message in in_flight:
+                await client.delete_message(
+                    QueueUrl=jobs_url, ReceiptHandle=message["ReceiptHandle"]
                 )
-                await session.commit()
+            # An acknowledgement whose delete the queue refused is not a removal:
+            # ``retried`` is what ``_delete`` bumps when it is turned down.
+            acknowledged_only = consumer.counters.duplicates == 1 and consumer.counters.retried == 0
+            may_come_back = sent and not in_flight and not acknowledged_only
+            if not may_come_back:
+                async with session_factory() as session:
+                    await session.execute(
+                        delete(ProcessedJob).where(ProcessedJob.job_key == settled.job_key)
+                    )
+                    await session.commit()
 
     for secret in _secrets_to_search_for():
         assert secret not in caplog.text, f"a configured secret reached a log record: {secret}"
