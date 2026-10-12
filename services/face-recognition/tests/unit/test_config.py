@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -38,17 +40,25 @@ _MEASURED_IMPOSTOR_FLOOR_COSINE = 0.108
 
 
 def _shipped_tolerance() -> float:
-    """The tolerance the two shipped local-development files carry.
+    """The tolerance the two shipped local-development files carry, as the README quotes it.
 
-    Both are read, and they must agree: `docker-compose.yml` fills
+    Both files are read, and they must agree: `docker-compose.yml` fills
     `MATCH_MAX_DISTANCE` in from its own default and `.env.example` documents
     the same setting for a host run, so two different numbers would mean the two
     local runs of one service match different people. The regexes are anchored
     on the setting's name rather than on a line number, so a reflowed comment
     does not move what this reads.
+
+    The README's own two copies of the number are read here as well, because
+    nothing else can see them: they are prose rather than settings, so a
+    recalibrated `.env.example` and `docker-compose.yml` would leave a reader
+    told about a tolerance the local run no longer ships. Both are anchored on
+    the sentence that describes the figure, so a reflow does not move them, and
+    a reworded sentence fails here with what to re-point.
     """
     env_example = (_SERVICE_ROOT / ".env.example").read_text(encoding="utf-8")
     compose = (_SERVICE_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    readme = (_SERVICE_ROOT / "README.md").read_text(encoding="utf-8")
 
     documented = re.search(r"^MATCH_MAX_DISTANCE=(\S+)$", env_example, re.MULTILINE)
     defaulted = re.search(r"MATCH_MAX_DISTANCE: \$\{MATCH_MAX_DISTANCE:-(\S+)\}", compose)
@@ -59,6 +69,20 @@ def _shipped_tolerance() -> float:
         "the two shipped local-development runs disagree about the tolerance: "
         f".env.example says {documented.group(1)}, docker-compose.yml says {defaulted.group(1)}"
     )
+
+    quoted = (
+        re.search(r"the value a local run ships\s*\(([^)\s]+)\)", readme),
+        re.search(r"ships as a placeholder\.\*\*\s*([0-9.]+) is a development value", readme),
+    )
+    for match in quoted:
+        assert match is not None, (
+            "README.md no longer quotes the shipped tolerance in one of the two places it "
+            "describes it, so the number a reader is given there is no longer read by anything"
+        )
+        assert match.group(1) == documented.group(1), (
+            f"README.md quotes {match.group(1)} where .env.example and docker-compose.yml "
+            f"ship {documented.group(1)}"
+        )
     return float(documented.group(1))
 
 
@@ -247,6 +271,66 @@ def test_no_setting_a_developer_writes_into_env_is_silently_ignored() -> None:
         "the anchor does not hand the containers a .env: "
         f"{sorted(unnamed)} can only be set from the shell"
     )
+
+
+def test_the_host_run_commands_the_readme_prints_generate_a_working_env(tmp_path: Path) -> None:
+    """The README's host-run command is executed here, not read.
+
+    ``.env.example`` ships with the container block active and the host block
+    commented out, so the plain copy the README used to print produced a file
+    naming compose services that do not resolve from the host — while the prose
+    around it presented that file as the working one. Following the commands
+    literally failed at the first one that reads a setting: `alembic` exited 1 on
+    `failed to resolve host 'face-recognition-postgres'`. The block that replaced
+    it is shell, and shell printed in a document is a claim nothing compiles, so
+    it is run here against the real ``.env.example`` and the file it produces is
+    read back: each of the six settings a host run has to reach over a published
+    port is set once, to `localhost`, and no compose service name survives as an
+    active setting. A marker or a setting name that moves in either file fails
+    here rather than silently handing a reader a `.env` that cannot connect.
+    """
+    readme = (_SERVICE_ROOT / "README.md").read_text(encoding="utf-8")
+    marker = "Then a `.env` whose values point at those ports."
+    assert marker in readme, "the README no longer has a host-run .env section to read"
+
+    block = re.search(r"```bash\n(.*?)```", readme.split(marker, 1)[1], re.DOTALL)
+    assert block is not None, "the README's host-run .env section prints no command"
+
+    shutil.copy(_SERVICE_ROOT / ".env.example", tmp_path / ".env.example")
+    completed = subprocess.run(
+        ["bash", "-c", block.group(1)], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert completed.returncode == 0, completed.stderr
+
+    active: dict[str, list[str]] = {}
+    for name, value in re.findall(
+        r"(?m)^([A-Z][A-Z0-9_]*)=(\S*)$", (tmp_path / ".env").read_text(encoding="utf-8")
+    ):
+        active.setdefault(name, []).append(value)
+
+    for name in (
+        "POSTGRES_DSN",
+        "SQS_JOB_QUEUE_URL",
+        "SQS_RESULTS_QUEUE_URL",
+        "SQS_ENDPOINT_URL",
+        "B2_ENDPOINT_URL",
+        "JWKS_URL",
+    ):
+        assert len(active.get(name, [])) == 1, (
+            f"the host-run .env sets {name} {len(active.get(name, []))} times; the block switch "
+            "left the container value active beside the host one"
+        )
+        assert "localhost" in active[name][0], (
+            f"the host-run .env points {name} at {active[name][0]!r}, which does not resolve "
+            "from the host the command is printed for"
+        )
+
+    uncommented = "\n".join(value for values in active.values() for value in values)
+    for service in ("face-recognition-postgres", "localstack:", "auth-service:"):
+        assert service not in uncommented, (
+            f"{service!r} is an active setting in the host-run .env: the container block's "
+            "value is still uncommented beside the host one"
+        )
 
 
 def test_the_shipped_stack_points_object_storage_at_the_same_place_as_the_queue() -> None:

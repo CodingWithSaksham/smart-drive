@@ -31,6 +31,7 @@ from auth.exceptions import JWKSUnavailableError, UnauthorizedException
 from auth.jwks import JWKSProvider, verify_access_token
 from auth.middleware import UNAUTHENTICATED_PATHS, AuthMiddleware
 from config import config
+from observability import format_record
 
 pytestmark = pytest.mark.unit
 
@@ -630,6 +631,38 @@ async def test_an_unreachable_jwks_is_503_and_not_401(client, rsa_keys, caplog):
     response = await http.get("/me", headers=_bearer(sign_token(rsa_keys[0])))
 
     assert response.status_code == 503
+
+
+async def test_a_failed_fetch_renders_the_type_and_never_the_url_or_the_exception(caplog):
+    """The line a failed fetch writes is the one place ``JWKS_URL`` could reach a log.
+
+    ``JWKS_URL`` is deployment configuration, and a URL can carry a credential in
+    its userinfo and a token in its query — the shape this asserts against — while
+    an exception's own text is where a host name or a credential lives as well.
+    So the record names the failure by its type and renders neither. Nothing a
+    caller needs goes with them: the ``JWKSUnavailableError`` raised beside this
+    line says what could not be read, in text this service wrote.
+    """
+    credential = "svc-user:s3cr3t-PASSWORD"
+    token = "TOKEN-abc123"  # noqa: S105 — a literal to look for, not a credential
+    url = f"https://{credential}@jwks.invalid/keys?access_token={token}"
+
+    async def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("[Errno -2] Name or service not known", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unreachable)) as jwks_http:
+        provider = JWKSProvider(url, client=jwks_http)
+        with (
+            caplog.at_level(logging.ERROR, logger="auth.jwks"),
+            pytest.raises(JWKSUnavailableError),
+        ):
+            await provider.get_key(None)
+
+    assert caplog.records, "the failed fetch wrote no record at all"
+    line = format_record(caplog.records[-1])
+    assert credential not in line
+    assert token not in line
+    assert "ConnectError" in line  # the type is what the record keeps
 
 
 async def test_a_jwks_without_keys_is_503(client, rsa_keys, caplog):

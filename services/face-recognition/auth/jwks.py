@@ -166,7 +166,13 @@ class JWKSProvider:
             }
         except (httpx.HTTPError, InvalidKeyError, KeyError, TypeError, ValueError) as exc:
             self._fail_until = time.monotonic() + _FAILURE_BACKOFF_SECONDS
-            logger.error("JWKS fetch from %s failed: %s", self._url, exc)
+            # The type is named and nothing else is rendered — not the exception,
+            # whose own text is where a host name or a credential lives, and not
+            # the URL, which can carry a credential in its userinfo and a token in
+            # its query. The diagnosis a caller needs survives both omissions: the
+            # error raised below says what could not be read, in text this service
+            # wrote, and the failing stage is named by the exception's type.
+            logger.error("JWKS fetch failed (%s)", type(exc).__name__)
             raise JWKSUnavailableError("auth-service's JWKS could not be read") from exc
 
         if not keys:

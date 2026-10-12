@@ -2,13 +2,13 @@
 
 ## Architecture
 
-Polyglot monorepo: **Go 1.25 microservices** (workspace at `go.work`: auth-service, payment-service, anti-virus-service) + **Python CV/ML service** (`services/model`, requires-python ≥3.11). `services/event-service` is a placeholder (compose file only — Caddy routes 502 until it ships).
+Polyglot monorepo: **Go 1.25 microservices** (workspace at `go.work`: auth-service, payment-service, anti-virus-service) + **Python services** (`services/model`, the CV gateway, and `services/face-recognition`, face registration and event-photo matching — both requires-python ≥3.11). `services/event-service` is a placeholder (compose file only — Caddy routes 502 until it ships).
 
 ### Request flow
 
 Clients → **Caddy** (`caddy/Caddyfile`, host `api.smartdrive.app`, `tls internal`) → services by path prefix:
 
-- `/api/auth/*` → auth-service:8081 · `/api/events/*` -> events-service · `/api/model/*` → model-gateway:8000
+- `/api/auth/*` → auth-service:8081 · `/api/events/*` -> events-service · `/api/model/*` → model-gateway:8000 · `/api/faces/*` → face-recognition's API (`api:8000`, two processes from one image)
 
 ### Go services
 

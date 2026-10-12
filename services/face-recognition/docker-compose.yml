@@ -15,13 +15,16 @@
 # restart loop. That test file still exists and is still what the test suites and
 # CI run; it is no longer what the runnable stack depends on.
 #
-# The project decides one thing, and only one: run this file in the same compose
-# project as the root compose (what the Makefile's `-p smartdrive` does) and
-# Caddy can reach the API, because both join that project's default network. Run
-# it as the service directory's own project
-# (`docker compose -f services/face-recognition/docker-compose.yml up -d`) and
-# the same two dependencies come up beside it, but nothing proxies to the API
-# from outside. Pick the project by what you are doing.
+# The project is not a choice to make per run. Run this file in the same compose
+# project as the root compose (`-p smartdrive`, which is what the Makefile does)
+# and Caddy can reach the API, because both join that project's default network.
+# Run it without `-p` and compose names the project after this directory:
+# `face-recognition`, which is the project `docker-compose.test.yml` already
+# occupies. Both files declare a `localstack`, so an `up -d` in that mode
+# recreates the test stack's LocalStack from *this* file's definition — a service
+# that publishes no port — and the `4566` publication the host run and the whole
+# test suite depend on goes with it. Use `-p smartdrive`; `face-recognition` is
+# the test stack's project, and this file has no business in it.
 #
 # A deployment points the same variables at its real Postgres, SQS and B2. Every
 # value below is a local default and every one of them is overridable from the
@@ -98,12 +101,23 @@ x-face-recognition: &face-recognition
   # detection model, the jitter count, the worker's bounds — was silently
   # ignored: `MAX_IMAGE_SIZE_MB=50` still refused at 20 MiB, and a detector
   # changed there changed what the recorded identity claims without changing what
-  # the process ran. `env_file` is what forwards the whole file; the settings
-  # named above keep their in-network defaults, because `environment` wins over
-  # `env_file` and a deployment that passes a value in its own environment still
-  # gets it. `required: false` is deliberate: a deployment supplies its settings
-  # through the environment and has no `.env` at all, and one that did not exist
-  # must not stop the stack from starting.
+  # the process ran. `env_file` is what forwards the whole file.
+  #
+  # It is not the only way this directory's `.env` reaches a container, and the
+  # other way redirects the settings named above as well. Those lines are
+  # `${VAR:-default}`, which is *interpolation*: it reads this same `.env` while
+  # compose parses the file, before `env_file` is consulted at all. Measured with
+  # a host-run `.env` in place, `docker compose config` resolves every address
+  # this anchor names — the DSN, both queue URLs and the queue endpoint, the JWKS
+  # URL, and the object-storage endpoint on the worker — to `localhost` for both
+  # services, so a developer who does a host run and then a container run gets an
+  # API whose database is `localhost` inside its container (`/ready` answers 503)
+  # and a worker that cannot reach its queue. `environment` outranks `env_file`,
+  # which makes interpolation the only path by which `.env` can win here — and it
+  # wins on its own. A deployment is unaffected: it passes its values in the
+  # task's own environment, which outranks both, and has no `.env`.
+  # `required: false` is deliberate for that deployment — one that has no `.env`
+  # at all must not be stopped by a file that does not exist.
   env_file:
     - path: .env
       required: false
