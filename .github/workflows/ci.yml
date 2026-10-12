@@ -228,6 +228,6 @@ jobs:
           status=$?
           set -e
           if [ "$status" -ne 5 ]; then
-            echo "::error::tests collected that no marker group selects"
+            echo "::error::pytest exited $status, not the 5 that means nothing unmarked exists"
             exit 1
           fi
