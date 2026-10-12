@@ -34,9 +34,10 @@ browser                     event-service                  object storage       
 Uploads never pass through this service: the browser sends the bytes straight to storage, because
 proxying them would bill every byte twice and make the API the bandwidth bottleneck.
 
-**Not yet implemented:** the two queue steps above (job publication and result consumption). The
-ingest path — routes, storage, ownership and the upload gate — is complete. `ROADMAP.md` tracks each
-tracker issue and where it stands.
+**Not yet implemented:** reconciliation. A photo whose job never reached the queue — because the
+publish failed, or the service died between committing the row and sending it — stays `uploaded`
+until something sweeps it. That sweeper is the remaining piece, and `ROADMAP.md` tracks it along with
+the queue-depth metrics and the LocalStack integration tests.
 
 ## Routes
 

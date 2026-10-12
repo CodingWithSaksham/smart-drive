@@ -15,22 +15,22 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
 
 | # | Title | Status | Where it stands |
 |---|---|---|---|
-| 28 | Define processing and result contracts | **partial** | the models and `job_key` convention follow `contracts.md`; the message validator and its fixture tests are still to come |
-| 29 | Publish photo-processing jobs to SQS | **todo** | nothing publishes yet |
-| 30 | Consume face-matching results from SQS | **todo** | nothing consumes yet |
+| 28 | Define processing and result contracts | **done** | `internal/contract` — both messages, strict validation, and the peer's own 17 fixtures asserted |
+| 29 | Publish photo-processing jobs to SQS | **done** | published on confirmation, after the object exists and the row is committed; a failed publish leaves the photo `uploaded` for the reconciler |
+| 30 | Consume face-matching results from SQS | **done** | `internal/queue` long-polls the results queue; `ApplyResult` correlates, cross-checks and persists |
 | 31 | Store event photos in private B2 | **done** | `internal/storage`; private objects, presigned direct upload, nothing proxied through the API |
 | 32 | Reliable photo-ingestion state transitions | **done** | `models.PhotoStatus` + `CanTransitionTo`; every move also guarded in the `UPDATE`, so a concurrent writer cannot drive an illegal one |
-| 33 | Make photo-job publication idempotent | **partial** | photos have stable UUIDs and a `job_key` column; publication itself is not written |
+| 33 | Make photo-job publication idempotent | **done** | `job_key = evt:<event_id>/photo:<photo_id>`, stable across retries; the peer acknowledges a key it has already recorded |
 | 34 | Track processing status per photo | **done** | status, transition rules, timestamps, and the status on every photo a listing returns |
 | 35 | Associate multiple face matches with a photo | **done** | unique `(photo_id, user_id)`, zero-or-many rows per photo, replace-on-reprocess |
 | 36 | Validate event and photo ownership before accepting results | **partial** | HTTP write authorization is implemented; result correlation will resolve photos through Events-owned rows only |
-| 37 | Handle duplicate and out-of-order results | **partial** | the `processed_results` conditional upsert is written and reasoned; the consumer that calls it is not |
-| 38 | Configure SQS retry, visibility and dead-letter behaviour | **todo** | |
+| 37 | Handle duplicate and out-of-order results | **done** | the ledger advances only for a newer `processed_at`, so a duplicate is a no-op and a replay cannot roll a photo back |
+| 38 | Configure SQS retry, visibility and dead-letter behaviour | **done** | `SQS_*` settings; the redrive maximum is read from the queue itself, and the LocalStack init script creates the dead-letter queues |
 | 39 | Secure access to event-photo object references | **done** | bucket allow-list, short-lived presigned GETs, and no credentials or URLs in any message |
 | 40 | Add APIs for event photo upload and listing | **done** | the eight routes in `README.md`, with ownership enforced and covered by tests |
 | 41 | Validate uploaded image type, size and limits | **done** | a signed `Content-Length` bounds the body before it lands, the stored size and its magic bytes are checked after, and a refused upload is deleted |
 | 42 | Clean up event-photo objects on deletion | **done** | rows cascade; objects are deleted best-effort so a storage failure cannot resurrect an event |
-| 43 | Add event-photo processing observability | **partial** | request ids on every access log line, a single JSON error contract, liveness split from readiness, and a readiness check that reports an empty key set; queue and processing metrics still to come |
+| 43 | Add event-photo processing observability | **partial** | request ids on every access log line, a single JSON error contract, liveness split from readiness, a readiness check that reports an empty key set, and a log line per publish, per applied result and per dead-letter event; counters and queue-depth metrics still to come |
 | 44 | Integration tests for B2 uploads and SQS jobs | **todo** | |
 | 45 | Integration tests for result consumption | **todo** | |
 | 46 | Document local development and queue setup | **done** | `README.md` (routes, ownership, upload flow, formats, the `/etc/hosts` entry presigned URLs need), `.env.example`, and a LocalStack init script that creates the bucket and the queues with their dead-letter queues |
