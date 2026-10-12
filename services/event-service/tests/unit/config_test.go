@@ -21,12 +21,23 @@ var envVars = []string{
 	"JWKS_URL",
 	"JWKS_REFRESH_INTERVAL",
 	"FRONTEND_URL",
+	"B2_ENDPOINT_URL",
+	"B2_REGION",
+	"B2_BUCKET",
+	"B2_ACCESS_KEY_ID",
+	"B2_SECRET_ACCESS_KEY",
+	"S3_ALLOWED_BUCKETS",
+	"MAX_IMAGE_SIZE_MB",
+	"UPLOAD_URL_TTL",
+	"MAX_UPLOAD_BATCH",
 }
 
 // requiredEnv are the variables Load fails closed without.
 var requiredEnv = map[string]string{
-	"DATABASE_URL": "postgres://smartdrive:smartdrive@postgres:5432/smartdrive?sslmode=disable",
-	"JWKS_URL":     "http://auth-service:8081/jwks",
+	"DATABASE_URL":       "postgres://smartdrive:smartdrive@postgres:5432/smartdrive?sslmode=disable",
+	"JWKS_URL":           "http://auth-service:8081/jwks",
+	"B2_BUCKET":          "smartdrive-event-photos",
+	"S3_ALLOWED_BUCKETS": `["smartdrive-event-photos"]`,
 }
 
 // setEnv blanks every variable Load reads, then applies overrides; a "" value
@@ -88,6 +99,13 @@ func TestLoadOverrides(t *testing.T) {
 		"JWKS_URL":              "https://auth.smartdrive.app/.well-known/jwks.json",
 		"JWKS_REFRESH_INTERVAL": "90s",
 		"FRONTEND_URL":          "https://smartdrive.app",
+		"B2_BUCKET":             "smartdrive-event-photos",
+		"S3_ALLOWED_BUCKETS":    `["smartdrive-event-photos","smartdrive-thumbnails"]`,
+		"B2_ENDPOINT_URL":       "https://s3.us-west-004.backblazeb2.com",
+		"B2_REGION":             "us-west-004",
+		"MAX_IMAGE_SIZE_MB":     "50",
+		"UPLOAD_URL_TTL":        "5m",
+		"MAX_UPLOAD_BATCH":      "25",
 	})
 
 	cfg, err := config.Load()
@@ -109,11 +127,27 @@ func TestLoadOverrides(t *testing.T) {
 		{"JWKSURL", cfg.JWKSURL, "https://auth.smartdrive.app/.well-known/jwks.json"},
 		{"JWKSRefreshInterval", cfg.JWKSRefreshInterval, 90 * time.Second},
 		{"FrontendURL", cfg.FrontendURL, "https://smartdrive.app"},
+		{"B2Bucket", cfg.B2Bucket, "smartdrive-event-photos"},
+		{"B2EndpointURL", cfg.B2EndpointURL, "https://s3.us-west-004.backblazeb2.com"},
+		{"B2Region", cfg.B2Region, "us-west-004"},
+		{"MaxImageSizeMB", cfg.MaxImageSizeMB, 50},
+		{"UploadURLTTL", cfg.UploadURLTTL, 5 * time.Minute},
+		{"MaxUploadBatch", cfg.MaxUploadBatch, 25},
 	}
 
 	for _, check := range checks {
 		if check.got != check.want {
 			t.Errorf("%s = %v, want %v", check.name, check.got, check.want)
+		}
+	}
+
+	wantBuckets := []string{"smartdrive-event-photos", "smartdrive-thumbnails"}
+	if len(cfg.AllowedBuckets) != len(wantBuckets) {
+		t.Fatalf("AllowedBuckets = %v, want %v", cfg.AllowedBuckets, wantBuckets)
+	}
+	for i, want := range wantBuckets {
+		if cfg.AllowedBuckets[i] != want {
+			t.Errorf("AllowedBuckets[%d] = %q, want %q", i, cfg.AllowedBuckets[i], want)
 		}
 	}
 }
@@ -158,6 +192,54 @@ func TestLoadErrors(t *testing.T) {
 			name:      "JWKS_REFRESH_INTERVAL negative",
 			overrides: map[string]string{"JWKS_REFRESH_INTERVAL": "-5m"},
 			wantErr:   "JWKS_REFRESH_INTERVAL",
+		},
+		{
+			name:      "missing B2_BUCKET",
+			overrides: map[string]string{"B2_BUCKET": ""},
+			wantErr:   "B2_BUCKET",
+		},
+		{
+			name:      "missing S3_ALLOWED_BUCKETS",
+			overrides: map[string]string{"S3_ALLOWED_BUCKETS": ""},
+			wantErr:   "S3_ALLOWED_BUCKETS",
+		},
+		{
+			name:      "S3_ALLOWED_BUCKETS is not JSON",
+			overrides: map[string]string{"S3_ALLOWED_BUCKETS": "smartdrive-event-photos"},
+			wantErr:   "S3_ALLOWED_BUCKETS",
+		},
+		{
+			// Uploading to a bucket we then refuse to read would accept every
+			// upload and fail it at the format check, which reads as a broken
+			// image rather than a broken deployment.
+			name:      "B2_BUCKET is not in the allow-list",
+			overrides: map[string]string{"S3_ALLOWED_BUCKETS": `["some-other-bucket"]`},
+			wantErr:   "S3_ALLOWED_BUCKETS",
+		},
+		{
+			name:      "MAX_IMAGE_SIZE_MB is not a number",
+			overrides: map[string]string{"MAX_IMAGE_SIZE_MB": "20MB"},
+			wantErr:   "MAX_IMAGE_SIZE_MB",
+		},
+		{
+			name:      "MAX_IMAGE_SIZE_MB is zero",
+			overrides: map[string]string{"MAX_IMAGE_SIZE_MB": "0"},
+			wantErr:   "MAX_IMAGE_SIZE_MB",
+		},
+		{
+			name:      "MAX_UPLOAD_BATCH is not a number",
+			overrides: map[string]string{"MAX_UPLOAD_BATCH": "many"},
+			wantErr:   "MAX_UPLOAD_BATCH",
+		},
+		{
+			name:      "UPLOAD_URL_TTL is not a duration",
+			overrides: map[string]string{"UPLOAD_URL_TTL": "soon"},
+			wantErr:   "UPLOAD_URL_TTL",
+		},
+		{
+			name:      "UPLOAD_URL_TTL is zero",
+			overrides: map[string]string{"UPLOAD_URL_TTL": "0s"},
+			wantErr:   "UPLOAD_URL_TTL",
 		},
 	}
 

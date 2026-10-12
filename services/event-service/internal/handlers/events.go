@@ -1,99 +1,380 @@
 package handlers
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
-	"strings"
+	"time"
 
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
+
 	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
 )
 
-// EventHandler owns HTTP behavior; persistence stays in repositories.
-type EventHandler struct{ events interfaces.EventRepository }
+// defaultStaleWindow is how far back the progress listing looks when the client
+// names no time. Polling is a short-lived activity around an upload, so a window
+// of minutes is what a client that has just lost its place wants back.
+const defaultStaleWindow = 5 * time.Minute
 
-func NewEventHandler(events interfaces.EventRepository) *EventHandler {
+// errNoCaller reports a request that reached a handler without an identified
+// user. The JWT middleware is what sets the local, so this means the route is
+// not behind it — a wiring failure that must refuse the request rather than
+// invent an identity for it.
+var errNoCaller = errors.New("no authenticated caller")
+
+// errMalformedID and errMalformedTimestamp report input the handler could not
+// read at all: a path parameter that is not a UUID, and a ?since that is not a
+// timestamp.
+var (
+	errMalformedID        = errors.New("malformed id")
+	errMalformedTimestamp = errors.New("malformed timestamp")
+)
+
+// EventHandler is the HTTP surface of the event service.
+//
+// It holds no rules of its own: it binds a request, calls the service, and turns
+// the service's sentinel errors into responses. Everything a caller can learn
+// about ownership, formats and limits is decided in the service.
+type EventHandler struct{ events *service.EventService }
+
+func NewEventHandler(events *service.EventService) *EventHandler {
 	return &EventHandler{events: events}
 }
 
-func (h *EventHandler) List(c fiber.Ctx) error {
-	events, err := h.events.List(c.Context())
-	if err != nil {
-		return serverError(c, "list events", err)
-	}
-	return c.JSON(events)
+// createEventRequest is the body of POST /.
+type createEventRequest struct {
+	Name string `json:"name"`
 }
 
-// Create accepts either {"event_name":"..."} or a JSON string.
+// requestUploadsRequest is the body of POST /:eventID/uploads.
+//
+// Every photo carries its own size: a presigned PUT signs the content length
+// into the URL, so the client has to declare what it is about to send, and the
+// batch is one URL per declared photo.
+type requestUploadsRequest struct {
+	Photos []requestedUpload `json:"photos"`
+}
+
+type requestedUpload struct {
+	SizeBytes int64 `json:"size_bytes"`
+}
+
+// eventListResponse is the body of GET /.
+type eventListResponse struct {
+	Events []models.Event `json:"events"`
+	// Total is how many events exist, not how many this page carries, so a
+	// client can tell whether there is another page without over-fetching one.
+	Total int64 `json:"total"`
+}
+
+// photoListResponse is the body of GET /:eventID/photos.
+type photoListResponse struct {
+	Photos []service.PhotoView `json:"photos"`
+	Total  int64               `json:"total"`
+}
+
+// changedPhotosResponse is the body of GET /:eventID/photos/stale. It carries no
+// total: the query answers "what changed since", and a count of everything that
+// ever changed is not a fact the poller can use.
+type changedPhotosResponse struct {
+	Photos []service.PhotoView `json:"photos"`
+}
+
+// Create handles POST / — an admin creates an event and becomes its owner.
 func (h *EventHandler) Create(c fiber.Ctx) error {
-	name, err := eventNameFromBody(c.Body())
+	caller, err := callerID(c)
 	if err != nil {
-		log.Printf("create event: invalid request: %v", err)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid event name", "message": err.Error()})
+		return mapServiceError(c, err)
 	}
-	if _, err := h.events.FindByName(c.Context(), name); err == nil {
-		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "event_exists", "message": "event already exists"})
-	} else if !errors.Is(err, repository.ErrEventNotFound) {
-		return serverError(c, "check event existence", err)
+
+	var request createEventRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return utils.ValidationError(c, "request body must be a JSON object with a name")
 	}
-	event := &models.Event{EventName: name, PhotoCount: 0}
-	if err := h.events.Create(c.Context(), event); err != nil {
-		return serverError(c, "create event", err)
+
+	event, err := h.events.Create(c.Context(), caller, request.Name)
+	if err != nil {
+		return mapServiceError(c, err)
 	}
-	return c.Status(fiber.StatusCreated).JSON(event)
+
+	return utils.SuccessResponse(c, fiber.StatusCreated, event)
 }
 
+// List handles GET / — every event, newest first, one page at a time.
+func (h *EventHandler) List(c fiber.Ctx) error {
+	if _, err := callerID(c); err != nil {
+		return mapServiceError(c, err)
+	}
+
+	page, err := service.ParsePage(c.Query("limit"), c.Query("offset"))
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	events, total, err := h.events.List(c.Context(), page)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, eventListResponse{Events: events, Total: total})
+}
+
+// Get handles GET /:eventID — any authenticated caller may read an event.
 func (h *EventHandler) Get(c fiber.Ctx) error {
-	event, err := h.events.FindByName(c.Context(), c.Params("eventName"))
-	if errors.Is(err, repository.ErrEventNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "event_not_found"})
+	if _, err := callerID(c); err != nil {
+		return mapServiceError(c, err)
 	}
+
+	eventID, err := pathID(c, "eventID")
 	if err != nil {
-		return serverError(c, "get event", err)
+		return mapServiceError(c, err)
 	}
-	return c.JSON(event)
+
+	event, err := h.events.Get(c.Context(), eventID)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, event)
 }
 
-// UploadLinks validates a batch and returns placeholder cloud links.
-func (h *EventHandler) UploadLinks(c fiber.Ctx) error {
-	eventName := strings.TrimSpace(c.Query("event_name"))
-	count, err := strconv.Atoi(c.Query("count"))
-	if eventName == "" || err != nil || count < 1 || count > 100 {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "event_name and count (1-100) are required"})
+// Delete handles DELETE /:eventID — the owner removes the event and its objects.
+func (h *EventHandler) Delete(c fiber.Ctx) error {
+	caller, err := callerID(c)
+	if err != nil {
+		return mapServiceError(c, err)
 	}
-	if _, err := h.events.FindByName(c.Context(), eventName); errors.Is(err, repository.ErrEventNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "event_not_found"})
-	} else if err != nil {
-		return serverError(c, "check upload event", err)
+
+	eventID, err := pathID(c, "eventID")
+	if err != nil {
+		return mapServiceError(c, err)
 	}
-	links := make([]string, count)
-	for i := range links {
-		links[i] = fmt.Sprintf("upload-placeholder-%d", i+1)
+
+	if err := h.events.DeleteEvent(c.Context(), eventID, caller); err != nil {
+		return mapServiceError(c, err)
 	}
-	return c.JSON(fiber.Map{"batch_id": base64.StdEncoding.EncodeToString([]byte(eventName)), "upload_links": links})
+
+	return c.SendStatus(fiber.StatusNoContent)
 }
 
-func eventNameFromBody(body []byte) (string, error) {
-	var request struct {
-		EventName string `json:"event_name"`
+// RequestUploads handles POST /:eventID/uploads — the owner asks for one
+// presigned upload per photo it is about to send.
+func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
+	caller, err := callerID(c)
+	if err != nil {
+		return mapServiceError(c, err)
 	}
-	if err := json.Unmarshal(body, &request); err == nil && strings.TrimSpace(request.EventName) != "" {
-		return strings.TrimSpace(request.EventName), nil
+
+	eventID, err := pathID(c, "eventID")
+	if err != nil {
+		return mapServiceError(c, err)
 	}
-	var name string
-	if err := json.Unmarshal(body, &name); err == nil && strings.TrimSpace(name) != "" {
-		return strings.TrimSpace(name), nil
+
+	var request requestUploadsRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return utils.ValidationError(c, "request body must be a JSON object with a photos array")
 	}
-	return "", errors.New("event_name must be a non-empty string")
+
+	sizes := make([]int64, 0, len(request.Photos))
+	for _, photo := range request.Photos {
+		sizes = append(sizes, photo.SizeBytes)
+	}
+
+	batch, err := h.events.RequestUploads(c.Context(), eventID, caller, sizes)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusCreated, batch)
 }
 
-func serverError(c fiber.Ctx, operation string, err error) error {
-	log.Printf("%s: %v", operation, err)
-	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal_error", "message": err.Error()})
+// CompleteUpload handles POST /:eventID/photos/:photoID/complete — the owner
+// confirms an object landed, and it passes the format gate.
+func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
+	caller, err := callerID(c)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	eventID, err := pathID(c, "eventID")
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	photoID, err := pathID(c, "photoID")
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	photo, err := h.events.CompleteUpload(c.Context(), eventID, photoID, caller, c.Query("extension"))
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, photo)
+}
+
+// ListPhotos handles GET /:eventID/photos — any authenticated caller may see an
+// event's photos, and only their own when they ask for mine.
+func (h *EventHandler) ListPhotos(c fiber.Ctx) error {
+	caller, err := callerID(c)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	eventID, err := pathID(c, "eventID")
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	page, err := service.ParsePage(c.Query("limit"), c.Query("offset"))
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	// Only an explicit "true" narrows the listing. Anything else means the whole
+	// event, because the failure modes are not symmetric: a filter applied by
+	// accident hides photos a viewer expects, while a filter missed by accident
+	// shows photos the viewer is in but nobody else's.
+	mine := c.Query("mine") == "true"
+
+	photos, total, err := h.events.ListPhotos(c.Context(), eventID, caller, mine, page)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, photoListResponse{Photos: photos, Total: total})
+}
+
+// StalePhotos handles GET /:eventID/photos/stale — the photos of an event whose
+// row changed after ?since, which is what a client polls while uploading.
+func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
+	if _, err := callerID(c); err != nil {
+		return mapServiceError(c, err)
+	}
+
+	eventID, err := pathID(c, "eventID")
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	since, err := sinceQuery(c)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	// No offset: this listing is a "what changed" stream ordered by the change
+	// itself, and the service does not accept one for it.
+	page, err := service.ParsePage(c.Query("limit"), "")
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	photos, err := h.events.StalePhotos(c.Context(), eventID, since, page)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, changedPhotosResponse{Photos: photos})
+}
+
+// callerID reads the user the JWT middleware identified.
+//
+// A missing or unparseable id is an error, never a zero UUID: a zero owner id
+// would create an event nobody owns, which nobody — including the admin who
+// asked for it — could then add to or delete.
+func callerID(c fiber.Ctx) (uuid.UUID, error) {
+	value, ok := c.Locals("user_id").(string)
+	if !ok || value == "" {
+		return uuid.Nil, errNoCaller
+	}
+
+	id, err := uuid.Parse(value)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("%w: user_id: %v", errNoCaller, err)
+	}
+
+	return id, nil
+}
+
+// pathID parses a UUID path parameter. A malformed id is a client error rather
+// than a not-found: the resource the caller named could never have existed, and
+// answering 404 would suggest it did until the id was typed differently.
+func pathID(c fiber.Ctx, name string) (uuid.UUID, error) {
+	id, err := uuid.Parse(c.Params(name))
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("%w: %s", errMalformedID, name)
+	}
+	return id, nil
+}
+
+// sinceQuery reads the ?since parameter, defaulting to a recent window so a
+// client that omits it gets the changes it is most likely asking about instead
+// of the whole event's history.
+func sinceQuery(c fiber.Ctx) (time.Time, error) {
+	value := c.Query("since")
+	if value == "" {
+		return time.Now().Add(-defaultStaleWindow), nil
+	}
+
+	since, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: since: %v", errMalformedTimestamp, err)
+	}
+	return since, nil
+}
+
+// mapServiceError turns an error into the response the client sees.
+//
+// It is the only place a status is chosen, so two routes cannot answer the same
+// failure differently, and the only place an error string is considered: every
+// branch here either returns a message written for the client or falls through
+// to a 500 that carries none of the real error. The real error goes to the log,
+// which is the only place it is safe — it names object keys, SQL and other
+// people's ids.
+func mapServiceError(c fiber.Ctx, err error) error {
+	switch {
+	case errors.Is(err, errNoCaller):
+		return utils.UnauthorizedError(c, "authentication is required")
+
+	case errors.Is(err, errMalformedID), errors.Is(err, errMalformedTimestamp):
+		return utils.ValidationError(c, "event and photo ids must be uuids and since must be an RFC3339 timestamp")
+
+	case errors.Is(err, service.ErrInvalidName):
+		return utils.ValidationError(c, "name must be a non-empty string of at most 200 bytes and must not contain '/'")
+
+	case errors.Is(err, service.ErrInvalidPage):
+		return utils.ValidationError(c, "limit and offset must be non-negative integers")
+
+	case errors.Is(err, service.ErrInvalidBatch):
+		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size, and the batch must not be empty or larger than the maximum batch")
+
+	case errors.Is(err, service.ErrEventExists):
+		return utils.ConflictError(c, "event_exists", "an event with that name already exists")
+
+	// A caller who does not own an event is answered exactly as one who named an
+	// event that does not exist. The disclosure is the whole reason this is a
+	// 404 and not a 403: confirming that an event exists but belongs to somebody
+	// else tells the caller that an event of that id is real, and that is a fact
+	// about another admin's work.
+	case errors.Is(err, service.ErrNotOwner), errors.Is(err, service.ErrEventNotFound):
+		return utils.NotFoundError(c, "event_not_found")
+
+	case errors.Is(err, service.ErrPhotoNotFound):
+		return utils.NotFoundError(c, "photo_not_found")
+
+	case errors.Is(err, service.ErrUploadRejected):
+		var rejection *service.UploadRejection
+		if errors.As(err, &rejection) {
+			return utils.ErrorResponse(c, fiber.StatusUnprocessableEntity, "upload_rejected", rejection.Reason)
+		}
+		return utils.ErrorResponse(c, fiber.StatusUnprocessableEntity, "upload_rejected", "")
+
+	default:
+		log.Printf("event handler: %v", err)
+		return utils.InternalError(c, "internal server error")
+	}
 }

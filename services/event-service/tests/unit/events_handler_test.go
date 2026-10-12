@@ -1,0 +1,969 @@
+package unit_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+// The fakes below are hand-written. They record the calls that matter to an
+// assertion and return whatever the test configured, which is all these routes
+// need — and the compile-time assertions keep a fake honest when an interface
+// grows a method.
+var (
+	_ interfaces.EventRepository = (*fakeEvents)(nil)
+	_ interfaces.PhotoRepository = (*fakePhotos)(nil)
+	_ interfaces.Blobs           = (*fakeBlobs)(nil)
+)
+
+type fakeEvents struct {
+	createErr error
+	findErr   error
+	event     *models.Event
+	listErr   error
+	list      []models.Event
+	total     int64
+	owns      bool
+	ownsErr   error
+	keys      []string
+	keysErr   error
+	deleteErr error
+
+	created     []*models.Event
+	ownerships  int
+	keyLookups  int
+	deletedIDs  []uuid.UUID
+	lastListLim int
+	lastListOff int
+}
+
+func (f *fakeEvents) Create(_ context.Context, event *models.Event) error {
+	f.created = append(f.created, event)
+	return f.createErr
+}
+
+func (f *fakeEvents) FindByID(_ context.Context, _ uuid.UUID) (*models.Event, error) {
+	if f.findErr != nil {
+		return nil, f.findErr
+	}
+	if f.event == nil {
+		return nil, repository.ErrEventNotFound
+	}
+	event := *f.event
+	return &event, nil
+}
+
+func (f *fakeEvents) List(_ context.Context, limit, offset int) ([]models.Event, error) {
+	f.lastListLim, f.lastListOff = limit, offset
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.list, nil
+}
+
+func (f *fakeEvents) Count(_ context.Context) (int64, error) {
+	if f.listErr != nil {
+		return 0, f.listErr
+	}
+	return f.total, nil
+}
+
+func (f *fakeEvents) Delete(_ context.Context, id uuid.UUID) error {
+	f.deletedIDs = append(f.deletedIDs, id)
+	return f.deleteErr
+}
+
+func (f *fakeEvents) OwnsEvent(_ context.Context, _, _ uuid.UUID) (bool, error) {
+	f.ownerships++
+	return f.owns, f.ownsErr
+}
+
+func (f *fakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]string, error) {
+	f.keyLookups++
+	if f.keysErr != nil {
+		return nil, f.keysErr
+	}
+	return f.keys, nil
+}
+
+type fakePhotos struct {
+	batchErr  error
+	findErr   error
+	photo     *models.Photo
+	listErr   error
+	list      []models.Photo
+	changed   []models.Photo
+	markErr   error
+	uploadErr error
+
+	batches      [][]models.Photo
+	finds        []uuid.UUID
+	listCalls    int
+	userFilter   *uuid.UUID
+	lastListLim  int
+	lastListOff  int
+	changedSince time.Time
+	changedLimit int
+	uploaded     []uuid.UUID
+	failed       map[uuid.UUID]string
+}
+
+func (f *fakePhotos) CreateBatch(_ context.Context, photos []models.Photo) error {
+	if f.batchErr != nil {
+		return f.batchErr
+	}
+	batch := make([]models.Photo, len(photos))
+	copy(batch, photos)
+	f.batches = append(f.batches, batch)
+	return nil
+}
+
+func (f *fakePhotos) FindByID(_ context.Context, id uuid.UUID) (*models.Photo, error) {
+	f.finds = append(f.finds, id)
+	if f.findErr != nil {
+		return nil, f.findErr
+	}
+	if f.photo == nil {
+		return nil, repository.ErrPhotoNotFound
+	}
+	photo := *f.photo
+	return &photo, nil
+}
+
+func (f *fakePhotos) FindByJobKey(_ context.Context, _ string) (*models.Photo, error) {
+	return f.photo, f.findErr
+}
+
+func (f *fakePhotos) ListByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UUID, limit, offset int) ([]models.Photo, error) {
+	f.listCalls++
+	f.lastListLim, f.lastListOff = limit, offset
+	f.userFilter = nil
+	if userID != nil {
+		filter := *userID
+		f.userFilter = &filter
+	}
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.list, nil
+}
+
+func (f *fakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time.Time, limit int) ([]models.Photo, error) {
+	f.changedSince, f.changedLimit = since, limit
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.changed, nil
+}
+
+func (f *fakePhotos) ListStale(_ context.Context, _ []models.PhotoStatus, _ time.Time, _ int) ([]models.Photo, error) {
+	return nil, nil
+}
+
+func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
+	if f.uploadErr != nil {
+		return f.uploadErr
+	}
+	f.uploaded = append(f.uploaded, id)
+	return nil
+}
+
+func (f *fakePhotos) MarkQueued(_ context.Context, _ uuid.UUID, _ string) error { return f.markErr }
+
+func (f *fakePhotos) MarkCompleted(_ context.Context, _ uuid.UUID, _ int) error { return f.markErr }
+
+func (f *fakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) error {
+	if f.failed == nil {
+		f.failed = map[uuid.UUID]string{}
+	}
+	f.failed[id] = code
+	return f.markErr
+}
+
+type fakeBlobs struct {
+	statSize   int64
+	statErr    error
+	prefix     []byte
+	prefixErr  error
+	deleteErr  error
+	presignErr error
+	prefixN    int
+
+	presignedSizes []int64
+	presignedKeys  []string
+	deleted        []string
+}
+
+func (f *fakeBlobs) PresignUpload(_ context.Context, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+	if f.presignErr != nil {
+		return nil, f.presignErr
+	}
+	f.presignedKeys = append(f.presignedKeys, objectKey)
+	f.presignedSizes = append(f.presignedSizes, contentLength)
+	return &interfaces.PresignedUpload{
+		URL:     "https://storage.test/upload/" + objectKey,
+		Method:  http.MethodPut,
+		Headers: map[string]string{"Content-Length": fmt.Sprint(contentLength)},
+	}, nil
+}
+
+func (f *fakeBlobs) PresignDownload(_ context.Context, objectKey string, _ time.Duration) (string, error) {
+	return "https://storage.test/download/" + objectKey, nil
+}
+
+func (f *fakeBlobs) Stat(_ context.Context, _ string) (int64, error) {
+	return f.statSize, f.statErr
+}
+
+func (f *fakeBlobs) ReadPrefix(_ context.Context, _ string, n int) ([]byte, error) {
+	f.prefixN = n
+	return f.prefix, f.prefixErr
+}
+
+func (f *fakeBlobs) Delete(_ context.Context, objectKey string) error {
+	f.deleted = append(f.deleted, objectKey)
+	return f.deleteErr
+}
+
+func (f *fakeBlobs) AllowedBucket(_ string) bool { return true }
+
+// The caller every test authenticates as, and one who owns nothing.
+var (
+	callerID   = uuid.MustParse("6f1c9d2e-5a4b-4c3d-8e2f-1b0a9c8d7e6f")
+	strangerID = uuid.MustParse("9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d")
+)
+
+// eventsSettings is the configuration under test: small, explicit limits so a
+// boundary case can be written without arithmetic.
+func eventsSettings() service.ServiceSettings {
+	return service.ServiceSettings{
+		Bucket:          "test-bucket",
+		MaxUploadBytes:  1 << 20,
+		UploadURLTTL:    15 * time.Minute,
+		MaxBatchSize:    3,
+		DefaultPageSize: 20,
+		MaxPageSize:     100,
+		SignatureBytes:  12,
+	}
+}
+
+// eventsFixture wires the handler under test to its fakes, over the routes the
+// service actually registers.
+type eventsFixture struct {
+	events *fakeEvents
+	photos *fakePhotos
+	blobs  *fakeBlobs
+	app    *fiber.App
+}
+
+// newEventsFixture builds the app with userID as the authenticated caller; an
+// empty userID leaves the local unset, which is what a route missing the JWT
+// middleware would look like.
+func newEventsFixture(t *testing.T, userID string) *eventsFixture {
+	t.Helper()
+
+	events := &fakeEvents{}
+	photos := &fakePhotos{}
+	blobs := &fakeBlobs{prefix: pngSignature}
+	handler := handlers.NewEventHandler(service.NewEventService(events, photos, blobs, eventsSettings()))
+
+	app := fiber.New()
+	// A stand-in for middleware.JWT: it sets the same local the real middleware
+	// does, and nothing else.
+	api := app.Group("/events", func(c fiber.Ctx) error {
+		if userID != "" {
+			c.Locals("user_id", userID)
+		}
+		return c.Next()
+	})
+	api.Post("/", handler.Create)
+	api.Get("/", handler.List)
+	api.Get("/:eventID", handler.Get)
+	api.Delete("/:eventID", handler.Delete)
+	api.Post("/:eventID/uploads", handler.RequestUploads)
+	api.Post("/:eventID/photos/:photoID/complete", handler.CompleteUpload)
+	api.Get("/:eventID/photos", handler.ListPhotos)
+	api.Get("/:eventID/photos/stale", handler.StalePhotos)
+
+	return &eventsFixture{events: events, photos: photos, blobs: blobs, app: app}
+}
+
+// The leading bytes of a real PNG, and of a zip archive wearing an image name.
+var (
+	pngSignature = []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D}
+	zipSignature = []byte{'P', 'K', 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00}
+)
+
+// send runs one request through the app and returns the response.
+func send(t *testing.T, app *fiber.App, method, target, body string) *http.Response {
+	t.Helper()
+
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+
+	request := httptest.NewRequest(method, target, reader)
+	if body != "" {
+		request.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	}
+
+	response, err := app.Test(request, fiber.TestConfig{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, target, err)
+	}
+	return response
+}
+
+// decodeResponse reads the response body and closes it.
+func decodeResponse(t *testing.T, response *http.Response, out any) {
+	t.Helper()
+	defer func() { _ = response.Body.Close() }()
+
+	if err := json.NewDecoder(response.Body).Decode(out); err != nil {
+		t.Fatalf("decode response body: %v", err)
+	}
+}
+
+// errorBody reads the error a failed response carries, and closes the body.
+func errorBody(t *testing.T, response *http.Response) models.ErrorResponse {
+	t.Helper()
+
+	var body models.ErrorResponse
+	decodeResponse(t, response, &body)
+	return body
+}
+
+func TestCreateEvent(t *testing.T) {
+	tests := []struct {
+		name       string
+		userID     string
+		body       string
+		createErr  error
+		wantStatus int
+		wantCode   string
+		wantName   string
+	}{
+		{
+			name:       "an owner creates an event",
+			userID:     callerID.String(),
+			body:       `{"name":"  Convocation 2026  "}`,
+			wantStatus: fiber.StatusCreated,
+			wantName:   "Convocation 2026",
+		},
+		{
+			name:       "a duplicate name conflicts",
+			userID:     callerID.String(),
+			body:       `{"name":"Convocation 2026"}`,
+			createErr:  gorm.ErrDuplicatedKey,
+			wantStatus: fiber.StatusConflict,
+			wantCode:   "event_exists",
+		},
+		{
+			name:       "an empty name is refused",
+			userID:     callerID.String(),
+			body:       `{"name":"   "}`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "an over-long name is refused",
+			userID:     callerID.String(),
+			body:       fmt.Sprintf(`{"name":%q}`, strings.Repeat("a", 201)),
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "a name with a path separator is refused",
+			userID:     callerID.String(),
+			body:       `{"name":"convocation/2026"}`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "a missing caller is unauthorized",
+			body:       `{"name":"Convocation 2026"}`,
+			wantStatus: fiber.StatusUnauthorized,
+			wantCode:   "unauthorized",
+		},
+		{
+			name:       "an unparseable caller is unauthorized",
+			userID:     "not-a-uuid",
+			body:       `{"name":"Convocation 2026"}`,
+			wantStatus: fiber.StatusUnauthorized,
+			wantCode:   "unauthorized",
+		},
+		{
+			name:       "an unreadable body is refused",
+			userID:     callerID.String(),
+			body:       `{"name":`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, test.userID)
+			fixture.events.createErr = test.createErr
+
+			response := send(t, fixture.app, http.MethodPost, "/events/", test.body)
+
+			if response.StatusCode != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.StatusCode, test.wantStatus)
+			}
+
+			if test.wantStatus != fiber.StatusCreated {
+				if code := errorBody(t, response).Error; code != test.wantCode {
+					t.Fatalf("error code = %q, want %q", code, test.wantCode)
+				}
+				// A request refused before the insert leaves nothing behind.
+				// The conflict is the one refusal that gets as far as the
+				// database — that is the whole point of asking it rather than
+				// pre-checking — so it is not held to the same rule.
+				if len(fixture.events.created) != 0 && test.wantStatus != fiber.StatusConflict {
+					t.Fatalf("a refused request still created %d events", len(fixture.events.created))
+				}
+				return
+			}
+
+			var event models.Event
+			decodeResponse(t, response, &event)
+
+			if event.Name != test.wantName {
+				t.Errorf("name = %q, want %q", event.Name, test.wantName)
+			}
+			// The owner comes from the token, not from the zero UUID a missing
+			// local would leave behind: an event with no owner can never be
+			// managed by anyone.
+			if event.OwnerID != callerID {
+				t.Errorf("owner = %s, want %s", event.OwnerID, callerID)
+			}
+			if event.ID == uuid.Nil {
+				t.Error("the created event has no id")
+			}
+		})
+	}
+}
+
+func TestRequestUploads(t *testing.T) {
+	eventID := uuid.New()
+	owner := callerID.String()
+
+	tests := []struct {
+		name        string
+		userID      string
+		owns        bool
+		body        string
+		wantStatus  int
+		wantCode    string
+		wantUploads int
+		wantSizes   []int64
+	}{
+		{
+			name:        "an owner gets one presigned upload per declared size",
+			userID:      owner,
+			owns:        true,
+			body:        `{"photos":[{"size_bytes":1024},{"size_bytes":524288}]}`,
+			wantStatus:  fiber.StatusCreated,
+			wantUploads: 2,
+			wantSizes:   []int64{1024, 524288},
+		},
+		{
+			name:       "a stranger cannot add photos",
+			userID:     strangerID.String(),
+			owns:       false,
+			body:       `{"photos":[{"size_bytes":1024}]}`,
+			wantStatus: fiber.StatusNotFound,
+			wantCode:   "event_not_found",
+		},
+		{
+			name:       "an empty batch is refused",
+			userID:     owner,
+			owns:       true,
+			body:       `{"photos":[]}`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "a body with no photos is refused",
+			userID:     owner,
+			owns:       true,
+			body:       `{}`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "a batch larger than the maximum is refused",
+			userID:     owner,
+			owns:       true,
+			body:       `{"photos":[{"size_bytes":1},{"size_bytes":2},{"size_bytes":3},{"size_bytes":4}]}`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "a size above the maximum is refused",
+			userID:     owner,
+			owns:       true,
+			body:       `{"photos":[{"size_bytes":1048577}]}`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "a size of zero is refused",
+			userID:     owner,
+			owns:       true,
+			body:       `{"photos":[{"size_bytes":0}]}`,
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, test.userID)
+			fixture.events.owns = test.owns
+
+			response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads", test.body)
+
+			if response.StatusCode != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.StatusCode, test.wantStatus)
+			}
+
+			if test.wantStatus != fiber.StatusCreated {
+				if code := errorBody(t, response).Error; code != test.wantCode {
+					t.Fatalf("error code = %q, want %q", code, test.wantCode)
+				}
+				if len(fixture.photos.batches) != 0 {
+					t.Fatalf("a refused batch still created %d rows", len(fixture.photos.batches))
+				}
+				return
+			}
+
+			var batch service.UploadBatch
+			decodeResponse(t, response, &batch)
+
+			if len(batch.Uploads) != test.wantUploads {
+				t.Fatalf("uploads = %d, want %d", len(batch.Uploads), test.wantUploads)
+			}
+			if batch.BatchID == uuid.Nil || batch.EventID != eventID {
+				t.Errorf("batch id = %s, event id = %s, want a batch id and %s", batch.BatchID, batch.EventID, eventID)
+			}
+
+			// The size the client declared is the size signed into the URL: a
+			// presigned PUT accepts exactly that many bytes, so anything else
+			// makes every upload fail at the storage service.
+			if !reflect.DeepEqual(fixture.blobs.presignedSizes, test.wantSizes) {
+				t.Errorf("presigned sizes = %v, want %v", fixture.blobs.presignedSizes, test.wantSizes)
+			}
+
+			seen := map[uuid.UUID]bool{}
+			for i, upload := range batch.Uploads {
+				if upload.PhotoID == uuid.Nil || seen[upload.PhotoID] {
+					t.Errorf("upload %d has a missing or repeated photo id %s", i, upload.PhotoID)
+				}
+				seen[upload.PhotoID] = true
+
+				// events/<event_id>/<photo_id>.<ext> is a contract with the
+				// face-recognition service, not an implementation detail.
+				wantPrefix := fmt.Sprintf("events/%s/%s.", eventID, upload.PhotoID)
+				if !strings.HasPrefix(upload.ObjectKey, wantPrefix) {
+					t.Errorf("object key = %q, want prefix %q", upload.ObjectKey, wantPrefix)
+				}
+				if upload.Upload == nil || upload.Upload.URL == "" || upload.Upload.Method != http.MethodPut {
+					t.Errorf("upload %d carries no presigned PUT: %+v", i, upload.Upload)
+				}
+			}
+
+			if len(fixture.photos.batches) != 1 {
+				t.Fatalf("batches = %d, want the whole batch in one statement", len(fixture.photos.batches))
+			}
+			for _, photo := range fixture.photos.batches[0] {
+				if photo.Status != models.PhotoStatusPending {
+					t.Errorf("photo %s is %q, want pending", photo.ID, photo.Status)
+				}
+				if photo.Bucket != "test-bucket" {
+					t.Errorf("photo %s is stored in %q", photo.ID, photo.Bucket)
+				}
+				if photo.EventID != eventID {
+					t.Errorf("photo %s belongs to %s, want %s", photo.ID, photo.EventID, eventID)
+				}
+			}
+		})
+	}
+}
+
+func TestCompleteUpload(t *testing.T) {
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	photoID := uuid.New()
+	objectKey := fmt.Sprintf("events/%s/%s.jpg", eventID, photoID)
+	owner := callerID.String()
+
+	tests := []struct {
+		name       string
+		userID     string
+		owns       bool
+		photo      *models.Photo
+		statSize   int64
+		prefix     []byte
+		wantStatus int
+		wantCode   string
+		wantReason string
+		wantDelete bool
+	}{
+		{
+			name:       "a stranger cannot confirm an upload",
+			userID:     strangerID.String(),
+			owns:       false,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			statSize:   1024,
+			prefix:     pngSignature,
+			wantStatus: fiber.StatusNotFound,
+			wantCode:   "event_not_found",
+		},
+		{
+			name:       "a photo of another event is not found",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: otherEventID, ObjectKey: fmt.Sprintf("events/%s/%s.jpg", otherEventID, photoID)},
+			statSize:   1024,
+			prefix:     pngSignature,
+			wantStatus: fiber.StatusNotFound,
+			wantCode:   "photo_not_found",
+		},
+		{
+			name:       "an oversized object is rejected and deleted",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			statSize:   1<<20 + 1,
+			prefix:     pngSignature,
+			wantStatus: fiber.StatusUnprocessableEntity,
+			wantCode:   "upload_rejected",
+			wantReason: "too_large",
+			wantDelete: true,
+		},
+		{
+			name:       "a zip wearing a .jpg name is rejected and deleted",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			statSize:   1024,
+			prefix:     zipSignature,
+			wantStatus: fiber.StatusUnprocessableEntity,
+			wantCode:   "upload_rejected",
+			wantReason: "unsupported_format",
+			wantDelete: true,
+		},
+		{
+			name:       "a png is accepted",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			statSize:   1024,
+			prefix:     pngSignature,
+			wantStatus: fiber.StatusOK,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, test.userID)
+			fixture.events.owns = test.owns
+			fixture.photos.photo = test.photo
+			fixture.blobs.statSize = test.statSize
+			fixture.blobs.prefix = test.prefix
+
+			response := send(t, fixture.app, http.MethodPost,
+				fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
+
+			if response.StatusCode != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.StatusCode, test.wantStatus)
+			}
+
+			if test.wantStatus != fiber.StatusOK {
+				body := errorBody(t, response)
+				if body.Error != test.wantCode {
+					t.Fatalf("error code = %q, want %q", body.Error, test.wantCode)
+				}
+				if body.Message != test.wantReason {
+					t.Fatalf("reason = %q, want %q", body.Message, test.wantReason)
+				}
+			} else {
+				var photo models.Photo
+				decodeResponse(t, response, &photo)
+				if photo.Status != models.PhotoStatusUploaded {
+					t.Errorf("status = %q, want uploaded", photo.Status)
+				}
+			}
+
+			// A refused upload must leave no object behind: the row still names
+			// the key, so bytes nothing will ever process would stay in the
+			// bucket forever.
+			if test.wantDelete {
+				if !reflect.DeepEqual(fixture.blobs.deleted, []string{test.photo.ObjectKey}) {
+					t.Errorf("deleted = %v, want [%s]", fixture.blobs.deleted, test.photo.ObjectKey)
+				}
+				if reason := fixture.photos.failed[photoID]; reason != test.wantReason {
+					t.Errorf("failure code = %q, want %q", reason, test.wantReason)
+				}
+				return
+			}
+
+			if len(fixture.blobs.deleted) != 0 {
+				t.Errorf("an accepted upload deleted %v", fixture.blobs.deleted)
+			}
+
+			switch {
+			case !test.owns:
+				// The ownership check runs before the photo is read, so a
+				// stranger never learns whether the id exists at all.
+				if len(fixture.photos.finds) != 0 {
+					t.Errorf("a stranger's request read %d photos", len(fixture.photos.finds))
+				}
+			case test.wantStatus == fiber.StatusOK:
+				if !reflect.DeepEqual(fixture.photos.uploaded, []uuid.UUID{photoID}) {
+					t.Errorf("uploaded = %v, want [%s]", fixture.photos.uploaded, photoID)
+				}
+			}
+
+			if len(fixture.photos.failed) != 0 {
+				t.Errorf("a photo was marked failed %v without being rejected", fixture.photos.failed)
+			}
+			if test.wantStatus != fiber.StatusOK && len(fixture.photos.uploaded) != 0 {
+				t.Errorf("a refused upload marked %v uploaded", fixture.photos.uploaded)
+			}
+		})
+	}
+}
+
+func TestListPhotos(t *testing.T) {
+	eventID := uuid.New()
+	photo := models.Photo{
+		ID:            uuid.New(),
+		EventID:       eventID,
+		Status:        models.PhotoStatusCompleted,
+		ObjectKey:     fmt.Sprintf("events/%s/%s.jpg", eventID, uuid.New()),
+		ThumbnailKey:  "events/thumb.jpg",
+		FacesDetected: 2,
+	}
+
+	tests := []struct {
+		name       string
+		target     string
+		wantFilter bool
+	}{
+		{name: "mine=true narrows the listing to the caller", target: "?mine=true", wantFilter: true},
+		{name: "an absent mine lists the whole event", target: "", wantFilter: false},
+		{name: "mine=false lists the whole event", target: "?mine=false", wantFilter: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, callerID.String())
+			fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation", PhotoCount: 7}
+			fixture.photos.list = []models.Photo{photo}
+
+			response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos"+test.target, "")
+
+			if response.StatusCode != fiber.StatusOK {
+				t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusOK)
+			}
+
+			if test.wantFilter {
+				if fixture.photos.userFilter == nil {
+					t.Fatal("mine=true passed no user filter, so the listing is not scoped to the caller")
+				}
+				if *fixture.photos.userFilter != callerID {
+					t.Errorf("user filter = %s, want %s", *fixture.photos.userFilter, callerID)
+				}
+			} else if fixture.photos.userFilter != nil {
+				t.Errorf("the listing was filtered by %s, want every photo", *fixture.photos.userFilter)
+			}
+
+			var body struct {
+				Photos []service.PhotoView `json:"photos"`
+				Total  int64               `json:"total"`
+			}
+			decodeResponse(t, response, &body)
+
+			if len(body.Photos) != 1 {
+				t.Fatalf("photos = %d, want 1", len(body.Photos))
+			}
+			if body.Total != 7 {
+				t.Errorf("total = %d, want the event's photo count 7", body.Total)
+			}
+			if body.Photos[0].URL == "" {
+				t.Error("a listed photo has no display URL")
+			}
+			if body.Photos[0].ThumbnailURL == "" {
+				t.Error("a photo with a thumbnail key has no thumbnail URL")
+			}
+			if body.Photos[0].Status != models.PhotoStatusCompleted || body.Photos[0].FacesDetected != 2 {
+				t.Errorf("photo = %+v, want the stored status and face count", body.Photos[0])
+			}
+		})
+	}
+}
+
+func TestStalePhotos(t *testing.T) {
+	eventID := uuid.New()
+
+	t.Run("an absent since looks back a short window", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		before := time.Now()
+
+		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos/stale", "")
+
+		if response.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusOK)
+		}
+		_ = response.Body.Close()
+
+		since := fixture.photos.changedSince
+		if since.After(before) || since.Before(before.Add(-6*time.Minute)) {
+			t.Errorf("since = %s, want a window of minutes before %s", since, before)
+		}
+		if fixture.photos.changedLimit != 20 {
+			t.Errorf("limit = %d, want the default page size 20", fixture.photos.changedLimit)
+		}
+	})
+
+	t.Run("a since that is not a timestamp is refused", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+
+		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos/stale?since=yesterday", "")
+
+		if response.StatusCode != fiber.StatusBadRequest {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusBadRequest)
+		}
+		if code := errorBody(t, response).Error; code != "validation_error" {
+			t.Fatalf("error code = %q, want validation_error", code)
+		}
+		if !fixture.photos.changedSince.IsZero() {
+			t.Errorf("the listing was queried with %s, want no query at all", fixture.photos.changedSince)
+		}
+	})
+}
+
+func TestDeleteEvent(t *testing.T) {
+	eventID := uuid.New()
+	keys := []string{"events/" + eventID.String() + "/a.jpg", "events/" + eventID.String() + "/b.jpg"}
+
+	tests := []struct {
+		name        string
+		userID      string
+		owns        bool
+		deleteErr   error
+		wantStatus  int
+		wantCode    string
+		wantDeleted bool
+	}{
+		{
+			name:        "an owner deletes the event and its objects",
+			userID:      callerID.String(),
+			owns:        true,
+			wantStatus:  fiber.StatusNoContent,
+			wantDeleted: true,
+		},
+		{
+			name:       "a stranger cannot delete an event",
+			userID:     strangerID.String(),
+			owns:       false,
+			wantStatus: fiber.StatusNotFound,
+			wantCode:   "event_not_found",
+		},
+		{
+			name:      "a storage failure does not resurrect the event",
+			userID:    callerID.String(),
+			owns:      true,
+			deleteErr: fmt.Errorf("storage is unreachable"),
+			// The rows are the record; the objects are a cache of them. An
+			// event that still exists because the bucket was briefly
+			// unreachable is worse than an orphan nothing points at.
+			wantStatus:  fiber.StatusNoContent,
+			wantDeleted: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, test.userID)
+			fixture.events.owns = test.owns
+			fixture.events.keys = keys
+			fixture.blobs.deleteErr = test.deleteErr
+
+			response := send(t, fixture.app, http.MethodDelete, "/events/"+eventID.String(), "")
+
+			if response.StatusCode != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.StatusCode, test.wantStatus)
+			}
+
+			if !test.wantDeleted {
+				if code := errorBody(t, response).Error; code != test.wantCode {
+					t.Fatalf("error code = %q, want %q", code, test.wantCode)
+				}
+				if len(fixture.events.deletedIDs) != 0 || len(fixture.blobs.deleted) != 0 {
+					t.Fatalf("a refused delete removed rows %v and objects %v", fixture.events.deletedIDs, fixture.blobs.deleted)
+				}
+				return
+			}
+			_ = response.Body.Close()
+
+			if !reflect.DeepEqual(fixture.events.deletedIDs, []uuid.UUID{eventID}) {
+				t.Errorf("deleted ids = %v, want [%s]", fixture.events.deletedIDs, eventID)
+			}
+			if !reflect.DeepEqual(fixture.blobs.deleted, keys) {
+				t.Errorf("deleted objects = %v, want %v", fixture.blobs.deleted, keys)
+			}
+		})
+	}
+}
+
+// TestMalformedPathIDs covers the shape of an id, which is a client error and
+// never a not-found: answering 404 would suggest the resource exists.
+func TestMalformedPathIDs(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		target string
+	}{
+		{name: "a malformed event id", method: http.MethodGet, target: "/events/not-a-uuid"},
+		{name: "a malformed event id on a delete", method: http.MethodDelete, target: "/events/not-a-uuid"},
+		{name: "a malformed photo id", method: http.MethodPost, target: "/events/" + uuid.New().String() + "/photos/not-a-uuid/complete"},
+		{name: "a malformed event id on a listing", method: http.MethodGet, target: "/events/not-a-uuid/photos"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, callerID.String())
+
+			response := send(t, fixture.app, test.method, test.target, "")
+
+			if response.StatusCode != fiber.StatusBadRequest {
+				t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusBadRequest)
+			}
+			if code := errorBody(t, response).Error; code != "validation_error" {
+				t.Fatalf("error code = %q, want validation_error", code)
+			}
+		})
+	}
+}

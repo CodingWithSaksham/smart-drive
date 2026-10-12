@@ -2,43 +2,84 @@ package repository
 
 import (
 	"context"
-	"errors"
+	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
-	"gorm.io/gorm"
-)
 
-var ErrPhotoFaceNotFound = errors.New("photo face not found")
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
 
 type PhotoFaceRepository struct{ db *gorm.DB }
 
 func NewPhotoFaceRepository(db *gorm.DB) *PhotoFaceRepository { return &PhotoFaceRepository{db: db} }
-func (r *PhotoFaceRepository) Create(ctx context.Context, item *models.PhotoFace) error {
-	return r.db.WithContext(ctx).Create(item).Error
+
+// Match is one user the peer found in a photo. It is the models type: the
+// handlers' contract names it too, and a repository-local copy would put the
+// storage layer inside that contract.
+type Match = models.Match
+
+// ReplaceMatches makes the stored matches for a photo exactly the ones a result
+// reported.
+//
+// It is a replace rather than an append for the reason reprocessing exists: a
+// second run is the authoritative answer, and a user it no longer reports must
+// not stay matched from the first. Within the surviving set the write is the
+// ON CONFLICT upsert the design calls for — (photo_id, user_id) is the identity
+// of a match and distance is the value a rerun may correct — which is what makes
+// an at-least-once delivery safe to apply twice.
+//
+// The delete and the upsert share one transaction, so a reader never sees a
+// photo with its matches removed and not yet rewritten.
+func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, eventID uuid.UUID, matches []Match) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		keep := make([]uuid.UUID, 0, len(matches))
+		for _, match := range matches {
+			keep = append(keep, match.UserID)
+		}
+
+		remove := tx.WithContext(ctx).Where("photo_id = ?", photoID)
+		if len(keep) > 0 {
+			// NOT IN with an empty list matches nothing, which would leave a
+			// photo that now has no matches still carrying its old ones.
+			remove = remove.Where("user_id NOT IN ?", keep)
+		}
+		if err := remove.Delete(&models.PhotoFace{}).Error; err != nil {
+			return err
+		}
+
+		if len(matches) == 0 {
+			return nil
+		}
+
+		now := time.Now()
+		rows := make([]models.PhotoFace, 0, len(matches))
+		for _, match := range matches {
+			rows = append(rows, models.PhotoFace{
+				ID:        uuid.New(),
+				PhotoID:   photoID,
+				EventID:   eventID,
+				UserID:    match.UserID,
+				Distance:  match.Distance,
+				CreatedAt: now,
+				UpdatedAt: now,
+			})
+		}
+
+		return tx.WithContext(ctx).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "photo_id"}, {Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"distance", "updated_at"}),
+		}).Create(&rows).Error
+	})
 }
-func (r *PhotoFaceRepository) FindByID(ctx context.Context, id uint) (*models.PhotoFace, error) {
-	var item models.PhotoFace
-	err := r.db.WithContext(ctx).First(&item, id).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrPhotoFaceNotFound
-	}
-	return &item, err
-}
-func (r *PhotoFaceRepository) ListByEvent(ctx context.Context, name string) ([]models.PhotoFace, error) {
-	var items []models.PhotoFace
-	err := r.db.WithContext(ctx).Where("event_name = ?", name).Find(&items).Error
-	return items, err
-}
-func (r *PhotoFaceRepository) Update(ctx context.Context, item *models.PhotoFace) error {
-	return r.db.WithContext(ctx).Save(item).Error
-}
-func (r *PhotoFaceRepository) Delete(ctx context.Context, id uint) error {
-	result := r.db.WithContext(ctx).Delete(&models.PhotoFace{}, id)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrPhotoFaceNotFound
-	}
-	return nil
+
+// ListByPhoto returns a photo's matches, best (lowest distance) first.
+func (r *PhotoFaceRepository) ListByPhoto(ctx context.Context, photoID uuid.UUID) ([]models.PhotoFace, error) {
+	faces := make([]models.PhotoFace, 0)
+	err := r.db.WithContext(ctx).
+		Where("photo_id = ?", photoID).
+		Order("distance").
+		Find(&faces).Error
+	return faces, err
 }

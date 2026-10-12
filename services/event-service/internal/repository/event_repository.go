@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -13,29 +15,56 @@ var ErrEventNotFound = errors.New("event not found")
 type EventRepository struct{ db *gorm.DB }
 
 func NewEventRepository(db *gorm.DB) *EventRepository { return &EventRepository{db: db} }
+
+// photoCountSelect computes photo_count in the same statement as the row, so the
+// number the API reports is the number of photos that exist at that moment.
+const photoCountSelect = "events.*, (SELECT count(*) FROM photos WHERE photos.event_id = events.id) AS photo_count"
+
 func (r *EventRepository) Create(ctx context.Context, event *models.Event) error {
 	return r.db.WithContext(ctx).Create(event).Error
 }
-func (r *EventRepository) FindByName(ctx context.Context, name string) (*models.Event, error) {
+
+func (r *EventRepository) FindByID(ctx context.Context, id uuid.UUID) (*models.Event, error) {
 	var event models.Event
-	if err := r.db.WithContext(ctx).Where("event_name = ?", name).First(&event).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrEventNotFound
-		}
+	err := r.db.WithContext(ctx).
+		Model(&models.Event{}).
+		Select(photoCountSelect).
+		Where("events.id = ?", id).
+		First(&event).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrEventNotFound
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &event, nil
 }
-func (r *EventRepository) List(ctx context.Context) ([]models.Event, error) {
-	var events []models.Event
-	err := r.db.WithContext(ctx).Order("id").Find(&events).Error
+
+// List returns events newest first. The limit is required rather than optional
+// so an unbounded table scan cannot be requested by leaving a parameter out.
+func (r *EventRepository) List(ctx context.Context, limit, offset int) ([]models.Event, error) {
+	events := make([]models.Event, 0, limit)
+	err := r.db.WithContext(ctx).
+		Model(&models.Event{}).
+		Select(photoCountSelect).
+		Order("events.created_at DESC, events.id").
+		Limit(limit).
+		Offset(offset).
+		Find(&events).Error
 	return events, err
 }
-func (r *EventRepository) Update(ctx context.Context, event *models.Event) error {
-	return r.db.WithContext(ctx).Save(event).Error
+
+func (r *EventRepository) Count(ctx context.Context) (int64, error) {
+	var total int64
+	err := r.db.WithContext(ctx).Model(&models.Event{}).Count(&total).Error
+	return total, err
 }
-func (r *EventRepository) Delete(ctx context.Context, name string) error {
-	result := r.db.WithContext(ctx).Where("event_name = ?", name).Delete(&models.Event{})
+
+// Delete removes the event. Photos and their face rows go with it through the
+// ON DELETE CASCADE declared on the association; the objects in storage do not,
+// and are removed by the cleanup the caller schedules.
+func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID) error {
+	result := r.db.WithContext(ctx).Delete(&models.Event{}, "id = ?", id)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -43,4 +72,30 @@ func (r *EventRepository) Delete(ctx context.Context, name string) error {
 		return ErrEventNotFound
 	}
 	return nil
+}
+
+// OwnsEvent reports whether userID created the event, which is the whole of the
+// write authorization: any authenticated caller may read an event, and only its
+// owner may change it.
+func (r *EventRepository) OwnsEvent(ctx context.Context, id, userID uuid.UUID) (bool, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&models.Event{}).
+		Where("id = ? AND owner_id = ?", id, userID).
+		Count(&count).Error
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// ListObjectKeys returns every object key in the event, so a delete can clean up
+// storage after the rows are gone.
+func (r *EventRepository) ListObjectKeys(ctx context.Context, id uuid.UUID) ([]string, error) {
+	keys := make([]string, 0)
+	err := r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("event_id = ?", id).
+		Pluck("object_key", &keys).Error
+	return keys, err
 }

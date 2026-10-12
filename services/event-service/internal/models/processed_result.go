@@ -1,0 +1,28 @@
+package models
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// ProcessedResult is the ledger of result messages this service has applied.
+//
+// SQS delivers at least once, so the same result can arrive twice and results
+// can arrive out of order. Recording the job key and when the peer processed it
+// is what makes replaying a message a no-op and what stops an older result from
+// overwriting a newer one. The key is the whole identity of the row: a result
+// carries no id of its own.
+type ProcessedResult struct {
+	JobKey  string    `json:"job_key"  gorm:"primaryKey"`
+	PhotoID uuid.UUID `json:"photo_id" gorm:"type:uuid;not null;index"`
+
+	// ProcessedAt is the peer's clock, taken from the message rather than from
+	// this service, so ordering compares like with like.
+	ProcessedAt time.Time `json:"processed_at" gorm:"not null"`
+	// RecordedAt is when this service applied it, which is the useful column
+	// when a message is late and the two disagree.
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
+func (ProcessedResult) TableName() string { return "processed_results" }

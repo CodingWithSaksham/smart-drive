@@ -14,6 +14,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/middleware"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/storage"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 
 	"github.com/gofiber/fiber/v3"
@@ -72,6 +73,32 @@ func run() error {
 	jwksService := service.NewJWKSService(redisClient, cfg.RedisKey, cfg.JWKSURL, cfg.JWKSRefreshInterval)
 	jwksService.Start(ctx)
 
+	blobs, err := storage.New(ctx, storage.Settings{
+		Endpoint:        cfg.B2EndpointURL,
+		Region:          cfg.B2Region,
+		Bucket:          cfg.B2Bucket,
+		AccessKeyID:     cfg.B2AccessKeyID,
+		SecretAccessKey: cfg.B2SecretAccessKey,
+		AllowedBuckets:  cfg.AllowedBuckets,
+		UploadURLTTL:    cfg.UploadURLTTL,
+		MaxUploadBytes:  int64(cfg.MaxImageSizeMB) << 20,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize object storage: %w", err)
+	}
+
+	eventService := service.NewEventService(
+		repository.NewEventRepository(db),
+		repository.NewPhotoRepository(db),
+		blobs,
+		service.ServiceSettings{
+			Bucket:         cfg.B2Bucket,
+			MaxUploadBytes: int64(cfg.MaxImageSizeMB) << 20,
+			UploadURLTTL:   cfg.UploadURLTTL,
+			MaxBatchSize:   cfg.MaxUploadBatch,
+		},
+	)
+
 	app := fiber.New(fiber.Config{
 		AppName:      "Event Microservice",
 		ErrorHandler: customErrorHandler,
@@ -87,15 +114,20 @@ func run() error {
 	healthHandler := handlers.NewHealthHandler(db, redisClient)
 	app.Get("/health", healthHandler.Check)
 
-	eventHandler := handlers.NewEventHandler(repository.NewEventRepository(db))
+	eventHandler := handlers.NewEventHandler(eventService)
 	api := app.Group("/api/v1/events")
 	api.Use(middleware.JWT(jwksService))
-	api.Get("/", eventHandler.List)
+
 	api.Post("/", eventHandler.Create)
-	api.Get("/upload_link", eventHandler.UploadLinks)
-	// Keep static routes before the dynamic event-name route so Fiber does not
-	// interpret "upload_link" as an event name.
-	api.Get("/:eventName", eventHandler.Get)
+	api.Get("/", eventHandler.List)
+	api.Get("/:eventID", eventHandler.Get)
+	api.Delete("/:eventID", eventHandler.Delete)
+	api.Post("/:eventID/uploads", eventHandler.RequestUploads)
+	// Static segments before the dynamic photo id, so "stale" is never read as
+	// one.
+	api.Get("/:eventID/photos", eventHandler.ListPhotos)
+	api.Get("/:eventID/photos/stale", eventHandler.StalePhotos)
+	api.Post("/:eventID/photos/:photoID/complete", eventHandler.CompleteUpload)
 
 	// Listen reports its failure on a channel instead of calling log.Fatalf from
 	// a goroutine, which would exit the process without unwinding run's defers.

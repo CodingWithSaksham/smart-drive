@@ -20,6 +20,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+      localstack: { condition: service_healthy }
     ports:
       - "8084:8084"
     environment:
@@ -30,6 +31,42 @@ services:
       JWKS_REDIS_KEY: auth:jwks
       JWKS_REFRESH_INTERVAL: 15m
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
+      # Object storage. LocalStack stands in for Backblaze B2, and the AWS_*
+      # pair is what the SDK's credential chain falls back to when B2_* is unset.
+      B2_ENDPOINT_URL: http://localstack:4566
+      B2_REGION: us-east-1
+      B2_BUCKET: smartdrive-event-photos
+      S3_ALLOWED_BUCKETS: '["smartdrive-event-photos"]'
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      MAX_IMAGE_SIZE_MB: "20"
+      UPLOAD_URL_TTL: 15m
+      MAX_UPLOAD_BATCH: "100"
+
+  # ---- object storage and queue emulator for local development ----
+  #
+  # Presigned URLs are handed to the BROWSER, so the host in them has to resolve
+  # from the developer's machine, not just from inside the compose network. Add
+  # `127.0.0.1 localstack` to /etc/hosts — the same trick the Caddyfile asks for
+  # with api.smartdrive.app. Without it uploads fail with a DNS error rather
+  # than anything that points at the cause.
+  localstack:
+    image: localstack/localstack:4
+    restart: unless-stopped
+    networks: [smartdrive]
+    environment:
+      SERVICES: s3,sqs
+      DEBUG: "0"
+    ports:
+      - "4566:4566"
+    volumes:
+      - ./localstack:/etc/localstack/init/ready.d:ro
+      - localstack-data:/var/lib/localstack
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
   # ---- shared dependency: postgres (identical copy in auth/payment compose files) ----
   postgres:
@@ -83,3 +120,4 @@ networks:
 volumes:
   pg-data:
   redis-data:
+  localstack-data:

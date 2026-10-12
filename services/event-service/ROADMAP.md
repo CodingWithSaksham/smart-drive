@@ -1,0 +1,127 @@
+# event-service roadmap
+
+Where this service stands against the tracker issues (#28–#48 for Events, #10–#15 for the CV side),
+and what is deliberately left to other work.
+
+The contract this service is built against is
+**`services/face-recognition/docs/contracts.md`** — two SQS queues, all fields required, unknown
+fields refused, `schema_version` `"1.0"`. That document states its own producer and consumer "are not
+implemented yet"; this service is the peer it was written for.
+
+## Status
+
+Legend: **done** = implemented and covered by a test that fails if the behaviour is removed ·
+**partial** = some of the acceptance criteria met · **todo** = not started.
+
+| # | Title | Status | Where it stands |
+|---|---|---|---|
+| 28 | Define processing and result contracts | **partial** | the models and `job_key` convention follow `contracts.md`; the message validator and its fixture tests are still to come |
+| 29 | Publish photo-processing jobs to SQS | **todo** | nothing publishes yet |
+| 30 | Consume face-matching results from SQS | **todo** | nothing consumes yet |
+| 31 | Store event photos in private B2 | **partial** | `internal/storage` exists; not yet wired into the routes |
+| 32 | Reliable photo-ingestion state transitions | **done** | `models.PhotoStatus` + `CanTransitionTo`; every move also guarded in the `UPDATE`, so a concurrent writer cannot drive an illegal one |
+| 33 | Make photo-job publication idempotent | **partial** | photos have stable UUIDs and a `job_key` column; publication itself is not written |
+| 34 | Track processing status per photo | **partial** | status column, transition rules and timestamps exist; exposure depends on the listing route |
+| 35 | Associate multiple face matches with a photo | **done** | unique `(photo_id, user_id)`, zero-or-many rows per photo, replace-on-reprocess |
+| 36 | Validate event and photo ownership before accepting results | **partial** | HTTP write authorization is implemented; result correlation will resolve photos through Events-owned rows only |
+| 37 | Handle duplicate and out-of-order results | **partial** | the `processed_results` conditional upsert is written and reasoned; the consumer that calls it is not |
+| 38 | Configure SQS retry, visibility and dead-letter behaviour | **todo** | |
+| 39 | Secure access to event-photo object references | **partial** | bucket allow-list and short-lived presigning; not yet wired end to end |
+| 40 | Add APIs for event photo upload and listing | **partial** | the route surface is being built |
+| 41 | Validate uploaded image type, size and limits | **partial** | presign `content-length-range` plus a ranged magic-byte read; the peer keeps ownership of decode limits |
+| 42 | Clean up event-photo objects on deletion | **partial** | rows cascade on delete; storage cleanup is best-effort so it cannot block the delete |
+| 43 | Add event-photo processing observability | **partial** | request ids, a JSON error contract and structured startup logs; queue metrics still to come |
+| 44 | Integration tests for B2 uploads and SQS jobs | **todo** | |
+| 45 | Integration tests for result consumption | **todo** | |
+| 46 | Document local development and queue setup | **partial** | this file and `.env.example`; `README.md` to follow |
+| 47 | Reconciliation for photos stuck before or during processing | **todo** | |
+| 48 | Define deletion and retention policy | **partial** | delete semantics implemented; a time-based retention policy is a product decision nobody has made yet |
+
+## Deliberate deviations
+
+- **No `processing` status.** The lifecycle is `pending → uploaded → queued → completed | failed`.
+  Nothing on this side of the wire can observe a worker picking a job up, so a status nothing can set
+  would be a lie the API tells. The peer reached the same conclusion and keeps its own `processing`
+  row state off the wire.
+- **`photo_count` is computed, not stored.** A denormalised counter has to be kept true by every
+  writer, cascade and retry; one that drifts is worse than none, because the API reports a smaller
+  number with full confidence.
+- **Results arrive by long poll, not a webhook.** SQS is pull-only; it has no push mode. The
+  alternatives (SNS→HTTPS, EventBridge Pipes) all need the peer to change or add a publicly reachable
+  endpoint, and SNS delivers at-least-once too, so none of them remove the idempotency work. A 20s
+  long poll returns the instant a message lands, so latency is already immediate.
+- **A conditional upsert, not a seen-this-key check, dedupes results.** A reprocessed photo keeps the
+  same `job_key` by design, so "have I seen this key" would refuse exactly the result that should be
+  applied. The ledger advances only when `processed_at` is newer, which handles duplicates, replays
+  and genuine reprocesses with one rule.
+- **No upload dedup.** A SHA of the first 100 bytes — the original design — is mostly SOI, JFIF and
+  the head of EXIF, so it is near-identical across photos from one camera: it would miss real
+  duplicates and collide unrelated photos. Dedup, if it is wanted, belongs on a full-object checksum.
+
+## Outside this service
+
+### The frontend's conversion contract
+
+The service accepts **JPEG, PNG, WebP and GIF** and refuses everything else at the upload URL,
+because a format has to be readable by **both** the browser that displays the photo and the CV peer
+that decodes it. Neither of those is true for the rest:
+
+| Format | Browser renders | Peer decodes | So the client must |
+|---|---|---|---|
+| JPEG, PNG, WebP, GIF | yes | yes | send as-is |
+| HEIC / HEIF (iPhone default) | Safari only | **no** — no `pillow-heif`, and `cv2` cannot either | **convert to JPEG/WebP** |
+| AVIF | yes | **no** — needs `pillow-avif-plugin` | **convert** |
+| TIFF | **no browser renders TIFF** | yes | **convert** |
+| BMP | yes | yes | **convert** — uncompressed, so it inflates storage and egress |
+| RAW (CR2, NEF, ARW, DNG, ORF, RW2) | no | no — needs libraw | **never send**; refused |
+
+Converting in the browser is also the cheapest place to do it. Server-side transcoding would mean the
+peer downloads the original, writes a rendition, and the browser then downloads the rendition — a
+second full-size egress pass and a second stored object. Converting at the edge leaves exactly one
+full-size object, fetched once.
+
+**The client should also upload a downscaled thumbnail** alongside each photo and pass
+`thumbnail_key` on completion. A 50-photo grid at full size is roughly 250 MB; at thumbnail size it
+is roughly 4 MB. That is the single largest browser-egress lever available.
+
+### CV-side work (#10–#15)
+
+All of it lives in `services/face-recognition`, which is on another branch. Two things this service
+depends on:
+
+- Results must carry **`distance`** and never `confidence`. They rank in opposite directions, and the
+  peer's own parser refuses a field named `confidence` for that reason.
+- The peer has an `auth_enabled` development bypass of the same shape as the `TESTING` token bypass
+  this branch deleted. If it is still there, it deserves the same treatment.
+
+If server-side transcoding is ever preferred over the browser step, **it belongs in the peer** — it
+already holds the decoded raster, and its `pillow` + `cv2` stack is the only one of the two services
+that can decode a HEIC at all.
+
+### Infrastructure
+
+- **Put Cloudflare in front of B2.** Backblaze's Bandwidth Alliance makes B2→Cloudflare egress free,
+  and Cloudflare caches, so repeat views cost nothing. A DNS change rather than code, and the largest
+  cost lever available.
+- **Regenerate the dev key pair.** `services/auth-service/tests/fixtures/rsa/private.pem` is the
+  private half of the sample JWKS this branch deleted, and it is committed. The trust anchor is gone,
+  but the key is in git history permanently, so any deployment that ever used it needs rotation.
+
+## Schema change — read before deploying
+
+`AutoMigrate` cannot rename a column, change a column's type, or drop a table. This branch renames
+`uploads` to `photos` and re-keys `photo_faces` from a string `photo_name` to a UUID `photo_id`, so a
+database created by the previous revision will not be migrated by starting the service.
+
+On a development database with no data worth keeping:
+
+```sql
+DROP TABLE IF EXISTS photo_faces, uploads, photos, events, processed_results CASCADE;
+```
+
+Then start the service and let `AutoMigrate` build the current schema.
+
+**Anywhere with data to keep needs a hand-written migration** — the column rename, the
+`confidence`→`distance` change (and the inversion of meaning that comes with it) and the backfill of
+`photo_id` from `photo_name` are not derivable by the ORM. This has not been written, because no
+such database exists yet.
