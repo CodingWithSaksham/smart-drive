@@ -1,6 +1,19 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
+    # The deployment compose (docker-compose.yml) defaults POSTGRES_DSN to
+    # `face-recognition-postgres`, not to `postgres`: plain `postgres` is owned
+    # on the shared networks by the Go services' instance — same user, same
+    # password, same database name, and no `vector` extension — so a default
+    # pointing at it connects and then fails every vector query, which is worse
+    # than not connecting. This alias is what makes the name resolvable here,
+    # and it is an alias rather than a rename on purpose: the service, the
+    # container name and the host-published 5432 the test suites connect to all
+    # stay exactly as they are.
+    networks:
+      default:
+        aliases:
+          - face-recognition-postgres
     environment:
       POSTGRES_USER: smartdrive
       POSTGRES_PASSWORD: smartdrive
