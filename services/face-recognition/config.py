@@ -9,10 +9,11 @@ A setting has no default when no value would be correct for every deployment:
 a missing one must fail at startup instead of falling back to a guess.
 """
 
+import logging
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from pydantic import AnyHttpUrl, Field, PostgresDsn, SecretStr
+from pydantic import AnyHttpUrl, Field, PostgresDsn, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,6 +30,13 @@ class Config(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A configuration failure is raised while this module is imported, before
+        # either entrypoint has installed a log format, so what pydantic renders
+        # is what a deployment reads. Its default rendering quotes the offending
+        # input — which for `postgres_dsn` is a connection string, and truncating
+        # the middle of one leaves the password at the end. The refusal still
+        # names the field, which is the part an operator acts on.
+        hide_input_in_errors=True,
         # `config` is a read-only singleton — nothing in the service assigns to
         # it — so keep that an enforced invariant instead of a convention.
         frozen=True,
@@ -42,6 +50,12 @@ class Config(BaseSettings):
 
     # Worker
     worker_concurrency: int = Field(default=4, ge=1)
+    # The level this process's own records are written at, named rather than free
+    # text because `logging` accepts the names it defines and nothing else: a
+    # deployment that spelled one wrong used to reach the logging call and die
+    # there — outside the worker's own boundary, and at import for the API — so
+    # the refusal belongs here, with every other setting this service cannot run
+    # with. The spelling is normalised, so `info` and `INFO` are one value.
     log_level: str = "INFO"
     # The port the worker serves its metrics on. The service runs two processes
     # from one image, and the numbers that say what the worker is doing — the
@@ -103,6 +117,20 @@ class Config(BaseSettings):
     # so one could never be validated against.
     jwks_url: AnyHttpUrl
     auth_enabled: bool = True  # dev-only bypass; disable at your own risk
+
+    @field_validator("log_level")
+    @classmethod
+    def _a_level_this_process_can_apply(cls, value: str) -> str:
+        """The level's name, in the spelling ``logging`` uses, or a refusal.
+
+        ``logging.getLevelNamesMapping()`` is the module's own answer to what it
+        will accept, asked rather than restated — a hard-coded list here would be
+        a second copy of it, and would go stale the day logging grew a name.
+        """
+        level = value.upper()
+        if level not in logging.getLevelNamesMapping():
+            raise ValueError(f"unknown logging level {value!r}")
+        return level
 
     def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:
         """Redact the DSN's password, so ``repr(config)`` is safe to log."""

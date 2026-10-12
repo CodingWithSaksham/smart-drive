@@ -52,6 +52,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sys
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -127,9 +128,14 @@ FAILURE_CATEGORIES: Final[frozenset[str]] = frozenset(
         "results_queue_error",
         "unclassified_error",
         "reused_job_key",
-        "job_in_flight",
     }
 )
+# `job_in_flight` is deliberately not here even though the consumer names it: it
+# is the code a delivery that found another worker's claim carries to the
+# dead-letter line, and nothing about that job has been decided — the same reason
+# Task 14 kept it out of its counters. Were something to record it, it would be
+# counted as `other`, so the entry would buy nothing and would make this
+# vocabulary claim more than it means.
 
 # The category an unrecognised code is counted under. Named so that a reader can
 # tell "this deployment has never seen this" from a category that is missing.
@@ -200,6 +206,23 @@ def correlation(
         _CORRELATION.reset(token)
 
 
+def _message_of(record: logging.LogRecord) -> str:
+    """``record.getMessage()``, bounded — and never a reason to drop the record.
+
+    A log call whose arguments do not fit its format string raises inside
+    ``getMessage``, and that failure would leave the formatter by the one door
+    this module cannot police: the handler's error path, which prints the
+    record's ``msg`` and ``args`` exactly as the caller wrote them. So the
+    message is rendered defensively, and a call nobody can render becomes a line
+    naming the format string — which is short, and is what finds the call.
+    """
+    try:
+        rendered = record.getMessage()
+    except Exception as exc:
+        return f"<a message that could not be rendered: {type(exc).__name__}> {record.msg!r}"
+    return rendered[:MAX_MESSAGE_IN_LOG]
+
+
 def format_record(record: logging.LogRecord) -> str:
     """One record as the line this service writes: JSON, over a closed set of fields.
 
@@ -210,20 +233,25 @@ def format_record(record: logging.LogRecord) -> str:
     signed URL or a credential lives. So the fields are named here, the exception
     is named by its type alone, and the message is cut at
     :data:`MAX_MESSAGE_IN_LOG`.
+
+    **The bound is applied here, where a field is copied, and not only where the
+    correlation is set.** Those attribute names have two writers: :func:`correlation`,
+    which bounds what it stamps, and an ``extra`` a caller attached, which
+    bounds nothing — and ``logging`` only refuses an ``extra`` that would
+    overwrite a name already on the record, so the fields are unprotected exactly
+    where a job is not in flight. A bound that holds in one of two cases is not a
+    bound, so every value this function copies is cut as it is copied.
     """
     line: dict[str, Any] = {
         "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
         "level": record.levelname,
         "logger": record.name,
-        "message": record.getMessage()[:MAX_MESSAGE_IN_LOG],
+        "message": _message_of(record),
     }
-    for name in _CORRELATION_FIELDS:
+    for name in (*_CORRELATION_FIELDS, STAGE_FIELD):
         value = getattr(record, name, None)
         if isinstance(value, str) and value:
-            line[name] = value
-    stage = getattr(record, STAGE_FIELD, None)
-    if isinstance(stage, str) and stage:
-        line[STAGE_FIELD] = stage
+            line[name] = _bounded(value)
     if record.exc_info is not None and record.exc_info[0] is not None:
         line["error"] = record.exc_info[0].__name__
     return json.dumps(line)
@@ -234,6 +262,28 @@ class JsonFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         return format_record(record)
+
+
+class _BoundedStreamHandler(logging.StreamHandler):
+    """The stream handler this service installs, with a bounded error path.
+
+    ``Handler.handleError`` — what the logging module calls when a handler
+    cannot write a record — prints the record's ``msg`` and ``args`` as the
+    caller wrote them, which is the one place a log line's bound cannot be
+    enforced by formatting: they never reach the formatter at all. Measured, that
+    was 201,233 characters from a single malformed call. This answers for its own
+    failures instead, and answers with where to look rather than with what it was
+    writing.
+    """
+
+    def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802 — the stdlib's name
+        # A stream that is gone is not worth raising over: this is the path that
+        # reports a failure, and a failure here has nowhere left to go.
+        with contextlib.suppress(Exception):
+            sys.stderr.write(
+                f"--- logging error --- a {record.levelname} record from {record.name!r} could "
+                f"not be written; its message and arguments are not rendered here\n"
+            )
 
 
 # The one handler this process installed, if it did. A process has one stream of
@@ -257,6 +307,16 @@ def install_logging(level: str) -> logging.Handler:
     nobody emits is no more useful than a plain one — so this sets it rather than
     leaving it to whoever imported first.
 
+    Idempotent is not the same as final, and the guard says which it is: what is
+    checked is whether the handler is still *attached*, not whether one was ever
+    created. A migration library configuring logging from inside the process —
+    ``logging.config.fileConfig``, which alembic runs — replaces the root
+    logger's handlers rather than adding to them, and a sentinel that only
+    remembered the creation would report a process as configured while it wrote
+    plain text to a handler this service never chose. The handler is the same
+    object when it is put back, so a caller holding the one it was given is
+    holding the live one.
+
     Returns the handler, so a caller that wants to know what this process logs
     through has the object to look at.
     """
@@ -265,10 +325,10 @@ def install_logging(level: str) -> logging.Handler:
     if _installed is None:
         # stderr, because the container's stdout is the API's access log and the
         # worker's own records should not have to share a stream with it.
-        handler = logging.StreamHandler()
-        handler.setFormatter(JsonFormatter())
-        root.addHandler(handler)
-        _installed = handler
+        _installed = _BoundedStreamHandler()
+        _installed.setFormatter(JsonFormatter())
+    if _installed not in root.handlers:
+        root.addHandler(_installed)
     root.setLevel(level.upper())
     return _installed
 
@@ -324,8 +384,15 @@ def failure_category(code: str) -> str:
     type this service declares, so it is bounded by construction — but a code
     that arrives from anywhere else is not echoed into a label, because a label
     value a caller chooses is a label set that grows with the caller.
+
+    ``str`` is what narrows the value to this service's own text: a ``str``
+    subclass could otherwise answer ``in`` with its own rule and carry its
+    identity into the exposition as a label. No call site can pass one today —
+    every one of them is a class attribute literal — and this is what keeps that
+    from mattering.
     """
-    return code if code in FAILURE_CATEGORIES else UNKNOWN_CATEGORY
+    name = str(code)
+    return name if name in FAILURE_CATEGORIES else UNKNOWN_CATEGORY
 
 
 def record_failure(category: str, *, duration_seconds: float | None = None) -> None:

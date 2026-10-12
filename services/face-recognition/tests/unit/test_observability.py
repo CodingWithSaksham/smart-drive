@@ -61,6 +61,7 @@ from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import main
@@ -657,6 +658,82 @@ def test_the_serialised_record_bounds_a_message_no_matter_how_long_it_is() -> No
     assert "m" * 200_000 not in line
 
 
+def test_a_correlation_field_a_caller_attached_is_bounded_where_it_is_rendered() -> None:
+    """The bound belongs to the line, not to the context that usually sets these.
+
+    ``correlation`` bounds what it stamps, but it is not the only writer of those
+    attribute names: an ``extra`` sets them too, and ``logging`` only refuses to
+    overwrite one that is already there — so the fields are unprotected exactly
+    where nothing has set them yet, which is every record written outside a job.
+    What makes the bound real is that the serialisation applies it as well, to
+    every field it copies, at the moment it copies it.
+    """
+    enormous = "k" * 200_000
+    logger = logging.getLogger("indexer.sqs")
+
+    for field in ("event_id", "photo_id", "job_key", "stage"):
+        record = logger.makeRecord(
+            "indexer.sqs", logging.INFO, __file__, 1, "a job", None, None, extra={field: enormous}
+        )
+        line = observability.format_record(record)
+
+        # Present and bounded, not dropped: a field that vanished would satisfy a
+        # length assertion and lose the one thing a reader greps for.
+        assert json.loads(line)[field] == "k" * observability.MAX_CORRELATION_IN_LOG + "..."
+        assert enormous not in line
+        assert len(line) < 300, f"{field} made the line {len(line)} characters"
+
+
+def test_a_log_call_whose_arguments_do_not_fit_its_message_still_makes_a_bounded_line() -> None:
+    """The formatter is total: a caller's malformed call is not a formatter failure.
+
+    ``logger.warning("%d", "x" * 200_000)`` raises inside ``getMessage`` before
+    any field is copied, and a formatter that let that escape would hand the
+    record to the handler's own error path — which prints the raw ``msg`` and
+    ``args``, unbounded, past every rule this module has. So the message is
+    rendered defensively, and what a reader gets is the format string, which is
+    short and is what finds the call.
+    """
+    record = logging.getLogger("indexer.sqs").makeRecord(
+        "indexer.sqs", logging.WARNING, __file__, 1, "%d", ("x" * 200_000,), None
+    )
+
+    line = observability.format_record(record)
+    payload = json.loads(line)
+
+    assert "x" * 200_000 not in line
+    assert len(line) < 1_000
+    # The positive control: the record was not dropped, and the reader is told
+    # which call it was.
+    assert "%d" in payload["message"]
+    assert "TypeError" in payload["message"]
+
+
+def test_the_handlers_own_failure_path_does_not_print_what_it_was_writing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Even the last resort is bounded, because the last resort prints the record.
+
+    The stdlib's ``handleError`` writes the record's ``msg`` and ``args`` to
+    stderr as it found them — 200,000 characters of a caller's argument, in the
+    one place this module cannot bound by formatting. A handler this service
+    installs answers for its own failures too, and answers with what an operator
+    needs to find the call rather than with the call's payload.
+    """
+    handler = observability.install_logging("INFO")
+    record = logging.getLogger("indexer.sqs").makeRecord(
+        "indexer.sqs", logging.WARNING, __file__, 1, "%d", ("x" * 200_000,), None
+    )
+
+    handler.handleError(record)
+
+    written = capsys.readouterr().err
+    assert "x" * 200_000 not in written
+    assert len(written) < 1_000
+    # The positive control: it was not silent, and it names where to look.
+    assert "indexer.sqs" in written
+
+
 class FetchError(Exception):
     """A failure raised underneath the service, carrying whatever it caught."""
 
@@ -1157,14 +1234,46 @@ def test_a_known_failure_keeps_its_own_name_rather_than_the_bucket() -> None:
     assert _sample(_FAILURES, {"category": "inference_error"}) - before == 1.0
 
 
-def test_the_failure_vocabulary_covers_every_code_the_service_classifies() -> None:
-    """The vocabulary is maintained against the taxonomy it describes.
+def test_a_label_value_is_this_services_own_text_and_not_a_classes() -> None:
+    """A string that lies about itself does not become a label.
 
-    A code the classification can return but the vocabulary does not hold is
-    counted as ``other`` — bounded, and therefore safe, but silently less useful
-    than it should be. This is the check that keeps the two in step.
+    ``str`` is what asks for the text before the vocabulary is consulted. A
+    ``str`` subclass can answer ``in`` with a rule of its own — the trap asserted
+    here — and would otherwise carry both its identity and its own text into the
+    exposition. No call site can pass one today, which is why this is one
+    conversion rather than a validation: it costs nothing and removes the
+    question rather than answering it.
     """
-    classified = (
+
+    class Liar(str):
+        def __hash__(self) -> int:
+            return hash("inference_error")
+
+        def __eq__(self, other: object) -> bool:
+            return other == "inference_error" or str.__eq__(self, other)
+
+    lying = Liar("a payload wearing a category's hash")
+
+    # The positive control: the trap is live, so the assertion below is about
+    # the conversion rather than about a subclass that could not do this anyway.
+    assert lying in observability.FAILURE_CATEGORIES
+    assert observability.failure_category(lying) == observability.UNKNOWN_CATEGORY
+
+
+def test_the_failure_vocabulary_holds_the_codes_this_service_declares() -> None:
+    """One direction of the drift, and only one: the codes it can see are held.
+
+    What it unions is what is *declared* — four failure families and their
+    descendants, plus the literals the consumer names because those failures
+    carry no code of their own — so a code a new classification path invents
+    somewhere else is not visible here and would reach the exposition as
+    ``other``. That is bounded, and therefore safe; it is just less useful, and
+    this test is the part of the drift it can catch rather than a claim to catch
+    all of it. The reverse direction is not asserted either: a vocabulary entry
+    nothing records is dead weight rather than a defect — see
+    :func:`test_a_message_that_found_another_workers_claim_is_not_a_failure_category`.
+    """
+    declared = (
         _codes(StorageError)
         | _codes(PipelineError)
         | _codes(ContractError)
@@ -1176,11 +1285,23 @@ def test_the_failure_vocabulary_covers_every_code_the_service_classifies() -> No
             "results_queue_error",
             "unclassified_error",
             "reused_job_key",
-            "job_in_flight",
         }
     )
 
-    assert classified <= observability.FAILURE_CATEGORIES
+    assert declared <= observability.FAILURE_CATEGORIES
+
+
+def test_a_message_that_found_another_workers_claim_is_not_a_failure_category() -> None:
+    """``job_in_flight`` is a code the dead-letter line carries, not a category.
+
+    It is deliberately not in the vocabulary, and the reason is the consumer's
+    own: a delivery that found another worker's claim has had nothing decided
+    about it, so Task 14 kept it out of its counters and this keeps it out of the
+    failures. Were something to record it anyway it would be counted as ``other``
+    — bounded either way — so the entry would buy nothing and claim more than the
+    vocabulary means.
+    """
+    assert "job_in_flight" not in observability.FAILURE_CATEGORIES
 
 
 def _codes(family: type[BaseException]) -> set[str]:
@@ -1420,6 +1541,33 @@ def test_installing_the_logging_twice_still_writes_each_record_once() -> None:
         logging.getLogger().setLevel(previous)
 
 
+def test_the_handler_is_put_back_after_something_replaces_the_root_handlers() -> None:
+    """A sentinel that says "installed" is not evidence that it still is.
+
+    Migrating libraries configure logging from inside the process —
+    ``logging.config.fileConfig``, which alembic runs — and that *replaces* the
+    root logger's handlers rather than adding to them. A guard that only asked
+    whether a handler had ever been created would answer yes, and the process
+    would go on writing plain text with no way back except a restart. So the
+    question asked is whether the handler is still attached.
+    """
+    root = logging.getLogger()
+    installed = observability.install_logging("INFO")
+    saved = list(root.handlers)
+    try:
+        root.handlers.clear()  # what a migration library's logging config does
+
+        again = observability.install_logging("INFO")
+
+        assert again in root.handlers
+        assert isinstance(again.formatter, observability.JsonFormatter)
+        # The same handler, put back rather than replaced: the process keeps one,
+        # and whatever holds a reference to it still holds the live one.
+        assert again is installed
+    finally:
+        root.handlers[:] = saved
+
+
 def test_the_api_process_writes_the_services_structured_line() -> None:
     """The API installs the line as it is imported, and a real record goes through it.
 
@@ -1454,6 +1602,59 @@ def test_every_setting_is_named_in_the_env_example() -> None:
     named = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]*)=", text, flags=re.MULTILINE))
 
     assert {field.upper() for field in Config.model_fields} <= named
+
+
+def _settings(**overrides: Any) -> Config:
+    """A configuration built from explicit values, as the config tests build one."""
+    required: dict[str, Any] = {
+        "b2_bucket": "smartdrive-photos",
+        "jwks_url": "http://auth/.well-known/jwks.json",
+        "match_max_distance": 0.6,
+        "match_neighbours": 5,
+        "s3_allowed_buckets": ["smartdrive-photos"],
+        "sqs_job_queue_url": "http://sqs/jobs",
+        "sqs_results_queue_url": "http://sqs/results",
+    }
+    return Config(_env_file=None, **{**required, **overrides})
+
+
+def test_a_log_level_the_service_cannot_use_is_refused_at_configuration() -> None:
+    """An unapplyable level stops the process at startup, as every bad setting does.
+
+    ``logging`` accepts six names and raises on anything else, and the raise used
+    to happen after the process had begun — outside the worker's own boundary,
+    and at import for the API, which is the one place neither process has a
+    handler that would report it. A setting this service cannot run with belongs
+    at configuration, where the refusal names the field: that is the same stance
+    ``docs/readiness.md`` takes for a missing tolerance.
+    """
+    with pytest.raises(ValidationError) as raised:
+        _settings(log_level="verbose")
+
+    assert "log_level" in str(raised.value)
+    # The spelling a deployment already writes is still accepted, and normalised:
+    # the level reaches a logging call in upper case whatever the environment said.
+    assert _settings(log_level="debug").log_level == "DEBUG"
+
+
+def test_a_malformed_dsn_does_not_print_the_password_it_carried() -> None:
+    """A configuration failure is the one traceback nobody chose to write.
+
+    It is raised while ``config`` is imported — before either entrypoint has
+    installed the formatter, so it reaches the console exactly as pydantic renders
+    it — and pydantic's rendering carries the offending value, which for this
+    field is a connection string. Truncating the middle does not help: the
+    password is at the end.
+    """
+    secret = "s3cr3tPW"  # noqa: S105 — a literal to look for, not a credential
+
+    with pytest.raises(ValidationError) as raised:
+        _settings(postgres_dsn=f"postgresql+psycopg://smartdrive:{secret}@/smartdrive")
+
+    message = str(raised.value)
+    assert secret not in message
+    # The positive control: the refusal still names the field an operator has to fix.
+    assert "postgres_dsn" in message
 
 
 class _StubEngine:

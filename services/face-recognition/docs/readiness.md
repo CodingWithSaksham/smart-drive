@@ -50,7 +50,7 @@ exactly as it is written above.
 ## The worker — no probe endpoint, one scrape port
 
 **The worker runs no HTTP server that anything probes.** It has no routes, it
-answers no `/healthz` and no `/ready`, and no orchestrator ever asks it a
+serves no `/healthz` and no `/ready`, and no orchestrator ever asks it a
 question — those are the API process's routes rather than its own. What a
 deployment has instead:
 
@@ -68,18 +68,23 @@ deployment has instead:
 
 **It does bind one port, and it is not a probe.** `worker_metrics_port`
 (9100 by default) serves `GET /metrics` for a scraper, through the metrics
-client's own one-thread server rather than a web framework. The distinction
-matters because it is easy to read a listening socket as a readiness endpoint:
-this one answers no probe, reports nothing about whether the worker is ready,
-and is not in any orchestrator's rotation logic. It exists because the counters
-that describe what the worker is *doing* — jobs received, results published,
-retries, dead-letter events, queue age — are bound inside this process, so the
-API's `/metrics` cannot report them: it would be reporting the numbers of a
-process that has never consumed a message. Prometheus scrapes both targets. A
-port that will not bind is logged at `CRITICAL` and the worker starts anyway,
-which is the opposite of the model's rule above and deliberate: a port conflict
-costs the deployment its numbers, while refusing to start would cost it the
-photographs.
+client's own one-thread server rather than a web framework. It exists because
+the counters that describe what the worker is *doing* — jobs received, results
+published, retries, dead-letter events, queue age — are bound inside this
+process, so the API's `/metrics` cannot report them: it would be reporting the
+numbers of a process that has never consumed a message. Prometheus scrapes both
+targets. A port that will not bind is logged at `CRITICAL` and the worker starts
+anyway, which is the opposite of the model's rule above and deliberate: a port
+conflict costs the deployment its numbers, while refusing to start would cost it
+the photographs.
+
+**Its paths mean nothing, and that is worth saying out loud.** The metrics
+client's handler answers *every* path with the exposition, measured: `/`,
+`/healthz`, `/ready` and anything else all return `200` and the metrics. That
+includes the window before the model has loaded, since the port is bound first.
+So this is not a readiness endpoint and nothing should point a health check at
+it: a check that did would be told a worker without a model is healthy. It is a
+scrape target and nothing else.
 
 The API's two probes say nothing about the worker and the worker answers nothing
 for the API: they are separate processes with separate dependencies, and one
