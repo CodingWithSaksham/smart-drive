@@ -5,15 +5,50 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"math/big"
 	"net/http"
-	"os"
-	"strings"
+	"sync"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+
 	"github.com/redis/go-redis/v9"
+)
+
+const (
+	// defaultRefreshInterval is used when none was configured. It is a guard
+	// rather than a default: time.NewTicker panics on a non-positive duration,
+	// and it would do so inside the refresh goroutine, where a panic takes the
+	// process down instead of one request.
+	defaultRefreshInterval = 15 * time.Minute
+
+	// missRefreshFloor bounds how often a failed key lookup may trigger a fetch.
+	// Without it, a caller presenting a token with an unknown kid would drive one
+	// request to auth-service per request to us.
+	missRefreshFloor = 30 * time.Second
+
+	// maxJWKSBytes caps the response body. A key set is a few kilobytes; the cap
+	// exists so a hostile or broken endpoint cannot stream into memory.
+	maxJWKSBytes = 1 << 20
+
+	// fetchTimeout bounds the whole fetch, and covers the body read as well as
+	// the connection, since the decoder reads lazily.
+	fetchTimeout = 3 * time.Second
+
+	// minModulusBits is the smallest RSA modulus this service will trust.
+	minModulusBits = 2048
+)
+
+// RSA public exponents must stay inside the range crypto/rsa accepts, and the
+// bound is enforced here so an absurd exponent is refused as a bad key at sync
+// time rather than surfacing as a 401 storm on every request.
+const (
+	minExponent = 3
+	maxExponent = 1<<31 - 1
 )
 
 // JWK is the JSON representation stored in Redis for one signing key.
@@ -25,66 +60,115 @@ type JWK struct {
 	N   string `json:"n"`
 	E   string `json:"e"`
 }
+
 type jwksDocument struct {
 	Keys []JWK `json:"keys"`
 }
 
-// JWKSService fetches auth-service keys and caches them in Redis.
+// JWKSService keeps auth-service's signing keys in Redis, where the JWT
+// middleware reads them.
+//
+// The Redis client is owned by the caller: one client serves the whole process.
+// There is no fallback key — if the fetch fails, the previously cached set stays
+// as it is and the next refresh tries again, so a failure here can never widen
+// the set of keys this service trusts.
 type JWKSService struct {
-	redis *redis.Client
-	key   string
+	redis    *redis.Client
+	key      string
+	endpoint string
+	interval time.Duration
+	timeout  time.Duration
+
+	mu          sync.Mutex
+	lastAttempt time.Time
 }
 
-func NewJWKSService(redisClient *redis.Client, redisKey string) *JWKSService {
-	return &JWKSService{redis: redisClient, key: redisKey}
-}
+var _ interfaces.KeyStore = (*JWKSService)(nil)
 
-// NewJWKSServiceFromURL creates the service-owned Redis connection used by
-// middleware.JWKSStore. Keeping URL parsing here prevents the middleware from
-// duplicating JWKS infrastructure setup.
-func NewJWKSServiceFromURL(redisURL, redisKey string) (*JWKSService, error) {
-	options, err := redis.ParseURL(redisURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse Redis URL: %w", err)
+func NewJWKSService(redisClient *redis.Client, redisKey, endpoint string, interval time.Duration) *JWKSService {
+	if interval <= 0 {
+		interval = defaultRefreshInterval
 	}
-	return NewJWKSService(redis.NewClient(options), redisKey), nil
+	return &JWKSService{
+		redis:    redisClient,
+		key:      redisKey,
+		endpoint: endpoint,
+		interval: interval,
+		timeout:  fetchTimeout,
+	}
 }
 
-// Close releases the Redis connection owned by this service.
-func (s *JWKSService) Close() error { return s.redis.Close() }
-
-func (s *JWKSService) Sync(ctx context.Context, endpoint string) error {
-	document, err := fetch(ctx, endpoint)
-	if err != nil {
-		if !localFallbackEnabled() {
-			return fmt.Errorf("fetch JWKS: %w", err)
+// Start refreshes once and then on every interval until ctx is cancelled.
+//
+// Nothing here is fatal. Until keys are cached the middleware rejects tokens,
+// and the first lookup that misses refreshes early rather than waiting out a
+// tick — so a cold start costs one request, not one interval.
+func (s *JWKSService) Start(ctx context.Context) {
+	go func() {
+		if err := s.Refresh(ctx); err != nil {
+			log.Printf("jwks: initial sync failed, serving unauthenticated until it succeeds: %v", err)
 		}
-		document = fallbackJWKS()
+		ticker := time.NewTicker(s.interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.Refresh(ctx); err != nil {
+					log.Printf("jwks: refresh failed, keeping the previous key set: %v", err)
+				}
+			}
+		}
+	}()
+}
+
+// Refresh fetches the key set and swaps it into Redis.
+//
+// The replacement is built under a temporary key and moved into place with
+// RENAME inside one transaction, so a reader sees either the whole old set or
+// the whole new one and never a partially written set.
+func (s *JWKSService) Refresh(ctx context.Context) error {
+	s.mu.Lock()
+	s.lastAttempt = time.Now()
+	s.mu.Unlock()
+
+	document, err := fetchJWKS(ctx, s.endpoint, s.timeout)
+	if err != nil {
+		return fmt.Errorf("fetch JWKS from %s: %w", s.endpoint, err)
 	}
 	if len(document.Keys) == 0 {
-		return fmt.Errorf("JWKS contains no keys")
+		return errors.New("JWKS contains no keys")
 	}
-	if err := s.redis.Ping(ctx).Err(); err != nil {
-		return fmt.Errorf("connect to Redis: %w", err)
-	}
-	values := make(map[string]any, len(document.Keys))
+
+	values := make(map[string][]byte, len(document.Keys))
 	for _, key := range document.Keys {
-		if key.Kty != "RSA" || key.Alg != "RS256" || key.Kid == "" || key.N == "" || key.E == "" {
-			return fmt.Errorf("JWKS contains an invalid RS256 key")
+		if err := validateKey(key); err != nil {
+			// One unusable key does not invalidate the set. Refusing the whole
+			// document would take this service offline the day auth-service
+			// publishes a second key of another type or size.
+			log.Printf("jwks: skipping key %q: %v", key.Kid, err)
+			continue
 		}
-		encoded, marshalErr := json.Marshal(key)
-		if marshalErr != nil {
-			return marshalErr
+		encoded, err := json.Marshal(key)
+		if err != nil {
+			return fmt.Errorf("encode key %q: %w", key.Kid, err)
 		}
 		values[key.Kid] = encoded
 	}
-	// Build the replacement under a temporary key first. RENAME atomically
-	// replaces the old hash, so readers always see either the old complete JWKS
-	// or the new complete JWKS; there is no delete-then-create gap.
+	if len(values) == 0 {
+		return errors.New("JWKS contains no usable RS256 keys")
+	}
+
 	temporaryKey := fmt.Sprintf("%s:replacement:%d", s.key, time.Now().UnixNano())
 	if _, err := s.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.HSet(ctx, temporaryKey, values)
 		pipe.Rename(ctx, temporaryKey, s.key)
+		// The TTL is what lets an evicted key set heal itself. Redis runs with
+		// an allkeys-lru policy, so the hash is an eviction candidate; without
+		// an expiry a lost set would stay lost until someone restarted the
+		// service, and with one the next refresh restores it.
+		pipe.Expire(ctx, s.key, 3*s.interval)
 		return nil
 	}); err != nil {
 		// The temporary key is unique and is safe to clean up if EXEC failed.
@@ -94,33 +178,127 @@ func (s *JWKSService) Sync(ctx context.Context, endpoint string) error {
 	return nil
 }
 
-// PublicKey reads a cached key for JWS validation. Middleware keeps its own
-// request behavior, while this service owns the key retrieval functionality.
+// PublicKey returns the public key that verifies a token's signature.
+//
+// A token with no kid resolves only while exactly one key is cached, which is
+// what the JWKS spec prescribes and what auth-service relied on before it began
+// stamping a kid into the header.
 func (s *JWKSService) PublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	var encoded string
-	if kid != "" {
-		value, err := s.redis.HGet(ctx, s.key, kid).Result()
+	keys, err := s.cachedKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	encoded, err := selectKey(keys, kid)
+	if err != nil {
+		// The key may have rotated since the last refresh, so sync once and look
+		// again before reporting a miss.
+		if refreshErr := s.refreshIfDue(ctx); refreshErr != nil {
+			log.Printf("jwks: refresh after key miss: %v", refreshErr)
+		}
+		if keys, err = s.cachedKeys(ctx); err != nil {
+			return nil, err
+		}
+		encoded, err = selectKey(keys, kid)
 		if err != nil {
-			return nil, fmt.Errorf("read JWKS key %q: %w", kid, err)
-		}
-		encoded = value
-	} else {
-		values, err := s.redis.HGetAll(ctx, s.key).Result()
-		if err != nil {
-			return nil, fmt.Errorf("read cached JWKS: %w", err)
-		}
-		if len(values) != 1 {
-			return nil, fmt.Errorf("token has no kid and cached JWKS has %d keys", len(values))
-		}
-		for _, value := range values {
-			encoded = value
+			return nil, err
 		}
 	}
 
+	return parseRSAPublicKey(encoded)
+}
+
+func (s *JWKSService) cachedKeys(ctx context.Context) (map[string]string, error) {
+	values, err := s.redis.HGetAll(ctx, s.key).Result()
+	if err != nil {
+		return nil, fmt.Errorf("read cached JWKS: %w", err)
+	}
+	return values, nil
+}
+
+// refreshIfDue refreshes at most once per missRefreshFloor, so an unauthenticated
+// burst of unknown kids cannot become a burst of requests to auth-service.
+func (s *JWKSService) refreshIfDue(ctx context.Context) error {
+	s.mu.Lock()
+	if time.Since(s.lastAttempt) < missRefreshFloor {
+		s.mu.Unlock()
+		return nil
+	}
+	// Claim the slot before releasing the lock. Checking and stamping under one
+	// lock is what makes the floor hold: read-then-release lets every concurrent
+	// miss observe "due" and each fire its own fetch.
+	s.lastAttempt = time.Now()
+	s.mu.Unlock()
+
+	return s.Refresh(ctx)
+}
+
+// selectKey picks the cached key that verifies a token: the one the token names,
+// or the only cached key when the token carries no kid. With two keys published
+// a kid-less token is ambiguous, and ambiguity is refused rather than guessed.
+func selectKey(keys map[string]string, kid string) (string, error) {
+	if kid != "" {
+		encoded, ok := keys[kid]
+		if !ok {
+			return "", fmt.Errorf("%w: kid %q", interfaces.ErrKeyNotFound, kid)
+		}
+		return encoded, nil
+	}
+	if len(keys) != 1 {
+		return "", fmt.Errorf("%w: token has no kid and %d keys are cached", interfaces.ErrKeyNotFound, len(keys))
+	}
+	for _, encoded := range keys {
+		return encoded, nil
+	}
+	return "", fmt.Errorf("%w: no keys are cached", interfaces.ErrKeyNotFound)
+}
+
+// validateKey refuses a key this service must not trust, so the refusal happens
+// once at sync time instead of as a failing signature on every request. A key
+// that is merely unusable is skipped by the caller; it is not a reason to
+// discard the rest of the document.
+func validateKey(key JWK) error {
+	if key.Kty != "RSA" {
+		return fmt.Errorf("key type is %q, want RSA", key.Kty)
+	}
+	if key.Alg != "RS256" {
+		return fmt.Errorf("algorithm is %q, want RS256", key.Alg)
+	}
+	if key.Kid == "" || key.N == "" || key.E == "" {
+		return errors.New("kid, n and e are all required")
+	}
+
+	modulus, err := decodeBase64URL(key.N)
+	if err != nil {
+		return fmt.Errorf("decode modulus: %w", err)
+	}
+	if bits := new(big.Int).SetBytes(modulus).BitLen(); bits < minModulusBits {
+		return fmt.Errorf("modulus is %d bits, want at least %d", bits, minModulusBits)
+	}
+
+	exponent, err := decodeBase64URL(key.E)
+	if err != nil {
+		return fmt.Errorf("decode exponent: %w", err)
+	}
+	// IsInt64 first: Int64() is defined to return the low 64 bits, so a wider
+	// exponent whose low bits happen to be a valid value — 65537, say — would
+	// otherwise pass and be silently truncated into a key that verifies nothing.
+	value := new(big.Int).SetBytes(exponent)
+	if !value.IsInt64() || value.Int64() < minExponent || value.Int64() > maxExponent {
+		return fmt.Errorf("exponent is %s, want between %d and %d", value.String(), minExponent, maxExponent)
+	}
+	return nil
+}
+
+func parseRSAPublicKey(encoded string) (*rsa.PublicKey, error) {
 	var key JWK
 	if err := json.Unmarshal([]byte(encoded), &key); err != nil {
 		return nil, fmt.Errorf("decode cached JWKS key: %w", err)
 	}
+	if err := validateKey(key); err != nil {
+		return nil, fmt.Errorf("cached JWKS key %q is unusable: %w", key.Kid, err)
+	}
+
 	n, err := decodeBase64URL(key.N)
 	if err != nil {
 		return nil, fmt.Errorf("decode modulus: %w", err)
@@ -140,52 +318,38 @@ func decodeBase64URL(value string) ([]byte, error) {
 	return decoded, err
 }
 
-func (s *JWKSService) ValidateJWS(ctx context.Context, raw string) (*jwt.RegisteredClaims, error) {
-	claims := &jwt.RegisteredClaims{}
-	token, err := jwt.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
-		kid, _ := token.Header["kid"].(string)
-		return s.PublicKey(ctx, kid)
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
-	if err != nil || !token.Valid {
-		return nil, fmt.Errorf("invalid JWS")
-	}
-	return claims, nil
-}
-
-func fetch(ctx context.Context, endpoint string) (jwksDocument, error) {
+// fetchJWKS reads the key set. Redirects are refused rather than followed: the
+// endpoint is named by configuration, so a redirect can only move the trust
+// anchor somewhere it was not pointed at.
+func fetchJWKS(ctx context.Context, endpoint string, timeout time.Duration) (jwksDocument, error) {
 	var doc jwksDocument
-	fetchContext, cancel := context.WithTimeout(ctx, 3*time.Second)
+
+	fetchContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
 	req, err := http.NewRequestWithContext(fetchContext, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return doc, err
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
+
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	response, err := client.Do(req)
 	if err != nil {
 		return doc, err
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
+
 	if response.StatusCode != http.StatusOK {
 		return doc, fmt.Errorf("unexpected status %s", response.Status)
 	}
-	err = json.NewDecoder(response.Body).Decode(&doc)
-	return doc, err
-}
 
-// localFallbackEnabled deliberately has no production default. A missing or
-// unknown environment therefore fails closed instead of accepting sample keys.
-func localFallbackEnabled() bool {
-	for _, value := range []string{os.Getenv("ENVIRONMENT"), os.Getenv("ENV")} {
-		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "dev", "development", "local":
-			return true
-		}
+	if err := json.NewDecoder(io.LimitReader(response.Body, maxJWKSBytes)).Decode(&doc); err != nil {
+		return doc, fmt.Errorf("decode JWKS: %w", err)
 	}
-	return false
-}
-
-func fallbackJWKS() jwksDocument {
-	// TODO: Remove this temporary sample JWKS fallback in production.
-	return jwksDocument{Keys: []JWK{{Kty: "RSA", Use: "sig", Kid: "smartdrive-dev-2026", Alg: "RS256", N: "1yyNS5XaGesNTorFzkzpN-TPCXT44zjLC8GgFrUYkMNd8cZeWh1FJPGBCh46nO-RHtGUYEr4XSly28xSzalEGcB6ML6FzA7AgmvGgXdwkeGVh3rMkMarWbOAt-dT-s7YVH1AWL-B2VZBs3ebpuUcw8N0DwQ03taR9dMUwf8FKICEfX4E5M_hCfcLpvxLM0QxzTbyZ4sBYjHz_M17R4uRldAmegS_uaqSLN8j-dv7o1Me5OrJQKDa8yNc5uOgvKvM-hr-FGf_cfak9QExZBz45in3CCut8_31kJWTYgTsJXNBh7KaBcWzEZc3vXC7nnzfOSpTX0cr_wqVfJDGGO_HmQ", E: "AQAB"}}}
+	return doc, nil
 }

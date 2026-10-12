@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
-	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -13,53 +13,83 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/middleware"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/requestid"
 )
 
+// shutdownTimeout bounds how long in-flight requests get to finish. Without it
+// a held keep-alive connection keeps the process alive until the orchestrator
+// sends SIGKILL, which skips every deferred Close below.
+const shutdownTimeout = 10 * time.Second
+
 func main() {
-	cfg := config.Load()
+	if err := run(); err != nil {
+		log.Fatalf("event service: %v", err)
+	}
+}
+
+// run owns the whole lifecycle so that every failure returns through main
+// instead of calling os.Exit from the middle of setup — os.Exit skips the
+// deferred closes, leaving the database pool and the Redis client to the OS.
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
 
 	db, err := database.NewPostgresDB(cfg.DatabaseURL)
 	if err != nil {
-		log.Fatalf("failed to initialize database: %v", err)
+		return fmt.Errorf("initialize database: %w", err)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {
-		log.Fatalf("failed to get database connection: %v", err)
+		return fmt.Errorf("get database handle: %w", err)
 	}
-	defer sqlDB.Close()
+	defer func() { _ = sqlDB.Close() }()
 
+	// One Redis client for the process: the JWKS cache and the health check
+	// share it. Opening a second one from the same URL doubles the connection
+	// pool and gives the process two independent ways to be half-connected.
 	redisClient, err := database.NewRedisClient(cfg.RedisURL)
 	if err != nil {
-		log.Fatalf("failed to initialize Redis: %v", err)
+		return fmt.Errorf("initialize redis: %w", err)
 	}
-	defer redisClient.Close()
+	defer func() { _ = redisClient.Close() }()
+	log.Println("connected to PostgreSQL and Redis")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	jwksStore, err := middleware.NewJWKSStore(cfg.RedisURL, cfg.RedisKey)
-	if err != nil {
-		log.Fatalf("failed to initialize JWKS store: %v", err)
-	}
-	defer jwksStore.Close()
-	if err := jwksStore.Sync(ctx, cfg.JWKSURL); err != nil {
-		log.Fatalf("failed to load JWKS: %v", err)
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	eventHandler := handlers.NewEventHandler(repository.NewEventRepository(db))
+	// Keys load in the background rather than on the boot path. A failure here
+	// leaves the service running and rejecting tokens instead of crash-looping
+	// whenever auth-service happens to start a moment later, and the first
+	// lookup that misses retries immediately rather than waiting out a tick.
+	jwksService := service.NewJWKSService(redisClient, cfg.RedisKey, cfg.JWKSURL, cfg.JWKSRefreshInterval)
+	jwksService.Start(ctx)
 
-	app := fiber.New(fiber.Config{AppName: "Event Microservice"})
+	app := fiber.New(fiber.Config{
+		AppName:      "Event Microservice",
+		ErrorHandler: customErrorHandler,
+	})
 	app.Use(recover.New())
-	app.Use(logger.New())
+	app.Use(requestid.New())
+	// ${requestid} is a tag requestid.New registers with the logger; it is not a
+	// local, so ${locals:requestid} would silently render an empty field.
+	app.Use(logger.New(logger.Config{
+		Format: "[${time}] ${requestid} ${status} - ${method} ${path} (${latency})\n",
+	}))
 
 	healthHandler := handlers.NewHealthHandler(db, redisClient)
 	app.Get("/health", healthHandler.Check)
 
+	eventHandler := handlers.NewEventHandler(repository.NewEventRepository(db))
 	api := app.Group("/api/v1/events")
-	api.Use(middleware.JWT(jwksStore))
+	api.Use(middleware.JWT(jwksService))
 	api.Get("/", eventHandler.List)
 	api.Post("/", eventHandler.Create)
 	api.Get("/upload_link", eventHandler.UploadLinks)
@@ -67,17 +97,41 @@ func main() {
 	// interpret "upload_link" as an event name.
 	api.Get("/:eventName", eventHandler.Get)
 
-	go func() {
-		if err := app.Listen(":" + cfg.Port); err != nil {
-			log.Fatalf("event service failed to start: %v", err)
-		}
-	}()
+	// Listen reports its failure on a channel instead of calling log.Fatalf from
+	// a goroutine, which would exit the process without unwinding run's defers.
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- app.Listen(":" + cfg.Port) }()
+	log.Printf("event service listening on :%s (%s)", cfg.Port, cfg.Environment)
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	if err := app.Shutdown(); err != nil {
-		log.Fatalf("event service shutdown failed: %v", err)
+	select {
+	case err := <-serveErr:
+		return fmt.Errorf("listen: %w", err)
+	case <-ctx.Done():
+		log.Println("event service shutting down")
 	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := app.ShutdownWithContext(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+
+	log.Println("event service stopped")
+	return nil
+}
+
+// customErrorHandler keeps every response on one contract. Fiber's default
+// handler answers unmatched routes and recovered panics as text/plain, so
+// without this the service emits JSON for a route's own errors and plain text
+// for everything around them.
+func customErrorHandler(c fiber.Ctx, err error) error {
+	code := fiber.StatusInternalServerError
+	message := "Internal Server Error"
+
+	if e, ok := err.(*fiber.Error); ok {
+		code = e.Code
+		message = e.Message
+	}
+
+	return utils.ErrorResponse(c, code, fmt.Sprintf("%d", code), message)
 }

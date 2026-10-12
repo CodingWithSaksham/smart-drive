@@ -28,9 +28,8 @@ services:
       PORT: "8084"
       REDIS_URL: redis://redis:6379
       JWKS_REDIS_KEY: auth:jwks
+      JWKS_REFRESH_INTERVAL: 15m
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
-      MODEL_GATEWAY_URL: http://model-gateway:8000
-      QUERY_SERVICE_ADDR: query-service:50052
 
   # ---- shared dependency: postgres (identical copy in auth/payment compose files) ----
   postgres:

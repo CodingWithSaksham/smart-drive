@@ -2,7 +2,8 @@ package interfaces
 
 import (
 	"context"
-	"time"
+	"crypto/rsa"
+	"errors"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 )
@@ -34,9 +35,15 @@ type PhotoFaceRepository interface {
 	Delete(context.Context, uint) error
 }
 
-// Cache is the small Redis surface required by handlers and services.
-type Cache interface {
-	Set(context.Context, string, []byte, time.Duration) error
-	Get(context.Context, string) ([]byte, error)
-	Del(context.Context, string) error
+// KeyStore supplies the public key that verifies a token's signature.
+type KeyStore interface {
+	PublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error)
 }
+
+// ErrKeyNotFound reports that no cached key matches a token's kid.
+//
+// It is a fact about the token, not about the store, which is why middleware
+// answers 401 for it and 503 for every other KeyStore error: a client that
+// re-authenticates because the key store is down would be re-authenticating
+// against a broken dependency.
+var ErrKeyNotFound = errors.New("no matching key")

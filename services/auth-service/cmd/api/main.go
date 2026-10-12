@@ -77,9 +77,7 @@ func main() {
 	app.Use(middleware.ConfigureCORS(cfg))
 
 	app.Get("/health", healthHandler.Check)
-	// TODO: Remove this temporary sample JWKS route in production. Consumers
-	// should use the configured signing key endpoint below.
-	app.Get("/.well-known/jwks.json", handlers.GetSampleJWKS)
+	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
 	app.Get("/jwks", jwksHandler.GetJWKS)
 
 	api := app.Group("/api/v1")

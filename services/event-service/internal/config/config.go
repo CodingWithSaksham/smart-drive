@@ -1,47 +1,86 @@
 package config
 
-import "os"
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"time"
+)
 
 type Config struct {
-	Port        string
-	DatabaseURL string
-	JWKSURL     string
-	RedisURL    string
-	RedisKey    string
+	Port                string
+	Environment         string
+	ServiceName         string
+	DatabaseURL         string
+	RedisURL            string
+	RedisKey            string
+	JWKSURL             string
+	JWKSRefreshInterval time.Duration
+	FrontendURL         string
 }
 
-func Load() Config {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8084"
+/*
+Load configuration from environment variables
+
+Returns:
+
+	*Config: Loaded configuration
+	error: Configuration validation error if required vars missing or invalid
+*/
+func Load() (*Config, error) {
+	refreshInterval, err := time.ParseDuration(getEnv("JWKS_REFRESH_INTERVAL", "15m"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid JWKS_REFRESH_INTERVAL: %w", err)
 	}
 
-	// TODO: Remove this temporary fetch URL in production and configure the
-	// deployed auth-service JWKS endpoint through the environment.
-	jwksURL := "http://auth-service:8081/.well-known/jwks.json"
-
-	redisURL := os.Getenv("REDIS_URL")
-	if redisURL == "" {
-		redisURL = "redis://localhost:6379"
+	cfg := &Config{
+		Port:                getEnv("PORT", "8084"),
+		Environment:         getEnv("ENVIRONMENT", "development"),
+		ServiceName:         getEnv("SERVICE_NAME", "event-service"),
+		DatabaseURL:         getEnv("DATABASE_URL", ""),
+		RedisURL:            getEnv("REDIS_URL", "redis://localhost:6379"),
+		RedisKey:            getEnv("JWKS_REDIS_KEY", "auth:jwks"),
+		JWKSURL:             getEnv("JWKS_URL", ""),
+		JWKSRefreshInterval: refreshInterval,
+		FrontendURL:         getEnv("FRONTEND_URL", "http://localhost:5173"),
 	}
 
-	redisKey := os.Getenv("JWKS_REDIS_KEY")
-	if redisKey == "" {
-		redisKey = "auth:jwks"
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 
-	return Config{
-		Port:        port,
-		DatabaseURL: envOrDefault("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/smartdrive?sslmode=disable"),
-		JWKSURL:     jwksURL,
-		RedisURL:    redisURL,
-		RedisKey:    redisKey,
-	}
+	return cfg, nil
 }
 
-func envOrDefault(key, fallback string) string {
+func (c *Config) validate() error {
+	if c.DatabaseURL == "" {
+		return fmt.Errorf("DATABASE_URL is required")
+	}
+	if c.JWKSURL == "" {
+		return fmt.Errorf("JWKS_URL is required")
+	}
+
+	jwksURL, err := url.Parse(c.JWKSURL)
+	if err != nil {
+		return fmt.Errorf("invalid JWKS_URL: %w", err)
+	}
+	if jwksURL.Scheme != "http" && jwksURL.Scheme != "https" {
+		return fmt.Errorf("invalid JWKS_URL: scheme must be http or https")
+	}
+	if jwksURL.Host == "" {
+		return fmt.Errorf("invalid JWKS_URL: missing host")
+	}
+
+	if c.JWKSRefreshInterval <= 0 {
+		return fmt.Errorf("invalid JWKS_REFRESH_INTERVAL: must be positive")
+	}
+
+	return nil
+}
+
+func getEnv(key, defaultValue string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
 	}
-	return fallback
+	return defaultValue
 }
