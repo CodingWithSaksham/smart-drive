@@ -10,6 +10,8 @@ type PhotoFace struct {
 	EventName  string     `json:"event_name" gorm:"not null;index"`
 	Confidence float64    `json:"confidence" gorm:"not null"`
 	MatchedAt  *time.Time `json:"matched_at,omitempty"`
+	Event      *Event     `json:"-" gorm:"foreignKey:EventName;references:EventName;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
+	Upload     *Upload    `json:"-" gorm:"foreignKey:PhotoName;references:PhotoName;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 }
 
 func (PhotoFace) TableName() string { return "photo_faces" }

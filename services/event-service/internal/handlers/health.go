@@ -1,10 +1,11 @@
 package handlers
 
 import (
+	"log"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
-	"time"
 )
 
 type HealthHandler struct {
@@ -18,19 +19,18 @@ func NewHealthHandler(db *gorm.DB, redisClient *redis.Client) *HealthHandler {
 }
 
 func (h *HealthHandler) Check(c fiber.Ctx) error {
-	health := fiber.Map{"status": "healthy", "service": "event-service", "timestamp": time.Now().Format(time.RFC3339)}
 	sqlDB, err := h.db.DB()
-	if err != nil || sqlDB.Ping() != nil {
-		health["status"] = "unhealthy"
-		health["database"] = "disconnected"
-		return c.Status(fiber.StatusServiceUnavailable).JSON(health)
+	if err != nil {
+		log.Printf("health database handle: %v", err)
+		return c.Status(fiber.StatusServiceUnavailable).Send(nil)
 	}
-	health["database"] = "connected"
+	if err := sqlDB.Ping(); err != nil {
+		log.Printf("health database ping: %v", err)
+		return c.Status(fiber.StatusServiceUnavailable).Send(nil)
+	}
 	if err := h.redis.Ping(c.Context()).Err(); err != nil {
-		health["status"] = "unhealthy"
-		health["redis"] = "disconnected"
-		return c.Status(fiber.StatusServiceUnavailable).JSON(health)
+		log.Printf("health redis ping: %v", err)
+		return c.Status(fiber.StatusServiceUnavailable).Send(nil)
 	}
-	health["redis"] = "connected"
-	return c.JSON(health)
+	return c.Send(nil)
 }

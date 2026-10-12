@@ -9,8 +9,8 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-// jwksSample contains a public development key only. It must never be used as
-// a production signing key.
+// TODO: Remove this temporary sample JWKS document in production.
+// jwksSample contains a public development key only.
 //
 //go:embed jwks.sample.json
 var jwksSample []byte
@@ -57,8 +57,7 @@ func (h *JWKSHandler) GetJWKS(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusOK, jwks)
 }
 
-// GetSampleJWKS serves the checked-in development JWKS document. Production
-// deployments should use GetJWKS so the response matches the configured key.
+// GetSampleJWKS serves the checked-in development JWKS document.
 func GetSampleJWKS(c fiber.Ctx) error {
 	return c.Type("json").Send(jwksSample)
 }

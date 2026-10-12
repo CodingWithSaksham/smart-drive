@@ -16,10 +16,8 @@ func Load() Config {
 		port = "8084"
 	}
 
-	/*jwksURL := os.Getenv("JWKS_URL")
-	if jwksURL == "" {
-		jwksURL = "http://auth-service:8081/jwks"
-	}*/
+	// TODO: Remove this temporary fetch URL in production and configure the
+	// deployed auth-service JWKS endpoint through the environment.
 	jwksURL := "http://auth-service:8081/.well-known/jwks.json"
 
 	redisURL := os.Getenv("REDIS_URL")

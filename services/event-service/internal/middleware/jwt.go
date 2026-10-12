@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"log"
 	"os"
 	"strings"
 
@@ -13,12 +14,12 @@ func JWT(store *JWKSStore) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		authorization := c.Get(fiber.HeaderAuthorization)
 		if !strings.HasPrefix(authorization, "Bearer ") {
+			log.Printf("jwt: missing bearer token")
 			return unauthorized(c, "missing bearer token")
 		}
 
 		rawToken := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
-		// Development-only escape hatch for local API testing. Keep this exact:
-		// production environments must never accept the TESTING bearer token.
+		// TODO: Remove this temporary testing-token bypass in production.
 		if rawToken == "TESTING" && testingBypassEnabled() {
 			claims := &jwt.RegisteredClaims{Subject: "testing-user-id", Issuer: "event-service-dev"}
 			c.Locals("claims", claims)
@@ -32,6 +33,7 @@ func JWT(store *JWKSStore) fiber.Handler {
 		}
 
 		if strings.Count(rawToken, ".") != 2 {
+			log.Printf("jwt: malformed token")
 			return unauthorized(c, "token must be a signed JWS")
 		}
 
@@ -44,6 +46,11 @@ func JWT(store *JWKSStore) fiber.Handler {
 			return store.PublicKey(context.Background(), kid)
 		}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
 		if err != nil || !token.Valid {
+			if err != nil {
+				log.Printf("jwt: validation failed: %v", err)
+			} else {
+				log.Printf("jwt: validation failed: invalid token")
+			}
 			return unauthorized(c, "invalid token")
 		}
 

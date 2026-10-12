@@ -29,8 +29,7 @@ type jwksDocument struct {
 	Keys []JWK `json:"keys"`
 }
 
-// JWKSService fetches auth-service keys and caches them in Redis. The fallback
-// is the same development key exposed by auth-service's jwks.sample.json.
+// JWKSService fetches auth-service keys and caches them in Redis.
 type JWKSService struct {
 	redis *redis.Client
 	key   string
@@ -187,5 +186,6 @@ func localFallbackEnabled() bool {
 }
 
 func fallbackJWKS() jwksDocument {
+	// TODO: Remove this temporary sample JWKS fallback in production.
 	return jwksDocument{Keys: []JWK{{Kty: "RSA", Use: "sig", Kid: "smartdrive-dev-2026", Alg: "RS256", N: "1yyNS5XaGesNTorFzkzpN-TPCXT44zjLC8GgFrUYkMNd8cZeWh1FJPGBCh46nO-RHtGUYEr4XSly28xSzalEGcB6ML6FzA7AgmvGgXdwkeGVh3rMkMarWbOAt-dT-s7YVH1AWL-B2VZBs3ebpuUcw8N0DwQ03taR9dMUwf8FKICEfX4E5M_hCfcLpvxLM0QxzTbyZ4sBYjHz_M17R4uRldAmegS_uaqSLN8j-dv7o1Me5OrJQKDa8yNc5uOgvKvM-hr-FGf_cfak9QExZBz45in3CCut8_31kJWTYgTsJXNBh7KaBcWzEZc3vXC7nnzfOSpTX0cr_wqVfJDGGO_HmQ", E: "AQAB"}}}
 }
