@@ -57,28 +57,33 @@ import httpx
 import jwt
 import numpy as np
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import database.repositories
+import indexer.inference
+import indexer.pipeline
 import main
 import observability
+import s3.storage
+import schemas.messages
 import worker
 from api import signup
 from auth.middleware import UNAUTHENTICATED_PATHS
 from config import Config, config
 from indexer import sqs as indexer_sqs
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceError
-from indexer.pipeline import InvalidImageError, PipelineError
+from indexer.pipeline import InvalidImageError
 from indexer.sqs import ConsumerCounters, JobConsumer
 from s3.storage import (
     BucketNotAllowed,
     ObjectNotFound,
     S3Storage,
-    StorageError,
     TransientStorageError,
 )
 from schemas.messages import SCHEMA_VERSION, ContractError, JobMessage, Match
@@ -532,7 +537,9 @@ async def test_a_record_emitted_by_another_stage_carries_the_correlation_of_the_
     with caplog.at_level(logging.DEBUG):
         with observability.correlation(event_id=_EVENT_ID, photo_id=_PHOTO_ID, job_key=_JOB_KEY):
             with pytest.raises(BucketNotAllowed):
-                await S3Storage().download_image("s3://a-bucket-that-is-not-ours/key.jpg")
+                await S3Storage(max_size_bytes=config.max_image_size_bytes).download_image(
+                    "s3://a-bucket-that-is-not-ours/key.jpg"
+                )
         logging.getLogger("indexer.sqs").info("outside the job again")
 
     from_retrieval = [record for record in _for_job(caplog.records, job_key=_JOB_KEY)]
@@ -920,7 +927,7 @@ async def test_a_credential_in_a_references_userinfo_is_not_logged(
     credential arrives in one of them; the allow-list refuses it and the refusal
     names the reason rather than the value.
     """
-    consumer = consumer_factory(storage=S3Storage())
+    consumer = consumer_factory(storage=S3Storage(max_size_bytes=config.max_image_size_bytes))
     queue.script([_message(_body(bucket=f"{_USERINFO_CREDENTIAL}@{_BUCKET}"))])
 
     with caplog.at_level(logging.DEBUG):
@@ -1311,34 +1318,50 @@ def test_a_label_value_is_this_services_own_text_and_not_a_classes() -> None:
 
 
 def test_the_failure_vocabulary_holds_the_codes_this_service_declares() -> None:
-    """One direction of the drift, and only one: the codes it can see are held.
+    """The drift, asked of the classifier rather than restated beside it.
 
-    What it unions is what is *declared* — four failure families and their
-    descendants, plus the literals the consumer names because those failures
-    carry no code of their own — so a code a new classification path invents
-    somewhere else is not visible here and would reach the exposition as
-    ``other``. That is bounded, and therefore safe; it is just less useful, and
-    this test is the part of the drift it can catch rather than a claim to catch
-    all of it. The reverse direction is not asserted either: a vocabulary entry
-    nothing records is dead weight rather than a defect — see
+    The codes on the left are the classifier's own answers — one instance of
+    every exception type the failure modules declare, driven through
+    :func:`indexer.sqs.classify_failure`, plus the types whose failures carry no
+    code to read. A list written out by hand is the drift itself: this test
+    named six codes and stayed green while ``job_timeout`` was missing from the
+    vocabulary, so the entry an operator reads the per-job bound out of was the
+    one series ``face_recognition_failures_total`` could never carry.
+
+    What it covers is every branch of that classifier that an exception can
+    reach it with, so a new branch returning a new name, or a new failure type
+    declared in one of those modules, fails here. What it cannot is the other
+    three codes the vocabulary holds, because the paths that record them never
+    reach the classifier at all: the contract's own two, recorded straight from
+    the ``ContractError`` that carries them, and ``reused_job_key``, which the
+    consumer writes as a literal where a key was reused for another photo. Those
+    are named below — so which part of the vocabulary is a copy is visible —
+    and a code produced by a path this drive cannot reach, out of a module it
+    does not walk, is the part of the drift still not caught here.
+
+    One direction only, as before: a vocabulary entry nothing records is dead
+    weight rather than a defect — see
     :func:`test_a_message_that_found_another_workers_claim_is_not_a_failure_category`.
     """
-    declared = (
-        _codes(StorageError)
-        | _codes(PipelineError)
-        | _codes(ContractError)
-        | _codes(indexer_sqs.ResultTooLargeError)
-        | {
-            "incompatible_vector",
-            "inference_error",
-            "database_error",
-            "results_queue_error",
-            "unclassified_error",
-            "reused_job_key",
-        }
-    )
+    classified = _classified_codes()
+    recorded_without_a_classification = _codes(ContractError) | {"reused_job_key"}
 
-    assert declared <= observability.FAILURE_CATEGORIES
+    # The positive control: the drive reached every branch of the classifier, so
+    # the assertion below cannot pass over a set that came back empty or short.
+    assert {
+        "incompatible_vector",  # the R50 pair, which carries no code of its own
+        "inference_error",
+        "job_timeout",  # the per-job bound, which is named for the same reason
+        "storage_error",  # the three families it reads a code and a polarity off
+        "pipeline_error",
+        "result_too_large",
+        "database_error",  # and the outcomes the two of them name themselves
+        "results_queue_error",
+        "job_queue_error",
+        "unclassified_error",
+    } <= classified
+
+    assert classified | recorded_without_a_classification <= observability.FAILURE_CATEGORIES
 
 
 def test_a_message_that_found_another_workers_claim_is_not_a_failure_category() -> None:
@@ -1360,6 +1383,84 @@ def _codes(family: type[BaseException]) -> set[str]:
     for descendant in family.__subclasses__():
         here |= _codes(descendant)
     return here
+
+
+# The modules whose failures reach ``indexer.sqs.classify_failure``: the storage
+# adapter, the pipeline, the message contract, the consumer's own classification
+# and the two libraries whose failures carry nothing to read. Every exception
+# type defined in one of them is driven through the classifier below, so a module
+# that grows a new failure type — or a branch keyed on one — is something this
+# test sees rather than something a reader has to remember to add here.
+_FAILURE_MODULES = (
+    database.repositories,
+    indexer.inference,
+    indexer.pipeline,
+    indexer_sqs,
+    s3.storage,
+    schemas.messages,
+)
+
+# One instance of each type the classifier has to name for itself, because the
+# failure carries no code for it to read: the per-job bound's ``TimeoutError``,
+# the database's own error, the results queue's two — botocore's built with the
+# response shape it really raises with — and a failure nobody typed.
+_CODED_BY_THE_CLASSIFIER = (
+    TimeoutError("the per-job bound ended the job"),
+    SQLAlchemyError("a statement failed"),
+    ClientError({"Error": {"Code": "AccessDenied", "Message": "not allowed"}}, "SendMessage"),
+    BotoCoreError(),
+    RuntimeError("a failure nobody typed"),
+)
+
+# The message every declared failure type is built with, so that a constructor
+# which needed something else would be a failure of this test rather than a type
+# quietly left out of the drive.
+_A_FAILURE = "a failure under test"
+
+
+def _declared_failure_types() -> set[type[BaseException]]:
+    """Every exception class the failure modules define, as classes rather than codes.
+
+    ``__module__`` is what keeps this to the types those modules *define*: a name
+    they import — ``Exception``, another module's failure, a library's — is not a
+    type this walk would be driving anything new with.
+    """
+    return {
+        value
+        for module in _FAILURE_MODULES
+        for value in vars(module).values()
+        if isinstance(value, type)
+        and issubclass(value, BaseException)
+        and value.__module__ == module.__name__
+    }
+
+
+def _classified_codes() -> set[str]:
+    """Every code a classifier answers with, over the failures it can be driven with.
+
+    The set is the classifiers' own output — an instance of every type the
+    modules above declare, plus the types they have to name because nothing is
+    declared — rather than a copy of the names their source returns. Both are
+    driven: ``classify_failure`` and ``classify_job_queue_failure``, which exists
+    because one classifier serves three call sites and only one of them is the
+    results queue. A code either of them can produce is a code the exposition is
+    labelled with, so both belong to the vocabulary this test holds them to.
+    """
+    failures = [failure(_A_FAILURE) for failure in _declared_failure_types()]
+    failures.extend(_CODED_BY_THE_CLASSIFIER)
+    classified = {
+        classifier(failure).code
+        for classifier in (indexer_sqs.classify_failure, indexer_sqs.classify_job_queue_failure)
+        for failure in failures
+    }
+    # The positive control for the second classifier: it answers a code of its
+    # own for a queue refusal, and delegating everything else, so a drive that
+    # reached it only with non-queue failures would silently add nothing.
+    assert classified & {"job_queue_error", "results_queue_error"} == {
+        "job_queue_error",
+        "results_queue_error",
+    }
+    return classified
 
 
 # ── The endpoint ──────────────────────────────────────────────────────────────

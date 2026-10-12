@@ -219,18 +219,25 @@ def _checked_faces(faces: list[DetectedFace]) -> list[DetectedFace]:
             )
         if not np.isfinite(vector).all():
             raise InvalidEmbeddingError("the engine returned a non-finite embedding")
-        # A zero vector has no direction, so cosine distance against it is
-        # undefined: the index must never hold one. The check is on the value
-        # the column will hold, float32 — not on the float64 the numbers arrived
-        # as — because a vector whose elements all underflow on that cast is a
-        # zero vector as far as pgvector is concerned, and cosine distance
-        # against it is NaN, which the matcher then drops without a word.
-        # `not vector.any()` on the float64 misses exactly that case (measured:
-        # `float64(1e-50) != 0` while `float32(1e-50) == 0`), which is why the
-        # test runs after the cast — the same rule
+        # A vector with no direction must never reach the index: cosine distance
+        # against one is undefined, and a row that cannot be compared is a face
+        # that either matches everyone or matches nobody, with nothing written
+        # down to say which. The check is on the value the column will hold,
+        # float32 — not on the float64 the numbers arrived as — because
+        # pgvector's arithmetic is float32 too, and a row whose squares underflow
+        # in that precision is one whose distances stop being distances.
+        #
+        # What the check has to be, measured against the deployment's pgvector
+        # (0.8.7): an all-1e-30 `vector(128)` sits 0 away from all forty
+        # dlib-shaped unit vectors it was queried with — a perfect match with
+        # every face in the index — and NaN away from itself. Every element of it
+        # survives the cast as a non-zero float32, so `not stored.any()` keeps
+        # it; what does not survive is the squares, which is why the norm is the
+        # test — it is 0 exactly there, and 1.1e-21 at 1e-22, where the distances
+        # come back right. That is the same rule
         # ``indexer.inference._checked_vector`` applies before it normalises.
         stored = vector.astype(np.float32)
-        if not stored.any():
+        if float(np.linalg.norm(stored)) == 0.0:
             raise InvalidEmbeddingError("the engine returned a zero-norm embedding")
 
     return faces

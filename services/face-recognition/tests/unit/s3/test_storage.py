@@ -19,6 +19,7 @@ rather than a network.
 
 import asyncio
 import builtins
+import inspect
 import logging
 import pathlib
 import traceback
@@ -35,6 +36,7 @@ from botocore.exceptions import (
     ResponseStreamingError,
 )
 from botocore.parsers import ResponseParserError
+from pydantic import SecretStr
 
 import s3.storage
 from s3.storage import (
@@ -240,6 +242,106 @@ async def test_client_is_configured_for_backblaze_b2(storage, s3_mocks):
     assert kwargs["config"].s3 == {"addressing_style": "path"}
 
 
+def _settings(**overrides: Any) -> SimpleNamespace:
+    """This module's settings seam, with only the fields the adapter reads.
+
+    Built as a namespace rather than a ``Config`` because what is under test is
+    the translation at this seam: whatever the settings carry for the pair —
+    ``None``, an empty string, an empty ``SecretStr`` — the adapter has to turn
+    it into the SDK's own vocabulary (``aws_access_key_id`` present or absent).
+    ``Config`` would not accept half of the values below by design; the
+    configuration-side rule, that a half-set pair is refused at startup, is
+    asserted in ``tests/unit/test_config.py``.
+    """
+    return SimpleNamespace(
+        b2_endpoint_url=None,
+        b2_region="us-west-004",
+        s3_allowed_buckets=["my-bucket"],
+        b2_access_key_id=overrides.get("b2_access_key_id"),
+        b2_secret_access_key=overrides.get("b2_secret_access_key"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("access_key_id", "secret"),
+    [
+        pytest.param(None, None, id="neither-configured"),
+        pytest.param("", None, id="empty-access-key"),
+        pytest.param(None, SecretStr(""), id="empty-secret"),
+        pytest.param("", SecretStr(""), id="both-empty"),
+    ],
+)
+def test_an_empty_credential_half_passes_no_credentials_at_all(
+    monkeypatch: pytest.MonkeyPatch, access_key_id, secret
+):
+    """A partial pair is not a credential set, whichever half is empty.
+
+    Both accidents were real. An access key with no secret reached the SDK as a
+    partial pair, which botocore refuses with ``PartialCredentialsError`` on
+    every single call — a ``BotoCoreError``, so transient, retried to the redrive
+    limit and never fetched. And both-empty reached it as a credential set that
+    signs every request with nothing, which comes back ``403``. The fix is one
+    rule rather than two: an empty value is unset, and an unset half means the
+    pair is not passed at all, leaving the documented ``AWS_*`` chain in charge.
+    """
+    monkeypatch.setattr(
+        "s3.storage.config", _settings(b2_access_key_id=access_key_id, b2_secret_access_key=secret)
+    )
+
+    assert s3.storage._credentials() == {}
+
+
+def test_a_complete_credential_pair_is_passed_whole(monkeypatch: pytest.MonkeyPatch):
+    """The positive control: the rule is "both or neither", not "never"."""
+    monkeypatch.setattr(
+        "s3.storage.config",
+        _settings(b2_access_key_id="key-id", b2_secret_access_key=SecretStr("application-key")),
+    )
+
+    assert s3.storage._credentials() == {
+        "aws_access_key_id": "key-id",
+        "aws_secret_access_key": "application-key",
+    }
+
+
+async def test_the_client_is_built_without_credentials_when_the_pair_is_unset(
+    monkeypatch: pytest.MonkeyPatch, storage, s3_mocks
+):
+    """What "unset" has to mean at the client, not only at the helper.
+
+    The documented local path is this one: no B2 credentials anywhere, so the
+    client is built with no credential arguments and aiobotocore's standard
+    ``AWS_*`` environment variables and credential chain supply them. Passing
+    ``None`` for either would be a different thing — an explicit empty
+    credential rather than an absent one.
+    """
+    monkeypatch.setattr("s3.storage.config", _settings())
+    s3_mocks.client.head_object.return_value = {"ContentLength": 50}
+    s3_mocks.client.get_object.return_value = {"Body": _body(b"image_data")}
+
+    await storage.download_image("s3://my-bucket/my-image.jpg")
+
+    kwargs = s3_mocks.session.create_client.call_args.kwargs
+    assert "aws_access_key_id" not in kwargs
+    assert "aws_secret_access_key" not in kwargs
+
+
+def test_the_adapter_carries_no_size_cap_of_its_own():
+    """``max_size_bytes`` has no default, so the deployment's setting is the only source.
+
+    The default was a second copy of ``MAX_IMAGE_SIZE_MB`` — the drift
+    ``Config.max_image_size_bytes`` already exists to prevent — and it was
+    invisible precisely where it mattered: a walk of the deployment's storage
+    policy that built the adapter with no argument validated 20 MiB whatever the
+    setting said. A required argument makes a caller that forgot it fail where
+    the adapter is built. This asserts the absence of the default, because
+    putting one back is otherwise a one-character edit that nothing notices.
+    """
+    parameter = inspect.signature(S3Storage).parameters["max_size_bytes"]
+
+    assert parameter.default is inspect.Parameter.empty
+
+
 @pytest.mark.parametrize(
     ("reference", "key"),
     [
@@ -298,13 +400,22 @@ async def test_a_404_status_without_a_code_is_permanent(storage, s3_mocks):
 @pytest.mark.parametrize(
     "error_code", ["403", "AccessDenied", "SignatureDoesNotMatch", "InvalidAccessKeyId"]
 )
-async def test_access_denied_is_permanent(storage, s3_mocks, error_code):
+async def test_a_credential_refusal_is_transient(storage, s3_mocks, error_code):
+    """Transient, because what has to change for it to succeed is a credential.
+
+    The permanent mark this used to carry is what made a credential rotation
+    discard photos: the consumer published a terminal ``failed`` result and
+    deleted the message on the first delivery, so a ten-second outage removed
+    every in-flight photo with no redelivery and no DLQ entry. The polarity is
+    argued on the class; this is the arithmetic of it — the same failure has to
+    come back as something the consumer retries.
+    """
     s3_mocks.client.head_object.side_effect = _client_error(error_code, status=403)
 
     with pytest.raises(AccessDenied) as raised:
         await storage.download_image("s3://my-bucket/private.jpg")
 
-    assert raised.value.permanent is True
+    assert raised.value.permanent is False
     assert AccessDenied.code == "access_denied"
 
 
@@ -493,8 +604,16 @@ async def test_a_cancelled_download_is_not_swallowed_by_the_catch_all(storage, s
 
 
 def test_every_failure_class_is_a_storage_error_with_its_own_code_and_polarity():
-    """The table the consumer classifies against: one code per failure, and one
-    of them — the transport failure — is the retryable half."""
+    """The table the consumer classifies against: one code per failure, and the
+    retryable half is the credential refusal and the transport failure.
+
+    Both are listed here with their polarity so a change to either is a change to
+    a table someone had to read, rather than a one-line edit in a class nobody
+    was looking at. ``AccessDenied`` is transient for the reason argued on the
+    class — an operator repairs a credential, and the alternative discards the
+    photo silently — and everything else is a property of the request, which the
+    next delivery repeats character for character.
+    """
     taxonomy = [
         ObjectNotFound,
         AccessDenied,
@@ -513,7 +632,7 @@ def test_every_failure_class_is_a_storage_error_with_its_own_code_and_polarity()
         "transient_storage_error",
     ]
     assert all(issubclass(error, StorageError) for error in taxonomy)
-    assert [error.permanent for error in taxonomy] == [True, True, True, True, True, False]
+    assert [error.permanent for error in taxonomy] == [True, False, True, True, True, False]
     assert StorageError.permanent is True
     assert len({error.code for error in taxonomy}) == len(taxonomy)
 

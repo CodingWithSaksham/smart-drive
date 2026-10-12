@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -29,6 +30,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     face model is the opposite — it happens now, so a broken dlib install stops
     the process at startup rather than the user's first registration.
     """
+    # Again here, because the import-time call is not the only order: a host
+    # process that imported this module and then called `uvicorn.run` had
+    # uvicorn's own log config applied *after* that call. See the helper.
+    _adopt_uvicorn_records(LOG_HANDLER)
     app.state.config = config
     app.state.engine = create_engine(config.postgres_dsn.unicode_string())
     app.state.session_factory = create_session_factory(app.state.engine)
@@ -51,8 +56,45 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 # than in the lifespan, so that a failure *during* startup is structured too, and
 # held here because a process's logging configuration is worth being able to see
 # rather than being reachable only through the root logger. `worker.py` installs
-# the same one; uvicorn's own lines keep uvicorn's format, which is its business.
+# the same one. uvicorn's own lines do *not* keep uvicorn's format — that is what
+# the helper below is for, and it is the record that matters most: the traceback
+# of a 500 this service could not type.
 LOG_HANDLER = install_logging(config.log_level)
+
+
+def _adopt_uvicorn_records(handler: logging.Handler) -> None:
+    """Give uvicorn's own loggers this process's handler, and no other.
+
+    uvicorn installs ``LOGGING_CONFIG`` when it builds its ``Config``, and that
+    config gives the ``uvicorn`` and ``uvicorn.access`` loggers ``propagate:
+    False`` and handlers of their own. Installing a handler on the *root* logger
+    — which is what :func:`~observability.install_logging` does — therefore does
+    not reach them, and a record written by ``uvicorn.error`` never met the
+    service's formatter. The one that matters is "Exception in ASGI application",
+    the traceback uvicorn prints for every failure this service cannot type: it
+    was rendered in uvicorn's plain-text format, whole and unbounded, which is
+    exactly the sink ``observability`` documents as closed — an exception is
+    named by its type rather than printed, because an exception's own text is
+    where a credential, a host name or a signed URL lives.
+
+    Called at import and again as the lifespan starts, because both orders exist.
+    ``uvicorn main:app`` — the image's own ``CMD`` — builds its ``Config`` first
+    and imports the application second, so the import-time call is enough and is
+    the one that also covers a failure *before* the lifespan runs; a host process
+    that imports this module and only then calls ``uvicorn.run`` has
+    ``LOGGING_CONFIG`` applied in between, and the lifespan call is what puts the
+    handler back. Both calls are idempotent — the handler list is replaced rather
+    than appended to, so a record is never written twice — and ``propagate``
+    stays off at every level, because the root logger holds the same handler and
+    a propagating record would be formatted and written a second time.
+    """
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uvicorn_logger = logging.getLogger(name)
+        uvicorn_logger.handlers = [handler]
+        uvicorn_logger.propagate = False
+
+
+_adopt_uvicorn_records(LOG_HANDLER)
 
 app = FastAPI(
     title="Face Recognition Service",

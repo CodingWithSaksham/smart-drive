@@ -34,9 +34,10 @@ class StorageError(Exception):
     the call. A missing object, a refused bucket, an object past the size guard
     and an unparseable reference will all fail exactly the same way when the
     message is delivered again, so a consumer classifies by the type it caught
-    and deletes the message instead of retrying it. The one failure that *is*
-    worth another delivery is :class:`TransientStorageError`, which says so by
-    overriding this.
+    and deletes the message instead of retrying it. Two failures are worth
+    another delivery and say so by overriding this: :class:`AccessDenied`, whose
+    refusal is a credential an operator can supply, rotate or repair, and
+    :class:`TransientStorageError`, whose request never completed.
     """
 
     code: ClassVar[str] = "storage_error"
@@ -52,11 +53,29 @@ class ObjectNotFound(StorageError):  # noqa: N818 — the family is named for th
 class AccessDenied(StorageError):  # noqa: N818 — the family is named for the failure
     """Storage refused the request for the credentials the client carries.
 
-    Nothing content-shaped: signing failures come here too, and a retry would
-    sign the same request with the same key.
+    **Transient, deliberately — the polarity is the whole of the reasoning.** A
+    refusal here is not a fact about the photo: the object's bytes are the same
+    bytes on the next delivery, and what differs between the two is the
+    credential the request was signed with, which is exactly the thing an
+    operator rotates, revokes and repairs. Permanent made a minute of that work
+    into a silent discard — the consumer took the terminal branch, published
+    ``failed``/``access_denied`` and deleted the message, so every in-flight
+    photo was gone with no redelivery and no DLQ entry to see. The other
+    polarity's cost is bounded and *visible*: the message is redelivered until
+    the queue's redrive limit and then waits in the DLQ, which is the same trade
+    :class:`TransientStorageError` documents, and the same treatment
+    ``NoCredentialsError`` — this failure without an explicit key — already had.
+    What the module refuses is the polarity that hides the evidence.
+
+    Two things that arrive under the same status code are unaffected. A bucket
+    outside ``s3_allowed_buckets`` is refused before any request is made and
+    stays permanent (:class:`BucketNotAllowed`) — that is a security control, not
+    a credential. And an object-policy refusal genuinely will not clear: it is
+    retried to the DLQ rather than dropped, which is where someone can see it.
     """
 
     code = "access_denied"
+    permanent = False
 
 
 class BucketNotAllowed(StorageError):  # noqa: N818 — the family is named for the failure
@@ -222,6 +241,12 @@ def _classify(exc: ClientError) -> StorageError:
     a code this module knows decides, a status decides when the code does not.
     A refusal that is neither recognised nor a 5xx stays permanent, because the
     same request answered by the same service will be answered the same way.
+
+    The credential codes are the exception and the reason is in
+    :class:`AccessDenied`: ``403`` and the codes that mean "these credentials"
+    are transient, because what has to change for them to succeed is a
+    credential, not the request. The split is deliberate — an unrecognised 4xx
+    says nothing about a credential, and pays a DLQ entry for the doubt.
     """
     response = exc.response if isinstance(exc.response, dict) else {}
     error = response.get("Error")
@@ -245,10 +270,51 @@ def _classify(exc: ClientError) -> StorageError:
     return StorageError("Storage refused the request.")
 
 
+def _credentials() -> dict[str, str]:
+    """The configured Backblaze B2 credential pair, or nothing to pass at all.
+
+    The pair is passed to the client whole or not at all, because neither half
+    alone is a credential set: an access key with no secret is what botocore
+    raises ``PartialCredentialsError`` for — a ``BotoCoreError``, so a failure
+    every delivery repeats — and an empty secret signs every request with
+    nothing and comes back ``403``, which the service cannot tell from a revoked
+    key. Both of those are what the previous asymmetry here produced: the secret
+    sat behind a truthiness check and the access key did not, so
+    ``B2_ACCESS_KEY_ID=""`` plus an unset secret reached the SDK as a partial
+    pair, and both-empty reached it as a credential set that signs with nothing.
+
+    ``config`` has already read an empty value as unset and refused a half-set
+    pair at startup (``Config._the_b2_credential_pair_or_none_of_it``), so this
+    is a translation rather than a second guard — but it is the translation the
+    call site needs, and it is the one place the "both, or neither" rule is
+    expressed, so a future caller of the SDK reads it here. Nothing is passed
+    when the pair is unset, which is what leaves aiobotocore's own ``AWS_*``
+    environment variables and credential chain in charge.
+    """
+    if not config.b2_access_key_id or not config.b2_secret_access_key:
+        return {}
+    return {
+        "aws_access_key_id": config.b2_access_key_id,
+        "aws_secret_access_key": config.b2_secret_access_key.get_secret_value(),
+    }
+
+
 class S3Storage:
     """Downloads images from S3-compatible storage. Only supports s3:// URIs."""
 
-    def __init__(self, max_size_bytes: int = 20 * 1024 * 1024) -> None:
+    def __init__(self, max_size_bytes: int) -> None:
+        """``max_size_bytes`` is required, and it is the deployment's own number.
+
+        There is deliberately no default. ``Config.max_image_size_bytes`` is the
+        one place ``MAX_IMAGE_SIZE_MB`` becomes bytes, and a default here is a
+        second source of truth for the same cap — the drift this service already
+        fixed once, when the adapter carried a literal that no entrypoint ever
+        overrode. The default made that drift invisible in the worst place: a
+        caller that forgot the cap silently got 20 MiB, including a test whose
+        subject was that the deployment's own setting reaches this adapter. A
+        caller that forgets it now fails where the adapter is built, rather than
+        at the first object it refuses.
+        """
         self.max_size_bytes = max_size_bytes
         self._session = aiobotocore.session.get_session()
 
@@ -272,12 +338,8 @@ class S3Storage:
                 "s3",
                 region_name=config.b2_region,
                 endpoint_url=str(config.b2_endpoint_url) if config.b2_endpoint_url else None,
-                aws_access_key_id=config.b2_access_key_id,
-                aws_secret_access_key=(
-                    config.b2_secret_access_key.get_secret_value()
-                    if config.b2_secret_access_key
-                    else None
-                ),
+                # The pair, together or not at all — see `_credentials`.
+                **_credentials(),
                 config=_S3_CLIENT_CONFIG,
             ) as client:
                 # Head first so an oversized object is rejected before transfer.

@@ -36,19 +36,27 @@ from uuid import UUID
 
 import numpy as np
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
+from sqlalchemy import String
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import observability
 from config import Config
-from database.models import JobStatus
+from database.models import JOB_KEY_MAX_CHARS, JobStatus, ProcessedJob
 from database.repositories import IncompatibleVectorError
 from indexer import sqs as indexer_sqs
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceError
 from indexer.pipeline import DecoderOutOfMemoryError, InvalidImageError
 from indexer.sqs import JobConsumer
 from s3.storage import AccessDenied, ObjectNotFound, TransientStorageError
-from schemas.messages import SCHEMA_VERSION, JobMessage, Match, parse_result_message
+from schemas.messages import (
+    SCHEMA_VERSION,
+    ContractError,
+    JobMessage,
+    Match,
+    parse_result_message,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -675,14 +683,17 @@ async def test_a_result_too_large_for_the_queue_is_never_retried_for_its_own_sak
 ) -> None:
     """A body SQS can never accept is permanent, and it cannot be announced either.
 
-    The correlation strings are echoed into the result unbounded, so a job_key
-    near SQS's 256 KiB cap produces a body past it. The send is refused before it
+    The correlation strings are echoed into the result and the contract bounds
+    none of them, so an ``event_id`` near SQS's 256 KiB cap produces a body past
+    it. The key is no longer a lever a producer can pull — the ledger bounds it,
+    and a job whose key is past that bound is refused before the pipeline runs —
+    which is why this lever is the ``event_id``. The send is refused before it
     leaves — retrying cannot shrink the body — and the terminal result that would
     report the failure carries the same oversized strings, so this job's outcome
     cannot go to Events at all: the message is left for redrive to land in the
     DLQ, where a person can see it.
     """
-    client.script([_message(_body(job_key="k" * 262_000))])
+    client.script([_message(_body(event_id="e" * 262_000))])
 
     await consumer.poll_once()
 
@@ -691,6 +702,96 @@ async def test_a_result_too_large_for_the_queue_is_never_retried_for_its_own_sak
     assert ledger.failed == []
     assert consumer.counters.refused == 1
     assert consumer.counters.published == 0
+
+
+# ── Which queue a failure came from ───────────────────────────────────────────
+
+
+def test_a_queue_failure_is_named_for_the_queue_the_call_was_against() -> None:
+    """Two queues, two codes — and the polarity is the same on both.
+
+    The classifier is shared by every queue call this module makes, and only one
+    of them is the results queue: the acknowledgement and the redrive-policy read
+    are calls against the *job* queue. Naming those ``results_queue_error`` paged
+    whoever alarms on the results queue for a job-queue failure, and put a queue
+    in the log that the failure never involved. Which queue a call was against
+    says nothing about whether a retry could help, so both stay transient — and
+    the queue branch is the only thing that changes: everything else still
+    classifies as it does everywhere else.
+    """
+    refused = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "DeleteMessage"
+    )
+    unreachable = BotoCoreError()
+
+    assert indexer_sqs.classify_job_queue_failure(refused) == indexer_sqs.Failure(
+        "job_queue_error", permanent=False
+    )
+    assert indexer_sqs.classify_job_queue_failure(unreachable) == indexer_sqs.Failure(
+        "job_queue_error", permanent=False
+    )
+    assert indexer_sqs.classify_failure(refused) == indexer_sqs.Failure(
+        "results_queue_error", permanent=False
+    )
+    assert indexer_sqs.classify_failure(unreachable) == indexer_sqs.Failure(
+        "results_queue_error", permanent=False
+    )
+    assert indexer_sqs.classify_job_queue_failure(SQLAlchemyError("gone")) == indexer_sqs.Failure(
+        "database_error", permanent=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("seam", "code"),
+    [
+        pytest.param("send", "results_queue_error", id="a-publish-on-the-results-queue"),
+        pytest.param("delete", "job_queue_error", id="an-acknowledgement-on-the-job-queue"),
+        pytest.param("attributes", "job_queue_error", id="a-policy-read-on-the-job-queue"),
+    ],
+)
+async def test_each_queue_failure_is_logged_under_the_queue_it_involved(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    storage: StubStorage,
+    caplog: pytest.LogCaptureFixture,
+    seam: str,
+    code: str,
+) -> None:
+    """Three call sites, one classifier: the log's code says which channel broke.
+
+    All three failures are the same kind of exception — a ``ClientError`` from a
+    queue that refused the call — so nothing about the exception says which queue
+    it came from; the call site does, and that is what the code repeats. Nothing
+    is published for any of the three, and only the duplicate delivery had
+    anything to acknowledge, which the queue refused.
+    """
+    refused = ClientError({"Error": {"Code": "ServiceUnavailable", "Message": "later"}}, "Boom")
+    if seam == "send":
+        client.send_failure = refused
+    elif seam == "delete":
+        ledger.seed(_JOB_KEY, JobStatus.COMPLETED)
+
+        async def refuse_delete(**kwargs: Any) -> dict[str, Any]:
+            raise refused
+
+        client.delete_message = refuse_delete  # type: ignore[method-assign]
+    else:
+        storage.failure = TransientStorageError("b2 said 503")
+
+        async def refuse_attributes(**kwargs: Any) -> dict[str, Any]:
+            raise refused
+
+        client.get_queue_attributes = refuse_attributes  # type: ignore[method-assign]
+    client.script([_message(_body())])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert code in text
+    assert client.sent == []
+    assert client.deleted == []
 
 
 # ── Permanent and transient failures ──────────────────────────────────────────
@@ -702,7 +803,6 @@ async def test_a_result_too_large_for_the_queue_is_never_retried_for_its_own_sak
         pytest.param(
             ObjectNotFound("gone"), "object_not_found", "storage", 0, id="object-not-found"
         ),
-        pytest.param(AccessDenied("no"), "access_denied", "storage", 0, id="access-denied"),
         pytest.param(
             InvalidImageError("not a photo"), "invalid_image", "detector", 0, id="invalid-image"
         ),
@@ -757,6 +857,14 @@ async def test_a_permanent_failure_publishes_a_terminal_result_and_is_acknowledg
     ("failure", "seam"),
     [
         pytest.param(TransientStorageError("b2 said 503"), "storage", id="transient-storage"),
+        # The credential refusal, which used to be on the permanent side of this
+        # pair and is the case that made a rotation discard photos: it published
+        # a terminal ``failed`` result and deleted the message on the first
+        # delivery, so a ten-second outage removed every in-flight photo with no
+        # redelivery and nothing in the DLQ. It is here now because what has to
+        # change for it to succeed is a credential an operator repairs — see
+        # ``s3.storage.AccessDenied``, which argues the polarity in full.
+        pytest.param(AccessDenied("the credential was refused"), "storage", id="access-denied"),
         pytest.param(DecoderOutOfMemoryError("no room"), "detector", id="decoder-out-of-memory"),
         pytest.param(InferenceError("dlib failed"), "detector", id="inference"),
         pytest.param(SQLAlchemyError("the database is gone"), "matcher", id="database"),
@@ -780,7 +888,10 @@ async def test_a_transient_failure_publishes_nothing_and_is_left_for_redelivery(
     the worker rather than about the photo. The unclassified failure takes the
     same stance the storage adapter documents — a permanent mark would discard
     the photo silently, while a retry that cannot succeed ends in the DLQ where a
-    person sees it.
+    person sees it. ``AccessDenied`` is the newest member and the one that shows
+    what the stance is worth: it used to be permanent, and the message it
+    discarded was discarded on its first delivery, before anyone could see that
+    the refusal was a credential someone was midway through rotating.
     """
     _fail_at(seam, storage, detector, matcher, failure)
     client.script([_message(_body())])
@@ -979,6 +1090,123 @@ async def test_a_logged_job_key_is_bounded(
     text = "\n".join(record.getMessage() for record in caplog.records)
     assert long_key not in text
     assert "evt:" in text
+
+
+# ── The key the ledger can hold ───────────────────────────────────────────────
+
+
+def test_the_ledger_s_key_bound_is_stated_in_the_model_and_fits_a_btree() -> None:
+    """The schema says how long a key may be — the limit btree used to discover.
+
+    ``String(n)`` counts characters, and one character is up to four bytes in
+    UTF-8, so the bound's byte worst case is what has to fit the index: a key past
+    it is refused *inside* ``claim_job``, where the failure is a ``SQLAlchemyError``
+    that reads as ``database_error``/transient. Measured against the deployment's
+    own PostgreSQL 16, an incompressible 2736-byte key fails with "index row size
+    2752 exceeds btree version 4 maximum 2704" — long before any 256 KiB message
+    cap — so the number the schema states is the number an operator's key has to
+    respect, not one SQS or the contract already enforces.
+    """
+    column = ProcessedJob.__table__.c.job_key
+
+    assert isinstance(column.type, String), "the bound is the type, not a comment"
+    assert column.type.length == JOB_KEY_MAX_CHARS
+    assert JOB_KEY_MAX_CHARS * 4 < 2704, "the byte worst case must fit a btree page"
+    # Not tighter than what this service is actually sent: the key's own
+    # convention is two UUIDs, and a log record already repeats 128 characters of
+    # one — a bound below that would refuse keys the deployment can read.
+    assert len(_JOB_KEY) < JOB_KEY_MAX_CHARS
+    assert observability.MAX_CORRELATION_IN_LOG < JOB_KEY_MAX_CHARS
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("evt:" + "e" * (JOB_KEY_MAX_CHARS - len("evt:")), id="ascii-at-the-bound"),
+        pytest.param("\U0001d11e" * JOB_KEY_MAX_CHARS, id="four-byte-characters-at-the-bound"),
+    ],
+)
+async def test_a_job_key_at_the_bound_is_accepted_and_claimed(
+    consumer: JobConsumer, client: FakeSqsClient, ledger: FakeLedger, key: str
+) -> None:
+    """A key of exactly the bound is a key this ledger has room for, and it runs.
+
+    The bound is stated in characters, as ``varchar(n)`` is, so the second arm is
+    the byte worst case the model's comment is about — 512 four-byte characters,
+    2048 bytes — and it is accepted for the same reason an ASCII key is: the
+    limit refuses what the index cannot hold, not what merely looks long.
+    """
+    assert len(key) == JOB_KEY_MAX_CHARS
+    client.script([_message(_body(job_key=key))])
+
+    await consumer.poll_once()
+
+    assert ledger.claims and ledger.claims[0][0] == key
+    assert client.deleted == ["rh-1"]
+    assert consumer.counters.refused == 0
+    assert _only_result(client)["status"] == "completed"
+
+
+async def test_a_job_key_over_the_bound_is_refused_before_the_database_sees_it(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    sessions: StubSessionFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An over-long key is a contract failure, not a database error.
+
+    The measured path this replaces: a key past the btree limit reaches
+    ``claim_job``, PostgreSQL refuses the row, and ``classify_failure`` reads the
+    ``SQLAlchemyError`` as ``database_error``/transient — so every delivery is
+    repeated, the last one counts a DLQ event, the message dies in the dead-letter
+    queue with no ``failed`` result ever published, and the code points an
+    operator at the database rather than at the key that caused it.
+
+    The refusal happens before the claim instead, in the contract's own
+    vocabulary, so the operator reads the bound and the field rather than a
+    database error. Nothing is published and nothing is deleted: the job cannot
+    be keyed, so it can never be recorded as done, and the message is left for
+    redrive — the same treatment every other message this deployment cannot read
+    gets.
+    """
+    key = "evt:" + "e" * (JOB_KEY_MAX_CHARS - len("evt:") + 1)
+    assert len(key) == JOB_KEY_MAX_CHARS + 1, "one character over is the boundary to test"
+    client.script([_message(_body(job_key=key))])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    assert ledger.claims == [], "the claim was not attempted"
+    assert sessions.opened == 0, "no session was opened for a message this ledger cannot key"
+    assert client.sent == []
+    assert client.deleted == []
+    assert consumer.counters.refused == 1
+    assert consumer.counters.retried == 0, (
+        "the refusal is permanent, not a transient database error"
+    )
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "invalid_message" in text
+    assert "JobKeyTooLongError" in text
+    assert str(JOB_KEY_MAX_CHARS) in text, "the log names the bound an operator acts on"
+    assert key not in text, "the key is caller text and is not repeated"
+
+
+def test_an_over_long_job_key_is_a_permanent_contract_failure() -> None:
+    """The refusal's polarity is the contract family's: permanent, like a bad body.
+
+    Delivering a key this deployment cannot store again cannot teach it how to
+    store one, so the failure is refused rather than retried — the stance the
+    whole contract family takes, and the vocabulary it uses.
+    """
+    error = indexer_sqs.JobKeyTooLongError(
+        f"job_key is {JOB_KEY_MAX_CHARS + 1} characters, over the {JOB_KEY_MAX_CHARS} this "
+        f"deployment can key a job by"
+    )
+
+    assert isinstance(error, ContractError), "the consumer catches it as the contract's own"
+    assert error.code == "invalid_message"
+    assert error.permanent is True
 
 
 # ── Idempotency ───────────────────────────────────────────────────────────────

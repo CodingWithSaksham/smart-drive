@@ -787,6 +787,36 @@ async def test_a_vector_that_stores_as_all_zeros_is_rejected_before_persistence(
     assert repository.calls == []
 
 
+async def test_a_vector_whose_squares_underflow_is_rejected_before_persistence(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """A vector can survive the cast to float32 and still be one the index cannot answer for.
+
+    Every element here is a non-zero float32, so a test of the stored *values*
+    passes it and the row is written. But pgvector's cosine distance accumulates
+    the squares in float32 too, and ``(1e-30) ** 2`` is below the smallest
+    float32 there is: this row sits 0 away from all forty dlib-shaped unit
+    vectors it was queried with — a perfect match with every face — and NaN away
+    from itself, measured against the deployment's pgvector (0.8.7). The
+    registration would succeed and the user would match everyone or nobody,
+    depending on which way the arithmetic fell, with nothing to say so.
+    """
+    degenerate = np.full(EMBEDDING_DIM, 1e-30)  # float64, as an engine may hand it over
+    stored = degenerate.astype(np.float32)
+    # The premise, measured here rather than assumed: this is a vector a check of
+    # the stored values calls non-zero and the index cannot answer for.
+    assert stored.any(), "every element must still be a non-zero float32"
+    assert float(np.linalg.norm(stored)) == 0.0, "and the sum of their squares must vanish"
+
+    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=degenerate)]
+
+    with pytest.raises(InvalidEmbeddingError) as caught:
+        await _register(_upload(_png_bytes(_rgb())), engine=engine, session=session)
+
+    assert caught.value.code == "invalid_embedding"
+    assert repository.calls == []
+
+
 async def test_a_second_registration_writes_again_under_the_same_key(
     engine: StubEngine, repository: StubRepository, session: AsyncMock
 ) -> None:

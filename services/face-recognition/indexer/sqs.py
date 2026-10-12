@@ -38,6 +38,16 @@ possible regardless, because an at-least-once queue cannot promise otherwise.
   is left for redrive to carry to the DLQ. The echo is what separates "we do not
   speak your version" from "your body is garbage" in those logs.
 
+  A ``job_key`` past the ledger's bound (:class:`JobKeyTooLongError`) joins that
+  rule from the other end. The body parses, but no row can ever be written for
+  it — ``job_key`` is the primary key — so the job can never be marked done, and
+  every delivery would run the photo again with nothing recording that it had.
+  That is the same "nobody to tell" situation reached through a parsable body:
+  the job's outcome cannot be published as its own, because a later delivery
+  could not recognise it as one already told. The refusal is raised before the
+  claim rather than by the database, so the code an operator reads names the key
+  and the bound instead of a database error that every delivery repeats.
+
 Two consequences follow from that third rule and belong to the deployment rather
 than to this module. **A job that ends in the DLQ un-published leaves the Events
 service waiting forever** — nothing will ever tell it about that photo — so the
@@ -68,11 +78,12 @@ unreadable policy as "no last delivery" rather than guessing a maximum of one.
 **A publish failure is never turned into a terminal result.** The channel that
 would announce the failure is the channel that just broke, so a job whose result
 could not be sent is left for redelivery whatever the polarity of the send
-failure. One of those is worth naming: the result's echoed correlation strings
-have no length bound, so a ``job_key`` near SQS's 262,144-byte body cap produces
-a body past it. That is refused before the send leaves — a retry cannot shrink the
-body, so it is permanent — and it cannot be announced either, because the terminal
-result would carry the same oversized strings. That job's outcome goes to the DLQ.
+failure. One of those is worth naming: a result is as large as the matches it
+carries and the correlation strings it echoes, and nothing on this path bounds
+the matches — the result that came out past SQS's 262,144-byte body cap is
+refused before the send leaves, because a retry cannot shrink the body, and it
+cannot be announced either, because the terminal result would carry the same
+oversized strings. That job's outcome goes to the DLQ.
 
 **Concurrency is bounded and inference runs off the loop.** ``worker_concurrency``
 gates how many jobs this consumer runs at once, and the blocking dlib call is
@@ -127,7 +138,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy.exc import SQLAlchemyError
 
 import observability
-from database.models import JobStatus
+from database.models import JOB_KEY_MAX_CHARS, JobStatus
 from database.repositories import (
     IncompatibleVectorError,
     claim_job,
@@ -177,6 +188,17 @@ _SENT_TIMESTAMP_ATTRIBUTE: Final = "SentTimestamp"
 # disagreeing about how much of a key they repeat.
 _MAX_CORRELATION_IN_LOG: Final = observability.MAX_CORRELATION_IN_LOG
 
+# The two queues this module can be let down by, and the code each failure
+# carries. The name says which channel broke, because an operator alarms on one
+# of them: the results queue is where results are published, and the job queue is
+# where messages are read, acknowledged and asked about their redrive policy.
+# Both codes are one code each rather than one per call, because the two job-queue
+# calls — the acknowledgement and the policy read — are one event to whoever is
+# paged: the channel this consumer reads is not answering, and the message is left
+# for redelivery either way.
+RESULTS_QUEUE_ERROR: Final = "results_queue_error"
+JOB_QUEUE_ERROR: Final = "job_queue_error"
+
 
 class ResultTooLargeError(Exception):
     """The assembled result cannot fit in an SQS message.
@@ -191,6 +213,25 @@ class ResultTooLargeError(Exception):
 
     code: ClassVar[str] = "result_too_large"
     permanent: ClassVar[bool] = True
+
+
+class JobKeyTooLongError(ContractError):
+    """The job's key cannot be stored, so the job can never be recorded as done.
+
+    ``processed_jobs.job_key`` is the primary key, and the ledger has a bound
+    (``database.models.JOB_KEY_MAX_CHARS``, stated for PostgreSQL's btree limit);
+    a producer's key past it has no row waiting for it. That makes this a
+    contract failure rather than a database one: the key is what a producer
+    controls, and how it is spelled is the producer's business, but *how much* of
+    it this deployment can store is this deployment's own fact — which is why the
+    check lives here, next to the claim, and not in ``schemas.messages``, whose
+    contract bounds no field by design.
+
+    It is permanent, and it reuses the contract family's own ``invalid_message``
+    code rather than inventing a name: a producer acts on this exactly as it does
+    on any other message this deployment refuses, and the failure's type and its
+    own bounded text are what tell an operator in the log which refusal this was.
+    """
 
 
 @dataclass(frozen=True)
@@ -228,6 +269,13 @@ def classify_failure(exc: BaseException) -> Failure:
     ``s3/storage.py`` documents for the same reason — a permanent mark would
     discard the photo silently, while a retry that cannot succeed ends in the
     DLQ where a person can see it.
+
+    A queue-client failure classified here is the **results queue's** — the
+    publish path this function was written for, which was the only queue call in
+    this module at the time. The calls on the job queue are classified by
+    :func:`classify_job_queue_failure`, which names them for the queue they
+    actually involved; an operator paged on ``results_queue_error`` must be
+    looking at the results queue.
     """
     if isinstance(exc, IncompatibleVectorError):
         return Failure("incompatible_vector", permanent=True)
@@ -240,8 +288,34 @@ def classify_failure(exc: BaseException) -> Failure:
     if isinstance(exc, SQLAlchemyError):
         return Failure("database_error", permanent=False)
     if isinstance(exc, (ClientError, BotoCoreError)):
-        return Failure("results_queue_error", permanent=False)
+        return Failure(RESULTS_QUEUE_ERROR, permanent=False)
     return Failure("unclassified_error", permanent=False)
+
+
+def classify_job_queue_failure(exc: BaseException) -> Failure:
+    """The code and polarity of a failure from a call against the job queue.
+
+    The classifier above names every queue-client failure for the results queue,
+    because the publish was the only queue call this module made when it was
+    written. There are three now, and only that one publishes: the acknowledgement
+    (:meth:`JobConsumer._delete`) and the redrive policy read
+    (:meth:`JobConsumer._redrive_max_receive_count`) are calls against the queue
+    this consumer *reads*, and naming them for the results queue paged whoever
+    alarms on the results queue for a job-queue failure — and put a queue into the
+    log that the failure never involved.
+
+    Which queue a call was against is the call site's fact rather than the
+    exception's: a ``ClientError`` says what the service answered, never what was
+    asked. So the two job-queue call sites classify through here, and everything
+    that is not a queue-client failure — a database error, a pipeline failure, an
+    unrecognised type — classifies exactly as it does through
+    :func:`classify_failure`. The polarity is unchanged and unchanged *by the
+    queue*: a queue that will not answer is a reason to redeliver whether it is
+    the one this consumer reads or the one it publishes to.
+    """
+    if isinstance(exc, (ClientError, BotoCoreError)):
+        return Failure(JOB_QUEUE_ERROR, permanent=False)
+    return classify_failure(exc)
 
 
 class SqsResultPublisher:
@@ -285,11 +359,11 @@ class ConsumerCounters:
 
     Seven outcomes, and they are meant to be read together: a rise in ``retried``
     with a flat ``dlq_events`` is a service having a bad minute, a rise in
-    ``refused`` is a producer sending something this deployment cannot read, and
-    a rise in ``reused_keys`` is a producer using one key for two photos. One
-    thing that happens to a message is deliberately not here — a delivery that
-    found another worker's claim is left on the queue and logged, not counted,
-    because nothing about the job has been decided by it.
+    ``refused`` is a producer sending something this deployment cannot read or
+    key, and a rise in ``reused_keys`` is a producer using one key for two
+    photos. One thing that happens to a message is deliberately not here — a
+    delivery that found another worker's claim is left on the queue and logged,
+    not counted, because nothing about the job has been decided by it.
     """
 
     received: int = 0
@@ -470,11 +544,18 @@ class JobConsumer:
 
         try:
             job = parse_job_message(body)
+            # The contract bounds no field, so the one bound this deployment has
+            # to state itself is checked here, where a contract violation is
+            # refused: a key past the ledger's bound would otherwise be
+            # discovered by the database, inside the claim, as a
+            # ``database_error`` that repeats on every delivery.
+            _require_storable_job_key(job.job_key)
         except ContractError as exc:
             # The contract's own failures carry bounded text by construction —
-            # a field name, a version-shaped echo — so this message is the one
-            # exception type whose text may be logged. Nothing else from the body
-            # reaches a log.
+            # a field name, a version-shaped echo — and the key bound's carries
+            # the key's length rather than the key, so this is the one exception
+            # type whose text may be logged. Nothing else from the body reaches a
+            # log.
             self.counters.refused += 1
             observability.record_failure(exc.code)
             logger.error(
@@ -832,19 +913,25 @@ class JobConsumer:
         unacknowledged means, and it does *not* reach the handler's catch-all —
         the job's result is published, so a delivery at the redrive limit that
         ends in the DLQ is not one nobody was told about.
+
+        The call is against the job queue, so its refusal is classified as that
+        queue's own (:func:`classify_job_queue_failure`) rather than as the
+        results queue's: the two are separate channels and an operator alarms on
+        them separately.
         """
         try:
             await self._client.delete_message(
                 QueueUrl=self._queue_url, ReceiptHandle=message["ReceiptHandle"]
             )
         except Exception as exc:
+            failure = classify_job_queue_failure(exc)
             self.counters.retried += 1
-            observability.record_failure(classify_failure(exc).code)
+            observability.record_failure(failure.code)
             logger.warning(
                 "A message could not be acknowledged (type=%s, code=%s): it will be "
                 "redelivered and recognised as a duplicate",
                 type(exc).__name__,
-                classify_failure(exc).code,
+                failure.code,
             )
 
     async def _is_last_delivery(self, message: Mapping[str, Any]) -> bool:
@@ -871,6 +958,10 @@ class JobConsumer:
         answers with a policy this module cannot parse is treated as "no policy",
         never as a maximum of one: guessing downward would publish a terminal
         result on a delivery redrive was still going to repeat.
+
+        The read is a call against the job queue like the acknowledgement, so a
+        refusal is classified as that queue's own
+        (:func:`classify_job_queue_failure`) rather than as the results queue's.
         """
         if self._redrive_resolved:
             return self._max_receive_count
@@ -879,11 +970,13 @@ class JobConsumer:
                 QueueUrl=self._queue_url, AttributeNames=["RedrivePolicy"]
             )
         except Exception as exc:
-            observability.record_failure(classify_failure(exc).code)
+            failure = classify_job_queue_failure(exc)
+            observability.record_failure(failure.code)
             logger.warning(
-                "The job queue's redrive policy could not be read (type=%s): "
+                "The job queue's redrive policy could not be read (type=%s, code=%s): "
                 "the last delivery is unknown",
                 type(exc).__name__,
+                failure.code,
             )
             return None
         self._redrive_resolved = True
@@ -1072,6 +1165,33 @@ def _receive_count(message: Mapping[str, Any]) -> int | None:
         except ValueError:
             return None
     return None
+
+
+def _require_storable_job_key(job_key: str) -> None:
+    """Refuse a key the ledger has no room for, before the database is asked.
+
+    ``processed_jobs.job_key`` is a primary key, and PostgreSQL fits it into a
+    btree entry — which is where an over-long key used to be found. The claim's
+    insert failed, the handler saw a ``SQLAlchemyError`` and classified it as
+    ``database_error``/transient: every delivery was repeated, the last one
+    counted a DLQ event, the message reached the dead-letter queue with no
+    ``failed`` result ever published for it, and the code pointed an operator at
+    the database rather than at the key that caused it.
+
+    Measuring the key here makes it the contract failure it is — the same
+    "nothing can be published for this" situation as an unparsable body, reached
+    through one this deployment can read but cannot store. Only the length is
+    measured, and the number comes from the model
+    (:data:`database.models.JOB_KEY_MAX_CHARS`), which is what the schema states
+    and what the index can hold. The failure carries the length and the bound and
+    never the key: the key is caller text, and the whole point of a bounded log
+    line (``_bounded``) is that a long one does not reach it.
+    """
+    if len(job_key) > JOB_KEY_MAX_CHARS:
+        raise JobKeyTooLongError(
+            f"job_key is {len(job_key)} characters, over the {JOB_KEY_MAX_CHARS} "
+            f"characters this deployment can key a job by"
+        )
 
 
 def _bounded(value: str) -> str:

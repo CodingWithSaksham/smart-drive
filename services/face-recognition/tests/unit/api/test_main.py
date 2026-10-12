@@ -16,6 +16,8 @@ carry, and what the OpenAPI document promises.
 
 from __future__ import annotations
 
+import io
+import json
 import logging
 import os
 import time
@@ -55,6 +57,10 @@ _SUB = "9f8c1e2a-7b3d-4c5e-8f01-2a3b4c5d6e7f"
 _OTHER_SUB = "1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7a8b"
 _BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
 _BYTES_PER_MB = 1024 * 1024
+
+# What an exception's own text can carry, and what the formatter must therefore
+# never render: a signed URL with a credential in its query.
+_SIGNED_URL = "https://s3.us-west-004.backblazeb2.com/photos/p.jpg?X-Amz-Credential=AKIA-s3cr3t"
 
 # The success body, exactly: issue #4 asks for the user id and the identity of
 # what was stored. No timestamp (ruling R39), no image, no crop, no vector.
@@ -816,6 +822,72 @@ async def test_the_lifespan_bounds_storage_by_the_configured_image_size(
 
     async with main.lifespan(app):
         assert app.state.storage.max_size_bytes == 3 * _BYTES_PER_MB
+
+
+async def test_the_lifespan_hands_the_engine_the_configured_knobs(
+    built_engine: StubEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The detector and the jitter count reach the engine, and they are not the defaults.
+
+    The two values the engine was handed were asserted, but with the settings
+    this suite runs with — ``hog`` and ``1`` — which are the defaults and also
+    the literals a hard-coded engine would carry. So the assertion passed whether
+    the lifespan read the configuration or not, and the subject of the setting
+    next door went untested: ``face_detection_model`` and ``num_jitters`` move
+    the encoding, they are recorded in the preprocessing identity, and a process
+    that ignored them would claim to be the deployment's pipeline while being
+    another one. This runs with values nothing would guess — ``cnn`` and ``3`` —
+    which is the same reason the byte cap next door is tested at 3 MiB.
+    """
+    tuned = config.model_copy(update={"face_detection_model": "cnn", "num_jitters": 3})
+    monkeypatch.setattr(main, "config", tuned)
+    app = FastAPI()
+
+    async with main.lifespan(app):
+        assert built_engine.arguments == {"detection_model": "cnn", "num_jitters": 3}
+
+
+def test_uvicorn_records_are_written_by_this_services_formatter() -> None:
+    """uvicorn's own loggers are adopted, so its tracebacks cannot bypass the formatter.
+
+    uvicorn's log config gives ``uvicorn`` and ``uvicorn.access`` ``propagate:
+    False`` and handlers of their own, so a handler installed on the *root*
+    logger never sees them — and the record that matters is "Exception in ASGI
+    application", which uvicorn writes with ``exc_info`` for every failure this
+    service cannot type. That printed the whole traceback in uvicorn's plain-text
+    format, unbounded, which is the sink ``observability`` documents as closed:
+    an exception is named by its type, because its own text is where a credential
+    or a signed URL lives. Both halves are asserted — the wiring, and a real
+    record rendered through it — because either alone can be true of a process
+    that still prints tracebacks.
+    """
+    uvicorn_error = logging.getLogger("uvicorn.error")
+
+    # Membership rather than equality: a test run has capture handlers of its own
+    # attached to loggers that do not propagate, and the assertion that matters is
+    # that this service's handler is one of the ones a uvicorn record reaches.
+    assert main.LOG_HANDLER in uvicorn_error.handlers
+    assert uvicorn_error.propagate is False
+    assert main.LOG_HANDLER in logging.getLogger("uvicorn.access").handlers
+
+    stream = io.StringIO()
+    previous = main.LOG_HANDLER.setStream(stream)
+    try:
+        try:
+            raise RuntimeError(_SIGNED_URL)
+        except RuntimeError:
+            uvicorn_error.error("Exception in ASGI application", exc_info=True)
+    finally:
+        main.LOG_HANDLER.setStream(previous)
+
+    written = stream.getvalue().strip()
+    line = json.loads(written)
+
+    assert line["logger"] == "uvicorn.error"
+    assert line["message"] == "Exception in ASGI application"
+    # Named, never printed: the type is the whole of what the record carries.
+    assert line["error"] == "RuntimeError"
+    assert _SIGNED_URL not in written
 
 
 async def test_the_lifespan_fails_startup_when_the_face_model_will_not_load(

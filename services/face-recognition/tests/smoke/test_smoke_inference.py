@@ -3,7 +3,9 @@
 Every other module in this suite substitutes a stand-in for ``face_recognition``.
 This one does not: it loads dlib's HOG detector and ResNet encoder and runs them
 over ``tests/data/sample_face.jpg``, which is the only way to notice that the
-model — or the photograph it is pointed at — has stopped working.
+model — or the photograph it is pointed at — has stopped working. It also
+initializes the engine for the CNN detector, which is a property of the real
+dlib build and cannot be stood in for.
 
 The fixture itself is therefore under test here as much as the engine is. The
 file arrived once as an HTML error page saved under a ``.jpg`` name, and nothing
@@ -17,6 +19,7 @@ skip it: it needs the model weights, but no service.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -85,3 +88,25 @@ def test_embedding_is_128d_float32_and_unit_norm(engine: InferenceEngine, image)
     assert embedding.dtype == np.float32
     assert np.isfinite(embedding).all()
     assert np.linalg.norm(embedding) == pytest.approx(1.0, abs=1e-5)
+
+
+@pytest.mark.parametrize("detector", ["hog", "cnn"])
+def test_initialize_succeeds_for_either_detector(detector: Literal["hog", "cnn"]) -> None:
+    """``initialize()`` starts the real engine for every detector ``Config`` allows.
+
+    Regression: the startup probe was a 1x1 image. The HOG detector answers
+    ``[]`` for one — and the unit suite's mock answered it too — while the CNN
+    detector raises, so ``FACE_DETECTION_MODEL=cnn``, a value ``Config``'s
+    ``Literal`` declares legal and ``docs/model-upgrade.md`` recommends, took
+    every start down: the lifespan aborted, uvicorn exited 1, the worker
+    returned 1, and nothing was ever served. Which images the CNN accepts is a
+    property of the real dlib build, so only a smoke test can check it; the unit
+    suite pins the probe's size against the same floor without the weights.
+
+    Measured here: initializing either engine is ~1.3 s, nearly all of it dlib
+    importing and loading the weights.
+    """
+    engine = InferenceEngine(detection_model=detector)
+    engine.initialize()
+
+    assert engine.is_initialized is True

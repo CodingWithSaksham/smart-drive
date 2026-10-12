@@ -234,23 +234,25 @@ def _checked_embedding(embedding: Any) -> np.ndarray:
         )
     if not np.isfinite(vector).all():
         raise InvalidEmbeddingError("the engine returned a non-finite embedding")
-    # A zero vector has no direction, so cosine distance against it is
-    # undefined: the index must never hold one. The engine refuses it at its own
-    # boundary for the same reason; this flow cannot assume it was the engine's
-    # guard that ran.
+    # A vector with no direction must never reach the index: cosine distance
+    # against one is undefined, and the row is stored all the same, so the
+    # registration succeeds and the user's matching is quietly wrong from then
+    # on. The engine refuses it at its own boundary for the same reason; this
+    # flow cannot assume it was the engine's guard that ran.
     #
     # The check is on the value the column will hold, which is the float32 the
-    # cast below produces — not on the float64 the numbers arrived as. A vector
-    # whose elements all underflow on that cast is stored as an all-zero vector,
-    # and pgvector's cosine distance against one is NaN: every match query
-    # against it returns nothing, silently, forever. `not vector.any()` on the
-    # float64 misses exactly that case (measured: `float64(1e-50) != 0` while
-    # `float32(1e-50) == 0`), so the test runs after the cast. An all-zero
-    # float32 vector *is* a zero-norm one — the sum of its squares is zero in
-    # any precision — which is what makes this the same rule
+    # cast below produces — not on the float64 the numbers arrived as. Measured
+    # against the deployment's pgvector (0.8.7): an all-1e-30 `vector(128)` sits
+    # 0 away from all forty dlib-shaped unit vectors it was queried with — a
+    # perfect match with every face in the index — and NaN away from itself.
+    # Every element of it survives the cast as a non-zero float32, so
+    # `not stored.any()` keeps it; what does not survive is the squares, which is
+    # why the norm is the test, and why it has to be the norm *of the stored
+    # value*: it is 0 exactly on that row, and 1.1e-21 at 1e-22, where the
+    # distances come back right. That is the same rule
     # ``indexer.inference._checked_vector`` applies before it normalises.
     stored = vector.astype(np.float32)
-    if not stored.any():
+    if float(np.linalg.norm(stored)) == 0.0:
         raise InvalidEmbeddingError("the engine returned a zero-norm embedding")
 
     return vector

@@ -267,13 +267,13 @@ async def test_a_keyless_token_is_unavailable_when_the_jwks_holds_several_keys(c
     assert response.json() == {"detail": "Authentication is unavailable"}
 
 
-async def test_a_rotated_key_is_refetched_on_a_miss(client, rsa_keys):
+async def test_a_kid_the_document_lacks_is_refetched_on_a_miss(client, rsa_keys):
     """A key this process has not seen refetches the document instead of rejecting the token.
 
     The cached document is fresh by TTL, so nothing else would make this process
-    look again: every request signed with a key it does not hold would be
-    answered "invalid token" — a credential verdict on a credential that is
-    fine — for the rest of the TTL, which is five minutes by default.
+    look again: every request naming a key it does not hold would be answered
+    "invalid token" — a credential verdict on a credential that is fine — for the
+    rest of the TTL, which is five minutes by default.
     """
     _, http, server = client
     private_key, _ = rsa_keys
@@ -295,6 +295,39 @@ async def test_a_rotated_key_is_refetched_on_a_miss(client, rsa_keys):
     # served without another fetch: the refetch is per rotation, not per token.
     again = await http.get("/me", headers=_bearer(sign_token(rotated, kid="rotated")))
     assert again.status_code == 200
+    assert server.fetches == 2
+
+
+async def test_a_rotation_reaches_a_token_that_carries_no_kid(client, rsa_keys):
+    """The shape Auth issues: no kid, so a rotation is visible only as a failed verification.
+
+    ``jwt_service.go`` signs access tokens without ever setting a key id, so
+    there is no header for auth-service's rotation to show up in — the token
+    names nothing, the cached document's single key is the only candidate, and
+    the rotation is exactly the fact that the verification against it fails. With
+    no second look behind that failure, every token signed with the new key is
+    answered "invalid token" until the TTL runs out: five minutes of telling
+    clients their good credentials are bad.
+    """
+    _, http, server = client
+    private_key, _ = rsa_keys
+    assert (await http.get("/me", headers=_bearer(sign_token(private_key)))).status_code == 200
+    assert server.fetches == 1
+
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server.jwks = jwks_for(rotated.public_key(), kid="rotated")
+    token = sign_token(rotated)
+    assert "kid" not in jwt.get_unverified_header(token)
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 200
+    assert server.fetches == 2
+
+    # The document the refetch brought is the one now cached, so the next token
+    # signed with the rotated key is served without another fetch: the refetch is
+    # per rotation, not per token.
+    assert (await http.get("/me", headers=_bearer(sign_token(rotated)))).status_code == 200
     assert server.fetches == 2
 
 
@@ -329,6 +362,43 @@ async def test_a_rotation_is_one_refetch_for_every_token_waiting_on_it(client, r
     assert server.fetches == 2, "one refetch for the burst, not one per token"
 
 
+async def test_a_kidless_rotation_is_one_refetch_for_every_token_waiting_on_it(client, rsa_keys):
+    """The wait-for-the-fetch property has to hold where nothing names the key.
+
+    Every request inside the round trip is refused by the key the fetch is
+    replacing, so unlike the kid-bearing case each of them fails its *first*
+    verification and comes back for the second — the same refetch, not one each.
+    They wait behind the one in flight and are verified against the key it
+    brought, and the burst still costs auth-service a single call.
+    """
+    _, http, server = client
+    private_key, _ = rsa_keys
+    assert (await http.get("/me", headers=_bearer(sign_token(private_key)))).status_code == 200
+
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server.jwks = jwks_for(rotated.public_key(), kid="rotated")
+    server.gate = asyncio.Event()
+    tokens = [sign_token(rotated) for _ in range(3)]
+    assert all("kid" not in jwt.get_unverified_header(token) for token in tokens)
+
+    pending = [asyncio.create_task(http.get("/me", headers=_bearer(token))) for token in tokens]
+    # Bounded, unlike the kid-bearing twin above: a service that never refetches
+    # at all is one of the outcomes this test exists to catch, and waiting for a
+    # fetch that will not come is a hang rather than a failure.
+    for _ in range(200):
+        if server.fetches >= 2:  # the warm fetch was the first; this is the refetch
+            break
+        await asyncio.sleep(0)
+    for _ in range(50):  # let the other two fail and wait behind it
+        await asyncio.sleep(0)
+    server.gate.set()
+
+    responses = await asyncio.gather(*pending)
+
+    assert [response.status_code for response in responses] == [200, 200, 200]
+    assert server.fetches == 2, "one refetch for the burst, not one per token"
+
+
 async def test_a_key_that_stays_unknown_is_not_refetched_per_request(client, rsa_keys):
     """One refetch per rotation, not one per token: the cooldown is armed before the fetch.
 
@@ -348,6 +418,27 @@ async def test_a_key_that_stays_unknown_is_not_refetched_per_request(client, rsa
         assert response.status_code == 401
 
     assert server.fetches == 2  # the warm fetch, and one refetch for the miss
+
+
+async def test_a_bad_signature_is_not_refetched_per_request(client, rsa_keys):
+    """A forged signature on a well-formed token costs one refetch, not one per token.
+
+    Nothing can tell "signed with a key that has not arrived yet" from "signed by
+    someone holding no key of auth-service's" before looking, so the look is
+    spent on both. What it must not become is a call to auth-service per bad
+    token — that is the flood the provider's cooldown exists for — and the
+    verdict stays a credential one either way.
+    """
+    _, http, server = client
+    private_key, _ = rsa_keys
+    assert (await http.get("/me", headers=_bearer(sign_token(private_key)))).status_code == 200
+
+    forged = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    for _ in range(3):
+        response = await http.get("/me", headers=_bearer(sign_token(forged)))
+        assert response.status_code == 401
+
+    assert server.fetches == 2  # the warm fetch, and one look behind the failure
 
 
 async def test_an_unknown_kid_is_rejected(client, rsa_keys):
@@ -527,6 +618,42 @@ async def test_a_failed_fetch_is_not_retried_immediately(rsa_keys, caplog):
                 await provider.get_key(None)
 
     assert server.fetches == 1  # the rest were answered from the backoff
+
+
+async def test_a_cache_expiring_under_a_burst_is_refetched_once(rsa_keys, caplog):
+    """The TTL boundary is a stampede of its own: requests that find the cache old are one GET.
+
+    The stamp that says how old the document is moves only when a fetch succeeds,
+    so every request evaluating the staleness check while the first refetch is in
+    flight reads the same stale cache. Without a lock around that path each of
+    them starts a GET of its own — the amplification the cooldown stops on the
+    miss path, unstopped here — and an auth-service that is slow holds all of them
+    to the client timeout.
+
+    The stamp is aged by hand rather than by sleeping, so the burst arrives at
+    the boundary by construction instead of by timing.
+    """
+    _, public_key = rsa_keys
+    caplog.set_level(logging.CRITICAL, logger="auth.jwks")
+    server = _JwksServer(jwks_for(public_key))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
+        provider = JWKSProvider(_JWKS_URL, client=jwks_http)
+        assert await provider.get_key(None) is not None  # the warm fetch
+        provider._fetched_at = 0.0  # every request below now finds the cache stale
+
+        server.gate = asyncio.Event()
+        pending = [asyncio.create_task(provider.get_key(None)) for _ in range(5)]
+        for _ in range(200):
+            if server.fetches >= 2:  # the warm fetch was the first; this is the refetch
+                break
+            await asyncio.sleep(0)
+        for _ in range(50):  # let the other four reach the staleness check
+            await asyncio.sleep(0)
+        server.gate.set()
+        keys = await asyncio.gather(*pending)
+
+    assert all(key is not None for key in keys)
+    assert server.fetches == 2  # the warm fetch, and one for the whole burst
 
 
 async def test_the_provider_is_substitutable_without_touching_module_state(rsa_keys):

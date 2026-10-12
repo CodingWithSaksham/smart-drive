@@ -22,6 +22,7 @@ import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -35,6 +36,16 @@ _DIM = 128
 _BOX = (10, 90, 80, 20)  # dlib's order: top, right, bottom, left
 _OTHER_BOX = (100, 190, 180, 120)
 _SERVICE_ROOT = Path(__file__).parents[3]
+
+# dlib's CNN detector, measured against the installed library: it raises on any
+# image under 3 rows or 4 columns — "Filter windows must be small enough to fit
+# into the padded image" below that, and a tensor-size assertion at 3x3 — so 4x4
+# is the smallest square it accepts, while HOG answers [] at any size at all.
+# The stub below enforces this, because a mock that answers every array with the
+# same [] is exactly what let a 1x1 startup probe pass this suite while the real
+# service died on every start.
+_CNN_MIN_ROWS = 3
+_CNN_MIN_COLS = 4
 
 
 def _image(*, blue: int = 10, green: int = 50, red: int = 200) -> np.ndarray:
@@ -58,11 +69,38 @@ def _arrange(fr: SimpleNamespace, *, locations=(), encodings=()) -> None:
     fr.face_encodings.return_value = list(encodings)
 
 
+class _CnnAwareFaceLocations(MagicMock):
+    """A ``face_locations`` stub that keeps dlib's real CNN size floor.
+
+    Everything here is the mock's own — ``return_value``, ``side_effect``,
+    ``call_args`` and ``reset_mock`` behave as they do on any ``MagicMock`` —
+    except the one constraint this service was actually broken by: dlib's CNN
+    detector raises on an image below :data:`_CNN_MIN_ROWS` rows or
+    :data:`_CNN_MIN_COLS` columns. With it, a startup probe the real library
+    would refuse cannot pass here either, which is the hole a bare ``MagicMock``
+    left: it answered the 1x1 probe with ``[]`` because it answers anything.
+
+    The real library is exercised in ``tests/smoke/test_smoke_inference.py``;
+    this is the fast guard that fails when the probe image shrinks back below
+    what the configured detector accepts.
+    """
+
+    def __call__(self, image: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+        rows, cols = image.shape[0], image.shape[1]
+        if kwargs.get("model") == "cnn" and (rows < _CNN_MIN_ROWS or cols < _CNN_MIN_COLS):
+            raise RuntimeError("Filter windows must be small enough to fit into the padded image.")
+        return super().__call__(image, *args, **kwargs)
+
+
 @pytest.fixture
 def fr(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """A stubbed ``face_recognition`` module, in place before the engine imports it."""
+    """A stubbed ``face_recognition`` module, in place before the engine imports it.
+
+    The detector is not a bare ``MagicMock``: it carries dlib's real CNN size
+    floor, so a probe image the real library would raise on fails here too.
+    """
     stub = SimpleNamespace(
-        face_locations=MagicMock(return_value=[]),
+        face_locations=_CnnAwareFaceLocations(return_value=[]),
         face_encodings=MagicMock(return_value=[]),
     )
     monkeypatch.setitem(sys.modules, "face_recognition", stub)
@@ -175,15 +213,51 @@ def test_constructing_the_engine_touches_the_model_not_at_all(fr: SimpleNamespac
 def test_initialize_raises_when_the_library_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "face_recognition", None)  # importing this raises
 
-    with pytest.raises(InferenceError, match="could not be loaded"):
+    with pytest.raises(InferenceError, match="startup probe"):
         InferenceEngine().initialize()
 
 
 def test_initialize_raises_when_the_model_cannot_run(fr: SimpleNamespace) -> None:
     fr.face_locations.side_effect = RuntimeError("dlib is broken")
 
-    with pytest.raises(InferenceError, match="could not be loaded"):
+    with pytest.raises(InferenceError, match="startup probe"):
         InferenceEngine().initialize()
+
+
+@pytest.mark.parametrize("detector", ["hog", "cnn"])
+def test_initialize_probes_through_the_configured_detector(
+    fr: SimpleNamespace, detector: Literal["hog", "cnn"]
+) -> None:
+    """The startup probe runs the detector the service is configured with.
+
+    Quietly probing with HOG for a CNN-configured engine would prove the wrong
+    model executes: a CNN that cannot run would pass startup and fail on the
+    first photo a job sends, which is the failure the probe exists to move
+    forward to startup.
+    """
+    InferenceEngine(detection_model=detector).initialize()
+
+    assert fr.face_locations.call_args.kwargs["model"] == detector
+
+
+def test_initialize_probes_with_an_image_the_cnn_detector_accepts(fr: SimpleNamespace) -> None:
+    """Regression: the probe was a 1x1 image, which dlib's CNN detector raises on.
+
+    HOG answers ``[]`` for a 1x1 array — and so did the bare mock this suite
+    used, because it answers anything — so nothing here noticed. With
+    ``FACE_DETECTION_MODEL=cnn``, a value ``Config`` declares legal and
+    ``.env.example`` documents, the real library raised inside the lifespan:
+    uvicorn exited 1, the worker returned 1, and the service served nothing on
+    every start. The stub's CNN floor is what makes that reproducible without
+    the weights.
+    """
+    instance = InferenceEngine(detection_model="cnn")
+    instance.initialize()
+
+    assert instance.is_initialized is True
+    probe = fr.face_locations.call_args.args[0]
+    assert probe.shape[0] >= _CNN_MIN_ROWS, f"the CNN probe is {probe.shape[0]} rows"
+    assert probe.shape[1] >= _CNN_MIN_COLS, f"the CNN probe is {probe.shape[1]} columns"
 
 
 def test_a_failed_initialize_leaves_the_engine_unusable(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -38,6 +38,16 @@ BBox: TypeAlias = tuple[int, int, int, int]  # dlib's order: top, right, bottom,
 # re-index under a new `face_preprocessing_version`, not a detail.
 _ENCODING_MODEL = "small"
 
+# The image the startup probe is run through the configured detector: blank,
+# square, and small enough to cost nothing. Its size is not free to choose.
+# dlib's CNN refuses an image below its filter geometry — the 1x1 that used to
+# be here raises "Filter windows must be small enough to fit into the padded
+# image", and the smallest square it accepts is 4x4 — while HOG answers [] at
+# any size at all. 8 is one doubling above that measured floor: still ~2 ms, and
+# far enough that a dlib whose geometry shifts by a pixel cannot put startup
+# back where FACE_DETECTION_MODEL=cnn left it.
+_PROBE_IMAGE_PX = 8
+
 
 class InferenceError(RuntimeError):
     """The one failure type this boundary raises.
@@ -94,7 +104,11 @@ class InferenceEngine:
 
         Importing ``face_recognition`` loads dlib's detector and ResNet weights;
         the probe that follows proves they can actually execute, which is what
-        the readiness endpoint promises once this returns.
+        the readiness endpoint promises once this returns. It goes through the
+        *configured* detector — a CNN that loads but cannot run (broken weights,
+        a dlib built without the network it needs) has to fail here, not on the
+        first photo a job sends — so its image must be one that detector
+        accepts, not the convenient 1x1 that only HOG accepts.
         """
         if self._initialized:
             return
@@ -103,10 +117,17 @@ class InferenceEngine:
             import face_recognition
 
             face_recognition.face_locations(
-                np.zeros((1, 1, 3), dtype=np.uint8), model=self._detection_model
+                np.zeros((_PROBE_IMAGE_PX, _PROBE_IMAGE_PX, 3), dtype=np.uint8),
+                model=self._detection_model,
             )
         except Exception as exc:
-            raise InferenceError(f"the dlib face model could not be loaded: {exc}") from exc
+            # Names the probe, not the weights: the import above may have
+            # succeeded and the model still be unable to run, and a reader acts
+            # on which of the two failed.
+            raise InferenceError(
+                f"the dlib face engine failed its startup probe "
+                f"(detection={self._detection_model}): {exc}"
+            ) from exc
 
         self._face_recognition = face_recognition
         self._initialized = True

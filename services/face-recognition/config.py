@@ -13,7 +13,14 @@ import logging
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from pydantic import AnyHttpUrl, Field, PostgresDsn, SecretStr, field_validator
+from pydantic import (
+    AnyHttpUrl,
+    Field,
+    PostgresDsn,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # One megabyte, for the settings that are expressed in them and applied as byte
@@ -97,6 +104,28 @@ class Config(BaseSettings):
 
     # Face matching. Required: the deployment owns the tolerance, and a default
     # here would silently change who matches whom.
+    #
+    # **What the number is a distance in, because the number alone does not say
+    # it.** This service compares with *cosine* distance over unit-normalised
+    # 128-d vectors: the matcher asks PostgreSQL for ``cosine_distance`` and the
+    # index is built with ``vector_cosine_ops`` (``database/repositories.py``,
+    # ``database/models.py``). The tolerance the service inherited, 0.6, is
+    # dlib's own figure and it is an *L2* distance — dlib normalises nothing and
+    # the index this service used to write was ``vector_l2_ops``. The two
+    # metrics are not interchangeable, and for unit vectors they are related
+    # exactly by ``cosine = L2² / 2`` (from ``||a - b||² = 2 - 2·a·b``), so dlib's
+    # 0.6 is **0.18** here. Whoever moves the metric moves this number with it:
+    # a tolerance copied across the two unchanged is a different policy, not the
+    # same one — 0.6 as a cosine distance admits the crop of a photo that holds
+    # no face at all (measured at 0.11-0.15 on ``tests/data/sample_face.jpg``,
+    # against 0.75-1.0 for genuinely unrelated vectors), which is why the
+    # failure it caused was silent rather than loud.
+    #
+    # The value a local run starts from is a placeholder in ``.env.example`` and
+    # ``docker-compose.yml``, and it is deliberately not a calibrated one: no
+    # evaluation data ships with this repository, so no number here is evidence
+    # about a population. A deployment sets its own, from its own data, against
+    # its own false-accept/false-reject trade-off.
     match_max_distance: float = Field(ge=0, le=2)  # cosine distance, so 0..2
     match_neighbours: int = Field(ge=1)
 
@@ -140,6 +169,54 @@ class Config(BaseSettings):
     # so one could never be validated against.
     jwks_url: AnyHttpUrl
     auth_enabled: bool = True  # dev-only bypass; disable at your own risk
+
+    @model_validator(mode="after")
+    def _the_b2_credential_pair_or_none_of_it(self) -> "Config":
+        """An empty credential setting read as unset, and a half-set pair refused.
+
+        The pair is passed to aiobotocore together or not at all, and neither
+        half alone is a credential set: ``aws_access_key_id=""`` with no secret
+        is what the SDK raises ``PartialCredentialsError`` for, and an empty
+        secret signs every request with nothing and comes back ``403`` — which
+        the service cannot tell from a revoked key. So the two accidents are
+        handled differently, on purpose:
+
+        * **both empty or absent** — the pair is unset, and the client falls
+          back to the standard ``AWS_*`` chain and task role exactly as if the
+          settings were not there. This is the accident ``.env.example`` warns
+          about (`leave both unset — not present, rather than empty`), and it is
+          also the documented way to say "use the chain", so it is not an error.
+        * **exactly one set** — a refusal, here, at configuration. Falling back
+          to another credential set from a half-written pair is the guess this
+          module refuses to make everywhere else, and it is a guess with a
+          specific cost: the request is signed with somebody else's key, and the
+          refusal that comes back is about *them*.
+
+        The refusal names the fields and not the values, which is this module's
+        rule for every setting: ``hide_input_in_errors`` covers the rendering
+        pydantic does, and a credential is the one value that must not reach a
+        log through a message this service wrote.
+        """
+        empty = object()
+        pair = {
+            "b2_access_key_id": self.b2_access_key_id or empty,
+            "b2_secret_access_key": self.b2_secret_access_key or empty,
+        }
+        unset = [name for name, value in pair.items() if value is empty]
+        if not unset:
+            return self
+        if len(unset) == 2:
+            # An empty value is unset, for both halves. The SecretStr is falsy
+            # when empty, which is what makes `or` the right test rather than
+            # `is None`.
+            object.__setattr__(self, "b2_access_key_id", None)
+            object.__setattr__(self, "b2_secret_access_key", None)
+            return self
+        raise ValueError(
+            f"{unset[0]} is empty or unset while the other half of the Backblaze B2 "
+            f"credential pair is set: set both, or leave both unset to use the "
+            f"standard AWS_* environment variables and credential chain"
+        )
 
     @field_validator("log_level")
     @classmethod

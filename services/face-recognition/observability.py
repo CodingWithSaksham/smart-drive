@@ -98,9 +98,11 @@ STAGE_FIELD: Final = "stage"
 
 # What a failure may be counted as. Every code is declared by a failure type in
 # this service — the storage family, the pipeline family, the message contract —
-# or named by the consumer's own classification of the two failures that carry no
-# code of their own (R50). A code outside this set is not a label value: it is
-# counted as `other`, which is what keeps the label set the size of this list.
+# or named by the consumer where the failure that raised it declares nothing: the
+# database's and the results queue's own errors, R50's two, the per-job bound's
+# `job_timeout`, and the outcome given to what it cannot recognise at all. A code
+# outside this set is not a label value: it is counted as `other`, which is what
+# keeps the label set the size of this list.
 FAILURE_CATEGORIES: Final[frozenset[str]] = frozenset(
     {
         # s3.storage
@@ -125,8 +127,10 @@ FAILURE_CATEGORIES: Final[frozenset[str]] = frozenset(
         "result_too_large",
         "incompatible_vector",
         "inference_error",
+        "job_timeout",
         "database_error",
         "results_queue_error",
+        "job_queue_error",
         "unclassified_error",
         "reused_job_key",
     }
@@ -136,7 +140,12 @@ FAILURE_CATEGORIES: Final[frozenset[str]] = frozenset(
 # dead-letter line, and nothing about that job has been decided — the same reason
 # Task 14 kept it out of its counters. Were something to record it, it would be
 # counted as `other`, so the entry would buy nothing and would make this
-# vocabulary claim more than it means.
+# vocabulary claim more than it means. `job_timeout` reads like it and is the
+# opposite case: the bound is what ended the job, `classify_failure` gives it
+# that name precisely so an operator can tell the bound apart from an
+# unclassified failure, and `record_failure` is handed the name it gives — so
+# leaving it out would make the one series that reading rests on a series that
+# can never move.
 
 # The category an unrecognised code is counted under. Named so that a reader can
 # tell "this deployment has never seen this" from a category that is missing.

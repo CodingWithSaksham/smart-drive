@@ -26,12 +26,32 @@ from enum import StrEnum
 from uuid import UUID
 
 from pgvector.sqlalchemy import VECTOR
-from sqlalchemy import CheckConstraint, DateTime, Enum, Index, Text, func
+from sqlalchemy import CheckConstraint, DateTime, Enum, Index, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped
 from sqlalchemy.orm import mapped_column as Column  # noqa
 
 EMBEDDING_DIM = 128
+
+# The most characters ``ProcessedJob.job_key`` may hold — the bound the schema
+# states and the consumer refuses a longer key by, before the claim.
+#
+# The key is a primary key, so PostgreSQL has to fit it in a btree entry and
+# refuses one past 2704 bytes. Measured against the deployment's own PostgreSQL
+# 16, an incompressible 2736-byte key fails with "index row size 2752 exceeds
+# btree version 4 maximum 2704" — long before any 256 KiB message cap. A
+# ``String(n)`` length counts *characters*, and one character is up to four bytes
+# in UTF-8, so 512 characters is at most 2048 bytes: under the index's limit with
+# 656 bytes to spare, the index tuple's own overhead included.
+#
+# It is far above anything this service is sent, too. The contract's own key
+# convention — ``evt:<event_id>/photo:<photo_id>`` — is 83 characters for two
+# UUIDs, and a log record already repeats 128 characters of a key
+# (``observability.MAX_CORRELATION_IN_LOG``). The bound is not there to shorten
+# keys; it is there to state the limit the index enforces, so a producer's
+# over-long key is refused as the contract failure it is rather than discovered
+# by the database.
+JOB_KEY_MAX_CHARS = 512
 
 
 class Base(DeclarativeBase):
@@ -90,7 +110,11 @@ class ProcessedJob(Base):
 
     __tablename__ = "processed_jobs"
 
-    job_key: Mapped[str] = Column(Text, primary_key=True)
+    # Bounded rather than ``Text``: the primary key is a btree entry, and this is
+    # the number the index can hold (see ``JOB_KEY_MAX_CHARS``). A ``Text`` key
+    # left the limit to be discovered by PostgreSQL inside ``claim_job``, where it
+    # surfaced as a database error rather than as the producer's mistake.
+    job_key: Mapped[str] = Column(String(JOB_KEY_MAX_CHARS), primary_key=True)
     event_id: Mapped[str] = Column(Text, nullable=False)
     photo_id: Mapped[str] = Column(Text, nullable=False)
     status: Mapped[JobStatus] = Column(

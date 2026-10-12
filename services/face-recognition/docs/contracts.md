@@ -233,10 +233,14 @@ succeed on a retry — and all take that path. `ContractError.code` is the name
 they are counted and logged under: `invalid_message` for the base,
 `unknown_schema_version` for an unrecognised version.
 
-The transient side of the taxonomy — a network error, B2 returning 5xx, a
-database that is down — belongs to the storage and inference layers, which raise
-their own types under their own rules; two failures on the matching path carry
-neither a code nor a polarity and are classified explicitly by the consumer
+The transient side of the taxonomy — a network error, B2 returning 5xx **or
+refusing the credential the request carried**, a database that is down — belongs
+to the storage and inference layers, which raise their own types under their own
+rules. A credential refusal is transient on purpose: the bytes are the same bytes
+on the next delivery and what changes is a credential an operator can repair,
+where the permanent mark this service used to carry discarded the photo on its
+first delivery with nothing left to look at; two failures on the matching path
+carry neither a code nor a polarity and are classified explicitly by the consumer
 (`InferenceError` transient, `IncompatibleVectorError` permanent). The queue's
 `maxReceiveCount` and redrive policy are deployment-owned and are not part of
 this contract — but they are what the consumer reads to learn which delivery is

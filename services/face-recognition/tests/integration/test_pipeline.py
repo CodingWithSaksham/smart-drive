@@ -923,7 +923,12 @@ async def test_the_deployment_can_read_its_own_bucket_and_logs_no_secret(
     # Every entry, because a bucket the service is allowed to read is a bucket it
     # must be able to read: one that is allowed but unprobed is the case a
     # rollout would find out about in production.
-    storage = S3Storage()
+    #
+    # The cap is the deployment's, read from the same settings object as the
+    # endpoint above: this walk exists to validate the deployment's own policy,
+    # and an adapter built on a literal would validate that literal instead of
+    # whatever this run set `MAX_IMAGE_SIZE_MB` to.
+    storage = S3Storage(max_size_bytes=config.max_image_size_bytes)
     for bucket in config.s3_allowed_buckets:
         try:
             await s3.create_bucket(Bucket=bucket)

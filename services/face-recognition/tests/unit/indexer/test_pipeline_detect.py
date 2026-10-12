@@ -417,6 +417,36 @@ def test_an_embedding_that_stores_as_all_zeros_fails_the_job(
     assert caught.value.code == "invalid_embedding"
 
 
+def test_an_embedding_whose_squares_underflow_fails_the_job(
+    engine: StubEngine, settings: Config
+) -> None:
+    """A vector can survive the cast to float32 and still be one the index cannot answer for.
+
+    Every element here is a non-zero float32, so a check of the stored *values*
+    keeps it — and it is not a zero vector by that reading. But pgvector's cosine
+    distance accumulates the squares in float32 too, and ``(1e-30) ** 2`` is below
+    the smallest float32 there is: the sums come out zero and the distances stop
+    being distances. Measured against the deployment's pgvector (0.8.7), this row
+    sits 0 away from all forty dlib-shaped unit vectors it was queried with — a
+    perfect match with every face — and NaN away from itself. The norm of the
+    stored value is 0 exactly there and 1.1e-21 at 1e-22, where the distances come
+    back right, so the norm is what tells the two apart.
+    """
+    degenerate = np.full(EMBEDDING_DIM, 1e-30)  # float64, as an engine may hand it over
+    stored = degenerate.astype(np.float32)
+    # The premise, measured here rather than assumed: this is a vector a check of
+    # the stored values calls non-zero and the index cannot answer for.
+    assert stored.any(), "every element must still be a non-zero float32"
+    assert float(np.linalg.norm(stored)) == 0.0, "and the sum of their squares must vanish"
+
+    engine.faces = [DetectedFace(index=0, bbox=_BOX, embedding=degenerate)]
+
+    with pytest.raises(InvalidEmbeddingError) as caught:
+        detect_faces(_png_bytes(_rgb()), engine=engine, settings=settings)
+
+    assert caught.value.code == "invalid_embedding"
+
+
 def test_an_embedding_that_is_not_a_vector_fails_the_job(
     engine: StubEngine, settings: Config
 ) -> None:

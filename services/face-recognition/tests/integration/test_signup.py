@@ -442,7 +442,10 @@ def app(
         "engine": db_engine,
         "session_factory": create_session_factory(db_engine),
         "face_engine": stub_engine,
-        "storage": S3Storage(),
+        # The cap is the deployment's, as the lifespan builds it — the adapter
+        # has no default of its own to fall back on, which is what keeps this
+        # one number from becoming two.
+        "storage": S3Storage(max_size_bytes=config.max_image_size_bytes),
         "jwks": jwks,
     }.items():
         monkeypatch.setattr(main.app.state, name, value, raising=False)
