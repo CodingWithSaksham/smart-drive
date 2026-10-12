@@ -686,45 +686,48 @@ async def test_the_deployment_can_walk_its_own_queues(
                 stale_after_seconds=60,
             )
             await mark_job_completed(session, settled.job_key, result_id="smoke-probe")
-        await client.send_message(QueueUrl=jobs_url, MessageBody=settled.model_dump_json())
+        try:
+            await client.send_message(QueueUrl=jobs_url, MessageBody=settled.model_dump_json())
 
-        await consumer.poll_once()
+            await consumer.poll_once()
 
-        assert consumer.counters.duplicates == 1, (
-            f"the deployment's job queue answered nothing the consumer recognised "
-            f"({consumer.counters})"
-        )
-        left = await _drain(client, jobs_url, VisibilityTimeout=0)
-        assert all(settled.job_key not in message["Body"] for message in left), (
-            "the acknowledged probe is still on the deployment's job queue"
-        )
-
-        # Send, through the same publisher the worker uses, and read it back off
-        # the configured results queue — the direction Events depends on.
-        probe = _job()
-        await publish_result(
-            probe,
-            publisher=SqsResultPublisher(client=client, queue_url=results_queue),
-            faces_detected=0,
-        )
-        delivered = [
-            message
-            for message in await _await_messages(client, results_queue)
-            if probe.job_key in message["Body"]
-        ]
-        assert delivered, "the deployment's results queue took no result"
-        published = parse_result_message(delivered[0]["Body"])
-        assert published.job_key == probe.job_key
-        await client.delete_message(
-            QueueUrl=results_queue, ReceiptHandle=delivered[0]["ReceiptHandle"]
-        )
-
-        # Leave the deployment's ledger as it was found.
-        async with session_factory() as session:
-            await session.execute(
-                delete(ProcessedJob).where(ProcessedJob.job_key == settled.job_key)
+            assert consumer.counters.duplicates == 1, (
+                f"the deployment's job queue answered nothing the consumer recognised "
+                f"({consumer.counters})"
             )
-            await session.commit()
+            left = await _drain(client, jobs_url, VisibilityTimeout=0)
+            assert all(settled.job_key not in message["Body"] for message in left), (
+                "the acknowledged probe is still on the deployment's job queue"
+            )
+
+            # Send, through the same publisher the worker uses, and read it back
+            # off the configured results queue — the direction Events depends on.
+            probe = _job()
+            await publish_result(
+                probe,
+                publisher=SqsResultPublisher(client=client, queue_url=results_queue),
+                faces_detected=0,
+            )
+            delivered = [
+                message
+                for message in await _await_messages(client, results_queue)
+                if probe.job_key in message["Body"]
+            ]
+            assert delivered, "the deployment's results queue took no result"
+            published = parse_result_message(delivered[0]["Body"])
+            assert published.job_key == probe.job_key
+            await client.delete_message(
+                QueueUrl=results_queue, ReceiptHandle=delivered[0]["ReceiptHandle"]
+            )
+        finally:
+            # Leave the deployment's ledger as it was found, whether the walk
+            # above passed or failed: the row is this test's, and the rule that
+            # a written row comes back by primary key holds on both paths.
+            async with session_factory() as session:
+                await session.execute(
+                    delete(ProcessedJob).where(ProcessedJob.job_key == settled.job_key)
+                )
+                await session.commit()
 
     for secret in _secrets_to_search_for():
         assert secret not in caplog.text, f"a configured secret reached a log record: {secret}"
