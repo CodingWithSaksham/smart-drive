@@ -34,10 +34,24 @@ type Match = models.Match
 // photo with its matches removed and not yet rewritten.
 func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, eventID uuid.UUID, matches []Match) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Nothing in the contract forbids a result from naming one user twice,
+		// and a single INSERT cannot touch the same row twice: Postgres refuses
+		// it with "ON CONFLICT DO UPDATE command cannot affect row a second
+		// time", which would fail the whole result. The list is a ranking by
+		// ascending distance, so the first sighting of a user is the one that
+		// placed them and the later ones add nothing.
+		seen := make(map[uuid.UUID]struct{}, len(matches))
 		keep := make([]uuid.UUID, 0, len(matches))
+		deduplicated := make([]Match, 0, len(matches))
 		for _, match := range matches {
+			if _, duplicate := seen[match.UserID]; duplicate {
+				continue
+			}
+			seen[match.UserID] = struct{}{}
 			keep = append(keep, match.UserID)
+			deduplicated = append(deduplicated, match)
 		}
+		matches = deduplicated
 
 		remove := tx.WithContext(ctx).Where("photo_id = ?", photoID)
 		if len(keep) > 0 {

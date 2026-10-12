@@ -32,21 +32,32 @@ type HealthProbes struct {
 	Keys     keyCounter
 }
 
-// PostgresProbe checks the connection pool answers.
+// PostgresProbe checks the connection pool answers, within pingTimeout.
 func PostgresProbe(db *gorm.DB) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
 		sqlDB, err := db.DB()
 		if err != nil {
 			return err
 		}
-		// The context is what keeps a hung socket from holding the probe open.
+
+		// The deadline is applied here rather than taken from the caller: a
+		// request context has none, so a hung socket would hold the probe open
+		// until the orchestrator killed it — which reports nothing at all, and
+		// reads exactly like a process that is not listening.
+		ctx, cancel := context.WithTimeout(ctx, pingTimeout)
+		defer cancel()
+
 		return sqlDB.PingContext(ctx)
 	}
 }
 
-// RedisProbe checks the Redis connection answers.
+// RedisProbe checks the Redis connection answers, within pingTimeout.
 func RedisProbe(client *redis.Client) func(ctx context.Context) error {
-	return func(ctx context.Context) error { return client.Ping(ctx).Err() }
+	return func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, pingTimeout)
+		defer cancel()
+		return client.Ping(ctx).Err()
+	}
 }
 
 type HealthHandler struct {

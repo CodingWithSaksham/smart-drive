@@ -31,6 +31,14 @@ type PhotoFace struct {
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	// These associations exist for the cascade rather than for loading. A bare
+	// foreign-key column is not a constraint GORM creates, so without them
+	// deleting a photo or an event leaves its face rows behind — orphan rows
+	// that no API returns and no delete removes, and that a later photo reusing
+	// an id would silently inherit.
+	Photo *Photo `json:"-" gorm:"foreignKey:PhotoID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
+	Event *Event `json:"-" gorm:"foreignKey:EventID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 }
 
 func (PhotoFace) TableName() string { return "photo_faces" }

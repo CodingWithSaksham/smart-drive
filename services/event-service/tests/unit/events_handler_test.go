@@ -708,6 +708,7 @@ func TestCompleteUpload(t *testing.T) {
 		owns       bool
 		photo      *models.Photo
 		statSize   int64
+		statErr    error
 		prefix     []byte
 		uploadErr  error
 		wantStatus int
@@ -769,6 +770,22 @@ func TestCompleteUpload(t *testing.T) {
 			wantStatus: fiber.StatusOK,
 		},
 		{
+			// The client confirmed an upload that never landed: it raced its own
+			// PUT, or the PUT failed and it did not notice. Answering 500 would
+			// say the server broke, when this is the client's to correct — and
+			// correctable, because the photo stays pending and the same URL can
+			// be retried.
+			name:       "a confirmation for an object that is not there",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, ObjectKey: objectKey},
+			statErr:    interfaces.ErrObjectNotFound,
+			prefix:     pngSignature,
+			wantStatus: fiber.StatusUnprocessableEntity,
+			wantCode:   "upload_rejected",
+			wantReason: "not_uploaded",
+		},
+		{
 			// The row already moved on — a second confirmation of a photo that is
 			// already uploaded, say. The request was well formed and the stored
 			// state refused it, which is a conflict; unmapped it surfaced as a 500
@@ -792,6 +809,7 @@ func TestCompleteUpload(t *testing.T) {
 			fixture.events.owns = test.owns
 			fixture.photos.photo = test.photo
 			fixture.blobs.statSize = test.statSize
+			fixture.blobs.statErr = test.statErr
 			fixture.blobs.prefix = test.prefix
 			fixture.photos.uploadErr = test.uploadErr
 

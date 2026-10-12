@@ -20,6 +20,10 @@ var (
 	ErrEventNotFound = errors.New("event not found")
 	// ErrPhotoNotFound reports that no photo with that id exists.
 	ErrPhotoNotFound = errors.New("photo not found")
+	// ErrObjectNotFound reports that an object is not in storage. It is a fact
+	// about the request rather than about the store — the client confirmed an
+	// upload that never landed — so a caller answers it as a client error.
+	ErrObjectNotFound = errors.New("object not found")
 	// ErrIllegalTransition reports a lifecycle move the state machine refuses,
 	// or one that lost a race with another writer. It is a conflict rather than
 	// a bad request: the request itself was well formed, and what refused it was

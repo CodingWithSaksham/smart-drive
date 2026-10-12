@@ -31,8 +31,9 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 )
 
-// ErrObjectNotFound reports that the object does not exist.
-var ErrObjectNotFound = errors.New("object not found")
+// ErrObjectNotFound is the contract's sentinel, re-exported so a caller that
+// already imports this package can name it without reaching into interfaces.
+var ErrObjectNotFound = interfaces.ErrObjectNotFound
 
 // Settings is everything the store needs, handed in rather than read from the
 // environment so the package stays testable and the config layer stays the only

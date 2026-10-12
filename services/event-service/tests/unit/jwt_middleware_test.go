@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -75,19 +76,32 @@ func (f *fakeKeyStore) PublicKey(_ context.Context, kid string) (*rsa.PublicKey,
 	return key, nil
 }
 
-// burnedKey loads the private half of the key that the deleted sample JWKS
-// published — the trust anchor this branch removed. It is committed at
+// fixtureKey loads the private half of the key that the deleted sample JWKS
+// published — the actual historical forgery. It is committed at
 // services/auth-service/tests/fixtures/rsa/.
 //
-// The test skips when the fixture is absent so this module stays runnable on
-// its own, rather than failing for a reason that has nothing to do with it.
-func burnedKey(t *testing.T) *rsa.PrivateKey {
+// ok is false when the file is not there. It lives in another service's tree,
+// which this service's build context does not carry, so the container run has no
+// copy of it.
+//
+// It reports that rather than skipping: a t.Skipf here would be called on the
+// parent *testing.T while the table is being built, and skipping the parent skips
+// every subtest — CI would print ok while asserting nothing about the auth
+// boundary. The cases that need this key skip individually, and a generated
+// untrusted key covers the same property whether or not the fixture exists.
+func fixtureKey(t *testing.T) (*rsa.PrivateKey, bool) {
 	t.Helper()
 
 	path := filepath.Join("..", "..", "..", "auth-service", "tests", "fixtures", "rsa", "private.pem")
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Skipf("burned fixture key unavailable (%v) — skipping", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false
+		}
+		// A permission or I/O error is not "the fixture lives elsewhere".
+		// Reporting it as absence would skip the case silently — which is the
+		// exact failure mode this helper was rewritten to stop.
+		t.Fatalf("read %s: %v", path, err)
 	}
 	block, _ := pem.Decode(raw)
 	if block == nil {
@@ -101,7 +115,30 @@ func burnedKey(t *testing.T) *rsa.PrivateKey {
 	if !ok {
 		t.Fatalf("%s holds a %T, want *rsa.PrivateKey", path, parsed)
 	}
+	return key, true
+}
+
+// generateKey returns a fresh RSA key. It costs a fraction of a second once per
+// package, and it is a key no store in these tests holds.
+func generateKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
 	return key
+}
+
+// mintedWith builds the Authorization header for a token signed by key, or an
+// empty header when the key was not available — the case that needs it skips
+// before the header is ever read.
+func mintedWith(t *testing.T, key *rsa.PrivateKey, have bool, kid string) string {
+	t.Helper()
+	if !have {
+		return ""
+	}
+	return "Bearer " + mint(t, key, kid, mapClaims(nil))
 }
 
 // mint signs claims with key, stamping kid into the header when it is non-empty.
@@ -236,17 +273,31 @@ func TestJWTMiddlewareRejectsBadCredentials(t *testing.T) {
 		return signed
 	}
 
+	// The historical key when this tree can see it, and a freshly generated key
+	// the store does not hold when it cannot. The generated one covers the same
+	// property — a signature this service must refuse — so the suite asserts it
+	// whether or not the fixture is reachable.
+	fixture, haveFixture := fixtureKey(t)
+	untrusted := generateKey(t)
+
 	tests := []struct {
 		name       string
 		store      interfaces.KeyStore
 		authHeader string
 		wantStatus int
 		wantError  string
+		// requiresFixture marks the cases that assert against the specific key
+		// this branch deleted rather than against the property. They skip
+		// individually; skipping the parent would take the whole suite with it.
+		requiresFixture bool
+		// noHeader marks the one case whose subject is the absent header.
+		noHeader bool
 	}{
 		{
 			name:       "no Authorization header",
 			store:      trustedStore(),
 			authHeader: "",
+			noHeader:   true,
 			wantStatus: http.StatusUnauthorized,
 			wantError:  "unauthorized",
 		},
@@ -307,20 +358,31 @@ func TestJWTMiddlewareRejectsBadCredentials(t *testing.T) {
 			wantError:  "unauthorized",
 		},
 		{
-			name: "signed by the removed sample key",
-			// The store trusts the real key only, so a token signed by the key
-			// the deleted sample JWKS published cannot verify.
+			name: "signed by a key the store does not hold",
+			// The store trusts one key, so a token signed by another cannot
+			// verify, however well formed it is.
 			store:      trustedStore(),
-			authHeader: "Bearer " + mint(t, burnedKey(t), "smartdrive-dev-2026", mapClaims(nil)),
+			authHeader: "Bearer " + mint(t, untrusted, testKeyID, mapClaims(nil)),
 			wantStatus: http.StatusUnauthorized,
 			wantError:  "unauthorized",
 		},
 		{
-			name: "signed by the removed sample key, no kid, one key cached",
-			// The forgery that the single-cached-key fallback would have let
-			// through if the signature were not checked against that key.
+			name:            "signed by the removed sample key",
+			requiresFixture: true,
+			// The store trusts the real key only, so a token signed by the key
+			// the deleted sample JWKS published cannot verify.
 			store:      trustedStore(),
-			authHeader: "Bearer " + mint(t, burnedKey(t), "", mapClaims(nil)),
+			authHeader: mintedWith(t, fixture, haveFixture, "smartdrive-dev-2026"),
+			wantStatus: http.StatusUnauthorized,
+			wantError:  "unauthorized",
+		},
+		{
+			name:            "signed by the removed sample key, no kid, one key cached",
+			requiresFixture: true,
+			// The forgery the single-cached-key fallback would have let through
+			// if the signature were not checked against that key.
+			store:      trustedStore(),
+			authHeader: mintedWith(t, fixture, haveFixture, ""),
 			wantStatus: http.StatusUnauthorized,
 			wantError:  "unauthorized",
 		},
@@ -344,6 +406,16 @@ func TestJWTMiddlewareRejectsBadCredentials(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if test.requiresFixture && !haveFixture {
+				t.Skip("the sample key's fixture lives in auth-service's tree, which this build context does not carry")
+			}
+			// A case that reached here with no header would be asserting against
+			// a missing-token rejection, and pass while proving nothing about
+			// signatures.
+			if test.authHeader == "" && !test.noHeader {
+				t.Fatal("this case carries no Authorization header, so it would pass as a missing-token rejection")
+			}
+
 			status, body := get(t, newTestApp(test.store), test.authHeader)
 
 			if status != test.wantStatus {

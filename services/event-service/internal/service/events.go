@@ -46,6 +46,8 @@ const (
 	// the upload gate refused.
 	reasonTooLarge          = "too_large"
 	reasonUnsupportedFormat = "unsupported_format"
+	// reasonNotUploaded is the object the client confirmed is not in storage.
+	reasonNotUploaded = "not_uploaded"
 )
 
 // The service's sentinel errors are its contract with the handlers: each one is
@@ -411,6 +413,14 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	// that lied about it is caught here rather than downstream.
 	size, err := s.blobs.Stat(ctx, photo.ObjectKey)
 	if err != nil {
+		if errors.Is(err, interfaces.ErrObjectNotFound) {
+			// The client confirmed an upload that never landed — it raced its
+			// own PUT, or the PUT failed and it did not notice. This is the
+			// client's to correct, and it is correctable: the photo stays
+			// pending, so the same presigned URL can be retried and confirmed
+			// again. Answering 500 would say the server broke.
+			return nil, &UploadRejection{Reason: reasonNotUploaded}
+		}
 		return nil, fmt.Errorf("stat object %q: %w", photo.ObjectKey, err)
 	}
 	if size > s.settings.MaxUploadBytes {
