@@ -211,6 +211,7 @@ type fakePhotos struct {
 	lastListLim     int
 	lastListOff     int
 	changedSince    time.Time
+	changedAfter    uuid.UUID
 	changedLimit    int
 	uploaded        []uuid.UUID
 	failed          map[uuid.UUID]string
@@ -277,8 +278,8 @@ func (f *fakePhotos) ListByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UU
 	return f.list, nil
 }
 
-func (f *fakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time.Time, limit int) ([]models.Photo, error) {
-	f.changedSince, f.changedLimit = since, limit
+func (f *fakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time.Time, after uuid.UUID, limit int) ([]models.Photo, error) {
+	f.changedSince, f.changedAfter, f.changedLimit = since, after, limit
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -1304,4 +1305,68 @@ func TestARetriedConfirmationIsNotAConflict(t *testing.T) {
 	if photo.Status != models.PhotoStatusQueued {
 		t.Errorf("status = %q, want the row the service already has", photo.Status)
 	}
+}
+
+func TestTheProgressCursorCarriesAnID(t *testing.T) {
+	// A batch is inserted in one statement and every row of it carries the same
+	// timestamp, so a time alone cannot say where one page ended. Without the id
+	// half, a batch larger than a page is half-visible for good: the client
+	// advances to the batch's timestamp, and the rows past the first page never
+	// satisfy "greater than" it again.
+	eventID := uuid.New()
+	cursor := uuid.New()
+	last := uuid.New()
+
+	t.Run("the cursor is passed through", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+
+		response := send(t, fixture.app, http.MethodGet,
+			"/events/"+eventID.String()+"/photos/stale?after="+cursor.String(), "")
+
+		if response.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusOK)
+		}
+		_ = response.Body.Close()
+
+		if fixture.photos.changedAfter != cursor {
+			t.Errorf("the repository was given cursor %s, want %s", fixture.photos.changedAfter, cursor)
+		}
+	})
+
+	t.Run("the next cursor is the last photo of the page", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		fixture.photos.changed = []models.Photo{{ID: last, EventID: eventID, ObjectKey: "events/x/a.jpg"}}
+
+		response := send(t, fixture.app, http.MethodGet,
+			"/events/"+eventID.String()+"/photos/stale", "")
+
+		if response.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusOK)
+		}
+
+		var body struct {
+			Next uuid.UUID `json:"next"`
+		}
+		decodeResponse(t, response, &body)
+		if body.Next != last {
+			t.Errorf("next = %s, want the last photo %s", body.Next, last)
+		}
+	})
+
+	t.Run("a malformed cursor is refused", func(t *testing.T) {
+		// Refused rather than ignored: falling back to the first page would
+		// re-serve the window and leave a client paging a batch on the same rows
+		// forever.
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+
+		response := send(t, fixture.app, http.MethodGet,
+			"/events/"+eventID.String()+"/photos/stale?after=not-a-uuid", "")
+
+		if response.StatusCode != fiber.StatusBadRequest {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusBadRequest)
+		}
+	})
 }

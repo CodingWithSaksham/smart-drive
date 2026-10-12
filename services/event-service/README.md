@@ -56,7 +56,7 @@ mounted under `/api/v1/events`.
 | POST | `/:eventID/uploads` | **owner** | create a batch of photos and return one presigned upload each |
 | POST | `/:eventID/photos/:photoID/complete` | **owner** | confirm an upload landed and passed the format gate |
 | GET | `/:eventID/photos` | any authenticated user | list photos; `?mine=true` narrows to yours |
-| GET | `/:eventID/photos/stale` | any authenticated user | photos changed since `?since=<RFC3339>`, for progress polling |
+| GET | `/:eventID/photos/stale` | any authenticated user | photos changed since a cursor, for progress polling |
 | GET | `/healthz` | none | liveness: is the process serving, checked against nothing else |
 | GET | `/health` | none | readiness: database, Redis and a populated key set |
 
@@ -94,6 +94,17 @@ converting a HEIC, so a downscaled copy is nearly free to produce there and it i
 view from downloading full-size photos. A photo without one is complete and lists against its
 original. The thumbnail's key is derived from the photo's ids, never supplied — a key a client picks
 is what lets one upload overwrite another photo's object.
+
+### Polling for progress
+
+```
+GET /api/v1/events/{eventID}/photos/stale?since=<RFC3339>&after=<photo_id>&limit=<n>
+```
+
+The cursor is a **pair**, and `after` is not optional in practice: a batch is inserted in one
+statement and every row of it carries the same timestamp, so a time alone cannot say where one page
+ended. Page with it by sending back the `next` field of the previous response — an absent `after` is
+the first poll. `since` defaults to a few minutes back when omitted.
 
 ### Accepted formats
 

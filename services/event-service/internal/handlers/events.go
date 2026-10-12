@@ -87,6 +87,10 @@ type photoListResponse struct {
 // ever changed is not a fact the poller can use.
 type changedPhotosResponse struct {
 	Photos []service.PhotoView `json:"photos"`
+	// Next is the cursor for the following poll, present when the page was not
+	// empty. It is the id half of the (since, after) pair — the time half is
+	// whatever the client already sent.
+	Next uuid.UUID `json:"next,omitempty"`
 }
 
 // Create handles POST / — an admin creates an event and becomes its owner.
@@ -275,6 +279,15 @@ func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
+	// The cursor's second half. It is what makes the stream pageable at all: a
+	// batch of photos is inserted in one statement and every row of it carries
+	// the same timestamp, so a time alone cannot distinguish the rows one page
+	// ended on from the ones the next should start at.
+	after, err := afterQuery(c)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
 	// No offset: this listing is a "what changed" stream ordered by the change
 	// itself, and the service does not accept one for it.
 	page, err := service.ParsePage(c.Query("limit"), "")
@@ -282,12 +295,38 @@ func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	photos, err := h.events.StalePhotos(c.Context(), eventID, since, page)
+	photos, err := h.events.StalePhotos(c.Context(), eventID, since, after, page)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusOK, changedPhotosResponse{Photos: photos})
+	// The cursor to send back with the next poll, so the client does not have to
+	// know how this list is ordered.
+	response := changedPhotosResponse{Photos: photos}
+	if len(photos) > 0 {
+		response.Next = photos[len(photos)-1].ID
+	}
+
+	return utils.SuccessResponse(c, fiber.StatusOK, response)
+}
+
+// afterQuery reads the ?after parameter, the id half of the progress cursor.
+//
+// An absent one is the first poll, which the repository reads as "everything at
+// or after ?since". A malformed one is refused rather than ignored: falling back
+// to the first page would re-serve the whole window and leave a client that is
+// paging through a batch looking at the same rows forever.
+func afterQuery(c fiber.Ctx) (uuid.UUID, error) {
+	value := c.Query("after")
+	if value == "" {
+		return uuid.Nil, nil
+	}
+
+	id, err := uuid.Parse(value)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("%w: after: %v", errMalformedID, err)
+	}
+	return id, nil
 }
 
 // callerID reads the user the JWT middleware identified.

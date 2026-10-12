@@ -759,7 +759,7 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 // There is no offset here, and there must not be: the query is a "what changed"
 // stream ordered by the change itself, and a row that changes between two polls
 // would otherwise be skipped or serve twice.
-func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since time.Time, page Page) ([]PhotoView, error) {
+func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since time.Time, after uuid.UUID, page Page) ([]PhotoView, error) {
 	// The event is read first for the same reason the listing reads it: without
 	// this, polling a deleted event answers 200 with an empty list forever and a
 	// client waits for progress on something that no longer exists. Every other
@@ -770,7 +770,7 @@ func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since
 
 	page = page.Normalize(defaultPageSize, maxPageSize)
 
-	photos, err := s.photos.ListChangedSince(ctx, eventID, since, page.Limit)
+	photos, err := s.photos.ListChangedSince(ctx, eventID, since, after, page.Limit)
 	if err != nil {
 		return nil, err
 	}

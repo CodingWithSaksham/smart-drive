@@ -58,8 +58,9 @@ type PhotoRepository interface {
 
 	// ListByEvent narrows to one user's photos when userID is set.
 	ListByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID, limit, offset int) ([]models.Photo, error)
-	// ListChangedSince backs the client's progress polling.
-	ListChangedSince(ctx context.Context, eventID uuid.UUID, since time.Time, limit int) ([]models.Photo, error)
+	// ListChangedSince backs the client's progress polling. The cursor is a
+	// (since, after) pair, because a batch shares one timestamp.
+	ListChangedSince(ctx context.Context, eventID uuid.UUID, since time.Time, after uuid.UUID, limit int) ([]models.Photo, error)
 	// ListStale is the reconciler's work queue.
 	ListStale(ctx context.Context, statuses []models.PhotoStatus, cutoff time.Time, limit int) ([]models.Photo, error)
 	// CountByEvent counts an event's photos, narrowed to one user's when userID

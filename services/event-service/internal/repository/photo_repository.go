@@ -93,14 +93,23 @@ func (r *PhotoRepository) CountByEvent(ctx context.Context, eventID uuid.UUID, u
 	return total, err
 }
 
-// ListChangedSince returns the photos whose row changed after `since`, which is
-// what the client polls while an upload is in flight so it can advance a
+// ListChangedSince returns the photos whose row changed after a cursor, which
+// is what the client polls while an upload is in flight so it can advance a
 // progress indicator without refetching the whole event.
-func (r *PhotoRepository) ListChangedSince(ctx context.Context, eventID uuid.UUID, since time.Time, limit int) ([]models.Photo, error) {
+//
+// The cursor is a pair, not a timestamp, and it has to be: a batch is inserted
+// in one statement, and GORM stamps every row of it with a single timestamp.
+// Ordered and filtered on the time alone, a batch larger than one page is
+// permanently half-visible — the client advances to the batch's timestamp, and
+// the rows after the first page never satisfy "greater than" it again.
+//
+// A nil `after` is the first poll: it is the lowest UUID, so the comparison is
+// simply "at or after `since`".
+func (r *PhotoRepository) ListChangedSince(ctx context.Context, eventID uuid.UUID, since time.Time, after uuid.UUID, limit int) ([]models.Photo, error) {
 	photos := make([]models.Photo, 0, limit)
 	err := r.db.WithContext(ctx).
-		Where("event_id = ? AND updated_at > ?", eventID, since).
-		Order("updated_at").
+		Where("event_id = ? AND (updated_at, id) > (?, ?)", eventID, since, after).
+		Order("updated_at, id").
 		Limit(limit).
 		Find(&photos).Error
 	return photos, err
