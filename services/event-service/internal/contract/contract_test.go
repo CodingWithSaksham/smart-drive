@@ -1,0 +1,713 @@
+package contract
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+// The fixtures under tests/testdata/contract are vendored verbatim from
+// services/face-recognition/schemas/fixtures/, where the peer's own suite
+// (tests/unit/test_contracts.py) reads them and where services/face-recognition/
+// docs/contracts.md quotes them. The contract is one document with two
+// implementations, so the two suites are held to the same bytes; re-copy them
+// with
+//
+//	cp ../../face-recognition/schemas/fixtures/*.json \
+//	    tests/testdata/contract/
+//
+// from the repository root, and the guard at the bottom of this file fails if a
+// fixture arrives that no case here reads.
+const fixtureDir = "../../tests/testdata/contract"
+
+// fixtureCase is one fixture, the direction it is read in, and the refusal it
+// must draw.
+type fixtureCase struct {
+	file   string             // the fixture, relative to fixtureDir
+	decode func([]byte) error // the decoder that direction goes through
+	// want is the refusal's code, never merely that something failed: a fixture
+	// that starts failing for another reason must not pass this table. "" means
+	// the contract accepts the body.
+	want string
+	// field is the field the refusal must name, so a broad "it was refused" can
+	// never stand in for the rule the fixture demonstrates.
+	field string
+	// part is a phrase the refusal must carry, for the cases where the code and
+	// the field do not say which rule was broken — `bucket` is named both by a
+	// missing bucket and by a URL in one.
+	part string
+}
+
+// fixtureCases is every fixture in the directory: the four the contract accepts
+// and the thirteen it refuses. One case per file, named for what it shows, with
+// the reason docs/contracts.md gives for it.
+var fixtureCases = []fixtureCase{
+	// The happy paths.
+	{"job_valid.json", decodeJob, "", "", ""},
+	{"result_valid.json", decodeResult, "", "", ""},
+	{"result_valid_no_matches.json", decodeResult, "", "", ""},
+	{"result_valid_nobody_matched.json", decodeResult, "", "", ""},
+
+	// A required field is missing. Every field is required, so a consumer reads
+	// one without first asking whether the producer sent it.
+	{"job_missing_event_id.json", decodeJob, "invalid_message", "event_id", "is required"},
+	{"job_missing_photo_id.json", decodeJob, "invalid_message", "photo_id", "is required"},
+	{"job_missing_job_key.json", decodeJob, "invalid_message", "job_key", "is required"},
+	{"job_missing_bucket.json", decodeJob, "invalid_message", "bucket", "is required"},
+	{"job_missing_object_key.json", decodeJob, "invalid_message", "object_key", "is required"},
+
+	// A version this deployment does not speak. It is reported as exactly that
+	// rather than as a list of fields the body was never going to have, and it
+	// is permanent: redelivering it cannot teach this service a version.
+	{"job_unknown_version.json", decodeJob, "unknown_schema_version", "schema_version", "2.0"},
+	{"job_version_is_an_object.json", decodeJob, "unknown_schema_version", "schema_version", "a JSON dict"},
+	{"job_signed_url_in_schema_version.json", decodeJob, "unknown_schema_version", "schema_version", "a string that is not a version"},
+
+	// A URL inside a field that must hold a bare value. The unknown-field check
+	// cannot catch this one — the field is a real field — so it is a check of
+	// its own.
+	{"job_signed_url_in_bucket.json", decodeJob, "invalid_message", "bucket", "must be a bare value"},
+	{"job_signed_url_in_object_key.json", decodeJob, "invalid_message", "object_key", "must be a bare value"},
+
+	// A member the message has no field for: the photo itself, base64.
+	{"job_base64_image.json", decodeJob, "invalid_message", "image_base64", "is not a field of this message"},
+
+	// Valid JSON, but not an object: this contract is one message, not a batch.
+	{"job_not_an_object.json", decodeJob, "invalid_message", "", "not a JSON object"},
+
+	// `processing` is a row state inside the peer, describing a job while it
+	// runs. It is never a message state.
+	{"result_processing_status.json", decodeResult, "invalid_message", "status", `must be "completed" or "failed"`},
+}
+
+// bodyCase is a case with no fixture behind it: a body the fixture directory
+// cannot hold, either because it is not JSON at all or because it was built by
+// changing a message that is.
+type bodyCase struct {
+	name   string
+	body   []byte
+	decode func([]byte) error
+	want   string
+	field  string
+}
+
+// mustRefusal asserts that err is a refusal from this package and hands it back,
+// so that every case in this file asserts the same four things: it is an
+// *Error, it is permanent, it belongs to the ErrInvalidMessage family, and it
+// carries a code.
+func mustRefusal(t *testing.T, err error) *Error {
+	t.Helper()
+
+	var refusal *Error
+	if !errors.As(err, &refusal) {
+		t.Fatalf("error %v is not a *Error", err)
+	}
+	if !refusal.Permanent {
+		t.Errorf("%v is not permanent; every refusal this package makes is", refusal)
+	}
+	if !errors.Is(err, ErrInvalidMessage) {
+		t.Errorf("%v does not unwrap to ErrInvalidMessage", refusal)
+	}
+	return refusal
+}
+
+// readFixture is the fixture as the bytes a queue body would hold.
+func readFixture(t *testing.T, name string) []byte {
+	t.Helper()
+
+	body, err := os.ReadFile(filepath.Join(fixtureDir, name))
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", name, err)
+	}
+	return body
+}
+
+// decodeJob and decodeResult adapt the decoders to the shape the tables want:
+// accepted or refused, with the message itself dropped.
+func decodeJob(body []byte) error {
+	_, err := DecodeJob(body)
+	return err
+}
+
+func decodeResult(body []byte) error {
+	_, err := DecodeResult(body)
+	return err
+}
+
+// mutate builds a body the fixture directory has no file for, by decoding a
+// valid fixture, changing it and encoding it again. The fixture it starts from
+// is known to be valid, so a case that fails is failing for its own change.
+func mutate(t *testing.T, fixture string, change func(map[string]any)) []byte {
+	t.Helper()
+
+	var body map[string]any
+	if err := json.Unmarshal(readFixture(t, fixture), &body); err != nil {
+		t.Fatalf("decode fixture %s: %v", fixture, err)
+	}
+	change(body)
+	out, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("encode the changed %s: %v", fixture, err)
+	}
+	return out
+}
+
+// withLiteral replaces the first occurrence of from in a fixture with to. It is
+// how a case spells a value JSON cannot encode from a Go value — a NaN or an
+// Infinity literal, which have no Go spelling in encoding/json.
+func withLiteral(t *testing.T, fixture, from, to string) []byte {
+	t.Helper()
+
+	text := string(readFixture(t, fixture))
+	if !strings.Contains(text, from) {
+		t.Fatalf("fixture %s does not contain %q", fixture, from)
+	}
+	return []byte(strings.Replace(text, from, to, 1))
+}
+
+// firstMatch is the first element of a decoded result's matches, for a case
+// that changes one member of one match.
+func firstMatch(t *testing.T, body map[string]any) map[string]any {
+	t.Helper()
+
+	matches, ok := body["matches"].([]any)
+	if !ok || len(matches) == 0 {
+		t.Fatal("the body carries no matches to change")
+	}
+	match, ok := matches[0].(map[string]any)
+	if !ok {
+		t.Fatal("the first match is not an object")
+	}
+	return match
+}
+
+// ── the fixtures ──────────────────────────────────────────────────────────────
+
+func TestFixturesAreAcceptedOrRefusedForTheirOwnReason(t *testing.T) {
+	for _, tt := range fixtureCases {
+		t.Run(tt.file, func(t *testing.T) {
+			err := tt.decode(readFixture(t, tt.file))
+
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("%s was refused: %v", tt.file, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("%s was accepted, want %s", tt.file, tt.want)
+			}
+
+			refusal := mustRefusal(t, err)
+			if refusal.Code != tt.want {
+				t.Errorf("code = %q, want %q (%v)", refusal.Code, tt.want, refusal)
+			}
+			if refusal.Field != tt.field {
+				t.Errorf("field = %q, want %q (%v)", refusal.Field, tt.field, refusal)
+			}
+			if !strings.Contains(refusal.Error(), tt.part) {
+				t.Errorf("%v does not mention %q", refusal, tt.part)
+			}
+		})
+	}
+}
+
+func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
+	// The ids both messages carry, as the fixtures spell them.
+	eventID := uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f")
+	photoID := uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d")
+
+	t.Run("job_valid.json", func(t *testing.T) {
+		job, err := DecodeJob(readFixture(t, "job_valid.json"))
+		if err != nil {
+			t.Fatalf("DecodeJob: %v", err)
+		}
+
+		if job.SchemaVersion != SchemaVersion {
+			t.Errorf("SchemaVersion = %q, want %q", job.SchemaVersion, SchemaVersion)
+		}
+		if job.EventID != eventID || job.PhotoID != photoID {
+			t.Errorf("ids = %s/%s, want %s/%s", job.EventID, job.PhotoID, eventID, photoID)
+		}
+		// The key the fixture carries is the one this service mints from the
+		// two ids, which is what checkJobKey holds the wire to.
+		if want := JobKey(eventID, photoID); job.JobKey != want {
+			t.Errorf("JobKey = %q, want %q", job.JobKey, want)
+		}
+		// The location is two bare fields, never one URL.
+		if job.Bucket != "smartdrive-event-photos" {
+			t.Errorf("Bucket = %q", job.Bucket)
+		}
+		wantKey := "events/" + eventID.String() + "/" + photoID.String() + ".jpg"
+		if job.ObjectKey != wantKey {
+			t.Errorf("ObjectKey = %q, want %q", job.ObjectKey, wantKey)
+		}
+		if job.EnqueuedAt != 1730000000 {
+			t.Errorf("EnqueuedAt = %d, want 1730000000", job.EnqueuedAt)
+		}
+	})
+
+	t.Run("result_valid.json", func(t *testing.T) {
+		result, err := DecodeResult(readFixture(t, "result_valid.json"))
+		if err != nil {
+			t.Fatalf("DecodeResult: %v", err)
+		}
+
+		if result.Status != statusCompleted {
+			t.Errorf("Status = %q, want %q", result.Status, statusCompleted)
+		}
+		if result.FacesDetected != 2 {
+			t.Errorf("FacesDetected = %d, want 2", result.FacesDetected)
+		}
+		if result.ProcessedAt != 1730000004 {
+			t.Errorf("ProcessedAt = %d, want 1730000004", result.ProcessedAt)
+		}
+		// error is null here and is still present: a completed result carries a
+		// nil code rather than no field.
+		if result.Error != nil {
+			t.Errorf("Error = %q, want nil", *result.Error)
+		}
+
+		want := []Match{
+			{UserID: uuid.MustParse("3d1c9f7a-4b2e-4c8d-9f1a-6e5b2c7d8a90"), Distance: 0.18},
+			{UserID: uuid.MustParse("9f2b7e5c-1a3d-4b6f-8c9e-2d4a6b8c0e1f"), Distance: 0.42},
+		}
+		if !reflect.DeepEqual(result.Matches, want) {
+			t.Errorf("Matches = %+v, want %+v", result.Matches, want)
+		}
+		// Ascending: the best match is first, which is what lower-is-better
+		// means, and distance is the only score a match carries.
+		if result.Matches[0].Distance >= result.Matches[1].Distance {
+			t.Error("matches are not ranked by ascending distance")
+		}
+	})
+
+	// Both of these are completed results with an empty matches list: a photo
+	// with no faces and a photo whose faces matched nobody. This service tells
+	// them apart from "still pending" by the result existing at all.
+	for _, tt := range []struct {
+		file          string
+		facesDetected int64
+	}{
+		{"result_valid_no_matches.json", 0},
+		{"result_valid_nobody_matched.json", 2},
+	} {
+		t.Run(tt.file, func(t *testing.T) {
+			result, err := DecodeResult(readFixture(t, tt.file))
+			if err != nil {
+				t.Fatalf("DecodeResult: %v", err)
+			}
+
+			if result.Status != statusCompleted {
+				t.Errorf("Status = %q, want %q", result.Status, statusCompleted)
+			}
+			if result.FacesDetected != tt.facesDetected {
+				t.Errorf("FacesDetected = %d, want %d", result.FacesDetected, tt.facesDetected)
+			}
+			if len(result.Matches) != 0 {
+				t.Errorf("Matches = %+v, want none", result.Matches)
+			}
+			// An empty list is a list: it must never come back nil, because a
+			// consumer that re-encodes it would then read as a field that was
+			// never there.
+			if result.Matches == nil {
+				t.Error("Matches decoded as nil; an empty list is [] on the wire")
+			}
+		})
+	}
+}
+
+// ── the bodies no fixture can hold ────────────────────────────────────────────
+
+func TestUnfixturedBodiesAreRefused(t *testing.T) {
+	validJob := string(readFixture(t, "job_valid.json"))
+
+	cases := []bodyCase{
+		// Not one JSON object.
+		{"a truncated body", []byte(`{"schema_version": "1.0", "job_key": "evt:5f0c1f2e`), decodeJob, "invalid_message", ""},
+		{"an empty body", nil, decodeJob, "invalid_message", ""},
+		{"a JSON null body", []byte("null"), decodeJob, "invalid_message", ""},
+		{"a scalar body", []byte(`"a job"`), decodeJob, "invalid_message", ""},
+		{"an array body", []byte(`[]`), decodeJob, "invalid_message", ""},
+		{"two messages in one body", []byte(validJob + validJob), decodeJob, "invalid_message", ""},
+
+		// The version is read before the rest of the message, so a body without
+		// one is an unknown contract rather than a list of missing fields.
+		{"a job with no schema_version", mutate(t, "job_valid.json", func(m map[string]any) {
+			delete(m, "schema_version")
+		}), decodeJob, "unknown_schema_version", "schema_version"},
+		{"a result with no schema_version", mutate(t, "result_valid.json", func(m map[string]any) {
+			delete(m, "schema_version")
+		}), decodeResult, "unknown_schema_version", "schema_version"},
+
+		// Every field is required, and the ones no fixture drops.
+		{"a job with no enqueued_at", mutate(t, "job_valid.json", func(m map[string]any) {
+			delete(m, "enqueued_at")
+		}), decodeJob, "invalid_message", "enqueued_at"},
+		{"a result with no matches", mutate(t, "result_valid.json", func(m map[string]any) {
+			delete(m, "matches")
+		}), decodeResult, "invalid_message", "matches"},
+		{"a result with no error", mutate(t, "result_valid.json", func(m map[string]any) {
+			delete(m, "error")
+		}), decodeResult, "invalid_message", "error"},
+
+		// An id the contract says is a UUID, that is not one.
+		{"an event_id that is not a UUID", mutate(t, "job_valid.json", func(m map[string]any) {
+			m["event_id"] = "event-1"
+		}), decodeJob, "invalid_message", "event_id"},
+		{"a user_id that is not a UUID", mutate(t, "result_valid.json", func(m map[string]any) {
+			firstMatch(t, m)["user_id"] = "user-1"
+		}), decodeResult, "invalid_message", "matches.0.user_id"},
+
+		// A job_key this service did not mint: every key in the system is one
+		// JobKey built, so one that does not parse came from somewhere else.
+		{"a job_key that is not the one this service mints", mutate(t, "job_valid.json", func(m map[string]any) {
+			m["job_key"] = "photo:b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d/evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"
+		}), decodeJob, "invalid_message", "job_key"},
+		{"a job_key missing its photo half", mutate(t, "job_valid.json", func(m map[string]any) {
+			m["job_key"] = "evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"
+		}), decodeJob, "invalid_message", "job_key"},
+
+		// Unknown members, at the top level and inside a match. `confidence` is
+		// the one that matters most: distance and confidence rank in opposite
+		// directions, so a body carrying one is a body whose score would be read
+		// backwards.
+		{"a result carrying confidence", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["confidence"] = 0.97
+		}), decodeResult, "invalid_message", "confidence"},
+		{"a match carrying confidence", mutate(t, "result_valid.json", func(m map[string]any) {
+			firstMatch(t, m)["confidence"] = 0.97
+		}), decodeResult, "invalid_message", "matches.0.confidence"},
+		{"a match carrying an embedding", mutate(t, "result_valid.json", func(m map[string]any) {
+			firstMatch(t, m)["embedding"] = []any{0.5, 0.5}
+		}), decodeResult, "invalid_message", "matches.0.embedding"},
+
+		// A decoder's unknown-field check matches names case-insensitively, so
+		// a renamed key would be read as the field it resembles; this compares
+		// keys exactly instead.
+		{"a key spelled in the wrong case", mutate(t, "job_valid.json", func(m map[string]any) {
+			m["EVENT_ID"] = m["event_id"]
+			delete(m, "event_id")
+		}), decodeJob, "invalid_message", "EVENT_ID"},
+
+		// A match that is not an object, and a matches that is not a list.
+		{"a match that is not an object", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["matches"] = []any{1}
+		}), decodeResult, "invalid_message", "matches.0"},
+		{"a matches that is null", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["matches"] = nil
+		}), decodeResult, "invalid_message", "matches"},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.decode(tt.body)
+			if err == nil {
+				t.Fatalf("accepted, want %s on %q", tt.want, tt.field)
+			}
+
+			refusal := mustRefusal(t, err)
+			if refusal.Code != tt.want {
+				t.Errorf("code = %q, want %q (%v)", refusal.Code, tt.want, refusal)
+			}
+			if refusal.Field != tt.field {
+				t.Errorf("field = %q, want %q (%v)", refusal.Field, tt.field, refusal)
+			}
+		})
+	}
+}
+
+// TestANonFiniteDistanceIsRefused covers the three floats that are not numbers.
+//
+// NaN and both infinities serialise to null, which this parser refuses, so a
+// match carrying one could not be read back off the queue — after the peer had
+// already recorded the job as finished. JSON cannot spell either literal: the
+// bodies below spell them anyway, and every one is refused.
+func TestANonFiniteDistanceIsRefused(t *testing.T) {
+	cases := []bodyCase{
+		// What NaN, +Inf and -Inf each serialise to.
+		{"null", withLiteral(t, "result_valid.json", "0.18", "null"), decodeResult, "invalid_message", "matches.0.distance"},
+		// A literal that overflows the float64 the field decodes into.
+		{"a number that overflows to +Inf", withLiteral(t, "result_valid.json", "0.18", "1e999"), decodeResult, "invalid_message", "matches.0.distance"},
+		{"a number that overflows to -Inf", withLiteral(t, "result_valid.json", "0.18", "-1e999"), decodeResult, "invalid_message", "matches.0.distance"},
+		// Not JSON, so refused before any field is read.
+		{"the NaN literal", withLiteral(t, "result_valid.json", "0.18", "NaN"), decodeResult, "invalid_message", ""},
+		{"the Infinity literal", withLiteral(t, "result_valid.json", "0.18", "Infinity"), decodeResult, "invalid_message", ""},
+		{"the -Infinity literal", withLiteral(t, "result_valid.json", "0.18", "-Infinity"), decodeResult, "invalid_message", ""},
+		// Values of another type entirely: a distance is a number and never a
+		// string that reads like one.
+		{"a string that reads like a number", withLiteral(t, "result_valid.json", "0.18", `"0.18"`), decodeResult, "invalid_message", "matches.0.distance"},
+		{"a boolean", withLiteral(t, "result_valid.json", "0.18", "true"), decodeResult, "invalid_message", "matches.0.distance"},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.decode(tt.body)
+			if err == nil {
+				t.Fatal("a distance that is not a finite number was accepted")
+			}
+
+			refusal := mustRefusal(t, err)
+			if refusal.Code != tt.want {
+				t.Errorf("code = %q, want %q (%v)", refusal.Code, tt.want, refusal)
+			}
+			if refusal.Field != tt.field {
+				t.Errorf("field = %q, want %q (%v)", refusal.Field, tt.field, refusal)
+			}
+			// Nothing the sender wrote reaches the failure: the literal is not
+			// carried back.
+			if strings.Contains(refusal.Error(), "e999") || strings.Contains(refusal.Error(), "Infinity") || strings.Contains(refusal.Error(), "NaN") {
+				t.Errorf("%v repeats the value it refused", refusal)
+			}
+		})
+	}
+}
+
+// ── what a refusal may say ────────────────────────────────────────────────────
+
+// TestAnUnrecognisedVersionIsEchoedOnlyWhenItIsAVersion is the rule a rolling
+// deploy depends on: an operator has to be able to read the version a producer
+// sent, and a field's name says nothing about what a sender put in it.
+func TestAnUnrecognisedVersionIsEchoedOnlyWhenItIsAVersion(t *testing.T) {
+	cases := []struct {
+		name    string
+		version string // the JSON literal the body declares
+		want    string // a phrase the refusal must carry
+		absent  string // a phrase it must not, when set
+	}{
+		{"a version one minor ahead", `"1.1"`, `"1.1"`, ""},
+		{"a major bump", `"2.0"`, `"2.0"`, ""},
+		{"a v-prefix", `"v3.1"`, `"v3.1"`, ""},
+		{"a release candidate", `"1.2.0-rc1"`, `"1.2.0-rc1"`, ""},
+		{"a build suffix", `"1.0.0+build7"`, `"1.0.0+build7"`, ""},
+		{"a bare integer", `"10"`, `"10"`, ""},
+		{"a URL", `"https://user:s3cr3t-p4ssword@example.test/1.0"`, "a string that is not a version", "s3cr3t-p4ssword"},
+		{"a sentence", `"a sentence the sender wrote"`, "a string that is not a version", "a sentence the sender wrote"},
+		{"an object", `{"image_base64": "iVBORw0KGgo="}`, "a JSON dict", "iVBORw0KGgo="},
+		{"a list", `[1, 2]`, "a JSON list", ""},
+		{"an integer", `7`, "a JSON int", ""},
+		{"a float", `1.5`, "a JSON float", ""},
+		{"a bool", `true`, "a JSON bool", ""},
+		{"null", `null`, "none", ""},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			body := withLiteral(t, "job_valid.json", `"1.0"`, tt.version)
+
+			err := decodeJob(body)
+			if err == nil {
+				t.Fatal("a version this service does not speak was accepted")
+			}
+
+			refusal := mustRefusal(t, err)
+			if refusal.Code != "unknown_schema_version" {
+				t.Errorf("code = %q, want unknown_schema_version (%v)", refusal.Code, refusal)
+			}
+			if refusal.Field != "schema_version" {
+				t.Errorf("field = %q, want schema_version (%v)", refusal.Field, refusal)
+			}
+			if !strings.Contains(refusal.Error(), tt.want) {
+				t.Errorf("%v does not mention %q", refusal, tt.want)
+			}
+			if tt.absent != "" && strings.Contains(refusal.Error(), tt.absent) {
+				t.Errorf("%v carries %q, which is caller text", refusal, tt.absent)
+			}
+			if len(refusal.Error()) > maxSentence {
+				t.Errorf("the failure is %d characters, want at most %d", len(refusal.Error()), maxSentence)
+			}
+		})
+	}
+
+	t.Run("a version-shaped value is cut at its own bound", func(t *testing.T) {
+		version := `"1.` + strings.Repeat("0", 200_000) + `"`
+
+		refusal := mustRefusal(t, decodeJob(withLiteral(t, "job_valid.json", `"1.0"`, version)))
+
+		if len(refusal.Error()) > maxSentence {
+			t.Errorf("the failure is %d characters, want at most %d", len(refusal.Error()), maxSentence)
+		}
+	})
+}
+
+func TestARefusalIsBoundedAndNeverCarriesTheBody(t *testing.T) {
+	t.Run("a key too long to be a name is cut", func(t *testing.T) {
+		// A name is caller text like any other value, and a five-thousand
+		// character one is a payload wearing a name.
+		key := strings.Repeat("K", 5_000)
+		body := mutate(t, "result_valid.json", func(m map[string]any) {
+			m[key] = 1
+		})
+
+		refusal := mustRefusal(t, decodeResult(body))
+
+		if len(refusal.Error()) > maxSentence {
+			t.Errorf("the failure is %d characters, want at most %d", len(refusal.Error()), maxSentence)
+		}
+		if strings.Contains(refusal.Error(), key[:64]) {
+			t.Error("the refusal repeats the key instead of naming it")
+		}
+		if len([]rune(refusal.Field)) > maxFieldName+3 {
+			t.Errorf("field = %q, want one cut at %d characters", refusal.Field, maxFieldName)
+		}
+		if !strings.HasPrefix(refusal.Field, "KKK") {
+			t.Errorf("field = %q, want the name the sender chose, cut", refusal.Field)
+		}
+	})
+
+	t.Run("the photo the body carries is not repeated", func(t *testing.T) {
+		body := readFixture(t, "job_base64_image.json")
+
+		var decoded map[string]any
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			t.Fatalf("decode fixture: %v", err)
+		}
+		secret, ok := decoded["image_base64"].(string)
+		if !ok {
+			t.Fatal("the fixture no longer carries a base64 image")
+		}
+
+		refusal := mustRefusal(t, decodeJob(body))
+
+		if strings.Contains(refusal.Error(), secret) {
+			t.Error("the refusal carries the image back")
+		}
+		if !strings.Contains(refusal.Error(), "image_base64") {
+			t.Error("the refusal does not name the field that failed")
+		}
+	})
+
+	t.Run("the credentials in a signed URL are not repeated", func(t *testing.T) {
+		refusal := mustRefusal(t, decodeJob(readFixture(t, "job_signed_url_in_object_key.json")))
+
+		for _, secret := range []string{"https://", "X-Amz-Signature", "X-Amz-Credential", "AKIAIOSFODNN7EXAMPLE"} {
+			if strings.Contains(refusal.Error(), secret) {
+				t.Errorf("the refusal carries %q out of the body", secret)
+			}
+		}
+	})
+}
+
+// ── the key, and the way out ──────────────────────────────────────────────────
+
+func TestJobKeyIsTheTwoIdsItIsBuiltFrom(t *testing.T) {
+	eventID := uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f")
+	photoID := uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d")
+
+	key := JobKey(eventID, photoID)
+	want := "evt:" + eventID.String() + "/photo:" + photoID.String()
+	if key != want {
+		t.Fatalf("JobKey = %q, want %q", key, want)
+	}
+	// The key this builds is the one the decoder accepts, which is what keeps
+	// the producer and this check from drifting apart.
+	if err := checkJobKey(key); err != nil {
+		t.Errorf("checkJobKey(%q) = %v, want it accepted", key, err)
+	}
+}
+
+func TestEncodeJobRoundTrips(t *testing.T) {
+	eventID := uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f")
+	photoID := uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d")
+	job := Job{
+		SchemaVersion: SchemaVersion,
+		JobKey:        JobKey(eventID, photoID),
+		EventID:       eventID,
+		PhotoID:       photoID,
+		Bucket:        "smartdrive-event-photos",
+		ObjectKey:     "events/" + eventID.String() + "/" + photoID.String() + ".jpg",
+		EnqueuedAt:    1730000000,
+	}
+
+	body, err := EncodeJob(job)
+	if err != nil {
+		t.Fatalf("EncodeJob: %v", err)
+	}
+
+	decoded, err := DecodeJob(body)
+	if err != nil {
+		t.Fatalf("the encoder produced a body the decoder refuses: %v", err)
+	}
+	if !reflect.DeepEqual(job, decoded) {
+		t.Errorf("EncodeJob → DecodeJob = %+v, want %+v", decoded, job)
+	}
+
+	// Exactly the contract's members, no more: an encoded job carrying anything
+	// else would be a message the peer refuses.
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(body, &members); err != nil {
+		t.Fatalf("decode the encoded job: %v", err)
+	}
+	var encoded []string
+	for name := range members {
+		encoded = append(encoded, name)
+	}
+	sort.Strings(encoded)
+	want := append([]string(nil), jobFields...)
+	sort.Strings(want)
+	if !reflect.DeepEqual(encoded, want) {
+		t.Errorf("encoded members = %v, want %v", encoded, want)
+	}
+}
+
+func TestEncodeJobRefusesAJobItWouldNotConsume(t *testing.T) {
+	// A job cannot be published carrying a signed URL: the fetch would go
+	// wherever the URL points, with the credentials the message carried.
+	job := Job{
+		SchemaVersion: SchemaVersion,
+		JobKey:        JobKey(uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"), uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d")),
+		EventID:       uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"),
+		PhotoID:       uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d"),
+		Bucket:        "https://s3.us-west-004.backblazeb2.com/smartdrive-event-photos",
+		ObjectKey:     "events/5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f.jpg",
+		EnqueuedAt:    1730000000,
+	}
+
+	body, err := EncodeJob(job)
+	if err == nil {
+		t.Fatal("EncodeJob published a job carrying a signed URL")
+	}
+	if body != nil {
+		t.Errorf("EncodeJob returned a body alongside its error: %s", body)
+	}
+
+	refusal := mustRefusal(t, err)
+	if refusal.Code != "invalid_message" || refusal.Field != "bucket" {
+		t.Errorf("refusal = %v, want invalid_message on bucket", refusal)
+	}
+}
+
+// ── the fixtures and this module stay in step ─────────────────────────────────
+
+func TestEveryFixtureIsCoveredByThisModule(t *testing.T) {
+	// A fixture nothing reads is a claim nothing checks — and the reverse: a
+	// case naming a file that is not there is a test that never runs.
+	onDisk, err := filepath.Glob(filepath.Join(fixtureDir, "*.json"))
+	if err != nil {
+		t.Fatalf("glob %s: %v", fixtureDir, err)
+	}
+	if len(onDisk) == 0 {
+		t.Fatalf("no fixtures under %s", fixtureDir)
+	}
+
+	covered := make(map[string]bool, len(fixtureCases))
+	for _, tt := range fixtureCases {
+		if covered[tt.file] {
+			t.Errorf("%s is asserted by more than one case", tt.file)
+		}
+		covered[tt.file] = true
+	}
+
+	for _, path := range onDisk {
+		if name := filepath.Base(path); !covered[name] {
+			t.Errorf("%s is on disk but no case reads it", name)
+		}
+	}
+}
