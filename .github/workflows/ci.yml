@@ -109,8 +109,16 @@ jobs:
 
       # Both services: the integration group needs SQS, and the worker's
       # end-to-end test stores the photo it processes in a bucket.
+      #
+      # Pinned to the same minor as docker-compose.test.yml rather than to the
+      # major. The suite works around four measured LocalStack behaviours — it
+      # ignores MessageSystemAttributeNames, resets ApproximateReceiveCount on a
+      # DLQ copy, only redrives on a receive attempt, and enforces its size cap
+      # on the raw body — so running CI on a different minor than the one all of
+      # that was measured against buys nothing and risks a green local run
+      # against a red one here. Move both together, deliberately.
       localstack:
-        image: localstack/localstack:3
+        image: localstack/localstack:3.0
         env:
           SERVICES: sqs,s3
           DEFAULT_REGION: us-east-1
