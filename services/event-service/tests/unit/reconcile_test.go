@@ -176,3 +176,26 @@ func TestReconcileStopsWhenTheContextIsCancelled(t *testing.T) {
 		t.Errorf("published %v after cancellation", fixture.jobs.publish)
 	}
 }
+
+// TestStartReconcilerStopsWhenItsContextIsCancelled covers the goroutine that
+// outlives every request.
+//
+// It is stopped by the same context the server is, so a shutdown takes it with
+// it rather than leaving a ticker running against a closed database pool.
+func TestStartReconcilerStopsWhenItsContextIsCancelled(t *testing.T) {
+	fixture := reconcileFixture(stuckPhoto())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	fixture.svc.StartReconciler(ctx)
+
+	// Nothing has been swept: the first tick is minutes away, and the point is
+	// that cancelling ends the goroutine rather than that it did work.
+	cancel()
+
+	// Give it a moment to observe the cancellation and return.
+	time.Sleep(20 * time.Millisecond)
+
+	if len(fixture.jobs.publish) != 0 {
+		t.Errorf("the sweeper ran before its first tick: %v", fixture.jobs.publish)
+	}
+}

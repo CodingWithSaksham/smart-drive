@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -250,4 +251,128 @@ func TestRefreshSetsAnExpiry(t *testing.T) {
 	if len(keys) != 0 {
 		t.Errorf("the refresh left %d temporary keys behind: %v", len(keys), keys)
 	}
+}
+
+// rotatingServer serves one key set and can be told to serve another, so a test
+// can watch the cache follow a rotation.
+type rotatingServer struct {
+	mu       sync.Mutex
+	document map[string]any
+}
+
+func (s *rotatingServer) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	document := s.document
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(document); err != nil {
+		panic(err)
+	}
+}
+
+func (s *rotatingServer) serve(document map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.document = document
+}
+
+func jwksDocument(kid string, key *rsa.PrivateKey) map[string]any {
+	return map[string]any{
+		"keys": []map[string]string{{
+			"kty": "RSA",
+			"use": "sig",
+			"kid": kid,
+			"alg": "RS256",
+			"N":   base64.RawURLEncoding.EncodeToString(key.PublicKey.N.Bytes()),
+			"E":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.PublicKey.E)).Bytes()),
+		}},
+	}
+}
+
+// TestAKeyMissFetchesOnDemand covers the path a cold start takes.
+//
+// Nothing has refreshed, so the cache is empty and the first lookup fetches
+// rather than refusing: a service whose initial fetch failed would otherwise
+// answer 503 to every request until the next tick, which is up to a full
+// interval away.
+func TestAKeyMissFetchesOnDemand(t *testing.T) {
+	client := newRedis(t)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate a key: %v", err)
+	}
+
+	server := &rotatingServer{}
+	server.serve(jwksDocument("on-demand-kid", key))
+	httpServer := httptest.NewServer(server)
+	t.Cleanup(httpServer.Close)
+
+	const redisKey = "test:auth:jwks:on-demand"
+	t.Cleanup(func() { _ = client.Del(context.Background(), redisKey).Err() })
+
+	// Deliberately no Refresh: this is the cold start.
+	store := service.NewJWKSService(client, redisKey, httpServer.URL, time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	found, err := store.PublicKey(ctx, "on-demand-kid")
+	if err != nil {
+		t.Fatalf("PublicKey on an empty cache: %v", err)
+	}
+	if found.N.BitLen() != 2048 {
+		t.Errorf("modulus is %d bits, want 2048", found.N.BitLen())
+	}
+}
+
+// TestTheCacheFollowsARotation checks the ticker picks up a new key set and that
+// a token signed by the new key then verifies, without a restart.
+func TestTheCacheFollowsARotation(t *testing.T) {
+	client := newRedis(t)
+	first, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate the first key: %v", err)
+	}
+	second, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate the second key: %v", err)
+	}
+
+	server := &rotatingServer{}
+	server.serve(jwksDocument("before-rotation", first))
+	httpServer := httptest.NewServer(server)
+	t.Cleanup(httpServer.Close)
+
+	const redisKey = "test:auth:jwks:rotation"
+	t.Cleanup(func() { _ = client.Del(context.Background(), redisKey).Err() })
+
+	store := service.NewJWKSService(client, redisKey, httpServer.URL, 200*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	store.Start(ctx)
+
+	// The first key arrives on the ticker.
+	waitForKey(t, ctx, store, "before-rotation")
+
+	// The endpoint rotates.
+	server.serve(jwksDocument("after-rotation", second))
+
+	// And the cache follows it, with no restart and no lookup to trigger it.
+	waitForKey(t, ctx, store, "after-rotation")
+}
+
+func waitForKey(t *testing.T, ctx context.Context, store *service.JWKSService, kid string) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := store.PublicKey(ctx, kid); err == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the key %q never appeared in the cache", kid)
 }

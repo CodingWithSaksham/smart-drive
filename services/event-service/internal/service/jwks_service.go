@@ -210,16 +210,18 @@ func (s *JWKSService) PublicKey(ctx context.Context, kid string) (*rsa.PublicKey
 	if err != nil {
 		return nil, err
 	}
-	if len(keys) == 0 {
-		return nil, errNoKeysCached
+
+	if len(keys) > 0 {
+		if encoded, missErr := selectKey(keys, kid); missErr == nil {
+			return parseRSAPublicKey(encoded)
+		}
 	}
 
-	if encoded, missErr := selectKey(keys, kid); missErr == nil {
-		return parseRSAPublicKey(encoded)
-	}
-
-	// The miss may be a rotation rather than a bad token, so refresh once and
-	// look again.
+	// Either the cache is empty or the token named a key it does not hold, and
+	// both are worth one fetch: an empty cache is a cold start whose first fetch
+	// failed, and a miss may be a rotation. Refreshing only on the second would
+	// leave a service that never reached the key endpoint waiting out a whole
+	// interval before it could authenticate anything.
 	//
 	// The lock is what makes that work for everyone who missed at the same
 	// moment: they wait for the refresh instead of each declining it — the floor

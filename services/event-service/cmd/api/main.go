@@ -36,7 +36,13 @@ const shutdownTimeout = 10 * time.Second
 const queueSetupTimeout = 5 * time.Second
 
 func main() {
-	if err := run(); err != nil {
+	// The signal handling lives here rather than in run, so run can be handed a
+	// context by anything — including a test, which otherwise has no way to stop
+	// a wiring path that waits for a signal it cannot send itself.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx); err != nil {
 		log.Fatalf("event service: %v", err)
 	}
 }
@@ -44,7 +50,7 @@ func main() {
 // run owns the whole lifecycle so that every failure returns through main
 // instead of calling os.Exit from the middle of setup — os.Exit skips the
 // deferred closes, leaving the database pool and the Redis client to the OS.
-func run() error {
+func run(ctx context.Context) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -69,9 +75,6 @@ func run() error {
 	}
 	defer func() { _ = redisClient.Close() }()
 	log.Println("connected to PostgreSQL and Redis")
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// Keys load in the background rather than on the boot path. A failure here
 	// leaves the service running and rejecting tokens instead of crash-looping

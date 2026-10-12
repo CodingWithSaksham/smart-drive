@@ -497,6 +497,7 @@ func TestAnUnrecognisedVersionIsEchoedOnlyWhenItIsAVersion(t *testing.T) {
 		{"a sentence", `"a sentence the sender wrote"`, "a string that is not a version", "a sentence the sender wrote"},
 		{"an object", `{"image_base64": "iVBORw0KGgo="}`, "a JSON dict", "iVBORw0KGgo="},
 		{"a list", `[1, 2]`, "a JSON list", ""},
+		{"a bool", `true`, "a JSON bool", ""},
 		{"an integer", `7`, "a JSON number", ""},
 		{"a float", `1.5`, "a JSON number", ""},
 		{"a bool", `true`, "a JSON bool", ""},

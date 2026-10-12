@@ -1,0 +1,650 @@
+package integration_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/repository"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+// The repositories are the layer the service tests cannot reach: they drive
+// fakes, so every query here — the transition guard, the counting subquery, the
+// join behind "my photos", the keyset cursor — was executed by nothing at all
+// before this file. Two of the bugs review found on this branch lived in exactly
+// that gap.
+//
+// They skip without DATABASE_URL, which the compose test profile sets.
+
+// fixture is one event of its own, removed with everything it owns.
+type fixture struct {
+	db     *gorm.DB
+	events *repository.EventRepository
+	photos *repository.PhotoRepository
+	faces  *repository.PhotoFaceRepository
+	event  models.Event
+	owner  uuid.UUID
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+
+	db := testDB(t)
+	owner := uuid.New()
+	event := models.Event{
+		ID:      uuid.New(),
+		OwnerID: owner,
+		Name:    "repo-test-" + uuid.New().String(),
+	}
+	if err := db.Create(&event).Error; err != nil {
+		t.Fatalf("create the event: %v", err)
+	}
+	t.Cleanup(func() {
+		// The cascade takes the photos, their faces and their ledger rows.
+		if err := db.Exec("DELETE FROM events WHERE id = ?", event.ID).Error; err != nil {
+			t.Errorf("clean up event %s: %v", event.ID, err)
+		}
+	})
+
+	return &fixture{
+		db:     db,
+		events: repository.NewEventRepository(db),
+		photos: repository.NewPhotoRepository(db),
+		faces:  repository.NewPhotoFaceRepository(db),
+		event:  event,
+		owner:  owner,
+	}
+}
+
+// photo inserts n photos in one batch, the way an upload batch is created.
+func (f *fixture) photo(t *testing.T, status models.PhotoStatus, n int) []models.Photo {
+	t.Helper()
+
+	photos := make([]models.Photo, 0, n)
+	for range n {
+		id := uuid.New()
+		photos = append(photos, models.Photo{
+			ID:        id,
+			EventID:   f.event.ID,
+			Bucket:    "photo-bucket",
+			ObjectKey: "events/" + f.event.ID.String() + "/" + id.String() + ".jpg",
+			Status:    status,
+		})
+	}
+	if err := f.photos.CreateBatch(context.Background(), photos); err != nil {
+		t.Fatalf("create %d photos: %v", n, err)
+	}
+	return photos
+}
+
+// matches reads a photo's stored faces, best first.
+//
+// It queries the table rather than going through the repository, because that is
+// where the rows live and nothing in the production API lists them: the service
+// returns a photo, and which users are in it is read through the listing's join.
+func (f *fixture) matches(t *testing.T, photoID uuid.UUID) []models.PhotoFace {
+	t.Helper()
+
+	var faces []models.PhotoFace
+	if err := f.db.Where("photo_id = ?", photoID).Order("distance").Find(&faces).Error; err != nil {
+		t.Fatalf("read the matches for %s: %v", photoID, err)
+	}
+	return faces
+}
+
+// ---- EventRepository ----
+
+func TestEventRepositoryRoundTrip(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	found, err := f.events.FindByID(ctx, f.event.ID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if found.Name != f.event.Name || found.OwnerID != f.owner {
+		t.Errorf("read back %+v, want the row that was written", found)
+	}
+
+	t.Run("a missing event is not found", func(t *testing.T) {
+		if _, err := f.events.FindByID(ctx, uuid.New()); !errors.Is(err, interfaces.ErrEventNotFound) {
+			t.Errorf("err = %v, want ErrEventNotFound", err)
+		}
+	})
+}
+
+// TestEventRepositoryCountsPhotos is the test the computed column never had.
+//
+// `photo_count` is not stored; the query computes it. Read with the field tagged
+// `gorm:"-"` it came back as zero for every event — a wrong answer nothing
+// errored on — and only a real database can tell the two apart.
+func TestEventRepositoryCountsPhotos(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	t.Run("no photos is zero", func(t *testing.T) {
+		found, err := f.events.FindByID(ctx, f.event.ID)
+		if err != nil {
+			t.Fatalf("FindByID: %v", err)
+		}
+		if found.PhotoCount != 0 {
+			t.Errorf("photo_count = %d, want 0", found.PhotoCount)
+		}
+	})
+
+	f.photo(t, models.PhotoStatusPending, 3)
+
+	t.Run("the count is the photos that exist", func(t *testing.T) {
+		found, err := f.events.FindByID(ctx, f.event.ID)
+		if err != nil {
+			t.Fatalf("FindByID: %v", err)
+		}
+		if found.PhotoCount != 3 {
+			t.Errorf("photo_count = %d, want 3", found.PhotoCount)
+		}
+	})
+
+	t.Run("the listing carries it too", func(t *testing.T) {
+		events, err := f.events.List(ctx, 100, 0)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		for _, event := range events {
+			if event.ID == f.event.ID && event.PhotoCount != 3 {
+				t.Errorf("listed photo_count = %d, want 3", event.PhotoCount)
+			}
+		}
+	})
+}
+
+func TestEventRepositoryListPages(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// Another event of this test's own, so there is a second page to fetch.
+	another := &models.Event{ID: uuid.New(), OwnerID: uuid.New(), Name: "repo-test-" + uuid.New().String()}
+	if err := f.events.Create(ctx, another); err != nil {
+		t.Fatalf("create the second event: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.db.Exec("DELETE FROM events WHERE id = ?", another.ID).Error; err != nil {
+			t.Errorf("clean up the second event: %v", err)
+		}
+	})
+
+	first, err := f.events.List(ctx, 1, 0)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(first) != 1 {
+		t.Fatalf("a limit of one returned %d rows", len(first))
+	}
+
+	second, err := f.events.List(ctx, 1, 1)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(second) == 1 && second[0].ID == first[0].ID {
+		t.Error("the second page repeated the first page's row")
+	}
+
+	total, err := f.events.Count(ctx)
+	if err != nil {
+		t.Fatalf("Count: %v", err)
+	}
+	if total < 2 {
+		t.Errorf("Count = %d, want at least the two rows this test inserted", total)
+	}
+}
+
+func TestEventRepositoryOwnership(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	owns, err := f.events.OwnsEvent(ctx, f.event.ID, f.owner)
+	if err != nil {
+		t.Fatalf("OwnsEvent: %v", err)
+	}
+	if !owns {
+		t.Error("the owner was not recognised as owning the event")
+	}
+
+	owns, err = f.events.OwnsEvent(ctx, f.event.ID, uuid.New())
+	if err != nil {
+		t.Fatalf("OwnsEvent: %v", err)
+	}
+	if owns {
+		t.Error("a stranger was recognised as owning the event")
+	}
+}
+
+// TestEventRepositoryListsBothObjectsOfAPhoto covers the key a delete has to
+// find and cannot derive: once the rows are gone, thumbnail_key is the only
+// thing that named the thumbnail.
+func TestEventRepositoryListsBothObjectsOfAPhoto(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusUploaded, 1)
+	thumbnailKey := "events/" + f.event.ID.String() + "/thumbnails/" + photos[0].ID.String() + ".jpg"
+	if err := f.photos.SetThumbnail(ctx, photos[0].ID, thumbnailKey); err != nil {
+		t.Fatalf("SetThumbnail: %v", err)
+	}
+
+	refs, err := f.events.ListObjectKeys(ctx, f.event.ID)
+	if err != nil {
+		t.Fatalf("ListObjectKeys: %v", err)
+	}
+	if len(refs) != 2 {
+		t.Fatalf("listed %d objects, want the original and its thumbnail: %+v", len(refs), refs)
+	}
+
+	found := map[string]bool{}
+	for _, ref := range refs {
+		found[ref.Key] = true
+		// The bucket each object was stored against, not the configured one.
+		if ref.Bucket != "photo-bucket" {
+			t.Errorf("object %q came back in bucket %q, want the photo's own", ref.Key, ref.Bucket)
+		}
+	}
+	if !found[photos[0].ObjectKey] || !found[thumbnailKey] {
+		t.Errorf("listed %v, want both %q and %q", found, photos[0].ObjectKey, thumbnailKey)
+	}
+}
+
+func TestEventRepositoryDeleteCascades(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusQueued, 2)
+	if err := f.faces.ReplaceMatches(ctx, photos[0].ID, f.event.ID, []models.Match{{UserID: uuid.New(), Distance: 0.2}}); err != nil {
+		t.Fatalf("ReplaceMatches: %v", err)
+	}
+
+	if err := f.events.Delete(ctx, f.event.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if _, err := f.events.FindByID(ctx, f.event.ID); !errors.Is(err, interfaces.ErrEventNotFound) {
+		t.Errorf("the event survives its own delete: %v", err)
+	}
+	if _, err := f.photos.FindByID(ctx, photos[0].ID); !errors.Is(err, interfaces.ErrPhotoNotFound) {
+		t.Errorf("a photo survives the event delete: %v", err)
+	}
+
+	// The face rows go with it — a foreign key GORM would not have created from
+	// the column alone, and whose absence left orphans no API could reach.
+	var faces int64
+	if err := f.db.Model(&models.PhotoFace{}).Where("photo_id = ?", photos[0].ID).Count(&faces).Error; err != nil {
+		t.Fatalf("count the face rows: %v", err)
+	}
+	if faces != 0 {
+		t.Errorf("%d face rows survived the event delete", faces)
+	}
+
+	t.Run("deleting it twice is a not-found", func(t *testing.T) {
+		if err := f.events.Delete(ctx, f.event.ID); !errors.Is(err, interfaces.ErrEventNotFound) {
+			t.Errorf("err = %v, want ErrEventNotFound", err)
+		}
+	})
+}
+
+// ---- PhotoRepository ----
+
+func TestPhotoRepositoryFinds(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusUploaded, 1)
+	jobKey := "evt:" + f.event.ID.String() + "/photo:" + photos[0].ID.String()
+	if err := f.photos.MarkQueued(ctx, photos[0].ID); err != nil {
+		t.Fatalf("MarkQueued: %v", err)
+	}
+	if err := f.db.Model(&models.Photo{}).Where("id = ?", photos[0].ID).Update("job_key", jobKey).Error; err != nil {
+		t.Fatalf("stamp the job key: %v", err)
+	}
+
+	t.Run("by id", func(t *testing.T) {
+		found, err := f.photos.FindByID(ctx, photos[0].ID)
+		if err != nil {
+			t.Fatalf("FindByID: %v", err)
+		}
+		if found.EventID != f.event.ID {
+			t.Errorf("event = %s, want %s", found.EventID, f.event.ID)
+		}
+	})
+
+	t.Run("by job key", func(t *testing.T) {
+		found, err := f.photos.FindByJobKey(ctx, jobKey)
+		if err != nil {
+			t.Fatalf("FindByJobKey: %v", err)
+		}
+		if found.ID != photos[0].ID {
+			t.Errorf("photo = %s, want %s", found.ID, photos[0].ID)
+		}
+	})
+
+	t.Run("a missing photo is not found", func(t *testing.T) {
+		if _, err := f.photos.FindByID(ctx, uuid.New()); !errors.Is(err, interfaces.ErrPhotoNotFound) {
+			t.Errorf("err = %v, want ErrPhotoNotFound", err)
+		}
+		if _, err := f.photos.FindByJobKey(ctx, "evt:nobody/photo:nobody"); !errors.Is(err, interfaces.ErrPhotoNotFound) {
+			t.Errorf("err = %v, want ErrPhotoNotFound", err)
+		}
+	})
+}
+
+// TestPhotoRepositoryScopesToAUser is the join behind "my photos", and the
+// privacy rule that rests on it: a viewer sees the photos they are in and
+// nothing else.
+func TestPhotoRepositoryScopesToAUser(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusCompleted, 3)
+	me := uuid.New()
+	someoneElse := uuid.New()
+
+	// I am in the first two; someone else is in the last.
+	if err := f.faces.ReplaceMatches(ctx, photos[0].ID, f.event.ID, []models.Match{{UserID: me, Distance: 0.1}}); err != nil {
+		t.Fatalf("ReplaceMatches: %v", err)
+	}
+	if err := f.faces.ReplaceMatches(ctx, photos[1].ID, f.event.ID, []models.Match{{UserID: me, Distance: 0.2}}); err != nil {
+		t.Fatalf("ReplaceMatches: %v", err)
+	}
+	if err := f.faces.ReplaceMatches(ctx, photos[2].ID, f.event.ID, []models.Match{{UserID: someoneElse, Distance: 0.3}}); err != nil {
+		t.Fatalf("ReplaceMatches: %v", err)
+	}
+
+	t.Run("no filter lists the event", func(t *testing.T) {
+		listed, err := f.photos.ListByEvent(ctx, f.event.ID, nil, 100, 0)
+		if err != nil {
+			t.Fatalf("ListByEvent: %v", err)
+		}
+		if len(listed) != 3 {
+			t.Errorf("listed %d photos, want 3", len(listed))
+		}
+	})
+
+	t.Run("a filter lists only that user's photos", func(t *testing.T) {
+		listed, err := f.photos.ListByEvent(ctx, f.event.ID, &me, 100, 0)
+		if err != nil {
+			t.Fatalf("ListByEvent: %v", err)
+		}
+		if len(listed) != 2 {
+			t.Fatalf("listed %d photos, want the 2 this user is in", len(listed))
+		}
+		for _, photo := range listed {
+			if photo.ID == photos[2].ID {
+				t.Error("the listing returned a photo this user is not in")
+			}
+		}
+	})
+
+	t.Run("the count matches the filter it was given", func(t *testing.T) {
+		all, err := f.photos.CountByEvent(ctx, f.event.ID, nil)
+		if err != nil {
+			t.Fatalf("CountByEvent: %v", err)
+		}
+		if all != 3 {
+			t.Errorf("unfiltered count = %d, want 3", all)
+		}
+
+		mine, err := f.photos.CountByEvent(ctx, f.event.ID, &me)
+		if err != nil {
+			t.Fatalf("CountByEvent: %v", err)
+		}
+		if mine != 2 {
+			t.Errorf("filtered count = %d, want 2 — a total for the whole event would leave a client paging forever", mine)
+		}
+	})
+}
+
+// TestPhotoRepositoryCursorPagesABatch is the bug the cursor exists for.
+//
+// A batch is one statement and GORM stamps every row of it with a single
+// timestamp, so a cursor made of the time alone cannot say where one page ended:
+// the client advances to the batch's timestamp and the rows past the first page
+// never satisfy "greater than" it again.
+func TestPhotoRepositoryCursorPagesABatch(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusPending, 5)
+
+	// Every row of the batch shares a timestamp — which is the whole problem.
+	var distinct int64
+	if err := f.db.Model(&models.Photo{}).
+		Where("event_id = ?", f.event.ID).
+		Distinct("updated_at").Count(&distinct).Error; err != nil {
+		t.Fatalf("count distinct timestamps: %v", err)
+	}
+	if distinct != 1 {
+		t.Fatalf("the batch has %d distinct timestamps, so this test is not exercising the case it was written for", distinct)
+	}
+
+	since := time.Now().Add(-time.Hour)
+	after := uuid.Nil
+	seen := map[uuid.UUID]bool{}
+
+	for page := 0; page < len(photos)+1; page++ {
+		rows, err := f.photos.ListChangedSince(ctx, f.event.ID, since, after, 1)
+		if err != nil {
+			t.Fatalf("ListChangedSince: %v", err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		seen[rows[0].ID] = true
+		// The cursor the handler hands back: both halves of the last row.
+		since, after = rows[0].UpdatedAt, rows[0].ID
+	}
+
+	if len(seen) != len(photos) {
+		t.Errorf("paging the batch reached %d of %d photos — a cursor that cannot tell rows apart hides the rest", len(seen), len(photos))
+	}
+	for _, photo := range photos {
+		if !seen[photo.ID] {
+			t.Errorf("photo %s was never returned by the cursor", photo.ID)
+		}
+	}
+}
+
+func TestPhotoRepositoryListStale(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	f.photo(t, models.PhotoStatusUploaded, 2)
+	f.photo(t, models.PhotoStatusQueued, 1)
+
+	t.Run("only the statuses asked for", func(t *testing.T) {
+		stale, err := f.photos.ListStale(ctx, []models.PhotoStatus{models.PhotoStatusUploaded}, time.Now().Add(time.Minute), 100)
+		if err != nil {
+			t.Fatalf("ListStale: %v", err)
+		}
+		for _, photo := range stale {
+			if photo.EventID != f.event.ID {
+				continue
+			}
+			if photo.Status != models.PhotoStatusUploaded {
+				t.Errorf("swept a %s photo, want only uploaded", photo.Status)
+			}
+		}
+	})
+
+	t.Run("nothing is stale before the cut-off", func(t *testing.T) {
+		// The cut-off is what stops the sweeper racing the request that is about
+		// to publish the job itself.
+		stale, err := f.photos.ListStale(ctx, []models.PhotoStatus{models.PhotoStatusUploaded}, time.Now().Add(-time.Hour), 100)
+		if err != nil {
+			t.Fatalf("ListStale: %v", err)
+		}
+		for _, photo := range stale {
+			if photo.EventID == f.event.ID {
+				t.Errorf("photo %s is inside the cut-off but was swept", photo.ID)
+			}
+		}
+	})
+}
+
+// TestPhotoRepositoryTransitionGuard is the state machine, in the place it is
+// actually enforced: the guard lives in the UPDATE's WHERE clause, not in Go.
+func TestPhotoRepositoryTransitionGuard(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	pending := f.photo(t, models.PhotoStatusPending, 1)[0]
+
+	if err := f.photos.MarkUploaded(ctx, pending.ID); err != nil {
+		t.Fatalf("pending -> uploaded: %v", err)
+	}
+	if err := f.photos.MarkQueued(ctx, pending.ID); err != nil {
+		t.Fatalf("uploaded -> queued: %v", err)
+	}
+	if err := f.photos.MarkCompleted(ctx, pending.ID, 2); err != nil {
+		t.Fatalf("queued -> completed: %v", err)
+	}
+
+	completed, err := f.photos.FindByID(ctx, pending.ID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if completed.Status != models.PhotoStatusCompleted {
+		t.Errorf("status = %s, want completed", completed.Status)
+	}
+	if completed.CompletedAt == nil {
+		t.Error("no completion timestamp was recorded")
+	}
+	if completed.FacesDetected != 2 {
+		t.Errorf("faces_detected = %d, want the 2 the result reported", completed.FacesDetected)
+	}
+
+	t.Run("completion is terminal", func(t *testing.T) {
+		// The guarded UPDATE matches nothing and the caller is told, rather than
+		// a read-then-write letting the second writer silently undo the first.
+		if err := f.photos.MarkQueued(ctx, pending.ID); !errors.Is(err, interfaces.ErrIllegalTransition) {
+			t.Errorf("err = %v, want ErrIllegalTransition", err)
+		}
+	})
+
+	t.Run("a missing photo is not-found, not an illegal move", func(t *testing.T) {
+		if err := f.photos.MarkUploaded(ctx, uuid.New()); !errors.Is(err, interfaces.ErrPhotoNotFound) {
+			t.Errorf("err = %v, want ErrPhotoNotFound", err)
+		}
+	})
+
+	t.Run("a failure records its code and keeps the object", func(t *testing.T) {
+		failed := f.photo(t, models.PhotoStatusPending, 1)[0]
+
+		if err := f.photos.MarkFailed(ctx, failed.ID, "unsupported_format"); err != nil {
+			t.Fatalf("MarkFailed: %v", err)
+		}
+
+		found, err := f.photos.FindByID(ctx, failed.ID)
+		if err != nil {
+			t.Fatalf("FindByID: %v", err)
+		}
+		if found.FailureCode != "unsupported_format" {
+			t.Errorf("failure code = %q, want the reason it was given", found.FailureCode)
+		}
+		if found.ObjectKey == "" {
+			t.Error("a failed photo lost its object reference, so the bytes can never be found or cleaned up")
+		}
+	})
+}
+
+func TestPhotoRepositoryCreateBatchOfNothing(t *testing.T) {
+	f := newFixture(t)
+
+	// An empty batch is a no-op rather than an error: the caller has already
+	// refused a batch with no photos, and reaching here means there is nothing
+	// to write.
+	if err := f.photos.CreateBatch(context.Background(), nil); err != nil {
+		t.Errorf("CreateBatch(nil) = %v, want nil", err)
+	}
+}
+
+// ---- PhotoFaceRepository ----
+
+func TestPhotoFaceRepositoryReplacesRatherThanAppends(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusCompleted, 1)
+	photoID := photos[0].ID
+	alice, bob := uuid.New(), uuid.New()
+
+	if err := f.faces.ReplaceMatches(ctx, photoID, f.event.ID, []models.Match{
+		{UserID: alice, Distance: 0.10},
+		{UserID: bob, Distance: 0.40},
+	}); err != nil {
+		t.Fatalf("ReplaceMatches: %v", err)
+	}
+
+	faces := f.matches(t, photoID)
+	if len(faces) != 2 {
+		t.Fatalf("stored %d faces, want 2", len(faces))
+	}
+	// Best first: the list is a ranking by distance, and a consumer that read it
+	// in the other order would invert it.
+	if faces[0].UserID != alice {
+		t.Errorf("the ranking is not by ascending distance: %v", faces)
+	}
+
+	t.Run("a rerun is authoritative", func(t *testing.T) {
+		// Bob is no longer reported, so he must not stay matched from the first
+		// run: a replace, not an append, is what makes a reprocess mean anything.
+		if err := f.faces.ReplaceMatches(ctx, photoID, f.event.ID, []models.Match{{UserID: alice, Distance: 0.12}}); err != nil {
+			t.Fatalf("ReplaceMatches: %v", err)
+		}
+
+		faces := f.matches(t, photoID)
+		if len(faces) != 1 || faces[0].UserID != alice {
+			t.Fatalf("stored %v, want only alice", faces)
+		}
+		if faces[0].Distance != 0.12 {
+			t.Errorf("distance = %v, want the corrected 0.12", faces[0].Distance)
+		}
+	})
+
+	t.Run("an empty result clears the photo", func(t *testing.T) {
+		// "Processed, nothing found" is a completed photo with no matches, and it
+		// has to remove what an earlier run stored.
+		if err := f.faces.ReplaceMatches(ctx, photoID, f.event.ID, nil); err != nil {
+			t.Fatalf("ReplaceMatches: %v", err)
+		}
+
+		faces := f.matches(t, photoID)
+		if len(faces) != 0 {
+			t.Errorf("stored %v, want none", faces)
+		}
+	})
+
+	t.Run("one user named twice does not break the upsert", func(t *testing.T) {
+		// Nothing in the contract forbids it, and a single INSERT cannot touch
+		// one row twice: Postgres refuses the whole statement with "ON CONFLICT
+		// DO UPDATE command cannot affect row a second time". The first sighting
+		// wins, because the list is a ranking.
+		if err := f.faces.ReplaceMatches(ctx, photoID, f.event.ID, []models.Match{
+			{UserID: alice, Distance: 0.10},
+			{UserID: alice, Distance: 0.90},
+		}); err != nil {
+			t.Fatalf("ReplaceMatches with a duplicate user: %v", err)
+		}
+
+		faces := f.matches(t, photoID)
+		if len(faces) != 1 {
+			t.Fatalf("stored %d rows for one user, want 1", len(faces))
+		}
+		if faces[0].Distance != 0.10 {
+			t.Errorf("distance = %v, want the better of the two", faces[0].Distance)
+		}
+	})
+}

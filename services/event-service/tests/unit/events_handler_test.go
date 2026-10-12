@@ -128,17 +128,19 @@ func (f *fakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, proc
 }
 
 type fakeEvents struct {
-	createErr error
-	findErr   error
-	event     *models.Event
-	listErr   error
-	list      []models.Event
-	total     int64
-	owns      bool
-	ownsErr   error
-	keys      []string
-	keysErr   error
-	deleteErr error
+	createErr  error
+	findErr    error
+	event      *models.Event
+	listErr    error
+	countErr   error
+	changedErr error
+	list       []models.Event
+	total      int64
+	owns       bool
+	ownsErr    error
+	keys       []string
+	keysErr    error
+	deleteErr  error
 
 	created     []*models.Event
 	ownerships  int
@@ -173,6 +175,12 @@ func (f *fakeEvents) List(_ context.Context, limit, offset int) ([]models.Event,
 }
 
 func (f *fakeEvents) Count(_ context.Context) (int64, error) {
+	// Its own error field, so a test can fail the count without failing the
+	// page — the listing reads one and then the other, and only a separate
+	// failure tells the two paths apart.
+	if f.countErr != nil {
+		return 0, f.countErr
+	}
 	if f.listErr != nil {
 		return 0, f.listErr
 	}
@@ -205,14 +213,15 @@ func (f *fakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interface
 }
 
 type fakePhotos struct {
-	batchErr  error
-	findErr   error
-	photo     *models.Photo
-	listErr   error
-	list      []models.Photo
-	changed   []models.Photo
-	markErr   error
-	uploadErr error
+	batchErr   error
+	findErr    error
+	photo      *models.Photo
+	listErr    error
+	changedErr error
+	list       []models.Photo
+	changed    []models.Photo
+	markErr    error
+	uploadErr  error
 
 	batches         [][]models.Photo
 	finds           []uuid.UUID
@@ -295,6 +304,9 @@ func (f *fakePhotos) ListByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UU
 
 func (f *fakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time.Time, after uuid.UUID, limit int) ([]models.Photo, error) {
 	f.changedSince, f.changedAfter, f.changedLimit = since, after, limit
+	if f.changedErr != nil {
+		return nil, f.changedErr
+	}
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -365,6 +377,9 @@ type fakeBlobs struct {
 
 	statCalls       int
 	statHadDeadline bool
+	// statSizeOnCall overrides the size a chosen lookup reports, so a test can
+	// have a valid original and an oversized thumbnail beside it.
+	statSizeOnCall func(call int) (int64, bool)
 	// statErrOnCall fails a chosen lookup by its 1-based number, so a test can
 	// have the original resolve and the thumbnail beside it not exist.
 	statErrOnCall func(call int, key string) error
@@ -398,6 +413,11 @@ func (f *fakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []st
 }
 
 func (f *fakeBlobs) PresignDownload(_ context.Context, _, objectKey string, _ time.Duration) (string, error) {
+	// It honours presignErr like PresignUpload does. A double that can only
+	// succeed cannot stand in for code whose whole job is to handle a failure.
+	if f.presignErr != nil {
+		return "", f.presignErr
+	}
 	return "https://storage.test/download/" + objectKey, nil
 }
 
@@ -407,6 +427,11 @@ func (f *fakeBlobs) Stat(ctx context.Context, _, key string) (int64, error) {
 	// an explicit bound one stall would end the sweeper for the process's life.
 	_, f.statHadDeadline = ctx.Deadline()
 	f.statCalls++
+	if f.statSizeOnCall != nil {
+		if size, ok := f.statSizeOnCall(f.statCalls); ok {
+			return size, nil
+		}
+	}
 	if f.statErrOnCall != nil {
 		if err := f.statErrOnCall(f.statCalls, key); err != nil {
 			return 0, err
@@ -810,19 +835,23 @@ func TestCompleteUpload(t *testing.T) {
 	owner := callerID.String()
 
 	tests := []struct {
-		name       string
-		userID     string
-		owns       bool
-		photo      *models.Photo
-		statSize   int64
-		statErr    error
-		prefix     []byte
-		uploadErr  error
-		publishErr error
-		wantStatus int
-		wantCode   string
-		wantReason string
-		wantDelete bool
+		name          string
+		userID        string
+		owns          bool
+		photo         *models.Photo
+		statSize      int64
+		statErr       error
+		prefix        []byte
+		prefixErr     error
+		uploadErr     error
+		publishErr    error
+		thumbnailErr  error
+		thumbnailSize int64
+		deleteErr     error
+		wantStatus    int
+		wantCode      string
+		wantReason    string
+		wantDelete    bool
 		// wantQueued is whether the photo should have reached `queued` — true
 		// when a job was published, false when the publish failed and the photo
 		// is left for the reconciler.
@@ -914,6 +943,61 @@ func TestCompleteUpload(t *testing.T) {
 			wantReason: "not_uploaded",
 		},
 		{
+			// The object is rejected and the cleanup cannot reach the bucket.
+			// The upload is still refused: the object is left behind either way,
+			// and failing the request would only turn a clear rejection into a
+			// 500 the client can do nothing with.
+			name:       "a rejection whose cleanup fails is still a rejection",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			statSize:   1024,
+			prefix:     zipSignature,
+			deleteErr:  errors.New("storage is unreachable"),
+			wantStatus: fiber.StatusUnprocessableEntity,
+			wantCode:   "upload_rejected",
+			wantReason: "unsupported_format",
+			wantDelete: true,
+		},
+		{
+			// A bucket that refuses the lookup is not an absent object. The
+			// object being missing is the client's to correct; the store being
+			// down is ours, and answering 422 would blame the wrong side.
+			name:       "storage refuses the size lookup",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			statErr:    errors.New("connection refused"),
+			prefix:     pngSignature,
+			wantStatus: fiber.StatusInternalServerError,
+			wantCode:   "internal_error",
+		},
+		{
+			name:       "storage refuses the format read",
+			userID:     owner,
+			owns:       true,
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			statSize:   1024,
+			prefix:     pngSignature,
+			prefixErr:  errors.New("connection refused"),
+			wantStatus: fiber.StatusInternalServerError,
+			wantCode:   "internal_error",
+		},
+		{
+			// The object is there and is an image; only the thumbnail could not
+			// be recorded. Nothing was deleted, and the photo is not marked:
+			// the confirmation can simply be retried.
+			name:         "the thumbnail cannot be recorded",
+			userID:       owner,
+			owns:         true,
+			photo:        &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			statSize:     1024,
+			prefix:       pngSignature,
+			thumbnailErr: errors.New("connection refused"),
+			wantStatus:   fiber.StatusInternalServerError,
+			wantCode:     "internal_error",
+		},
+		{
 			// A rejected upload is not a success to report, so the refusal stands
 			// even when the move is retried.
 			name:       "confirming a photo whose upload was rejected is a conflict",
@@ -937,6 +1021,17 @@ func TestCompleteUpload(t *testing.T) {
 			fixture.blobs.statSize = test.statSize
 			fixture.blobs.statErr = test.statErr
 			fixture.blobs.prefix = test.prefix
+			fixture.blobs.prefixErr = test.prefixErr
+			fixture.blobs.deleteErr = test.deleteErr
+			fixture.photos.thumbnailErr = test.thumbnailErr
+			if test.thumbnailSize > 0 {
+				fixture.blobs.statSizeOnCall = func(call int) (int64, bool) {
+					if call == 1 {
+						return test.statSize, true
+					}
+					return test.thumbnailSize, true
+				}
+			}
 			fixture.photos.uploadErr = test.uploadErr
 			fixture.jobs.err = test.publishErr
 
@@ -952,7 +1047,10 @@ func TestCompleteUpload(t *testing.T) {
 				if body.Error != test.wantCode {
 					t.Fatalf("error code = %q, want %q", body.Error, test.wantCode)
 				}
-				if body.Message != test.wantReason {
+				// Asserted only where a case names one: a 500's message is a
+				// constant the handler owns, and pinning every one of them here
+				// would make the text of an internal error a test fixture.
+				if test.wantReason != "" && body.Message != test.wantReason {
 					t.Fatalf("reason = %q, want %q", body.Message, test.wantReason)
 				}
 			} else {
@@ -1038,8 +1136,13 @@ func TestCompleteUpload(t *testing.T) {
 			if len(fixture.photos.failed) != 0 {
 				t.Errorf("a photo was marked failed %v without being rejected", fixture.photos.failed)
 			}
-			if test.wantStatus != fiber.StatusOK && len(fixture.photos.uploaded) != 0 {
-				t.Errorf("a refused upload marked %v uploaded", fixture.photos.uploaded)
+			// A *rejected* upload must not be recorded as uploaded. Keyed on
+			// wantDelete rather than on the status, because not every non-200 is
+			// a rejection: a failure after the bytes validated — the thumbnail
+			// could not be recorded, say — leaves a photo that really is
+			// uploaded, and marking it is correct.
+			if test.wantDelete && len(fixture.photos.uploaded) != 0 {
+				t.Errorf("a rejected upload marked %v uploaded", fixture.photos.uploaded)
 			}
 		})
 	}
@@ -1183,6 +1286,45 @@ func TestStalePhotos(t *testing.T) {
 		}
 	})
 
+	t.Run("a listing that fails is an internal error", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		fixture.photos.listErr = errors.New("connection refused")
+		fixture.photos.changedErr = errors.New("connection refused")
+
+		for _, target := range []string{
+			"/events/" + eventID.String() + "/photos",
+			"/events/" + eventID.String() + "/photos/stale",
+		} {
+			response := send(t, fixture.app, http.MethodGet, target, "")
+			if response.StatusCode != fiber.StatusInternalServerError {
+				t.Fatalf("%s: status = %d, want %d", target, response.StatusCode, fiber.StatusInternalServerError)
+			}
+			if code := errorBody(t, response).Error; code != "internal_error" {
+				t.Fatalf("%s: error code = %q, want internal_error", target, code)
+			}
+			_ = response.Body.Close()
+		}
+	})
+
+	t.Run("a photo whose URL cannot be signed fails the listing", func(t *testing.T) {
+		// A presign is local computation, so an error here is a configuration or
+		// credentials problem — and a client that receives photos it cannot
+		// display has been told something false.
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		photo := models.Photo{ID: uuid.New(), EventID: eventID, ObjectKey: "events/x/a.jpg"}
+		fixture.photos.list = []models.Photo{photo}
+		fixture.photos.changed = []models.Photo{photo}
+		fixture.blobs.presignErr = errors.New("no credentials")
+
+		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos", "")
+		if response.StatusCode != fiber.StatusInternalServerError {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusInternalServerError)
+		}
+		_ = response.Body.Close()
+	})
+
 	t.Run("a since that is not a timestamp is refused", func(t *testing.T) {
 		fixture := newEventsFixture(t, callerID.String())
 		existing(fixture)
@@ -1210,6 +1352,7 @@ func TestDeleteEvent(t *testing.T) {
 		userID      string
 		owns        bool
 		deleteErr   error
+		keysErr     error
 		wantStatus  int
 		wantCode    string
 		wantDeleted bool
@@ -1229,6 +1372,17 @@ func TestDeleteEvent(t *testing.T) {
 			wantCode:   "event_not_found",
 		},
 		{
+			// The keys are read before the rows go, because afterwards nothing
+			// names them. A failure there has to stop the delete rather than
+			// leave objects no row points at.
+			name:       "the object list cannot be read",
+			userID:     callerID.String(),
+			owns:       true,
+			keysErr:    errors.New("connection refused"),
+			wantStatus: fiber.StatusInternalServerError,
+			wantCode:   "internal_error",
+		},
+		{
 			name:      "a storage failure does not resurrect the event",
 			userID:    callerID.String(),
 			owns:      true,
@@ -1246,6 +1400,7 @@ func TestDeleteEvent(t *testing.T) {
 			fixture := newEventsFixture(t, test.userID)
 			fixture.events.owns = test.owns
 			fixture.events.keys = keys
+			fixture.events.keysErr = test.keysErr
 			fixture.blobs.deleteErr = test.deleteErr
 
 			response := send(t, fixture.app, http.MethodDelete, "/events/"+eventID.String(), "")
@@ -1422,4 +1577,164 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusBadRequest)
 		}
 	})
+}
+
+func TestListEvents(t *testing.T) {
+	first := models.Event{ID: uuid.New(), OwnerID: strangerID, Name: "Convocation", PhotoCount: 4}
+	second := models.Event{ID: uuid.New(), OwnerID: strangerID, Name: "Farewell", PhotoCount: 0}
+
+	tests := []struct {
+		name       string
+		target     string
+		listErr    error
+		countErr   error
+		wantStatus int
+		wantCode   string
+		wantLimit  int
+		wantOffset int
+	}{
+		{
+			name:       "a page of events with the total",
+			target:     "/events",
+			wantStatus: fiber.StatusOK,
+			wantLimit:  50,
+			wantOffset: 0,
+		},
+		{
+			name:       "the client's page is passed through",
+			target:     "/events?limit=5&offset=10",
+			wantStatus: fiber.StatusOK,
+			wantLimit:  5,
+			wantOffset: 10,
+		},
+		{
+			// A malformed page is refused rather than ignored: serving the first
+			// page because "limit" arrived as "abc" hides a client bug behind a
+			// response that looks fine.
+			name:       "a limit that is not a number",
+			target:     "/events?limit=abc",
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "a negative offset",
+			target:     "/events?offset=-1",
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
+		{
+			name:       "the repository fails",
+			target:     "/events",
+			listErr:    errors.New("connection refused"),
+			wantStatus: fiber.StatusInternalServerError,
+			wantCode:   "internal_error",
+		},
+		{
+			name:       "the count fails",
+			target:     "/events",
+			countErr:   errors.New("connection refused"),
+			wantStatus: fiber.StatusInternalServerError,
+			wantCode:   "internal_error",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, callerID.String())
+			fixture.events.list = []models.Event{first, second}
+			fixture.events.total = 2
+			fixture.events.listErr = test.listErr
+			fixture.events.countErr = test.countErr
+
+			response := send(t, fixture.app, http.MethodGet, test.target, "")
+
+			if response.StatusCode != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.StatusCode, test.wantStatus)
+			}
+
+			if test.wantStatus != fiber.StatusOK {
+				if code := errorBody(t, response).Error; code != test.wantCode {
+					t.Fatalf("error code = %q, want %q", code, test.wantCode)
+				}
+				return
+			}
+
+			var body struct {
+				Events []models.Event `json:"events"`
+				Total  int64          `json:"total"`
+			}
+			decodeResponse(t, response, &body)
+
+			if len(body.Events) != 2 {
+				t.Errorf("events = %d, want 2", len(body.Events))
+			}
+			// The count of everything, not of this page, so a client can tell
+			// whether another page exists.
+			if body.Total != 2 {
+				t.Errorf("total = %d, want 2", body.Total)
+			}
+			if fixture.events.lastListLim != test.wantLimit || fixture.events.lastListOff != test.wantOffset {
+				t.Errorf("the repository was asked for limit=%d offset=%d, want %d/%d",
+					fixture.events.lastListLim, fixture.events.lastListOff, test.wantLimit, test.wantOffset)
+			}
+		})
+	}
+}
+
+func TestGetEvent(t *testing.T) {
+	eventID := uuid.New()
+
+	tests := []struct {
+		name       string
+		event      *models.Event
+		findErr    error
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "an event any authenticated caller may read",
+			event:      &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation", PhotoCount: 7},
+			wantStatus: fiber.StatusOK,
+		},
+		{
+			// The owner is not the caller, and it is still readable: an event is
+			// viewable by anyone signed in, and only its owner may change it.
+			name:       "a missing event",
+			wantStatus: fiber.StatusNotFound,
+			wantCode:   "event_not_found",
+		},
+		{
+			name:       "the repository fails",
+			findErr:    errors.New("connection refused"),
+			wantStatus: fiber.StatusInternalServerError,
+			wantCode:   "internal_error",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newEventsFixture(t, callerID.String())
+			fixture.events.event = test.event
+			fixture.events.findErr = test.findErr
+
+			response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String(), "")
+
+			if response.StatusCode != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.StatusCode, test.wantStatus)
+			}
+
+			if test.wantStatus != fiber.StatusOK {
+				if code := errorBody(t, response).Error; code != test.wantCode {
+					t.Fatalf("error code = %q, want %q", code, test.wantCode)
+				}
+				return
+			}
+
+			var event models.Event
+			decodeResponse(t, response, &event)
+			if event.ID != test.event.ID || event.PhotoCount != test.event.PhotoCount {
+				t.Errorf("read back %+v, want %+v", event, test.event)
+			}
+		})
+	}
 }

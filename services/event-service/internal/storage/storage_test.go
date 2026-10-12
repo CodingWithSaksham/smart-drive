@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/http"
@@ -42,6 +43,14 @@ func newFakeS3(objects map[string][]byte) *fakeS3 {
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	// The batch delete addresses the bucket rather than an object — POST
+	// /{bucket}?delete with an XML body — so it is handled before the key is cut
+	// out of the path, which such a request does not have.
+	if r.Method == http.MethodPost && strings.TrimSuffix(r.URL.Path, "/") == "/"+testBucket {
+		f.serveBatchDelete(w, r)
+		return
+	}
 
 	key, ok := strings.CutPrefix(r.URL.Path, "/"+testBucket+"/")
 	if !ok {
@@ -95,6 +104,44 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// serveBatchDelete answers DeleteObjects, whose request and response are both
+// XML — a different shape from the single-object DELETE the switch handles.
+func (f *fakeS3) serveBatchDelete(w http.ResponseWriter, r *http.Request) {
+	if _, ok := r.URL.Query()["delete"]; !ok {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	var request struct {
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+	if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	type deleted struct {
+		Key string `xml:"Key"`
+	}
+	result := struct {
+		XMLName xml.Name  `xml:"DeleteResult"`
+		Deleted []deleted `xml:"Deleted"`
+	}{}
+	for _, object := range request.Objects {
+		f.deleted = append(f.deleted, object.Key)
+		// A key that is not there is still a success: that is what makes a
+		// retried cleanup safe.
+		delete(f.objects, object.Key)
+		result.Deleted = append(result.Deleted, deleted{Key: object.Key})
+	}
+
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	_ = xml.NewEncoder(w).Encode(result)
 }
 
 func (f *fakeS3) lastRange() string {
@@ -357,6 +404,42 @@ func newStoreWithServer(t *testing.T, objects map[string][]byte) (*Store, *fakeS
 	httpServer := httptest.NewServer(server)
 	t.Cleanup(httpServer.Close)
 	return newTestStore(t, httpServer.URL), server
+}
+
+func TestDeleteMany(t *testing.T) {
+	store, server := newStoreWithServer(t, fakeS3Objects(testKey, []byte("junk")))
+
+	// One key that exists and one that does not. The second is not an error:
+	// the store answers success for a key it does not hold, which is what makes
+	// a retried cleanup safe rather than something to special-case.
+	absent := "events/nobody/absent.jpg"
+	if err := store.DeleteMany(context.Background(), testBucket, []string{testKey, absent}); err != nil {
+		t.Fatalf("DeleteMany: %v", err)
+	}
+
+	deleted := server.deletedKeys()
+	if len(deleted) != 2 {
+		t.Fatalf("deleted %v, want both keys", deleted)
+	}
+	found := map[string]bool{}
+	for _, key := range deleted {
+		found[key] = true
+	}
+	if !found[testKey] || !found[absent] {
+		t.Errorf("deleted %v, want %q and %q", deleted, testKey, absent)
+	}
+}
+
+func TestDeleteManyOfNothing(t *testing.T) {
+	store, server := newStoreWithServer(t, fakeS3Objects(testKey, []byte("junk")))
+
+	// No keys is no request: an event with no photos must not spend one.
+	if err := store.DeleteMany(context.Background(), testBucket, nil); err != nil {
+		t.Errorf("DeleteMany(nil) = %v, want nil", err)
+	}
+	if got := server.deletedKeys(); len(got) != 0 {
+		t.Errorf("an empty batch deleted %v", got)
+	}
 }
 
 func fakeS3Objects(key string, body []byte) map[string][]byte {
