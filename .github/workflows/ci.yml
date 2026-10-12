@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # fix-model is listed so this branch keeps a CI trigger of its own: the
+    # workflow that used to cover it was folded into this file.
+    branches: [main, fix-model]
   pull_request:
   workflow_dispatch:
 
@@ -82,3 +84,124 @@ jobs:
         run: |
           uv run --frozen --no-sync pytest tests/ \
             -n 4 --dist=loadscope --timeout=60 --no-cov
+
+  face-recognition:
+    name: face-recognition (pytest suite)
+    runs-on: ubuntu-latest
+    # dlib has no wheel: it compiles from its sdist, which is most of this job.
+    # The model job measures that compile at ~6m.
+    timeout-minutes: 30
+    services:
+      # The DSN in tests/conftest.py is psycopg's, and it names this database:
+      # postgresql+psycopg://smartdrive:smartdrive@localhost:5432/smartdrive
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: smartdrive
+          POSTGRES_PASSWORD: smartdrive
+          POSTGRES_DB: smartdrive
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U smartdrive -d smartdrive"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+      # Both services: the integration group needs SQS, and the worker's
+      # end-to-end test stores the photo it processes in a bucket.
+      localstack:
+        image: localstack/localstack:3
+        env:
+          SERVICES: sqs,s3
+          DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+        ports: ["4566:4566"]
+        options: >-
+          --health-cmd "curl -sf http://localhost:4566/_localstack/health"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: services/face-recognition/uv.lock
+
+      # What the dlib build needs, mirroring the Dockerfile's builder stage:
+      # cmake and a compiler for the sdist, BLAS/LAPACK headers and libX11,
+      # which its GUI sources link whether or not anything opens a window. git
+      # is here because pyproject sources face_recognition_models from a git
+      # URL, and libpq5 because it takes psycopg's pure-Python implementation,
+      # which loads libpq with ctypes at runtime.
+      - name: Install the dlib toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git liblapack-dev libopenblas-dev libpq5 libx11-dev
+
+      # The whole lock, dlib included — the smoke group and the worker's
+      # end-to-end test run the real model. face_recognition_models comes from
+      # its git source and imports pkg_resources, which is why pyproject pins
+      # setuptools<81 alongside it; syncing the whole group set keeps both.
+      - name: Install dependencies
+        working-directory: services/face-recognition
+        run: uv sync --frozen --all-groups
+
+      # The two queues and the bucket are the names tests/conftest.py points
+      # the suite at. Creating them is idempotent, so a re-run of the job is
+      # not a failure.
+      - name: Create the queues and the bucket in LocalStack
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: us-east-1
+          ENDPOINT_URL: http://localhost:4566
+        run: |
+          aws --endpoint-url "$ENDPOINT_URL" sqs create-queue --queue-name job-queue
+          aws --endpoint-url "$ENDPOINT_URL" sqs create-queue --queue-name results-queue
+          aws --endpoint-url "$ENDPOINT_URL" s3 mb s3://my-bucket
+
+      # No environment is set for these steps on purpose: tests/conftest.py
+      # writes every required setting — the psycopg DSN, both queue URLs and
+      # the endpoint, the B2-shaped storage values, S3_ALLOWED_BUCKETS and the
+      # auth pair — before the first test module imports the service,
+      # overwriting whatever the shell holds. A job that repeated a subset here
+      # would drift from it, and the missing half fails at collection, not at
+      # the test that needs it.
+      #
+      # The three groups the markers select. Unit tests double every
+      # collaborator; the integration group runs the migration against the
+      # database above and the consumer against LocalStack; the smoke group
+      # loads dlib's real weights and runs them over tests/data/sample_face.jpg.
+      - name: pytest (unit)
+        working-directory: services/face-recognition
+        run: uv run --frozen --no-sync pytest tests/ -m unit
+
+      - name: pytest (integration)
+        working-directory: services/face-recognition
+        run: uv run --frozen --no-sync pytest tests/ -m integration
+
+      - name: pytest (smoke — the real dlib model)
+        working-directory: services/face-recognition
+        run: uv run --frozen --no-sync pytest tests/ -m smoke
+
+      # Selecting by marker means a module carrying no marker runs in none of
+      # the three steps above, and nothing else would say so. pytest exits 5
+      # when no test is collected: that is the pass, and any other exit code
+      # means tests exist that no group selects.
+      - name: Check every test belongs to a group
+        working-directory: services/face-recognition
+        run: |
+          set +e
+          uv run --frozen --no-sync pytest tests/ --collect-only -q --no-cov \
+            -m "not unit and not integration and not smoke"
+          status=$?
+          set -e
+          if [ "$status" -ne 5 ]; then
+            echo "::error::tests collected that no marker group selects"
+            exit 1
+          fi
