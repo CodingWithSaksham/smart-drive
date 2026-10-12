@@ -708,6 +708,57 @@ def test_a_log_call_whose_arguments_do_not_fit_its_message_still_makes_a_bounded
     assert "TypeError" in payload["message"]
 
 
+def test_the_fallback_a_message_that_will_not_render_takes_is_bounded_too() -> None:
+    """The path that names the caller's own text has to be cut where it is built.
+
+    A message that cannot be rendered is reported by naming the format string —
+    and a format string is caller text too, as long as its caller likes. That
+    fallback is the one place this module copies a message it did not render, so
+    it is the one place the bound has to be applied by hand; without it, the path
+    written to replace an unbounded message becomes an unbounded message.
+    """
+    message = "k" * 200_000 + "%d"  # renders nothing: %d against a str argument
+    record = logging.getLogger("indexer.sqs").makeRecord(
+        "indexer.sqs", logging.WARNING, __file__, 1, message, ("abc",), None
+    )
+
+    line = observability.format_record(record)
+    payload = json.loads(line)
+
+    assert "k" * 200_000 not in line
+    assert len(line) < observability.MAX_MESSAGE_IN_LOG + 1_000
+    # The positive control: the record was not dropped, and the reader is told
+    # which call it was — as much of it as a line may carry.
+    assert payload["message"].startswith("<a message that could not be rendered: TypeError>")
+    assert "kkk" in payload["message"]
+
+
+def test_a_value_that_lies_about_its_own_length_is_cut_anyway() -> None:
+    """``len`` belongs to the caller when the caller is a subclass, so ``str`` comes first.
+
+    The cut decides with ``len`` and cuts by slicing, and a ``str`` subclass
+    answers ``len`` with whatever it likes — one, measured — which makes a
+    200,000-character field look like a short one and leaves it whole in the
+    line. This is the conversion the label bound already uses, for the same
+    reason: the text this service writes is its own, and no class of a caller's
+    gets to decide how much of it there is.
+    """
+
+    class Short(str):
+        def __len__(self) -> int:
+            return 1
+
+    lying = Short("k" * 200_000)
+    record = logging.getLogger("indexer.sqs").makeRecord(
+        "indexer.sqs", logging.INFO, __file__, 1, "a job", None, None, extra={"job_key": lying}
+    )
+
+    line = observability.format_record(record)
+
+    assert json.loads(line)["job_key"] == "k" * observability.MAX_CORRELATION_IN_LOG + "..."
+    assert len(line) < 300
+
+
 def test_the_handlers_own_failure_path_does_not_print_what_it_was_writing(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

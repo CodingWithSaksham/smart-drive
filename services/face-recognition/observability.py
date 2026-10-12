@@ -18,8 +18,9 @@ closed set of fields — the level, the logger, the message, the correlation and
 the stage — and nothing else: an ``extra`` a caller attached is not rendered, and
 an exception is named by its type rather than printed, because an exception's own
 text is where a credential, a host name or a signed URL lives. The message itself
-is cut at :data:`MAX_MESSAGE_IN_LOG`, which is the last place a body-sized string
-can still be stopped.
+is cut at :data:`MAX_MESSAGE_IN_LOG` on every path it can take — the one that
+renders and the fallback a call that cannot render leaves — which is the last
+place a body-sized string can still be stopped.
 
 **Nothing here is installed by hand.** The record factory is set when this module
 is imported, so a process gets it by importing anything that logs about a job —
@@ -163,10 +164,18 @@ _BASE_RECORD_FACTORY = logging.getLogRecordFactory()
 
 
 def _bounded(value: str) -> str:
-    """``value``, cut at :data:`MAX_CORRELATION_IN_LOG` and marked when it was cut."""
-    if len(value) <= MAX_CORRELATION_IN_LOG:
-        return value
-    return f"{value[:MAX_CORRELATION_IN_LOG]}..."
+    """``value``, cut at :data:`MAX_CORRELATION_IN_LOG` and marked when it was cut.
+
+    ``str`` first, because the measurement and the cut would otherwise be the
+    caller's: a ``str`` subclass answers ``len`` with whatever it likes — one,
+    measured — and a 200,000-character field would look short and stay whole.
+    The conversion is what makes the text this service's own, which is the same
+    thing :func:`failure_category` does to a label value and for the same reason.
+    """
+    text = str(value)
+    if len(text) <= MAX_CORRELATION_IN_LOG:
+        return text
+    return f"{text[:MAX_CORRELATION_IN_LOG]}..."
 
 
 def _stamped(*args: Any, **kwargs: Any) -> logging.LogRecord:
@@ -214,12 +223,15 @@ def _message_of(record: logging.LogRecord) -> str:
     this module cannot police: the handler's error path, which prints the
     record's ``msg`` and ``args`` exactly as the caller wrote them. So the
     message is rendered defensively, and a call nobody can render becomes a line
-    naming the format string — which is short, and is what finds the call.
+    naming the format string — cut like every other line, because a format string
+    is caller text too and this is the one path where the bound is applied by
+    hand rather than by rendering.
     """
     try:
         rendered = record.getMessage()
     except Exception as exc:
-        return f"<a message that could not be rendered: {type(exc).__name__}> {record.msg!r}"
+        unrendered = f"<a message that could not be rendered: {type(exc).__name__}> {record.msg!r}"
+        return unrendered[:MAX_MESSAGE_IN_LOG]
     return rendered[:MAX_MESSAGE_IN_LOG]
 
 
