@@ -87,13 +87,3 @@ func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, event
 		}).Create(&rows).Error
 	})
 }
-
-// ListByPhoto returns a photo's matches, best (lowest distance) first.
-func (r *PhotoFaceRepository) ListByPhoto(ctx context.Context, photoID uuid.UUID) ([]models.PhotoFace, error) {
-	faces := make([]models.PhotoFace, 0)
-	err := r.db.WithContext(ctx).
-		Where("photo_id = ?", photoID).
-		Order("distance").
-		Find(&faces).Error
-	return faces, err
-}

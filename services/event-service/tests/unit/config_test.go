@@ -26,7 +26,6 @@ var envVars = []string{
 	"B2_BUCKET",
 	"B2_ACCESS_KEY_ID",
 	"B2_SECRET_ACCESS_KEY",
-	"S3_ALLOWED_BUCKETS",
 	"MAX_IMAGE_SIZE_MB",
 	"UPLOAD_URL_TTL",
 	"MAX_UPLOAD_BATCH",
@@ -161,16 +160,6 @@ func TestLoadOverrides(t *testing.T) {
 			t.Errorf("%s = %v, want %v", check.name, check.got, check.want)
 		}
 	}
-
-	wantBuckets := []string{"smartdrive-event-photos", "smartdrive-thumbnails"}
-	if len(cfg.AllowedBuckets) != len(wantBuckets) {
-		t.Fatalf("AllowedBuckets = %v, want %v", cfg.AllowedBuckets, wantBuckets)
-	}
-	for i, want := range wantBuckets {
-		if cfg.AllowedBuckets[i] != want {
-			t.Errorf("AllowedBuckets[%d] = %q, want %q", i, cfg.AllowedBuckets[i], want)
-		}
-	}
 }
 
 func TestLoadErrors(t *testing.T) {
@@ -218,24 +207,6 @@ func TestLoadErrors(t *testing.T) {
 			name:      "missing B2_BUCKET",
 			overrides: map[string]string{"B2_BUCKET": ""},
 			wantErr:   "B2_BUCKET",
-		},
-		{
-			name:      "missing S3_ALLOWED_BUCKETS",
-			overrides: map[string]string{"S3_ALLOWED_BUCKETS": ""},
-			wantErr:   "S3_ALLOWED_BUCKETS",
-		},
-		{
-			name:      "S3_ALLOWED_BUCKETS is not JSON",
-			overrides: map[string]string{"S3_ALLOWED_BUCKETS": "smartdrive-event-photos"},
-			wantErr:   "S3_ALLOWED_BUCKETS",
-		},
-		{
-			// Uploading to a bucket we then refuse to read would accept every
-			// upload and fail it at the format check, which reads as a broken
-			// image rather than a broken deployment.
-			name:      "B2_BUCKET is not in the allow-list",
-			overrides: map[string]string{"S3_ALLOWED_BUCKETS": `["some-other-bucket"]`},
-			wantErr:   "S3_ALLOWED_BUCKETS",
 		},
 		{
 			name:      "MAX_IMAGE_SIZE_MB is not a number",

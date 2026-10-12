@@ -28,38 +28,15 @@ const (
 	reconcileBatch = 100
 )
 
-// ReconcileSettings are the sweeper's bounds, and exist so a test can describe a
-// pass without waiting out a real interval.
-type ReconcileSettings struct {
-	Interval  time.Duration
-	MinAge    time.Duration
-	BatchSize int
-}
-
-func (s ReconcileSettings) withDefaults() ReconcileSettings {
-	if s.Interval <= 0 {
-		s.Interval = reconcileInterval
-	}
-	if s.MinAge <= 0 {
-		s.MinAge = reconcileMinAge
-	}
-	if s.BatchSize <= 0 {
-		s.BatchSize = reconcileBatch
-	}
-	return s
-}
-
 // StartReconciler sweeps until ctx is cancelled.
 //
 // It runs on its own goroutine and never returns an error to a request: a sweep
 // that fails is a log line and the next tick, because the alternative — stopping
 // the sweeper for the life of the process over one bad pass — is how a temporary
 // failure becomes a permanent one.
-func (s *EventService) StartReconciler(ctx context.Context, settings ReconcileSettings) {
-	settings = settings.withDefaults()
-
+func (s *EventService) StartReconciler(ctx context.Context) {
 	go func() {
-		ticker := time.NewTicker(settings.Interval)
+		ticker := time.NewTicker(reconcileInterval)
 		defer ticker.Stop()
 
 		for {
@@ -67,7 +44,7 @@ func (s *EventService) StartReconciler(ctx context.Context, settings ReconcileSe
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				recovered, err := s.ReconcileOnce(ctx, settings)
+				recovered, err := s.ReconcileOnce(ctx)
 				switch {
 				case err != nil:
 					log.Printf("reconcile: pass failed: %v", err)
@@ -92,13 +69,11 @@ func (s *EventService) StartReconciler(ctx context.Context, settings ReconcileSe
 // job key it has already recorded, so a second copy of the same job produces no
 // second result. That is a property of the contract rather than an omission
 // here, and pretending otherwise would spend requests to no effect.
-func (s *EventService) ReconcileOnce(ctx context.Context, settings ReconcileSettings) (int, error) {
-	settings = settings.withDefaults()
-
+func (s *EventService) ReconcileOnce(ctx context.Context) (int, error) {
 	stuck, err := s.photos.ListStale(ctx,
 		[]models.PhotoStatus{models.PhotoStatusUploaded},
-		time.Now().Add(-settings.MinAge),
-		settings.BatchSize)
+		time.Now().Add(-reconcileMinAge),
+		reconcileBatch)
 	if err != nil {
 		return 0, fmt.Errorf("list photos awaiting a job: %w", err)
 	}

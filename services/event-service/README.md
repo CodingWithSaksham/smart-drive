@@ -74,7 +74,10 @@ to someone else is itself a disclosure.
 
 ```jsonc
 // POST /api/v1/events/{eventID}/uploads
-{"photos": [{"size_bytes": 5242880}, {"size_bytes": 4194304}]}
+{"photos": [
+  {"size_bytes": 5242880},
+  {"size_bytes": 4194304, "thumbnail_size_bytes": 81920}
+]}
 ```
 
 One entry per photo. **The size is required** because the upload is a presigned PUT: Backblaze B2 does
@@ -82,8 +85,15 @@ not support browser uploads to a presigned POST, and a PUT carries no policy doc
 length is signed into the URL instead — it is the only bound enforced before the bytes land. The size
 is checked again against the object that actually arrives.
 
-The response carries one `{photo_id, object_key, upload:{url, method, headers}}` per photo. Send the
-bytes with exactly that method and those headers; they are part of the signature.
+The response carries one `{photo_id, object_key, upload:{url, method, headers}}` per photo — plus a
+`thumbnail` and `thumbnail_key` for any photo that declared a thumbnail size. Send the bytes with
+exactly that method and those headers; they are part of the signature.
+
+`thumbnail_size_bytes` is optional and is the client's call: it already holds a decoded image after
+converting a HEIC, so a downscaled copy is nearly free to produce there and it is what keeps a grid
+view from downloading full-size photos. A photo without one is complete and lists against its
+original. The thumbnail's key is derived from the photo's ids, never supplied — a key a client picks
+is what lets one upload overwrite another photo's object.
 
 ### Accepted formats
 
@@ -112,8 +122,8 @@ after that using calendar versions. `4` resolves to the last release that starts
 Bumping to `latest`, `stable` or any `2026.x` tag means passing a token in, or the container exits at
 startup and every presigned URL points at nothing.
 
-Copy `.env.example` to `.env` for the full variable list. Six are required and the service refuses
-to start without them: `DATABASE_URL`, `JWKS_URL`, `B2_BUCKET`, `S3_ALLOWED_BUCKETS`,
+Copy `.env.example` to `.env` for the full variable list. Five are required and the service refuses
+to start without them: `DATABASE_URL`, `JWKS_URL`, `B2_BUCKET`,
 `SQS_JOB_QUEUE_URL` and `SQS_RESULTS_QUEUE_URL`.
 
 ### Schema

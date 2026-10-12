@@ -52,7 +52,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
@@ -86,12 +85,10 @@ const fallbackCode = "invalid_message"
 // environment so the package stays testable and the config layer stays the only
 // place that reads env vars.
 type Settings struct {
-	Endpoint          string // SQS_ENDPOINT_URL; empty means the AWS default chain
-	Region            string // SQS_REGION
-	JobQueueURL       string // SQS_JOB_QUEUE_URL
-	ResultsQueueURL   string // SQS_RESULTS_QUEUE_URL
-	AccessKeyID       string // empty means the SDK credential chain (LocalStack/tests)
-	SecretAccessKey   string
+	Endpoint          string        // SQS_ENDPOINT_URL; empty means the AWS default chain
+	Region            string        // SQS_REGION
+	JobQueueURL       string        // SQS_JOB_QUEUE_URL
+	ResultsQueueURL   string        // SQS_RESULTS_QUEUE_URL
 	WaitTimeSeconds   int           // 1..20 — long polling
 	VisibilityTimeout time.Duration // how long a received message stays hidden
 }
@@ -162,7 +159,6 @@ type Client struct {
 	api             sqsAPI
 	jobQueueURL     string
 	resultsQueueURL string
-	maxMessages     int32
 	waitTimeSeconds int32
 	visibility      int32
 
@@ -186,7 +182,7 @@ treated as the last one.
 Args:
 
 	ctx (context.Context): Context for the AWS config load and the policy read
-	settings (Settings): Endpoints, queue URLs, credentials and receive tuning
+	settings (Settings): Endpoints, queue URLs and receive tuning
 
 Returns:
 
@@ -198,13 +194,10 @@ func New(ctx context.Context, settings Settings) (*Client, error) {
 		return nil, err
 	}
 
-	loadOptions := []func(*config.LoadOptions) error{config.WithRegion(settings.Region)}
-	if settings.AccessKeyID != "" {
-		loadOptions = append(loadOptions, config.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(settings.AccessKeyID, settings.SecretAccessKey, "")))
-	}
-
-	cfg, err := config.LoadDefaultConfig(ctx, loadOptions...)
+	// The credential chain alone: deployment supplies credentials the standard
+	// way, and local development reaches LocalStack through the same AWS_*
+	// variables every other SDK client here uses.
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(settings.Region))
 	if err != nil {
 		return nil, fmt.Errorf("queue: load AWS config: %w", err)
 	}
@@ -615,23 +608,13 @@ func outcomeOf(err error) string {
 		}
 		return "permanent_error"
 	default:
-		return fmt.Sprintf("%T", rootCause(err))
-	}
-}
-
-// rootCause unwraps to the error at the bottom of the chain.
-//
-// The type of the error the handler returned is *fmt.wrapError for everything
-// this service builds with fmt.Errorf("%w", ...) — one word for a database that
-// is down, object storage that is unreachable and a key store that refused, on
-// the line an operator is meant to read the dependency off.
-func rootCause(err error) error {
-	for {
-		next := errors.Unwrap(err)
-		if next == nil {
-			return err
+		// The deepest cause, not the wrapper: fmt.Errorf("%w", ...) makes every
+		// error this service builds a *fmt.wrapError, which names no dependency
+		// at all — on the line an operator is meant to read it off.
+		for errors.Unwrap(err) != nil {
+			err = errors.Unwrap(err)
 		}
-		err = next
+		return fmt.Sprintf("%T", err)
 	}
 }
 

@@ -86,7 +86,6 @@ func run() error {
 		Bucket:          cfg.B2Bucket,
 		AccessKeyID:     cfg.B2AccessKeyID,
 		SecretAccessKey: cfg.B2SecretAccessKey,
-		AllowedBuckets:  cfg.AllowedBuckets,
 		UploadURLTTL:    cfg.UploadURLTTL,
 		MaxUploadBytes:  int64(cfg.MaxImageSizeMB) << 20,
 	})
@@ -140,6 +139,11 @@ func run() error {
 	app.Use(logger.New(logger.Config{
 		Format: "[${time}] ${requestid} ${status} - ${method} ${path} (${latency})\n",
 	}))
+	// Before the routes that need a token: a preflight carries no Authorization
+	// header, so the CORS handler answers it and stops the chain. Registered
+	// after the JWT middleware, every preflight would be refused as
+	// unauthenticated and the browser would report a CORS error instead.
+	app.Use(middleware.ConfigureCORS(cfg.FrontendURL))
 
 	// The results consumer runs for the life of the process. The queue owns the
 	// decision to acknowledge a message and everything about redelivery, so the
@@ -157,7 +161,7 @@ func run() error {
 	// The sweeper recovers what the confirmation path can lose without losing the
 	// photo: a publish that failed leaves the row `uploaded`, and this is the only
 	// thing that comes back for it.
-	eventService.StartReconciler(ctx, service.ReconcileSettings{})
+	eventService.StartReconciler(ctx)
 
 	healthHandler := handlers.NewHealthHandler(cfg.ServiceName, handlers.HealthProbes{
 		Database: handlers.PostgresProbe(db),

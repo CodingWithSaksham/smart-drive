@@ -55,17 +55,12 @@ func (s PhotoStatus) CanTransitionTo(next PhotoStatus) bool {
 		return next == PhotoStatusQueued || next == PhotoStatusCompleted || next == PhotoStatusFailed
 	case PhotoStatusQueued:
 		return next == PhotoStatusCompleted || next == PhotoStatusFailed
-	case PhotoStatusFailed:
-		// Reconciliation may retry a failed photo; completion may not be undone.
-		return next == PhotoStatusQueued
+	// A failed photo is terminal here. The reconciler sweeps photos that were
+	// never queued, not ones that ran and failed: retrying those would need a
+	// decision about how many times, which nothing has made.
 	default:
 		return false
 	}
-}
-
-// Terminal reports whether the status is an end state.
-func (s PhotoStatus) Terminal() bool {
-	return s == PhotoStatusCompleted || s == PhotoStatusFailed
 }
 
 // AllStatuses lists every lifecycle state.

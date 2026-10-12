@@ -140,7 +140,6 @@ func newTestStore(t *testing.T, endpoint string) *Store {
 		Bucket:          testBucket,
 		AccessKeyID:     "test-access-key",
 		SecretAccessKey: "test-secret-key",
-		AllowedBuckets:  []string{testBucket},
 		UploadURLTTL:    15 * time.Minute,
 		MaxUploadBytes:  10 << 20,
 	})
@@ -176,29 +175,6 @@ func TestNewValidatesSettings(t *testing.T) {
 			tt.mutate(&settings)
 			if _, err := New(context.Background(), settings); (err != nil) != tt.wantErr {
 				t.Fatalf("New() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestAllowedBucket(t *testing.T) {
-	tests := []struct {
-		name    string
-		allowed []string
-		bucket  string
-		want    bool
-	}{
-		{"allowed", []string{"a", "b"}, "b", true},
-		{"disallowed", []string{"a", "b"}, "c", false},
-		{"empty allow-list denies everything", nil, "a", false},
-		{"empty name never allowed", []string{"a"}, "", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			store := &Store{allowedBuckets: tt.allowed}
-			if got := store.AllowedBucket(tt.bucket); got != tt.want {
-				t.Fatalf("AllowedBucket(%q) = %v, want %v", tt.bucket, got, tt.want)
 			}
 		})
 	}

@@ -79,10 +79,6 @@ func (f *fakeFaces) ReplaceMatches(_ context.Context, photoID, eventID uuid.UUID
 	return nil
 }
 
-func (f *fakeFaces) ListByPhoto(_ context.Context, _ uuid.UUID) ([]models.PhotoFace, error) {
-	return nil, nil
-}
-
 // fakeResults is the delivery ledger: it keeps one timestamp per job key, which
 // is exactly the rule the real one enforces in SQL.
 type fakeResults struct {
@@ -220,6 +216,8 @@ type fakePhotos struct {
 	completed       []uuid.UUID
 	facesDetected   int
 	queued          []uuid.UUID
+	thumbnailErr    error
+	thumbnails      map[uuid.UUID]string
 
 	// the reconciler's work queue
 	stale         []models.Photo
@@ -294,6 +292,17 @@ func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
+func (f *fakePhotos) SetThumbnail(_ context.Context, id uuid.UUID, key string) error {
+	if f.thumbnailErr != nil {
+		return f.thumbnailErr
+	}
+	if f.thumbnails == nil {
+		f.thumbnails = map[uuid.UUID]string{}
+	}
+	f.thumbnails[id] = key
+	return nil
+}
+
 func (f *fakePhotos) MarkQueued(_ context.Context, id uuid.UUID) error {
 	if f.markErr != nil {
 		return f.markErr
@@ -337,6 +346,11 @@ type fakeBlobs struct {
 	presignErr error
 	prefixN    int
 
+	statCalls int
+	// statErrOnCall fails a chosen lookup by its 1-based number, so a test can
+	// have the original resolve and the thumbnail beside it not exist.
+	statErrOnCall func(call int, key string) error
+
 	presignedSizes []int64
 	presignedKeys  []string
 	deleted        []string
@@ -359,7 +373,13 @@ func (f *fakeBlobs) PresignDownload(_ context.Context, objectKey string, _ time.
 	return "https://storage.test/download/" + objectKey, nil
 }
 
-func (f *fakeBlobs) Stat(_ context.Context, _ string) (int64, error) {
+func (f *fakeBlobs) Stat(_ context.Context, key string) (int64, error) {
+	f.statCalls++
+	if f.statErrOnCall != nil {
+		if err := f.statErrOnCall(f.statCalls, key); err != nil {
+			return 0, err
+		}
+	}
 	return f.statSize, f.statErr
 }
 
@@ -385,13 +405,10 @@ var (
 // boundary case can be written without arithmetic.
 func eventsSettings() service.ServiceSettings {
 	return service.ServiceSettings{
-		Bucket:          "test-bucket",
-		MaxUploadBytes:  1 << 20,
-		UploadURLTTL:    15 * time.Minute,
-		MaxBatchSize:    3,
-		DefaultPageSize: 20,
-		MaxPageSize:     100,
-		SignatureBytes:  12,
+		Bucket:         "test-bucket",
+		MaxUploadBytes: 1 << 20,
+		UploadURLTTL:   15 * time.Minute,
+		MaxBatchSize:   3,
 	}
 }
 
@@ -1097,8 +1114,8 @@ func TestStalePhotos(t *testing.T) {
 		if since.After(before) || since.Before(before.Add(-6*time.Minute)) {
 			t.Errorf("since = %s, want a window of minutes before %s", since, before)
 		}
-		if fixture.photos.changedLimit != 20 {
-			t.Errorf("limit = %d, want the default page size 20", fixture.photos.changedLimit)
+		if fixture.photos.changedLimit != 50 {
+			t.Errorf("limit = %d, want the default page size 50", fixture.photos.changedLimit)
 		}
 	})
 

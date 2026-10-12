@@ -1,11 +1,9 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
-	"slices"
 	"strconv"
 	"time"
 )
@@ -41,8 +39,6 @@ type Config struct {
 	B2Bucket          string
 	B2AccessKeyID     string
 	B2SecretAccessKey string
-	// AllowedBuckets bounds which buckets a message may name as a read source.
-	AllowedBuckets []string
 	// MaxImageSizeMB bounds a single upload. It is handed to the storage service
 	// as a presign policy condition, so the size check happens before the bytes
 	// land rather than after.
@@ -104,15 +100,6 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	// The peer reads this as a JSON list, so a deployment can copy the value
-	// between the two services unchanged.
-	allowedBuckets := []string{}
-	if raw := getEnv("S3_ALLOWED_BUCKETS", ""); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &allowedBuckets); err != nil {
-			return nil, fmt.Errorf(`invalid S3_ALLOWED_BUCKETS: %w (want a JSON list, e.g. ["my-bucket"])`, err)
-		}
-	}
-
 	cfg := &Config{
 		Port:                getEnv("PORT", "8084"),
 		Environment:         getEnv("ENVIRONMENT", "development"),
@@ -129,7 +116,6 @@ func Load() (*Config, error) {
 		B2Bucket:          getEnv("B2_BUCKET", ""),
 		B2AccessKeyID:     getEnv("B2_ACCESS_KEY_ID", ""),
 		B2SecretAccessKey: getEnv("B2_SECRET_ACCESS_KEY", ""),
-		AllowedBuckets:    allowedBuckets,
 		MaxImageSizeMB:    maxImageSizeMB,
 		UploadURLTTL:      uploadTTL,
 		MaxUploadBatch:    maxUploadBatch,
@@ -174,15 +160,6 @@ func (c *Config) validate() error {
 
 	if c.B2Bucket == "" {
 		return fmt.Errorf("B2_BUCKET is required")
-	}
-	if len(c.AllowedBuckets) == 0 {
-		return fmt.Errorf("S3_ALLOWED_BUCKETS is required: a JSON list of buckets this service may read")
-	}
-	// The bucket uploads go to has to be one we are willing to read back.
-	// Otherwise every upload would be accepted and then refused at the format
-	// check, which reads as a broken image rather than a broken deployment.
-	if !slices.Contains(c.AllowedBuckets, c.B2Bucket) {
-		return fmt.Errorf("B2_BUCKET %q is not in S3_ALLOWED_BUCKETS", c.B2Bucket)
 	}
 	if c.MaxImageSizeMB <= 0 {
 		return fmt.Errorf("invalid MAX_IMAGE_SIZE_MB: must be positive")

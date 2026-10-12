@@ -9,7 +9,6 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 
 	"github.com/google/uuid"
 )
@@ -40,7 +39,7 @@ func TestReconcileRepublishesAPhotoLeftUnqueued(t *testing.T) {
 	photo := stuckPhoto()
 	fixture := reconcileFixture(photo)
 
-	recovered, err := fixture.svc.ReconcileOnce(context.Background(), service.ReconcileSettings{})
+	recovered, err := fixture.svc.ReconcileOnce(context.Background())
 	if err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
@@ -70,7 +69,7 @@ func TestReconcileRepublishesAPhotoLeftUnqueued(t *testing.T) {
 func TestReconcileOnlyLooksAtPhotosThatWereNeverQueued(t *testing.T) {
 	fixture := reconcileFixture(stuckPhoto())
 
-	if _, err := fixture.svc.ReconcileOnce(context.Background(), service.ReconcileSettings{}); err != nil {
+	if _, err := fixture.svc.ReconcileOnce(context.Background()); err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
 
@@ -99,7 +98,7 @@ func TestReconcileFailsAPhotoWhoseObjectIsGone(t *testing.T) {
 	fixture := reconcileFixture(photo)
 	fixture.blobs.statErr = interfaces.ErrObjectNotFound
 
-	recovered, err := fixture.svc.ReconcileOnce(context.Background(), service.ReconcileSettings{})
+	recovered, err := fixture.svc.ReconcileOnce(context.Background())
 	if err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
@@ -130,7 +129,7 @@ func TestReconcileKeepsGoingWhenOnePhotoFails(t *testing.T) {
 		return nil
 	}
 
-	recovered, err := fixture.svc.ReconcileOnce(context.Background(), service.ReconcileSettings{})
+	recovered, err := fixture.svc.ReconcileOnce(context.Background())
 	if err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
@@ -148,7 +147,7 @@ func TestReconcileReportsAFailedSweep(t *testing.T) {
 	fixture := reconcileFixture()
 	fixture.photos.staleErr = errors.New("connection refused")
 
-	if _, err := fixture.svc.ReconcileOnce(context.Background(), service.ReconcileSettings{}); err == nil {
+	if _, err := fixture.svc.ReconcileOnce(context.Background()); err == nil {
 		t.Fatal("a sweep that could not list its work returned no error")
 	}
 }
@@ -159,7 +158,7 @@ func TestReconcileStopsWhenTheContextIsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	recovered, err := fixture.svc.ReconcileOnce(ctx, service.ReconcileSettings{})
+	recovered, err := fixture.svc.ReconcileOnce(ctx)
 	if err == nil {
 		t.Fatal("a cancelled sweep returned no error")
 	}

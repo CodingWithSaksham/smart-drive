@@ -36,7 +36,6 @@ services:
       B2_ENDPOINT_URL: http://localstack:4566
       B2_REGION: us-east-1
       B2_BUCKET: smartdrive-event-photos
-      S3_ALLOWED_BUCKETS: '["smartdrive-event-photos"]'
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       MAX_IMAGE_SIZE_MB: "20"
@@ -65,7 +64,6 @@ services:
       REDIS_URL: redis://redis:6379/1
       JWKS_URL: http://auth-service:8081/jwks
       B2_BUCKET: smartdrive-event-photos
-      S3_ALLOWED_BUCKETS: '["smartdrive-event-photos"]'
       SQS_JOB_QUEUE_URL: http://localstack:4566/000000000000/job-queue
       SQS_RESULTS_QUEUE_URL: http://localstack:4566/000000000000/results-queue
     command: go test ./... -race -count=1

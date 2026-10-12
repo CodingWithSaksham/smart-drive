@@ -21,10 +21,8 @@ import (
 // duplicated name, so Subject is empty after every parse. A handler wired to
 // Subject would compile and silently see no user.
 type Claims struct {
-	UserID        string `json:"sub"`
-	Email         string `json:"email"`
-	EmailVerified bool   `json:"email_verified"`
-	TokenType     string `json:"type,omitempty"`
+	UserID    string `json:"sub"`
+	TokenType string `json:"type,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -106,7 +104,6 @@ func JWT(keys interfaces.KeyStore) fiber.Handler {
 		}
 
 		c.Locals("user_id", claims.UserID)
-		c.Locals("claims", claims)
 		return c.Next()
 	}
 }

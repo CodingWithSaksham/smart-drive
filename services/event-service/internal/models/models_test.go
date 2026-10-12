@@ -32,6 +32,7 @@ func TestAResultMayOvertakeTheQueuedStatus(t *testing.T) {
 		// Completion is terminal.
 		{PhotoStatusCompleted, PhotoStatusQueued, false, "completion cannot be undone"},
 		{PhotoStatusCompleted, PhotoStatusFailed, false, "completion cannot be undone"},
+		{PhotoStatusFailed, PhotoStatusQueued, false, "nothing retries a failed photo"},
 	}
 
 	for _, test := range tests {

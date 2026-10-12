@@ -166,9 +166,7 @@ func accessClaims(t *testing.T) *middleware.Claims {
 
 	now := time.Now()
 	return &middleware.Claims{
-		UserID:        testUser,
-		Email:         "user@example.com",
-		EmailVerified: true,
+		UserID: testUser,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(now.Add(15 * time.Minute)),
 			IssuedAt:  jwt.NewNumericDate(now),

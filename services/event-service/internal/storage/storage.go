@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
@@ -44,7 +43,6 @@ type Settings struct {
 	Bucket          string // B2_BUCKET — the bucket uploads go to
 	AccessKeyID     string // empty means the SDK credential chain (LocalStack/tests)
 	SecretAccessKey string
-	AllowedBuckets  []string // read references are refused outside this list
 	UploadURLTTL    time.Duration
 	MaxUploadBytes  int64
 }
@@ -63,7 +61,6 @@ type Store struct {
 	client         *s3.Client
 	presign        *s3.PresignClient
 	bucket         string
-	allowedBuckets []string
 	uploadURLTTL   time.Duration
 	maxUploadBytes int64
 }
@@ -119,7 +116,6 @@ func New(ctx context.Context, settings Settings) (*Store, error) {
 		client:         client,
 		presign:        s3.NewPresignClient(client),
 		bucket:         settings.Bucket,
-		allowedBuckets: settings.AllowedBuckets,
 		uploadURLTTL:   settings.UploadURLTTL,
 		maxUploadBytes: settings.MaxUploadBytes,
 	}, nil
@@ -133,10 +129,6 @@ bucket plus object key arrive as a pair from the face-recognition contract; the
 caller checks the bucket half here before it hands the key to Stat, ReadPrefix
 or PresignDownload. An empty allow-list denies everything.
 */
-func (s *Store) AllowedBucket(bucket string) bool {
-	return slices.Contains(s.allowedBuckets, bucket)
-}
-
 /*
 PresignUpload returns a presigned POST the browser uploads to directly.
 

@@ -127,6 +127,19 @@ func (r *PhotoRepository) MarkUploaded(ctx context.Context, id uuid.UUID) error 
 }
 
 /*
+SetThumbnail records where a photo's downscaled copy was stored.
+
+It is separate from MarkUploaded because the two are independent: a thumbnail can
+arrive late, or not at all, and neither outcome should move the photo's status.
+*/
+func (r *PhotoRepository) SetThumbnail(ctx context.Context, id uuid.UUID, key string) error {
+	return r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("id = ?", id).
+		Update("thumbnail_key", key).Error
+}
+
+/*
 MarkQueued records that a job was published.
 
 It does not write job_key: the key is derived from the photo's own ids and is set

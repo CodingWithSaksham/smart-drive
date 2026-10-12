@@ -61,6 +61,11 @@ type requestUploadsRequest struct {
 
 type requestedUpload struct {
 	SizeBytes int64 `json:"size_bytes"`
+	// ThumbnailBytes is optional. The client downscales what it already decoded
+	// for the upload, so a thumbnail is nearly free to produce and is what keeps
+	// a grid view from downloading full-size photos — but it is not required,
+	// and a client that omits it gets URLs for the original alone.
+	ThumbnailBytes int64 `json:"thumbnail_size_bytes,omitempty"`
 }
 
 // eventListResponse is the body of GET /.
@@ -179,9 +184,12 @@ func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
 		return utils.ValidationError(c, "request body must be a JSON object with a photos array")
 	}
 
-	sizes := make([]int64, 0, len(request.Photos))
+	sizes := make([]service.UploadRequest, 0, len(request.Photos))
 	for _, photo := range request.Photos {
-		sizes = append(sizes, photo.SizeBytes)
+		sizes = append(sizes, service.UploadRequest{
+			SizeBytes:      photo.SizeBytes,
+			ThumbnailBytes: photo.ThumbnailBytes,
+		})
 	}
 
 	batch, err := h.events.RequestUploads(c.Context(), eventID, caller, sizes)
@@ -210,7 +218,7 @@ func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	photo, err := h.events.CompleteUpload(c.Context(), eventID, photoID, caller, c.Query("extension"))
+	photo, err := h.events.CompleteUpload(c.Context(), eventID, photoID, caller)
 	if err != nil {
 		return mapServiceError(c, err)
 	}

@@ -68,6 +68,8 @@ type PhotoRepository interface {
 	CountByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error)
 
 	MarkUploaded(ctx context.Context, id uuid.UUID) error
+	// SetThumbnail records the key of a photo's downscaled copy.
+	SetThumbnail(ctx context.Context, id uuid.UUID, key string) error
 	MarkQueued(ctx context.Context, id uuid.UUID) error
 	MarkCompleted(ctx context.Context, id uuid.UUID, facesDetected int) error
 	MarkFailed(ctx context.Context, id uuid.UUID, code string) error
@@ -76,7 +78,6 @@ type PhotoRepository interface {
 // PhotoFaceRepository stores the matches a result reported.
 type PhotoFaceRepository interface {
 	ReplaceMatches(ctx context.Context, photoID, eventID uuid.UUID, matches []models.Match) error
-	ListByPhoto(ctx context.Context, photoID uuid.UUID) ([]models.PhotoFace, error)
 }
 
 // ProcessedResultRepository is the at-least-once delivery ledger. Record reports
@@ -146,6 +147,4 @@ type Blobs interface {
 	ReadPrefix(ctx context.Context, objectKey string, n int) ([]byte, error)
 	// Delete removes an object.
 	Delete(ctx context.Context, objectKey string) error
-	// AllowedBucket reports whether a bucket named in a message may be read.
-	AllowedBucket(bucket string) bool
 }

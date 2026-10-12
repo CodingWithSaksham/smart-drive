@@ -26,7 +26,6 @@ package contract
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -66,18 +65,14 @@ const (
 // The only two message states. The peer's database has a third row state,
 // `processing`, describing a job inside that service while it runs; it is never
 // a message state and is refused here.
+// The two message statuses. `processing` is a row state inside the peer and is
+// never a message state, which is why a body carrying it is refused.
+//
+// Status is a plain string on the wire rather than an enum this package owns, so
+// a consumer's switch over it has no third case to write.
 const (
-	statusCompleted = "completed"
-	statusFailed    = "failed"
-)
-
-// The message statuses, exported for the callers that switch on them. There are
-// only two, and Status is a plain string on the wire rather than an enum this
-// package owns: a body carrying anything else is refused at decode time, so a
-// consumer's switch has no third case to write.
-const (
-	StatusCompleted = statusCompleted
-	StatusFailed    = statusFailed
+	StatusCompleted = "completed"
+	StatusFailed    = "failed"
 )
 
 // urlScheme is the one thing a bare bucket name or object key cannot carry. A
@@ -115,12 +110,6 @@ var (
 // alone would not do: a URL carries credentials in its first few characters.
 var versionShape = regexp.MustCompile(`^v?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.]{1,16})?$`)
 
-// ErrInvalidMessage is the base of every refusal this package makes: every
-// *Error unwraps to it, so errors.Is(err, ErrInvalidMessage) catches the whole
-// family the way the peer's base ContractError does, while the code tells the
-// members apart.
-var ErrInvalidMessage = errors.New("invalid message")
-
 // Error is a refusal: a machine-readable code, a retry polarity and the field
 // that failed, when one did.
 //
@@ -152,10 +141,6 @@ func (e *Error) Error() string {
 	}
 	return bounded(e.Code+": "+sentence, maxSentence)
 }
-
-// Unwrap makes every refusal an ErrInvalidMessage, so a caller that does not
-// care which rule failed can catch the family with one errors.Is.
-func (e *Error) Unwrap() error { return ErrInvalidMessage }
 
 // JobKey is the idempotency key both messages carry:
 // `evt:<event_id>/photo:<photo_id>`.
@@ -298,7 +283,7 @@ func DecodeResult(body []byte) (Result, error) {
 	if result.Status, err = field[string](obj, "status"); err != nil {
 		return Result{}, err
 	}
-	if result.Status != statusCompleted && result.Status != statusFailed {
+	if result.Status != StatusCompleted && result.Status != StatusFailed {
 		return Result{}, refuse("status", `must be "completed" or "failed" and nothing else`)
 	}
 	if result.FacesDetected, err = field[int64](obj, "faces_detected"); err != nil {
@@ -442,29 +427,32 @@ func versionEcho(version string) string {
 	return strconv.Quote(bounded(version, maxVersionEcho))
 }
 
-// jsonTypeName names a JSON value's type without showing the value, the way the
-// peer's refusal does.
+// jsonTypeName names a JSON value's type without showing the value.
+//
+// A value that is not a version is a payload in the field's place, and a URL
+// carries credentials in its first characters — so the type is reported and the
+// value never is.
 func jsonTypeName(raw json.RawMessage) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return "a JSON value"
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "an unreadable value"
 	}
 
-	switch {
-	case trimmed[0] == '{':
+	switch value.(type) {
+	case map[string]any:
 		return "a JSON dict"
-	case trimmed[0] == '[':
+	case []any:
 		return "a JSON list"
-	case trimmed[0] == '"':
+	case string:
 		return "a JSON string"
-	case trimmed[0] == 't' || trimmed[0] == 'f':
+	case bool:
 		return "a JSON bool"
-	case trimmed[0] == 'n':
+	case nil:
 		return "none"
-	case bytes.ContainsAny(trimmed, ".eE"):
-		return "a JSON float"
+	case float64:
+		return "a JSON number"
 	default:
-		return "a JSON int"
+		return "a JSON value"
 	}
 }
 

@@ -100,7 +100,7 @@ type bodyCase struct {
 
 // mustRefusal asserts that err is a refusal from this package and hands it back,
 // so that every case in this file asserts the same four things: it is an
-// *Error, it is permanent, it belongs to the ErrInvalidMessage family, and it
+// *Error, it is permanent, and it
 // carries a code.
 func mustRefusal(t *testing.T, err error) *Error {
 	t.Helper()
@@ -111,9 +111,6 @@ func mustRefusal(t *testing.T, err error) *Error {
 	}
 	if !refusal.Permanent {
 		t.Errorf("%v is not permanent; every refusal this package makes is", refusal)
-	}
-	if !errors.Is(err, ErrInvalidMessage) {
-		t.Errorf("%v does not unwrap to ErrInvalidMessage", refusal)
 	}
 	return refusal
 }
@@ -260,8 +257,8 @@ func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
 			t.Fatalf("DecodeResult: %v", err)
 		}
 
-		if result.Status != statusCompleted {
-			t.Errorf("Status = %q, want %q", result.Status, statusCompleted)
+		if result.Status != StatusCompleted {
+			t.Errorf("Status = %q, want %q", result.Status, StatusCompleted)
 		}
 		if result.FacesDetected != 2 {
 			t.Errorf("FacesDetected = %d, want 2", result.FacesDetected)
@@ -305,8 +302,8 @@ func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
 				t.Fatalf("DecodeResult: %v", err)
 			}
 
-			if result.Status != statusCompleted {
-				t.Errorf("Status = %q, want %q", result.Status, statusCompleted)
+			if result.Status != StatusCompleted {
+				t.Errorf("Status = %q, want %q", result.Status, StatusCompleted)
 			}
 			if result.FacesDetected != tt.facesDetected {
 				t.Errorf("FacesDetected = %d, want %d", result.FacesDetected, tt.facesDetected)
@@ -500,8 +497,8 @@ func TestAnUnrecognisedVersionIsEchoedOnlyWhenItIsAVersion(t *testing.T) {
 		{"a sentence", `"a sentence the sender wrote"`, "a string that is not a version", "a sentence the sender wrote"},
 		{"an object", `{"image_base64": "iVBORw0KGgo="}`, "a JSON dict", "iVBORw0KGgo="},
 		{"a list", `[1, 2]`, "a JSON list", ""},
-		{"an integer", `7`, "a JSON int", ""},
-		{"a float", `1.5`, "a JSON float", ""},
+		{"an integer", `7`, "a JSON number", ""},
+		{"a float", `1.5`, "a JSON number", ""},
 		{"a bool", `true`, "a JSON bool", ""},
 		{"null", `null`, "none", ""},
 	}

@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/imagefmt"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 
@@ -33,15 +33,16 @@ const (
 	// what CompleteUpload decides on.
 	defaultObjectExtension = "jpg"
 
-	// fallback* are guards, not policy. A zero here would not fail loudly, it
-	// would remove a bound: an unbounded listing, a batch of no size, a format
-	// check that reads nothing. Configuration validation is where the real
-	// values are enforced; these exist so a caller that skips it cannot turn a
+	// Page bounds. They are constants rather than configuration because nothing
+	// has needed to change them; a deployment that does can have them promoted.
+	defaultPageSize = 50
+	maxPageSize     = 200
+
+	// fallbackMaxBatchSize is a guard, not policy: a zero would not fail loudly,
+	// it would remove a bound. Configuration validation is where the real value
+	// is enforced, and this exists so a caller that skips it cannot turn a
 	// missing setting into an unbounded query.
-	fallbackMaxBatchSize   = 100
-	fallbackPageSize       = 50
-	fallbackMaxPageSize    = 200
-	fallbackSignatureBytes = 12
+	fallbackMaxBatchSize = 100
 
 	// uploadReasons are the machine-readable failure codes recorded on a photo
 	// the upload gate refused.
@@ -170,28 +171,13 @@ type ServiceSettings struct {
 	UploadURLTTL time.Duration
 	// MaxBatchSize bounds one batch of presigned uploads.
 	MaxBatchSize int
-	// DefaultPageSize is the page used when a request names no limit.
-	DefaultPageSize int
-	// MaxPageSize is the largest page a request may ask for.
-	MaxPageSize int
-	// SignatureBytes is how many leading bytes the format check reads.
-	SignatureBytes int
 }
 
 // withDefaults fills in the settings a zero value would turn into a missing
-// bound. See the fallback* constants.
+// bound. See the fallback constants.
 func (s ServiceSettings) withDefaults() ServiceSettings {
-	if s.DefaultPageSize <= 0 {
-		s.DefaultPageSize = fallbackPageSize
-	}
-	if s.MaxPageSize < s.DefaultPageSize {
-		s.MaxPageSize = max(fallbackMaxPageSize, s.DefaultPageSize)
-	}
 	if s.MaxBatchSize <= 0 {
 		s.MaxBatchSize = fallbackMaxBatchSize
-	}
-	if s.SignatureBytes <= 0 {
-		s.SignatureBytes = fallbackSignatureBytes
 	}
 	return s
 }
@@ -260,7 +246,7 @@ func (s *EventService) Create(ctx context.Context, ownerID uuid.UUID, name strin
 // List returns one page of events, newest first, with the total so a client can
 // tell whether another page exists.
 func (s *EventService) List(ctx context.Context, page Page) ([]models.Event, int64, error) {
-	page = page.Normalize(s.settings.DefaultPageSize, s.settings.MaxPageSize)
+	page = page.Normalize(defaultPageSize, maxPageSize)
 
 	events, err := s.events.List(ctx, page.Limit, page.Offset)
 	if err != nil {
@@ -284,6 +270,17 @@ func (s *EventService) Get(ctx context.Context, id uuid.UUID) (*models.Event, er
 	return event, nil
 }
 
+// UploadRequest is one photo a client is about to send.
+//
+// Both sizes are declared because a presigned PUT signs the content length into
+// the URL — there is no policy document to carry a range, so the client has to
+// say what it will send before it is given somewhere to send it. A thumbnail is
+// optional, and zero means the client is not sending one.
+type UploadRequest struct {
+	SizeBytes      int64
+	ThumbnailBytes int64
+}
+
 // UploadBatch is one batch of presigned uploads.
 //
 // The batch id is not stored: it labels the response so a client can match a
@@ -300,6 +297,13 @@ type UploadTarget struct {
 	PhotoID   uuid.UUID                   `json:"photo_id"`
 	ObjectKey string                      `json:"object_key"`
 	Upload    *interfaces.PresignedUpload `json:"upload"`
+
+	// ThumbnailKey and Thumbnail are present only when the client declared a
+	// thumbnail size. The key is derived here for the same reason the original's
+	// is: a caller-supplied key is what lets one upload overwrite another
+	// photo's object, or reach outside the event's prefix.
+	ThumbnailKey string                      `json:"thumbnail_key,omitempty"`
+	Thumbnail    *interfaces.PresignedUpload `json:"thumbnail,omitempty"`
 }
 
 // RequestUploads creates one pending photo per declared size and returns a
@@ -314,7 +318,7 @@ type UploadTarget struct {
 // only pre-upload size check is the one the client declares. That declaration is
 // therefore checked here and checked again against the stored object by
 // CompleteUpload, which is what sees what actually landed.
-func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uuid.UUID, sizes []int64) (*UploadBatch, error) {
+func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uuid.UUID, sizes []UploadRequest) (*UploadBatch, error) {
 	owns, err := s.events.OwnsEvent(ctx, eventID, callerID)
 	if err != nil {
 		return nil, err
@@ -332,8 +336,13 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 	if len(sizes) < 1 || len(sizes) > s.settings.MaxBatchSize {
 		return nil, ErrInvalidBatch
 	}
-	for _, size := range sizes {
-		if size <= 0 || size > s.settings.MaxUploadBytes {
+	for _, request := range sizes {
+		if request.SizeBytes <= 0 || request.SizeBytes > s.settings.MaxUploadBytes {
+			return nil, ErrInvalidBatch
+		}
+		// A thumbnail is optional, so zero means none; a size that is present
+		// but impossible is a client bug rather than an omission.
+		if request.ThumbnailBytes < 0 || request.ThumbnailBytes > s.settings.MaxUploadBytes {
 			return nil, ErrInvalidBatch
 		}
 	}
@@ -372,15 +381,28 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 		// The presign is deliberately after the insert: a URL is only useful
 		// for a row that exists. A failure here leaves the rows pending, which
 		// is the state the reconciler already sweeps.
-		upload, err := s.blobs.PresignUpload(ctx, photo.ObjectKey, sizes[i])
+		upload, err := s.blobs.PresignUpload(ctx, photo.ObjectKey, sizes[i].SizeBytes)
 		if err != nil {
 			return nil, err
 		}
-		batch.Uploads = append(batch.Uploads, UploadTarget{
+
+		target := UploadTarget{
 			PhotoID:   photo.ID,
 			ObjectKey: photo.ObjectKey,
 			Upload:    upload,
-		})
+		}
+
+		if sizes[i].ThumbnailBytes > 0 {
+			thumbnailKey := thumbnailObjectKey(eventID, photo.ID)
+			thumbnail, err := s.blobs.PresignUpload(ctx, thumbnailKey, sizes[i].ThumbnailBytes)
+			if err != nil {
+				return nil, err
+			}
+			target.ThumbnailKey = thumbnailKey
+			target.Thumbnail = thumbnail
+		}
+
+		batch.Uploads = append(batch.Uploads, target)
 	}
 
 	return batch, nil
@@ -392,15 +414,7 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 // Owner-only, and the ownership check comes before the photo is even read: a
 // caller who does not own the event must not be able to tell a photo of it from
 // a photo id that was never used.
-//
-// declaredExtension is what the client says it uploaded. It is recorded by
-// nothing and trusted by nothing — the extension is already part of the object
-// key, and the format that matters is decided by sniffing the stored bytes. It
-// is accepted so the route can carry what the client knows without the service
-// pretending to believe it.
-func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, callerID uuid.UUID, declaredExtension string) (*models.Photo, error) {
-	_ = declaredExtension
-
+func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, callerID uuid.UUID) (*models.Photo, error) {
 	owns, err := s.events.OwnsEvent(ctx, eventID, callerID)
 	if err != nil {
 		return nil, err
@@ -442,16 +456,28 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	// A ranged read of the head, not a download: the gate is here to refuse a
 	// non-image before a job is queued, and the peer is the authority on whether
 	// the bytes decode.
-	prefix, err := s.blobs.ReadPrefix(ctx, photo.ObjectKey, s.settings.SignatureBytes)
+	prefix, err := s.blobs.ReadPrefix(ctx, photo.ObjectKey, signatureBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read object prefix %q: %w", photo.ObjectKey, err)
 	}
-	if _, err := imagefmt.Sniff(prefix); err != nil {
+	if !acceptedImage(prefix) {
+		log.Printf("complete upload: photo %s holds %s, which the pipeline does not carry",
+			photo.ID, http.DetectContentType(prefix))
 		return nil, s.rejectUpload(ctx, photo, reasonUnsupportedFormat)
 	}
 
 	if err := s.photos.MarkUploaded(ctx, photo.ID); err != nil {
 		return nil, err
+	}
+
+	// A thumbnail is optional, and its absence is not a failure: the grid view
+	// falls back to the original. It is recorded only if it actually landed, so
+	// a listing never signs a URL for an object that is not there.
+	if thumbnailKey := thumbnailObjectKey(photo.EventID, photo.ID); thumbnailPresent(ctx, s.blobs, thumbnailKey, s.settings.MaxUploadBytes) {
+		if err := s.photos.SetThumbnail(ctx, photo.ID, thumbnailKey); err != nil {
+			return nil, err
+		}
+		photo.ThumbnailKey = thumbnailKey
 	}
 	// The row is the authority, but the repository only moves the stored status;
 	// the caller gets the photo as it now is, not as it was read.
@@ -494,6 +520,51 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	photo.Status = models.PhotoStatusQueued
 
 	return photo, nil
+}
+
+// signatureBytes is how much of an object's head the format check reads.
+//
+// http.DetectContentType needs no more than the longest signature it knows, and
+// WebP's is fourteen bytes: "RIFF", four length bytes, then "WEBP". A shorter
+// read would refuse every WebP as an unknown type.
+const signatureBytes = 16
+
+// acceptedImage reports whether the leading bytes are a format the pipeline
+// carries.
+//
+// The sniffer is the standard library's: it already knows exactly these four,
+// and it is maintained with the language rather than beside it. The set is the
+// one both ends can read — the browser that displays a photo and the peer that
+// decodes it — so HEIC, AVIF, TIFF and BMP are converted client-side before
+// upload and RAW is refused outright.
+func acceptedImage(prefix []byte) bool {
+	switch http.DetectContentType(prefix) {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		return true
+	default:
+		return false
+	}
+}
+
+// thumbnailPresent reports whether a thumbnail landed and is usable.
+//
+// A missing one is the ordinary case — the client is not obliged to send a
+// downscaled copy — so a lookup failure of any kind means "no thumbnail" rather
+// than an error the caller has to handle. An oversized one is deleted, for the
+// same reason a rejected original is.
+func thumbnailPresent(ctx context.Context, blobs interfaces.Blobs, key string, maxBytes int64) bool {
+	size, err := blobs.Stat(ctx, key)
+	if err != nil {
+		return false
+	}
+	if size > maxBytes {
+		log.Printf("complete upload: thumbnail %q is %d bytes, over the limit; deleting it", key, size)
+		if err := blobs.Delete(ctx, key); err != nil {
+			log.Printf("complete upload: delete oversized thumbnail %q: %v", key, err)
+		}
+		return false
+	}
+	return true
 }
 
 // rejectUpload removes an object that failed the gate and records why.
@@ -545,12 +616,13 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 	// Reading the event first is what makes a listing of an unknown event a
 	// not-found rather than an empty list, and photo_count — which the same
 	// query computes — is the total it reports.
-	event, err := s.events.FindByID(ctx, eventID)
-	if err != nil {
+	// Read for its existence rather than its contents: a listing of an unknown
+	// event is a not-found, not an empty list.
+	if _, err := s.events.FindByID(ctx, eventID); err != nil {
 		return nil, 0, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
 	}
 
-	page = page.Normalize(s.settings.DefaultPageSize, s.settings.MaxPageSize)
+	page = page.Normalize(defaultPageSize, maxPageSize)
 
 	var caller *uuid.UUID
 	if mine {
@@ -570,7 +642,6 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 	// The total counts the same rows the page came from. Reporting the event's
 	// photo count here would tell a client paging `mine` that there are more
 	// photos to fetch and leave it walking pages that never fill.
-	_ = event
 	total, err := s.photos.CountByEvent(ctx, eventID, caller)
 	if err != nil {
 		return nil, 0, err
@@ -594,7 +665,7 @@ func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since
 		return nil, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
 	}
 
-	page = page.Normalize(s.settings.DefaultPageSize, s.settings.MaxPageSize)
+	page = page.Normalize(defaultPageSize, maxPageSize)
 
 	photos, err := s.photos.ListChangedSince(ctx, eventID, since, page.Limit)
 	if err != nil {
@@ -684,6 +755,13 @@ func (s *EventService) photoViews(ctx context.Context, photos []models.Photo) ([
 // has already been written into the bucket: events/<event_id>/<photo_id>.<ext>.
 func photoObjectKey(eventID, photoID uuid.UUID, extension string) string {
 	return fmt.Sprintf("%s/%s/%s.%s", objectKeyPrefix, eventID, photoID, extension)
+}
+
+// thumbnailObjectKey builds the key of a photo's downscaled copy, under its own
+// prefix so the two are separable in the bucket and neither can be mistaken for
+// the other.
+func thumbnailObjectKey(eventID, photoID uuid.UUID) string {
+	return fmt.Sprintf("%s/%s/thumbnails/%s.jpg", objectKeyPrefix, eventID, photoID)
 }
 
 // validateName trims a requested name and refuses one that cannot be stored.

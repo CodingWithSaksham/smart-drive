@@ -85,9 +85,14 @@ peer downloads the original, writes a rendition, and the browser then downloads 
 second full-size egress pass and a second stored object. Converting at the edge leaves exactly one
 full-size object, fetched once.
 
-**The client should also upload a downscaled thumbnail** alongside each photo and pass
-`thumbnail_key` on completion. A 50-photo grid at full size is roughly 250 MB; at thumbnail size it
-is roughly 4 MB. That is the single largest browser-egress lever available.
+**The client should also upload a downscaled thumbnail** alongside each photo: declare
+`thumbnail_size_bytes` in the upload batch, PUT the downscaled bytes to the `thumbnail` URL it comes
+back with, and the service records it when the upload is confirmed. A 50-photo grid at full size is
+roughly 250 MB; at thumbnail size it is roughly 4 MB. That is the single largest browser-egress lever
+available, and it is optional — a photo with no thumbnail is complete and lists against its original.
+
+The key is derived from the photo's ids rather than supplied, for the same reason the original's is:
+a key a client chooses is what lets one upload overwrite another photo's object.
 
 ### CV-side work (#10–#15)
 
