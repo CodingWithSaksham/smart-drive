@@ -271,7 +271,6 @@ def settings(queues: Queues) -> Config:
         worker_concurrency=2,
         match_max_distance=0.6,
         match_neighbours=5,
-        b2_bucket=_BUCKET,
         s3_allowed_buckets=[_BUCKET],
         jwks_url="http://test/jwks",
     )

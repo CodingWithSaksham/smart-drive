@@ -48,8 +48,10 @@ x-face-env: &face-env
   MATCH_NEIGHBOURS: ${MATCH_NEIGHBOURS:-5}
   # Object storage. No credentials are listed: aiobotocore reads its standard
   # AWS_* variables and credential chain, which is how a deployment supplies
-  # them without a secret ever appearing in this file.
-  B2_BUCKET: ${B2_BUCKET:-smartdrive-photos}
+  # them without a secret ever appearing in this file. The allow-list is the
+  # only bucket setting there is: the bucket a reference names is checked
+  # against it, and a separate "the bucket" knob would only be able to disagree
+  # with it.
   S3_ALLOWED_BUCKETS: '${S3_ALLOWED_BUCKETS:-["smartdrive-photos"]}'
   # Auth
   JWKS_URL: ${JWKS_URL:-http://auth-service:8081/.well-known/jwks.json}

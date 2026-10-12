@@ -36,8 +36,10 @@ through the real stage.
 Rows are the other hazard. ``nearest_users`` applies ``LIMIT k`` inside the
 query, so a vector left in ``user_face_embeddings`` by an earlier run crowds a
 later one out of its own neighbours — measured, not assumed. No test here writes
-an embedding, both tables are emptied before each one, and the rows the smoke
-check writes are deleted by primary key when it ends.
+an embedding, and both tables are emptied before each one. The smoke check's row
+is deleted by primary key together with the probe message it belongs to; the one
+path where it is deliberately kept instead is the walk's cleanup, which says why
+and what it costs.
 """
 
 from __future__ import annotations
@@ -64,6 +66,7 @@ from config import Config, config
 from database.models import JobStatus, ProcessedJob
 from database.repositories import claim_job, mark_job_completed
 from database.session import create_engine, create_session_factory
+from indexer import sqs as indexer_sqs
 from indexer.inference import DetectedFace, InferenceEngine, InferenceError
 from indexer.results import publish_result
 from indexer.sqs import JobConsumer, SqsResultPublisher
@@ -101,6 +104,21 @@ _BUCKET = "smartdrive-event-photos"
 # abandoned, so a second delivery can be provoked in about a second.
 _VISIBILITY_SECONDS = 1
 _MAX_RECEIVE_COUNT = 2
+
+# The redrive policy the deployment's job queue has to carry, and the maximum
+# this stack provisions it with — the same name and value CI's provisioning step
+# uses, so neither depends on which of the two ran first. Five attempts is a
+# deployment's choice; what the consumer's last-delivery rule needs is that a
+# positive maximum exists at all.
+_DEPLOYMENT_MAX_RECEIVE_COUNT = 5
+
+# The margin the smoke check adds to the consumer's own visibility timeout when
+# it waits for a probe message to come back after a failed run. Measured: a
+# message the consumer received is invisible for the timeout *the receive was
+# made with* — ``sqs_visibility_timeout_seconds``, not the queue's own default —
+# and LocalStack makes it visible again about a second after that, which is what
+# this covers.
+_PROBE_RECOVERY_MARGIN_SECONDS = 15.0
 
 
 def _job(**overrides: Any) -> JobMessage:
@@ -363,7 +381,6 @@ def settings(queues: Queues) -> Config:
         worker_concurrency=2,
         match_max_distance=0.6,
         match_neighbours=5,
-        b2_bucket=_BUCKET,
         s3_allowed_buckets=[_BUCKET],
         jwks_url="http://test/jwks",
     )
@@ -585,18 +602,29 @@ async def test_an_inference_failure_is_retried_and_its_code_is_published_last(
 # ── The deployment's own two services ─────────────────────────────────────────
 
 
-async def _ensure_queue(client: Any, url: Any) -> str:
-    """Create the queue ``url`` names if it is not there; leave it if it is."""
+async def _ensure_queue(client: Any, url: Any, *, attributes: dict[str, str] | None = None) -> str:
+    """Create the queue ``url`` names if it is not there, and apply ``attributes``.
+
+    ``create_queue`` is idempotent only while the attributes match: against a
+    queue that was created earlier with different ones it is refused with
+    ``QueueNameExists``. So the creation is tolerated and the attributes are then
+    *set*, which lands whatever the queue's current state is — the same two steps
+    a deployment performs, and the reason this is not simply ``create_queue``
+    with ``Attributes=`` (which would leave an existing queue unshaped and the
+    check below vacuous).
+    """
     name = str(url).rstrip("/").rsplit("/", 1)[-1]
     try:
-        return (await client.create_queue(QueueName=name))["QueueUrl"]
+        await client.create_queue(QueueName=name, Attributes=attributes or {})
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") not in {
             "QueueNameExists",
             "QueueAlreadyExists",
         }:
             raise
-        return str(url)
+    if attributes:
+        await client.set_queue_attributes(QueueUrl=str(url), Attributes=attributes)
+    return str(url)
 
 
 def _secrets_to_search_for() -> list[str]:
@@ -622,18 +650,30 @@ async def test_the_deployment_can_walk_its_own_queues(
     proves reachability with the configured identity rather than the contents of
     a policy; the calls themselves are exactly the worker's.)
 
-    The two queues are provisioned first, idempotently, the way CI does it: a
-    smoke check that could only run against infrastructure provisioned by hand
-    would be a check of the developer's shell. Nothing of this test's is left
-    behind — the ledger row it writes is deleted by primary key, and the probe
-    result is taken back off the queue.
+    The two queues and the dead-letter queue are provisioned first, idempotently,
+    the same way CI's step does it: a smoke check that could only run against
+    infrastructure provisioned by hand would be a check of the developer's shell.
+    The redrive policy is the part of that provisioning worth asserting rather
+    than assuming — **without it the last-delivery rule and every DLQ outcome do
+    not exist**: no delivery is ever final, a poisoned message is redelivered
+    until retention expires, and nothing reaches a DLQ or an alarm. So the policy
+    is read back and parsed with the consumer's own parser, and required to yield
+    a positive maximum pointing at the dead-letter queue this stack created. An
+    earlier version of this check asserted only that the attribute was a dict,
+    which ``{}`` satisfies — a green light on a queue with no policy at all.
+    (LocalStack does not enforce IAM, so the permissions half proves reachability
+    with the configured identity rather than the contents of a policy; the calls
+    themselves are exactly the worker's.)
 
-    What is *not* provable here is where a call lands: measured, LocalStack
-    accepts a ``DeleteMessage`` whose receipt handle belongs to another queue of
-    the same account, so a delete aimed at the wrong URL is invisible to this
-    stack (real SQS refuses the mismatched handle). The check therefore pins that
-    each call happens and that its outcome lands — the probe gone from the job
-    queue — rather than the URL argument itself.
+    Nothing of this test's is left behind — the ledger row it writes is deleted
+    by primary key and the probe messages are taken back off both queues; the
+    one exception, and what it costs, is in the cleanup's own comment.
+
+    Where a call *lands* is the narrower residual: the walk proves the delete's
+    outcome — the probe gone from the deployment's job queue — not that the
+    configured URL is the one that was addressed, because a hard-coded URL
+    naming the same queue would look identical from outside. Only a spy on the
+    client could close that.
 
     Secrets: the whole walk runs at the deployment's own log level, and the
     assertions at the end are that neither the DSN's password nor the credential
@@ -656,13 +696,37 @@ async def test_the_deployment_can_walk_its_own_queues(
     ) as client:
         jobs_url = await _ensure_queue(client, job_queue)
         await _ensure_queue(client, results_queue)
+        # The deployment's own shape: a dead-letter queue to collect the
+        # messages nobody can be told about, and the policy that points at it.
+        dead_letter_url = f"{jobs_url}-dlq"
+        await _ensure_queue(client, dead_letter_url)
+        dead_letter_arn = (
+            await client.get_queue_attributes(QueueUrl=dead_letter_url, AttributeNames=["QueueArn"])
+        )["Attributes"]["QueueArn"]
+        redrive = json.dumps(
+            {
+                "deadLetterTargetArn": dead_letter_arn,
+                "maxReceiveCount": str(_DEPLOYMENT_MAX_RECEIVE_COUNT),
+            }
+        )
+        await client.set_queue_attributes(QueueUrl=jobs_url, Attributes={"RedrivePolicy": redrive})
 
         # The read the last-delivery rule rests on: a worker without
-        # sqs:GetQueueAttributes would only find out when a job had failed.
+        # sqs:GetQueueAttributes would only find out when a job had failed. The
+        # policy is parsed with the consumer's own parser, so what is asserted is
+        # that the rule can work — a positive maximum the consumer reads — and
+        # not merely that some attribute is present.
         attributes = await client.get_queue_attributes(
             QueueUrl=jobs_url, AttributeNames=["RedrivePolicy"]
         )
-        assert isinstance(attributes.get("Attributes"), dict)
+        policy = attributes.get("Attributes", {}).get("RedrivePolicy")
+        assert policy, "the deployment's job queue carries no redrive policy"
+        assert indexer_sqs._max_receive_count(policy) == _DEPLOYMENT_MAX_RECEIVE_COUNT, (
+            f"the last-delivery rule cannot read this policy: {policy}"
+        )
+        assert json.loads(policy)["deadLetterTargetArn"] == dead_letter_arn, (
+            "the policy points somewhere other than the deployment's dead-letter queue"
+        )
 
         consumer = JobConsumer(
             client=client,
@@ -732,29 +796,47 @@ async def test_the_deployment_can_walk_its_own_queues(
         finally:
             # Leave both surfaces as they were found, whether the walk above
             # passed or failed — and in the order that keeps them consistent,
-            # because the pairing is the ledger's whole point: a row deleted
-            # while its message is still deliverable is a probe the deployment's
-            # own worker would run as a real job. So the message goes first, and
-            # the row goes once no message of the probe can be delivered again.
-            # A message that is invisible at this instant — the walk failed
-            # inside ``poll_once``, after the receive and before the delete —
-            # cannot be read back until its visibility lapses, so its row stays
-            # and the redelivery finds a duplicate; this module's next run
-            # truncates the ledger before it starts.
-            in_flight = [
-                message
-                for message in await _drain(client, jobs_url, VisibilityTimeout=0)
-                if settled.job_key in message["Body"]
-            ]
-            for message in in_flight:
-                await client.delete_message(
-                    QueueUrl=jobs_url, ReceiptHandle=message["ReceiptHandle"]
+            # because the pairing is the ledger's whole point. A row deleted
+            # while its message can still be delivered is a probe the
+            # deployment's own worker would run as a real job, and a row kept
+            # while nothing is left to redeliver is litter in the deployment's
+            # ledger. So the message is taken back first, and the row goes once
+            # nothing of the probe can be delivered again.
+            #
+            # The message is invisible for at most the visibility timeout the
+            # consumer's receive was made with when the walk failed between that
+            # receive and the acknowledgement — the only state a drain cannot
+            # read — so the take-back waits for it, bounded, and that wait is only
+            # ever paid by a failing run. If the queue does not hand it back
+            # inside the bound the row stays, since it is then the one thing that
+            # keeps a redelivery a duplicate rather than a job; that is the
+            # residual, and it is chosen deliberately.
+            deadline = (
+                time.monotonic()
+                + config.sqs_visibility_timeout_seconds
+                + _PROBE_RECOVERY_MARGIN_SECONDS
+            )
+            taken_back = not sent
+            while not taken_back:
+                in_flight = [
+                    message
+                    for message in await _drain(client, jobs_url, VisibilityTimeout=0)
+                    if settled.job_key in message["Body"]
+                ]
+                for message in in_flight:
+                    await client.delete_message(
+                        QueueUrl=jobs_url, ReceiptHandle=message["ReceiptHandle"]
+                    )
+                # An acknowledgement whose delete the queue refused is not a
+                # removal: ``retried`` is what ``_delete`` bumps when it is
+                # turned down.
+                taken_back = bool(in_flight) or (
+                    consumer.counters.duplicates == 1 and consumer.counters.retried == 0
                 )
-            # An acknowledgement whose delete the queue refused is not a removal:
-            # ``retried`` is what ``_delete`` bumps when it is turned down.
-            acknowledged_only = consumer.counters.duplicates == 1 and consumer.counters.retried == 0
-            may_come_back = sent and not in_flight and not acknowledged_only
-            if not may_come_back:
+                if taken_back or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(1)
+            if taken_back:
                 async with session_factory() as session:
                     await session.execute(
                         delete(ProcessedJob).where(ProcessedJob.job_key == settled.job_key)
@@ -782,6 +864,13 @@ async def test_the_deployment_can_read_its_own_bucket_and_logs_no_secret(
     because a worker that retried a missing object forever would never let
     redrive collect it.
 
+    There is no "the bucket" setting to check against a name here, on purpose:
+    the allow-list is the only thing that decides which buckets this service may
+    read, so it is what this reads too. An earlier version of this check compared
+    the allow-list with a second, required bucket setting — one that nothing in
+    the service ever read, and which could therefore only ever disagree with the
+    control that matters.
+
     The adapter's own logging is pinned by its unit tests; what is asserted here
     is that the *configured* secrets stay out of the records the deployment's own
     log level would carry.
@@ -802,10 +891,15 @@ async def test_the_deployment_can_read_its_own_bucket_and_logs_no_secret(
     )
     monkeypatch.setattr("s3.storage.config", redirected)
 
-    bucket = config.b2_bucket
-    assert bucket in config.s3_allowed_buckets, (
-        "the deployment names a bucket its own allow-list refuses: every fetch would be refused"
+    # Exactly one entry, and it is the one this check reads: a deployment that
+    # allowed a list would be checked for the one bucket this smoke test can
+    # verify, and the rest would go unprobed — saying so is better than implying
+    # the whole list was exercised.
+    assert len(config.s3_allowed_buckets) == 1, (
+        "this check reads one bucket; the deployment's allow-list names "
+        f"{len(config.s3_allowed_buckets)}"
     )
+    bucket = config.s3_allowed_buckets[0]
 
     try:
         await s3.create_bucket(Bucket=bucket)

@@ -55,6 +55,16 @@ still not deleted, so redrive collects it and an operator keeps the evidence.
 That is what makes the rule "never delete before publishing" rather than "always
 delete after publishing" (R4).
 
+**That rule needs the policy to exist, so the policy is required infrastructure
+rather than decoration.** With no ``RedrivePolicy`` on the job queue there is no
+``maxReceiveCount`` to read and no delivery is ever the last one: the terminal
+result above is never published, a poisoned message is redelivered until the
+queue's retention expires, nothing reaches a dead-letter queue, and the DLQ event
+this module counts — the line an alarm is built on — never fires. A deployment
+provisions the policy and the DLQ it names; the method that reads it is
+:meth:`JobConsumer._redrive_max_receive_count`, which treats a missing or
+unreadable policy as "no last delivery" rather than guessing a maximum of one.
+
 **A publish failure is never turned into a terminal result.** The channel that
 would announce the failure is the channel that just broke, so a job whose result
 could not be sent is left for redelivery whatever the polarity of the send

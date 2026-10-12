@@ -341,7 +341,6 @@ def _worker_env(queues: Queues, overrides: dict[str, str] | None) -> dict[str, s
         "B2_REGION": "us-east-1",
         "B2_ACCESS_KEY_ID": "test",
         "B2_SECRET_ACCESS_KEY": "test",
-        "B2_BUCKET": _BUCKET,
         "S3_ALLOWED_BUCKETS": json.dumps([_BUCKET]),
         "NUM_JITTERS": str(_JITTERS),
         "LOG_LEVEL": "INFO",

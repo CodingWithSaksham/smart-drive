@@ -16,7 +16,6 @@ pytestmark = pytest.mark.unit
 # Values for every setting that has no default in code, so a test can omit
 # exactly the field it is exercising.
 REQUIRED = {
-    "b2_bucket": "smartdrive-photos",
     "jwks_url": "http://auth/.well-known/jwks.json",
     "match_max_distance": 0.6,
     "match_neighbours": 5,

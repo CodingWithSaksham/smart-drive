@@ -100,11 +100,16 @@ class Config(BaseSettings):
     # and credential chain (which is how tests reach LocalStack).
     b2_endpoint_url: AnyHttpUrl | None = None
     b2_region: str = "us-east-1"
-    b2_bucket: str = Field(min_length=1)
     b2_access_key_id: str | None = None
     b2_secret_access_key: SecretStr | None = None
     # Buckets the service may read image references from; a reference arrives as
     # an s3:// URI, so the allowlist is what keeps it inside our own storage.
+    # There is deliberately no single "the bucket" setting beside it: the bucket
+    # a fetch goes to is the one the message names, and this list is what decides
+    # whether that name is one of ours. A second setting could only disagree
+    # with this one, and nothing reads it. (The same ruling removed
+    # ``jwks_issuer``, which auth never sets, and ``embedding_dim``, which the
+    # schema owns.)
     s3_allowed_buckets: list[str] = Field(min_length=1)
 
     # Images

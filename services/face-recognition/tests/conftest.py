@@ -28,7 +28,6 @@ _TEST_ENV = {
     # so the storage tests exercise the production client configuration.
     "B2_ENDPOINT_URL": "https://s3.us-west-004.backblazeb2.com",
     "B2_REGION": "us-west-004",
-    "B2_BUCKET": "my-bucket",
     "B2_ACCESS_KEY_ID": "test-key-id",
     "B2_SECRET_ACCESS_KEY": "test-application-key",
     "S3_ALLOWED_BUCKETS": '["my-bucket"]',

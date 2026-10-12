@@ -159,9 +159,15 @@ jobs:
         working-directory: services/face-recognition
         run: uv sync --frozen --all-groups
 
-      # The two queues and the bucket are the names tests/conftest.py points
-      # the suite at. Creating them is idempotent, so a re-run of the job is
-      # not a failure.
+      # The two queues, their dead-letter queue and the bucket are the names
+      # tests/conftest.py points the suite at. Creating them is idempotent, so
+      # a re-run of the job is not a failure.
+      #
+      # The redrive policy is not decoration, and the stack is shaped with it
+      # here for the same reason a deployment must be: without one no delivery
+      # is ever the last one, so a poisoned message is redelivered until
+      # retention expires and the dead-letter path — the payload an operator
+      # reads and the alarm line the consumer counts — does not exist at all.
       - name: Create the queues and the bucket in LocalStack
         env:
           AWS_ACCESS_KEY_ID: test
@@ -169,8 +175,20 @@ jobs:
           AWS_DEFAULT_REGION: us-east-1
           ENDPOINT_URL: http://localhost:4566
         run: |
-          aws --endpoint-url "$ENDPOINT_URL" sqs create-queue --queue-name job-queue
+          jobs_url=$(aws --endpoint-url "$ENDPOINT_URL" sqs create-queue \
+            --queue-name job-queue --output text --query QueueUrl)
           aws --endpoint-url "$ENDPOINT_URL" sqs create-queue --queue-name results-queue
+          dlq_url=$(aws --endpoint-url "$ENDPOINT_URL" sqs create-queue \
+            --queue-name job-queue-dlq --output text --query QueueUrl)
+          dlq_arn=$(aws --endpoint-url "$ENDPOINT_URL" sqs get-queue-attributes \
+            --queue-url "$dlq_url" --attribute-names QueueArn \
+            --output text --query 'Attributes.QueueArn')
+          # set-queue-attributes rather than create-queue's --attributes: the
+          # queue may already exist from an earlier run, and the policy has to
+          # land either way.
+          aws --endpoint-url "$ENDPOINT_URL" sqs set-queue-attributes \
+            --queue-url "$jobs_url" \
+            --attributes "{\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$dlq_arn\\\",\\\"maxReceiveCount\\\":\\\"5\\\"}\"}"
           aws --endpoint-url "$ENDPOINT_URL" s3 mb s3://my-bucket
 
       # No environment is set for these steps on purpose: tests/conftest.py

@@ -243,3 +243,21 @@ this contract — but they are what the consumer reads to learn which delivery i
 the last one, and on that delivery a transient failure is published as terminal
 so Events is not left waiting for a result that SQS will never let through
 again.
+
+**The policy is required, not a preference.** With no `RedrivePolicy` on the job
+queue there is no `maxReceiveCount` to read, so no delivery is ever the last one:
+the paragraph above does not apply, a poisoned message is redelivered until the
+queue's retention expires, nothing is ever moved to a dead-letter queue, and the
+DLQ event the worker counts — the line an alarm is built on — is never counted. A
+deployment that leaves the policy off has a worker that retries forever and no
+evidence of it anywhere. Provisioning the DLQ and the policy that names it is
+part of standing this service up — `docker-compose.yml` only points at the queue
+URL, so the queue itself is created by whoever builds the environment — and
+`tests/integration/test_pipeline.py` provisions it the same way and then asserts
+the consumer can read it.
+
+Two details of reading that policy are the consumer's rules rather than the
+platform's: a policy that cannot be parsed, and a maximum that is not a positive
+integer, are both treated as *no* policy rather than as a maximum of one —
+guessing downward would publish a terminal result for a delivery redrive was
+still going to repeat.

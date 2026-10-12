@@ -389,7 +389,6 @@ def settings() -> Config:
         worker_concurrency=2,
         match_max_distance=0.6,
         match_neighbours=5,
-        b2_bucket=_BUCKET,
         s3_allowed_buckets=[_BUCKET],
         jwks_url="http://test/jwks",
     )
@@ -1607,7 +1606,6 @@ def test_every_setting_is_named_in_the_env_example() -> None:
 def _settings(**overrides: Any) -> Config:
     """A configuration built from explicit values, as the config tests build one."""
     required: dict[str, Any] = {
-        "b2_bucket": "smartdrive-photos",
         "jwks_url": "http://auth/.well-known/jwks.json",
         "match_max_distance": 0.6,
         "match_neighbours": 5,
