@@ -13,7 +13,7 @@ Two endpoints, both served without a token:
 | Endpoint | Answers | Checks | Body |
 |---|---|---|---|
 | `GET /healthz` | `200`, always | nothing | `{"status": "ok"}` |
-| `GET /ready` | `200` when every check passes, `503` otherwise | the model is loaded; the database answers | `{"status": ..., "checks": {"model": bool, "database": bool}}` |
+| `GET /ready` | `200` when every check passes, `503` otherwise | the model is loaded; the database can be used | `{"status": ..., "checks": {"model": bool, "database": bool}}` |
 
 **`/healthz` is liveness and reaches nothing.** It reads no singleton, opens no
 connection and loads nothing, so a database that is down, a model that never
@@ -25,11 +25,16 @@ dependency.
 **`/ready` is readiness and reports on what the lifespan built.** The face
 model is loaded during startup (`initialize()`), so until that returns every
 registration would fail and "running" is not yet "ready"; the database's engine
-is lazy — creating it opens nothing — so its reachability is a question only a
-round-trip answers. Both checks run on every request and both are reported, so a
-process with two broken dependencies says so once rather than one at a time, and
-no verdict is remembered: a dependency that recovers is reported ready on the
-next probe rather than after a restart.
+is lazy — creating it opens nothing — so whether it can be used at all is a
+question only a round-trip answers. That round-trip asks for the `vector`
+extension rather than for a heartbeat: this service shares networks with
+deployments whose own postgres carries the same user, password and database
+name, and an instance that answers without the extension accepts every
+registration and fails the first write — reachable, and not ready. Both checks
+run on every request and both are reported, so a process with two broken
+dependencies says so once rather than one at a time, and no verdict is
+remembered: a dependency that recovers is reported ready on the next probe
+rather than after a restart.
 
 **Both are unauthenticated**, and that is why neither body carries more than the
 verdict. They are members of `UNAUTHENTICATED_PATHS` in `auth/middleware.py`
