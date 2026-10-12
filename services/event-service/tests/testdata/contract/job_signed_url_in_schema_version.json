@@ -1,0 +1,9 @@
+{
+  "schema_version": "https://s3.us-west-004.backblazeb2.com/smartdrive-event-photos/events/5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f/b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261011%2Fus-west-004%2Fs3%2Faws4_request&X-Amz-Date=20261011T120000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=6b1f0c9d8e7a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c",
+  "job_key": "evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f/photo:b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "event_id": "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f",
+  "photo_id": "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "bucket": "smartdrive-event-photos",
+  "object_key": "events/5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f/b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d.jpg",
+  "enqueued_at": 1730000000
+}

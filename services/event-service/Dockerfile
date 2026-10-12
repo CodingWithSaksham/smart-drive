@@ -1,6 +1,9 @@
 FROM golang:1.26-alpine AS builder
 
-RUN apk add --no-cache git
+# git for fetching dependencies; gcc/musl-dev so the test target can link the
+# race detector (-race requires cgo). Build-stage only — the final distroless
+# image copies just the binary.
+RUN apk add --no-cache git gcc musl-dev
 
 WORKDIR /app
 

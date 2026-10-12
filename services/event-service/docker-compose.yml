@@ -43,6 +43,25 @@ services:
       UPLOAD_URL_TTL: 15m
       MAX_UPLOAD_BATCH: "100"
 
+  # Full suite: unit plus anything that can reach the stack below. `make test`
+  # runs the same thing without a container.
+  event-test:
+    build:
+      context: .
+      target: builder
+    profiles: [test]
+    networks: [smartdrive, postgres, redis]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive_test?sslmode=disable
+      REDIS_URL: redis://redis:6379/1
+      JWKS_URL: http://auth-service:8081/jwks
+      B2_BUCKET: smartdrive-event-photos
+      S3_ALLOWED_BUCKETS: '["smartdrive-event-photos"]'
+    command: go test ./... -race -count=1
+
   # ---- object storage and queue emulator for local development ----
   #
   # Presigned URLs are handed to the BROWSER, so the host in them has to resolve

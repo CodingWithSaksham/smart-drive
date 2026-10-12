@@ -27,6 +27,18 @@ jobs:
           docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
             --profile test run --rm --build auth-test
 
+  event-service:
+    name: event-service
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run event microservice tests
+        run: |
+          docker compose -p smartdrive -f services/event-service/docker-compose.yml \
+            --profile test run --rm --build event-test
+
   model:
     name: model (pytest suite)
     runs-on: ubuntu-latest
