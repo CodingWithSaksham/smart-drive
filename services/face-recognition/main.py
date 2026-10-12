@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 from api.routes.faces import router as faces_router
 from api.routes.health import router as health_router
@@ -10,6 +10,7 @@ from auth.middleware import AuthMiddleware
 from config import config
 from database.session import create_engine, create_session_factory
 from indexer.inference import InferenceEngine
+from observability import METRICS_CONTENT_TYPE, render_metrics
 from s3.storage import S3Storage
 
 
@@ -55,3 +56,32 @@ app = FastAPI(
 app.add_middleware(AuthMiddleware)
 app.include_router(faces_router)
 app.include_router(health_router)
+
+
+@app.get(
+    "/metrics",
+    summary="Prometheus metrics",
+    description="Every metric this process exposes, in Prometheus's text format. "
+    "Unauthenticated, like the probes: a scraper holds no token, and what is rendered "
+    "is aggregate counters whose only label is a failure category drawn from a closed "
+    "vocabulary — no user id, no object key, no message body.",
+    responses={
+        200: {
+            "description": "The exposition. The queue consumer's own counters are carried by "
+            "the process that runs one — a process without a consumer omits those series "
+            "rather than reporting a zero that never moves. The pipeline's counters are "
+            "process-wide, so they read zero where no job runs."
+        }
+    },
+)
+async def metrics() -> Response:
+    """The exposition, read from the registry at the moment of the scrape.
+
+    Nothing is cached and nothing is built here: every metric is read from the
+    collectors it was registered with, so a scrape cannot report a value older
+    than itself — which matters most for the counters a consumer keeps, since
+    those are read off the live dataclass rather than copied into a metric of
+    their own. The media type is the client's own and carries the format's
+    version, the one thing a scraper parses before the body.
+    """
+    return Response(content=render_metrics(), media_type=METRICS_CONTENT_TYPE)

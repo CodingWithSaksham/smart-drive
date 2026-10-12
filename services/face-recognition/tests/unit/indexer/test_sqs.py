@@ -519,8 +519,10 @@ async def test_the_receive_call_takes_every_number_from_configuration(
     assert received["MaxNumberOfMessages"] == 3
     assert received["WaitTimeSeconds"] == 7
     assert received["VisibilityTimeout"] == 11
-    # Without this the receive count is absent and the DLQ rule cannot run.
-    assert received["AttributeNames"] == ["ApproximateReceiveCount"]
+    # Without the count the DLQ rule cannot run, and without the timestamp the
+    # queue-age gauge has nothing to measure from. Both are asked for on the one
+    # call, and the list stays exact so a third attribute still fails here.
+    assert received["AttributeNames"] == ["ApproximateReceiveCount", "SentTimestamp"]
 
 
 async def test_the_consumer_polls_until_it_is_stopped(
