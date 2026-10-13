@@ -10,6 +10,9 @@
 #   /api/av/         -> anti-virus-service:8083
 #   /api/events/     -> event-service:8084   (placeholder upstream, 502 until it ships)
 #   /api/model/      -> model-gateway:8000
+#   /api/faces/      -> api:8000             (services/face-recognition; Caddy
+#                                             runs in the same compose project,
+#                                             so `api` is that service's name)
 #   /ws/             -> event-service:8084   (websockets upgrade automatically)
 #   :50052 (gRPC)    -> query-service:50052  (h2c passthrough)
 #
@@ -35,9 +38,16 @@ api.smartdrive.app {
 		-Server
 	}
 
-	request_body {
+	# A default ceiling for requests that do not carry their own: Caddy applies a
+	# site-level request_body ahead of the routes below, and a route's own
+	# max_size can only tighten it, never loosen it — measured against 2.11.4.
+	# /api/faces/register needs to take a larger body than this, so it is
+	# excluded here and bounded by its own cap below instead; any future route
+	# that declares a cap above 10MB must list itself here the same way.
+	request_body @default_ceiling {
 		max_size 10MB
 	}
+	@default_ceiling not path /api/faces/register
 
 	# Health check (no auth)
 	handle /healthz {
@@ -87,6 +97,43 @@ api.smartdrive.app {
 
 	handle_path /api/model/* {
 		reverse_proxy model-gateway:8000
+	}
+
+	# Face-recognition service (services/face-recognition). Registration lives
+	# under the service's own /faces prefix, so only /api is stripped and
+	# /api/faces/register reaches /faces/register upstream. Everything else it
+	# serves — /healthz and /ready — sits at its root and takes the full
+	# handle_path strip, so the probes answer at /api/faces/healthz and
+	# /api/faces/ready.
+	#
+	# The cap here is this route's own limit, and it is the one that applies:
+	# MAX_IMAGE_SIZE_MB (20 MB in config.py — 20,971,520 bytes, binary, and it
+	# refuses anything larger itself) plus headroom for the multipart envelope.
+	# Caddy reads MB as decimal, so 22MB is 22,000,000 bytes: just over 1 MB
+	# above the service's own limit, and therefore never a refusal of an upload
+	# the service would have accepted.
+	handle /api/faces/register {
+		request_body {
+			max_size 22MB
+		}
+		uri strip_prefix /api
+		reverse_proxy api:8000
+	}
+
+	# /metrics is scraped in-network by Prometheus and needs no token, so the
+	# edge must not publish it: the exposition carries python_info (the exact
+	# interpreter version), the process start time, resident memory, open file
+	# descriptors and GC counters, while every other path of this service meets
+	# the gate. Answered as an unmapped path, which is what it is from outside.
+	# An earlier exact-path handler rather than a negated matcher on the route
+	# below, because handle_path derives the prefix it strips from its matcher.
+	handle /api/faces/metrics {
+		header Content-Type application/json
+		respond `{"error":"not found"}` 404
+	}
+
+	handle_path /api/faces/* {
+		reverse_proxy api:8000
 	}
 
 	# Catch-all: 404 for unmapped paths
