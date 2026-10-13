@@ -8,8 +8,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Keyed by branch rather than by ref. A push and its pull request carry
+# different refs — `refs/heads/fix-model` against `refs/pull/<n>/merge` — so a
+# ref-keyed group let both events run the same commit: two runs, two jobs each,
+# and on a two-core runner the minutes are paid twice. The head branch of a pull
+# request and the branch of a push are the same string, which is what makes them
+# one group and lets the second event cancel the first.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 # No job writes anything; every job only reads the repo.
