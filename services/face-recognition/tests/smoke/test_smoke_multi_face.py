@@ -69,7 +69,13 @@ _SAME_PERSON = 0.001
 
 @pytest.fixture(scope="module")
 def engine() -> InferenceEngine:
-    """The real engine, initialized once: loading dlib's weights is the slow part."""
+    """The real engine, initialized once: loading dlib's weights is the slow part.
+
+    ``test_smoke_inference`` carries the same fixture for the same reason, and the
+    duplicate costs this module nothing: the weights are loaded by the import,
+    which a process does once, so whichever module asks second pays only the
+    32x32 startup probe (measured: 0.0000 s against 0.82 s for the first).
+    """
     engine = InferenceEngine()
     engine.initialize()
     return engine

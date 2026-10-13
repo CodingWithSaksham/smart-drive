@@ -221,28 +221,37 @@ def test_the_shipped_allow_list_holds_the_bucket_the_job_contract_names() -> Non
     )
 
 
-def test_the_shipped_dsn_names_a_service_the_same_file_defines() -> None:
+def test_the_shipped_dsn_names_something_this_service_own_files_provide() -> None:
     """A default that does not resolve is a deployment that never starts.
 
-    ``make up`` runs this service's compose file and nothing else of this
-    service's — so a hostname that only some other, unstarted file provides is a
-    hostname that never resolves: ``/ready`` answers 503 for as long as the stack
-    is up, and the worker exits 1 into its restart loop. The alternative that
-    *does* resolve on the shared networks is the Go services' plain ``postgres``,
-    which has no ``vector`` extension: connecting and failing every vector query
-    is worse than not connecting, which is why the name is the one this file has
-    to define itself.
-    """
-    compose = _compose()
+    A container run loads both of this directory's compose files — this one and
+    ``docker-compose.test.yml`` — so a hostname either of them provides resolves,
+    and nothing else's does. That is the property: the name has to be this
+    service's own. The alternative that *does* answer on the shared networks is
+    the Go services' plain ``postgres``, which has no ``vector`` extension, and
+    connecting and then failing every vector query is worse than not connecting.
 
-    default = re.search(r"POSTGRES_DSN: \$\{POSTGRES_DSN:-(\S+)\}", compose)
+    Either file may be the one that provides it: this assertion used to require
+    ``docker-compose.yml`` itself to declare the service, which was true only
+    while that file carried the database inline. It now lives in the test file,
+    which the container run loads beside this one.
+    """
+    default = re.search(r"POSTGRES_DSN: \$\{POSTGRES_DSN:-(\S+)\}", _compose())
     assert default is not None, "docker-compose.yml no longer defaults POSTGRES_DSN"
 
-    host = PostgresDsn(default.group(1)).hosts()[0]["host"]
-    rendered = re.search(rf"^  {re.escape(str(host))}:\s*$", compose, re.MULTILINE)
+    host = str(PostgresDsn(default.group(1)).hosts()[0]["host"])
+    ours = [
+        path.name
+        for path in (
+            _SERVICE_ROOT / "docker-compose.yml",
+            _SERVICE_ROOT / "docker-compose.test.yml",
+        )
+        if host in _compose_names(path)["services"]
+    ]
 
-    assert rendered is not None, (
-        f"the default DSN points at {host!r}, which this file defines no service for"
+    assert ours, (
+        f"the default DSN points at {host!r}, which neither of this service's compose files "
+        "declares a service for"
     )
 
 
@@ -409,35 +418,41 @@ def test_the_shipped_tolerance_is_a_cosine_figure_for_the_metric_the_index_uses(
 def test_no_name_this_service_runs_under_is_a_name_another_compose_file_owns() -> None:
     """A compose name is global in its project, and two of these files can share one.
 
-    A *service* name shared with a file `make up` starts is two definitions
-    claiming one name in one project — the reason this service's database is
-    ``face-recognition-postgres`` and not the ``postgres`` both Go services
-    already own. A *volume* name shared with a file that can resolve to the same
-    project is quieter and worse: the two containers mount one data directory,
-    and nothing reports it. That is the state ``pgdata`` was in — this file and
-    ``docker-compose.test.yml`` both declared it, and both resolve to the project
-    named after this directory, since neither names a project and this file's own
-    header documents running it from here.
+    A *service* name is global in its compose project, and a container run loads
+    both of this service's files into the repository's project alongside every
+    sibling — so a name either of them claims is a name claimed there. Two
+    definitions under one name reconcile to whichever ran last, which is how the
+    Go services' ``postgres`` nearly became this service's pgvector one, on a
+    different volume, with their database coming back empty. A *volume* name
+    shared with a file that resolves to the same project is quieter and worse:
+    the two containers mount one data directory and nothing reports it. That is
+    the state ``pgdata`` was in — this file and ``docker-compose.test.yml`` both
+    declared it while both resolved to the project named after this directory.
 
-    So the services this file starts must not be named by a file `make up` starts
-    beside it, and the volumes this service's two stacks declare must be declared
-    once each in the whole repository. ``pgdata`` stays the test stack's, which is
-    why nothing else may claim it: re-adding it to this file, or adding it to a
-    sibling's, fails here.
+    So neither file may claim a service name a sibling claims, and the volumes
+    this service's two stacks declare must be declared once each in the whole
+    repository. ``pgdata`` stays the test stack's, which is why nothing else may
+    claim it: re-adding it to this file, or adding it to a sibling's, fails here.
+
+    Both files are read, and that is the fix this test needed: it used to check
+    only ``docker-compose.yml``, so the ``postgres`` collision — which lived in
+    the test file — passed it green while describing exactly that defect.
     """
     this_file = _SERVICE_ROOT / "docker-compose.yml"
+    test_file = _SERVICE_ROOT / "docker-compose.test.yml"
     mine = _compose_names(this_file)
+    theirs = _compose_names(test_file)
 
     started_beside = set().union(
         *(_compose_names(path)["services"] for path in _compose_files() if path != this_file)
     )
-    shared = mine["services"] & started_beside
+    shared = (mine["services"] | theirs["services"]) & started_beside
     assert not shared, (
-        f"{sorted(shared)} is a service name another file `make up` starts also declares: "
-        "one project, one meaning per name"
+        f"{sorted(shared)} is a service name another compose file declares in the same "
+        "project: one project, one meaning per name"
     )
 
-    ours = mine["volumes"] | _compose_names(_SERVICE_ROOT / "docker-compose.test.yml")["volumes"]
+    ours = mine["volumes"] | theirs["volumes"]
     declared_by: dict[str, set[str]] = {}
     for path in [*_compose_files(), *_compose_test_files()]:
         for name in _compose_names(path)["volumes"]:
@@ -455,20 +470,21 @@ def test_the_postgres_dsn_prose_names_the_file_that_defines_its_host() -> None:
     """The comment above the DSN must say where the name comes from, and both halves are true.
 
     ``.env.example`` is the file a developer copies to ``.env``, so its prose is
-    read as fact. It said ``face-recognition-postgres`` was the alias
-    ``docker-compose.test.yml`` gives its pgvector service — a true half: the test
-    stack does reach the name that way, and the container run this file is mostly
-    about does not use that file at all. The half it left out is the one that
-    matters: the name is a service ``docker-compose.yml`` defines itself, which is
-    what makes it resolve in the stack `make up` starts. The defining file is
-    found here rather than hardcoded, so a name that moves moves the sentence with
-    it.
+    read as fact, and it has been wrong in both directions: it once named the test
+    stack for a name ``docker-compose.yml`` defined itself, and then named
+    ``docker-compose.yml`` for a name the test stack provides. The defining file
+    is found here rather than hardcoded, so a name that moves moves the sentence
+    with it.
     """
     dsn = re.search(r"^POSTGRES_DSN=(\S+)$", _env_example(), re.MULTILINE)
     assert dsn is not None, ".env.example no longer sets POSTGRES_DSN"
     host = str(PostgresDsn(dsn.group(1)).hosts()[0]["host"])
 
-    defining = [path.name for path in _compose_files() if host in _compose_names(path)["services"]]
+    defining = [
+        path.name
+        for path in [*_compose_files(), *_compose_test_files()]
+        if host in _compose_names(path)["services"]
+    ]
     assert defining, f"the shipped DSN names {host!r}, a service no compose file defines"
 
     cited = _comment_above_env("POSTGRES_DSN")
@@ -476,7 +492,7 @@ def test_the_postgres_dsn_prose_names_the_file_that_defines_its_host() -> None:
         "no comment block was found above POSTGRES_DSN in .env.example, so nothing was read "
         "about where the name comes from"
     )
-    for name in [*defining, "docker-compose.test.yml"]:
+    for name in defining:
         assert name in cited, (
             f"the comment above POSTGRES_DSN does not mention {name}, which is part of how "
             f"the name {host!r} is reached"
@@ -500,15 +516,15 @@ def test_the_contract_says_the_compose_file_creates_the_queues_it_provisions() -
     substring test over the whole file would keep passing while the composition
     no longer provisions anything.
     """
-    compose = _compose()
+    compose = (_SERVICE_ROOT / "docker-compose.test.yml").read_text(encoding="utf-8")
     document = (_SERVICE_ROOT / "docs" / "contracts.md").read_text(encoding="utf-8")
 
     assert re.search(r"(?m)^[ \t]*awslocal sqs create-queue --queue-name \S+", compose), (
-        "docker-compose.yml no longer runs `awslocal sqs create-queue`, so this test proves "
-        "nothing any more: a comment naming the command would not create a queue"
+        "docker-compose.test.yml no longer runs `awslocal sqs create-queue`, so this test "
+        "proves nothing any more: a comment naming the command would not create a queue"
     )
     assert "localstack-init" in document, (
-        "docker-compose.yml creates the queues in its localstack-init service; "
+        "docker-compose.test.yml creates the queues in its localstack-init service; "
         "docs/contracts.md does not say so"
     )
 

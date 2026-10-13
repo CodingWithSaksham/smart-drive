@@ -1,47 +1,43 @@
-# The runnable stack: two processes from one image — the API and the worker.
+# The service itself: two processes from one image — the API and the worker.
 #
-# This file is self-contained, and it has to be: `make up` runs
-# `docker-compose.yml` and `services/*/docker-compose.yml` one file at a time and
-# starts nothing else, so a dependency this service needs that no file in that
-# set provides is a dependency it does not have. The pgvector Postgres and the
-# LocalStack it reads queues and objects from are defined at the bottom of this
-# file, inline, the way the other service files in this repository define theirs,
-# and the defaults below name them. LocalStack starts empty, so a one-shot
-# `localstack-init` beside it creates the two queues, their dead-letter queue and
-# the bucket — without them the worker's first poll is refused and the process
-# exits 1, which is the state this file used to leave it in. It used to be otherwise — the defaults named
-# `docker-compose.test.yml`'s stack, a file `make up` never starts. The name did
-# not resolve, `/ready` answered 503 for ever and the worker exited 1 into its
-# restart loop. That test file still exists and is still what the test suites and
-# CI run; it is no longer what the runnable stack depends on.
+# Every dependency is external, and that is the point of this file. A deployment
+# points the variables below at its own Postgres (RDS), SQS and object storage,
+# and this file describes only the two processes that talk to them; a local run
+# gets stand-ins from `docker-compose.test.yml`, which owns this directory's
+# pgvector Postgres, its LocalStack, and the one-shot that creates the queues and
+# the bucket. Start both together:
 #
-# The project is not a choice to make per run. Run this file in the same compose
-# project as the root compose (`-p smartdrive`, which is what the Makefile does)
-# and Caddy can reach the API, because both join that project's default network.
-# Run it without `-p` and compose names the project after this directory:
-# `face-recognition`, which is the project `docker-compose.test.yml` already
-# occupies. Both files declare a `localstack`, so an `up -d` in that mode
-# recreates the test stack's LocalStack from *this* file's definition — a service
-# that publishes no port — and the `4566` publication the host run and the whole
-# test suite depend on goes with it. Use `-p smartdrive`; `face-recognition` is
-# the test stack's project, and this file has no business in it.
+#   docker compose -f services/face-recognition/docker-compose.test.yml \
+#                  -f services/face-recognition/docker-compose.yml up -d
 #
-# A deployment points the same variables at its real Postgres, SQS and B2. Every
-# value below is a local default and every one of them is overridable from the
-# environment or from this directory's `.env`, which is passed into both
-# containers by the anchor below.
+# This file used to carry those three services inline, because `make up` started
+# `docker-compose.yml` and `services/*/docker-compose.yml` and nothing else, so a
+# dependency no file in that set provided was a dependency the stack did not
+# have. That constraint is gone with the Makefile, and it was the wrong shape for
+# where this is going anyway: an orchestrator supplies the database and the queue
+# from outside, and a compose file that also defines them describes a deployment
+# nobody is going to run.
+#
+# **There is no `depends_on` here, deliberately.** Ordering against a service
+# this file does not define would make it invalid on its own — `docker compose -f
+# docker-compose.yml config` would fail on an undefined service — and a
+# deployment has no such dependency to express, because a managed database is
+# simply there. Locally the difference is visible and small: `/ready` answers 503
+# until Postgres is up, and the worker's first poll can be refused, which its
+# `restart: unless-stopped` turns into a retry. Start the test stack first if you
+# want to avoid seeing either.
 #
 # The API publishes no host port: Caddy owns the edge and proxies /api/faces/*
-# here (see caddy/Caddyfile).
+# here (see caddy/Caddyfile). The worker publishes none and runs no server.
 
 x-face-env: &face-env
-  # PostgreSQL. This service needs the `vector` extension, and the name here is
-  # deliberately NOT `postgres`: that name is owned on the smartdrive networks
-  # by the Go services' plain postgres — same user, same password, same database
-  # name — so a default pointing at it would look connected while being useless.
-  # This one names what only the pgvector instance answers to, and that instance
-  # is the `face-recognition-postgres` service defined at the bottom of this
-  # file, so the name resolves in the one stack `make up` starts.
+  # PostgreSQL. This service needs the `vector` extension. The default names
+  # `face-recognition-postgres` rather than `postgres` because plain `postgres`
+  # on the shared networks is the Go services' instance — same user, same
+  # password, same database name, and no `vector` extension — so a default
+  # pointing at it would connect and then fail every vector query, which is worse
+  # than not connecting. The test stack answers to that name through a network
+  # alias on its own pgvector service.
   POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg://smartdrive:smartdrive@face-recognition-postgres:5432/smartdrive}
   # SQS. SQS_ENDPOINT_URL is what points the client at LocalStack; leave it
   # unset against real AWS so the SDK builds the regional endpoint itself.
@@ -121,13 +117,6 @@ x-face-recognition: &face-recognition
   env_file:
     - path: .env
       required: false
-  depends_on:
-    # Waits for the database to *answer*, not for its container to exist: this is
-    # the difference between a first job that races `initdb` and one that does
-    # not. The queue needs no such condition — LocalStack has no healthcheck and
-    # the worker's poll is a retry loop by construction.
-    face-recognition-postgres:
-      condition: service_healthy
 
 services:
   # The API runs the image's own CMD (uvicorn main:app), which is what the
@@ -192,112 +181,6 @@ services:
       # endpoint the SDK would build".
       B2_ENDPOINT_URL: ${B2_ENDPOINT_URL:-http://localstack:4566}
       B2_REGION: ${B2_REGION:-us-east-1}
-    # Restated rather than inherited: a merge key does not deep-merge, so naming
-    # the queue here would otherwise drop the database condition above.
-    depends_on:
-      face-recognition-postgres:
-        condition: service_healthy
-      # Waits for the queues to exist rather than racing them: a worker that
-      # starts first polls a queue that is not there yet, and while its restart
-      # policy would recover on the next pass, "recovered on the second attempt"
-      # is not what a stack that claims to be up should mean.
-      localstack-init:
-        condition: service_completed_successfully
-
-  # The service's Postgres, with the `vector` extension — the one dependency of
-  # this service that nothing else in `make up` provides. The Go services' plain
-  # `postgres` is a different image without pgvector, and this service's index is
-  # an HNSW index over `vector(128)`: pointed at that one, every query fails
-  # while `/healthz` still answers, which is the trap the DSN comment above
-  # describes. The image and its settings match `docker-compose.test.yml`'s, so
-  # a run that uses both stacks gets the same database either way.
-  #
-  # No host port: `docker-compose.test.yml` publishes 5432 for the test suites,
-  # and a second publisher of the same port cannot start alongside it.
-  face-recognition-postgres:
-    image: pgvector/pgvector:pg16
-    environment:
-      POSTGRES_USER: smartdrive
-      POSTGRES_PASSWORD: smartdrive
-      POSTGRES_DB: smartdrive
-    volumes:
-      - face-recognition-pgdata:/var/lib/postgresql/data
-    networks: [smartdrive]
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U smartdrive -d smartdrive"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  # The queue the worker polls and the bucket it fetches from. Same image and
-  # same services as the test stack's, so the two agree about the API they are
-  # standing in for; no host port, for the same reason the database has none.
-  localstack:
-    image: localstack/localstack:3.0
-    environment:
-      - SERVICES=sqs,s3
-      - DEBUG=1
-      - DOCKER_HOST=unix:///var/run/docker.sock
-    volumes:
-      - "${LOCALSTACK_VOLUME_DIR:-./volume}:/var/lib/localstack"
-      - "/var/run/docker.sock:/var/run/docker.sock"
-    networks: [smartdrive]
-    restart: unless-stopped
-
-  # The queues and the bucket, because LocalStack starts empty and nothing else
-  # in `make up` creates them. Without them the worker's first poll is refused —
-  # measured: `QueueDoesNotExist`, the loop reports it and the process exits 1
-  # into its restart loop, which is the same failure the DSN above used to cause
-  # one step earlier. The names are this file's own defaults: the two queue URLs
-  # it gives the worker, and the bucket the contract names.
-  #
-  # The redrive policy is the reason this is a service and not a line in a
-  # README. Without `maxReceiveCount` no delivery is ever a job's last one, so a
-  # poisoned message is redelivered until retention expires and the dead-letter
-  # path — the payload an operator reads and the counter the alarm is built on —
-  # does not exist at all. The shape is CI's, step for step, including the
-  # dead-letter queue and the count; a deployment replaces all of it.
-  localstack-init:
-    image: localstack/localstack:3.0
-    # The image's entrypoint starts a LocalStack of its own; this container only
-    # needs the `awslocal` on its path, which takes the endpoint from
-    # LOCALSTACK_HOST.
-    entrypoint: ["/bin/bash", "-c"]
-    command:
-      - |
-        until awslocal sqs list-queues > /dev/null 2>&1; do sleep 1; done
-        awslocal sqs create-queue --queue-name job-queue
-        awslocal sqs create-queue --queue-name results-queue
-        awslocal sqs create-queue --queue-name job-queue-dlq
-        dlq_arn=$$(awslocal sqs get-queue-attributes --queue-url http://localstack:4566/000000000000/job-queue-dlq --attribute-names QueueArn --output text --query 'Attributes.QueueArn')
-        # set-queue-attributes rather than create-queue's --attributes: the queue
-        # may already exist from an earlier run, and the policy has to land either
-        # way. `$$` is how a compose file escapes a `$` for the shell.
-        awslocal sqs set-queue-attributes --queue-url http://localstack:4566/000000000000/job-queue --attributes "{\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$$dlq_arn\\\",\\\"maxReceiveCount\\\":\\\"5\\\"}\"}"
-        awslocal s3 mb s3://smartdrive-event-photos
-    environment:
-      AWS_ACCESS_KEY_ID: test
-      AWS_SECRET_ACCESS_KEY: test
-      AWS_DEFAULT_REGION: us-east-1
-      LOCALSTACK_HOST: localstack:4566
-      DISABLE_EVENTS: "1"
-    depends_on: [localstack]
-    networks: [smartdrive]
-    restart: "no"
-
-volumes:
-  # The database's own volume, named rather than the default anonymous one so
-  # that a `down` without `-v` does not throw the local index away. Prefixed for
-  # the same reason the service above is not named `postgres`: `pgdata` is a
-  # generic name, and `docker-compose.test.yml` already claims it. That file is
-  # this directory's own test stack, so it and this one resolve to the same
-  # compose project when either is run from here — and two files that resolve to
-  # one project share a volume by name, which would put the test database and a
-  # developer's local index in one data directory. An existing `pgdata` from an
-  # earlier run is orphaned by this rename: the next `up` starts from an empty
-  # database and needs `alembic upgrade head`.
-  face-recognition-pgdata:
 
 networks:
   # Declared here as the sibling service files declare it, so a multi-file

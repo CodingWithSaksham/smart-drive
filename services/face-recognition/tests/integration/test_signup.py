@@ -61,7 +61,7 @@ from uuid import UUID, uuid4
 
 import aiobotocore.session
 import cv2
-import httpx
+import httpx2 as httpx
 import jwt
 import numpy as np
 import pytest

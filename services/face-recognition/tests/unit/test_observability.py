@@ -53,7 +53,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import cv2
-import httpx
+import httpx2 as httpx
 import jwt
 import numpy as np
 import pytest
@@ -75,7 +75,7 @@ import indexer.inference
 import indexer.pipeline
 import main
 import observability
-import s3.storage
+import s3.exceptions
 import schemas.messages
 import worker
 from api import signup
@@ -1358,7 +1358,7 @@ _FAILURE_MODULES = (
     indexer.inference,
     indexer.pipeline,
     indexer_sqs,
-    s3.storage,
+    s3.exceptions,
     schemas.messages,
 )
 

@@ -21,6 +21,8 @@ imported.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -28,6 +30,7 @@ import pytest
 from conftest import build_schema_from_scratch
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import config
 from database.models import UserFaceEmbedding
@@ -37,7 +40,7 @@ from database.session import STATEMENT_TIMEOUT_SECONDS, create_engine, create_se
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
-    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+    from sqlalchemy.ext.asyncio import AsyncEngine
 
 pytestmark = pytest.mark.integration
 
@@ -214,6 +217,139 @@ async def test_upsert_is_committed_before_it_returns(
             .where(UserFaceEmbedding.user_id == user_id)
         )
     assert stored == 1
+
+
+# ── two registrations at once ─────────────────────────────────────────────────
+
+# The bound every wait in the concurrency test runs under. Generous on purpose:
+# each wait ends the moment the state it is waiting for exists, so a loaded
+# machine makes this test slower and never wrong, and the deadline is here to
+# fail a race that is actually broken rather than to measure anything.
+_RACE_TIMEOUT = 30.0
+
+
+class _UncommittedSession(AsyncSession):
+    """A session whose commit parks until the test releases it.
+
+    ``upsert_embedding`` is one statement and one commit, and two calls started
+    from one barrier are not reliably concurrent: the first can commit whole
+    before the second has issued its statement, and then the second is merely
+    the next writer in a queue — an ordering the database never had to resolve,
+    and one any implementation of "last write wins" produces. What makes the
+    test below about the database's atomicity is a row that exists and is
+    visible to nobody: the first writer's insert has landed, its transaction is
+    open, and the second writer's statement is issued against it. Parking the
+    commit is what holds that state: ``reached`` is set once the commit has been
+    asked for — the statement is in — and the commit itself happens when the
+    caller sets ``release``. The events belong to the caller so the handoff is
+    something the test waits for rather than something it sleeps at.
+
+    It is an ``AsyncSession`` rather than a wrapper around one: the calls under
+    test are handed the type their signatures declare, and the only thing that
+    differs from a session built by ``create_session_factory`` is when the
+    commit at the end of the statement happens.
+    """
+
+    def __init__(
+        self, engine: AsyncEngine, *, reached: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        super().__init__(bind=engine, expire_on_commit=False)
+        self.reached = reached
+        self.release = release
+
+    async def commit(self) -> None:
+        self.reached.set()
+        await self.release.wait()
+        await super().commit()
+
+
+async def _await_waiting_on_a_lock(
+    session: AsyncSession, pid: int, *, timeout: float = _RACE_TIMEOUT
+) -> None:
+    """Wait until PostgreSQL reports the backend ``pid`` blocked on a lock.
+
+    Whether the two writers really were in flight together is a fact about their
+    two backends, so it is read from the process that serialized them rather
+    than inferred from the shape of the calls: a statement competing for a row
+    an uncommitted transaction holds is stated as ``wait_event_type = 'Lock'``.
+    The loop returns the moment that state exists, so a loaded machine makes it
+    slower and never wrong; a writer that never waited fails the test.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # A transaction's statistics snapshot is the one it has already read,
+        # and ``pg_stat_clear_snapshot`` is the way out of it: without this the
+        # poll could keep answering from the state before the other writer
+        # blocked. Measured against this deployment's PostgreSQL 18, the
+        # backend's state is re-read on every statement anyway; one round trip
+        # buys not having to depend on that.
+        await session.execute(text("SELECT pg_stat_clear_snapshot()"))
+        waiting = await session.scalar(
+            text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+            {"pid": pid},
+        )
+        if waiting == "Lock":
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail(f"backend {pid} was never blocked on a lock within {timeout:.0f}s")
+
+
+async def test_two_concurrent_registrations_of_one_user_leave_the_second_writer_s_row(
+    session: AsyncSession,
+) -> None:
+    """Two registrations for one user in flight together: one row, and the later writer's.
+
+    ``ON CONFLICT DO UPDATE`` is the rule the one-row promise rests on, and what
+    it promises is directional: the writer that loses the insert race does not
+    lose its write. Its statement waits on the winner's uncommitted row, re-reads
+    it once that transaction has ended, and applies its own values on top — so
+    the row carries the *second* writer's embedding and identity, whole. A
+    statement that only avoided the duplicate (``ON CONFLICT DO NOTHING``) would
+    leave exactly one row too, holding the *first* writer's vector, which is why
+    the row count alone is not the assertion: what is asserted is the surviving
+    values, which is the half that tells the two apart.
+
+    The writers are put in flight together by the database's own state rather
+    than by a sleep. The first is parked with its insert landed and its
+    transaction open, the test waits until PostgreSQL reports the second
+    *blocked on a lock* — the state a statement is in while the row it collides
+    with is invisible to it — and only then is the first commit released. Both
+    writers are in flight at once, and which of them was waiting is read back
+    from the database that made it wait.
+    """
+    user_id = uuid4()
+    first_engine = create_engine(str(config.postgres_dsn))
+    second_engine = create_engine(str(config.postgres_dsn))
+    first_reached = asyncio.Event()
+    release_first = asyncio.Event()
+    first_held = _UncommittedSession(first_engine, reached=first_reached, release=release_first)
+
+    try:
+        async with first_held as first, create_session_factory(second_engine)() as second:
+            second_pid = await second.scalar(text("SELECT pg_backend_pid()"))
+            register_first = asyncio.create_task(register(first, user_id, FOUR_FIFTHS))
+            await asyncio.wait_for(first_reached.wait(), timeout=_RACE_TIMEOUT)
+            register_second = asyncio.create_task(
+                register(second, user_id, THREE_FIFTHS, preprocessing_version="2.0")
+            )
+            await _await_waiting_on_a_lock(session, second_pid)
+            release_first.set()
+            await asyncio.gather(register_first, register_second)
+    finally:
+        await first_engine.dispose()
+        await second_engine.dispose()
+
+    rows = (
+        await session.execute(
+            select(UserFaceEmbedding.embedding, UserFaceEmbedding.preprocessing_version).where(
+                UserFaceEmbedding.user_id == user_id
+            )
+        )
+    ).all()
+    assert len(rows) == 1
+    assert rows[0].embedding[:2] == pytest.approx([3.0, 4.0])  # the second writer's vector
+    assert rows[0].preprocessing_version == "2.0"  # and its identity, not a mixture
+    assert await session.scalar(select(func.count()).select_from(UserFaceEmbedding)) == 1
 
 
 # ── nearest_users ─────────────────────────────────────────────────────────────

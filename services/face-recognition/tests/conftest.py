@@ -28,10 +28,50 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+_TEST_DATABASE = "smartdrive"
+_BASE_DSN = f"postgresql+psycopg://smartdrive:smartdrive@localhost:5432/{_TEST_DATABASE}"
+
+
+def _dsn(database: str) -> str:
+    """The pinned DSN with its database name replaced."""
+    return f"{_BASE_DSN.rsplit('/', 1)[0]}/{database}"
+
+
+# ── Under xdist, one database per worker ──────────────────────────────────────
+#
+# The integration modules own the database they run against: five of them drop
+# the public schema and rebuild it in a module-scoped fixture, and three
+# TRUNCATE the tables outright. That is a legitimate way to write a suite, but
+# it is exclusive ownership — and `-n auto` hands the same database to every
+# worker at once. Measured, that produced 34
+# `duplicate key ... pg_type_typname_nsp_index` violations as workers raced to
+# create `alembic_version`, and a `TRUNCATE` against a table another worker had
+# just dropped.
+#
+# So each worker gets its own database. xdist sets `PYTEST_XDIST_WORKER` in the
+# worker process before this file is imported (xdist's `remote.py` sets it
+# above the point where the worker's config — and so this conftest — is built),
+# and every consumer reads the DSN from the environment as it imports `config`,
+# so rewriting it here reaches all of them: the alembic helpers below, the
+# suites' own engines, the app `test_signup.py` drives, and the `worker.py`
+# subprocess (whose environment `_worker_env` copies from this process).
+# Without xdist the name is the base one and nothing changes.
+#
+# The databases are cheap and disposable — measured: 20 ms to create, 176 ms to
+# migrate, 8.2 MB — and the suite's fixtures rebuild their schema anyway. Two
+# concurrent runs against one server would collide on `gw0`; that is not
+# supported, and not the shape either environment has (CI runs one job per
+# server, a developer runs one suite).
+_XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER")
+_WORKER_DATABASE = f"{_TEST_DATABASE}_{_XDIST_WORKER}" if _XDIST_WORKER else None
+
 _TEST_ENV = {
     # PostgreSQL (psycopg 3 drives the async engine; the database lives in
-    # docker-compose.test.yml).
-    "POSTGRES_DSN": "postgresql+psycopg://smartdrive:smartdrive@localhost:5432/smartdrive",
+    # docker-compose.test.yml). Under xdist this names the worker's own
+    # database instead — see above.
+    "POSTGRES_DSN": _dsn(_WORKER_DATABASE) if _WORKER_DATABASE else _BASE_DSN,
     # Face matching has no defaults: the tests decide the tolerance explicitly.
     "MATCH_MAX_DISTANCE": "0.6",
     "MATCH_NEIGHBOURS": "5",
@@ -63,6 +103,45 @@ _TEST_ENV = {
 }
 
 os.environ.update(_TEST_ENV)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _worker_database(request: pytest.FixtureRequest) -> None:
+    """This worker's database, ensured before anything connects to it.
+
+    Session-scoped, so it is set up before every module-scoped fixture — a
+    precondition, not a repair: ``build_schema_from_scratch`` and
+    ``upgrade_to_head`` below both connect to a database that has to exist
+    already. A worker whose share of the run holds no integration test returns
+    without connecting, so a `unit` run still opens nothing.
+    """
+    if _WORKER_DATABASE is None:
+        return
+    if not any(item.get_closest_marker("integration") for item in request.session.items):
+        return
+    _create_database(_WORKER_DATABASE)
+
+
+def _create_database(name: str) -> None:
+    """``name``, created against the base database if it is not there yet.
+
+    ``AUTOCOMMIT`` because ``CREATE DATABASE`` cannot run inside a transaction
+    block, and the base DSN because a database that does not exist yet is not
+    one to connect to. The name is built from the pinned prefix and xdist's own
+    worker id, and quoted as an identifier — it is never user input.
+    """
+    from sqlalchemy import create_engine, text
+
+    admin = create_engine(_BASE_DSN, isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as connection:
+            exists = connection.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": name}
+            ).scalar()
+            if not exists:
+                connection.execute(text(f'CREATE DATABASE "{name}"'))
+    finally:
+        admin.dispose()
 
 
 def build_schema_from_scratch() -> None:

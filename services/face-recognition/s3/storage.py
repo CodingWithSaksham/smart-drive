@@ -1,8 +1,10 @@
 """Download images from S3-compatible object storage (production: Backblaze B2)."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import aiobotocore.session
@@ -11,113 +13,25 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from config import config
 
+from .exceptions import (
+    AccessDenied,
+    BucketNotAllowed,
+    InvalidReference,
+    ObjectNotFound,
+    ObjectTooLarge,
+    StorageError,
+    TransientStorageError,
+)
+
+if TYPE_CHECKING:
+    from aiobotocore.session import AioSession, ClientCreatorContext
+
 logger = logging.getLogger(__name__)
 
 # Path-style addressing plus SigV4 is what the Backblaze B2 S3 API documents.
 _S3_CLIENT_CONFIG = AioConfig(s3={"addressing_style": "path"}, signature_version="s3v4")
 
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
-
-
-class StorageError(Exception):
-    """Base of every failure this adapter reports.
-
-    ``code`` is the stable, machine-readable name a consumer records, and the
-    message is written here rather than assembled from anything a caller or a
-    server sent — a reference can carry a credential in its userinfo and an S3
-    error can quote the request it refused, so neither reaches either one. The
-    risk this rules out is arbitrary content, and a value this module's own
-    parser produced carries none: :class:`ObjectTooLarge` interpolates the
-    integer ``ContentLength``, a number rather than text of a server's choosing.
-
-    ``permanent`` is a class attribute and it holds for the whole family: what a
-    retrieval failure means for a retry policy is fixed by the failure, not by
-    the call. A missing object, a refused bucket, an object past the size guard
-    and an unparseable reference will all fail exactly the same way when the
-    message is delivered again, so a consumer classifies by the type it caught
-    and deletes the message instead of retrying it. Two failures are worth
-    another delivery and say so by overriding this: :class:`AccessDenied`, whose
-    refusal is a credential an operator can supply, rotate or repair, and
-    :class:`TransientStorageError`, whose request never completed.
-    """
-
-    code: ClassVar[str] = "storage_error"
-    permanent: ClassVar[bool] = True
-
-
-class ObjectNotFound(StorageError):  # noqa: N818 — the family is named for the failure
-    """The object is not in the bucket: deleted, or never written."""
-
-    code = "object_not_found"
-
-
-class AccessDenied(StorageError):  # noqa: N818 — the family is named for the failure
-    """Storage refused the request for the credentials the client carries.
-
-    **Transient, deliberately — the polarity is the whole of the reasoning.** A
-    refusal here is not a fact about the photo: the object's bytes are the same
-    bytes on the next delivery, and what differs between the two is the
-    credential the request was signed with, which is exactly the thing an
-    operator rotates, revokes and repairs. Permanent made a minute of that work
-    into a silent discard — the consumer took the terminal branch, published
-    ``failed``/``access_denied`` and deleted the message, so every in-flight
-    photo was gone with no redelivery and no DLQ entry to see. The other
-    polarity's cost is bounded and *visible*: the message is redelivered until
-    the queue's redrive limit and then waits in the DLQ, which is the same trade
-    :class:`TransientStorageError` documents, and the same treatment
-    ``NoCredentialsError`` — this failure without an explicit key — already had.
-    What the module refuses is the polarity that hides the evidence.
-
-    Two things that arrive under the same status code are unaffected. A bucket
-    outside ``s3_allowed_buckets`` is refused before any request is made and
-    stays permanent (:class:`BucketNotAllowed`) — that is a security control, not
-    a credential. And an object-policy refusal genuinely will not clear: it is
-    retried to the DLQ rather than dropped, which is where someone can see it.
-    """
-
-    code = "access_denied"
-    permanent = False
-
-
-class BucketNotAllowed(StorageError):  # noqa: N818 — the family is named for the failure
-    """The reference names a bucket outside ``s3_allowed_buckets``.
-
-    A security control rather than a convenience: the allow-list is what keeps
-    a message from aiming the fetch at storage this service does not own.
-    """
-
-    code = "bucket_not_allowed"
-
-
-class ObjectTooLarge(StorageError):  # noqa: N818 — the family is named for the failure
-    """The object is past ``max_size_bytes``, from head_object or from the stream.
-
-    Both halves of the guard report the same failure: the size head_object
-    reports is a claim, and an object that lies about being small is the same
-    refusal as one that admits it is large.
-    """
-
-    code = "object_too_large"
-
-
-class InvalidReference(StorageError):  # noqa: N818 — the family is named for the failure
-    """The reference is not a usable ``s3://bucket/key``."""
-
-    code = "invalid_reference"
-
-
-class TransientStorageError(StorageError):
-    """The request did not complete: a 5xx, a connection reset, a timeout.
-
-    The only retryable member of the family. The message is left on the queue
-    and redelivered, and the redrive policy bounds the retries — which is why an
-    unrecognised transport failure is classified here rather than dropped: a
-    permanent mark would discard the photo silently, while a retry that cannot
-    succeed ends up in the DLQ where someone can see it.
-    """
-
-    code = "transient_storage_error"
-    permanent = False
 
 
 # The codes storage answers with when an object is not there, when it will not
@@ -317,12 +231,12 @@ class S3Storage:
         at the first object it refuses.
         """
         self.max_size_bytes = max_size_bytes
-        self._session = aiobotocore.session.get_session()
+        self._session: AioSession = aiobotocore.session.get_session()
         # The client is opened on first use and kept for the process's life, and
         # the lock is what keeps two concurrent downloads from opening two of
         # them — see :meth:`_connected`.
         self._client_context: Any = None
-        self._client: Any = None
+        self._client: ClientCreatorContext | None = None
         self._opening = asyncio.Lock()
 
     async def _connected(self) -> Any:
@@ -346,7 +260,7 @@ class S3Storage:
         """
         async with self._opening:
             if self._client is None:
-                context = self._session.create_client(
+                context: ClientCreatorContext = self._session.create_client(
                     "s3",
                     region_name=config.b2_region,
                     endpoint_url=str(config.b2_endpoint_url) if config.b2_endpoint_url else None,

@@ -17,7 +17,7 @@ import json
 import logging
 import time
 
-import httpx
+import httpx2 as httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization

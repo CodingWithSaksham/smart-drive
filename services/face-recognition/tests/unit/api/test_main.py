@@ -46,7 +46,7 @@ from config import config
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceError
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx2 as httpx
     from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 
 pytestmark = pytest.mark.unit

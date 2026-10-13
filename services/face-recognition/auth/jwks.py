@@ -24,7 +24,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
 
-import httpx
+import httpx2 as httpx
 import jwt
 from jwt.algorithms import RSAAlgorithm
 from jwt.exceptions import (

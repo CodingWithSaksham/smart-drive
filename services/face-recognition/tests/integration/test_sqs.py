@@ -43,6 +43,7 @@ import numpy as np
 import pytest
 from conftest import build_schema_from_scratch, create_queue, drain_queue, queue_depth
 from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import Config, config
 from database.models import JobStatus, ProcessedJob
@@ -62,7 +63,7 @@ from schemas.messages import SCHEMA_VERSION, JobMessage, Match, ResultMessage, p
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+    from sqlalchemy.ext.asyncio import AsyncEngine
 
 pytestmark = pytest.mark.integration
 
@@ -606,6 +607,213 @@ async def test_a_claim_taken_over_cannot_have_its_result_overwritten(
     assert row.result_id == "msg-b"
 
 
+# ── Two writers at once ───────────────────────────────────────────────────────
+
+
+class _UncommittedSession(AsyncSession):
+    """A session whose commit parks until the test releases it.
+
+    ``claim_job`` and the terminal marks are one statement and one commit each,
+    and two calls started from one barrier are not reliably concurrent: the
+    first can commit whole before the second has issued its statement, and then
+    the second merely reads a row that is already there — the easy case, which
+    every version of these rules gets right, including a read followed by a
+    write. What makes the two tests below about the database is a row that
+    exists and is visible to nobody: the first writer's statement has landed,
+    its transaction is open, and the second writer's statement is issued against
+    it. Parking the commit is what holds that state: ``reached`` is set once the
+    commit has been asked for — the statement is in — and the commit itself
+    happens when the caller sets ``release``. The events belong to the caller so
+    the handoff is something the test waits for rather than sleeps at.
+
+    It is an ``AsyncSession`` rather than a wrapper around one: the calls under
+    test are handed the type their signatures declare, and the only thing that
+    differs from a session built by ``create_session_factory`` is when the
+    commit at the end of the statement happens.
+    """
+
+    def __init__(
+        self, engine: AsyncEngine, *, reached: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        super().__init__(bind=engine, expire_on_commit=False)
+        self.reached = reached
+        self.release = release
+
+    async def commit(self) -> None:
+        self.reached.set()
+        await self.release.wait()
+        await super().commit()
+
+
+async def _await_waiting_on_a_lock(
+    session: AsyncSession, pid: int, *, timeout: float = _POLL_TIMEOUT
+) -> None:
+    """Wait until PostgreSQL reports the backend ``pid`` blocked on a lock.
+
+    Whether the two writers really were in flight together is a fact about their
+    two backends, so it is read from the process that serialized them rather
+    than inferred from the shape of the calls: a statement competing for a row
+    an uncommitted transaction holds is stated as ``wait_event_type = 'Lock'``.
+    The loop returns the moment that state exists, so a loaded machine makes it
+    slower and never wrong; a writer that never waited fails the test.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # A transaction's statistics snapshot is the one it has already read,
+        # and ``pg_stat_clear_snapshot`` is the way out of it: without this the
+        # poll could keep answering from the state before the other writer
+        # blocked. Measured against this deployment's PostgreSQL 18, the
+        # backend's state is re-read on every statement anyway; one round trip
+        # buys not having to depend on that.
+        await session.execute(text("SELECT pg_stat_clear_snapshot()"))
+        waiting = await session.scalar(
+            text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+            {"pid": pid},
+        )
+        if waiting == "Lock":
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail(f"backend {pid} was never blocked on a lock within {timeout:.0f}s")
+
+
+async def test_two_concurrent_claims_of_one_job_key_yield_exactly_one_claimant(
+    session: AsyncSession,
+) -> None:
+    """Two deliveries claiming one job in the same instant: one owns it, one is refused.
+
+    This is the collision ``claim_job``'s single statement exists for. The first
+    claim's row is written and uncommitted when the second's statement arrives,
+    so the second collides with it, waits for that transaction to end, and then
+    re-evaluates its own condition against a row that is now fresh and
+    ``processing`` — and takes the refusal rather than the claim. A claim that
+    read the ledger and then wrote it would have both callers read "no row" and
+    both answer yes: two workers running one photo, two results published for
+    one job.
+
+    The loser's evidence is asserted on both surfaces. ``claim_job`` answers
+    ``False``, and ``existing_job`` — the read the consumer makes of a delivery
+    it did not claim — finds ``processing`` and no terminal state: "someone else
+    is on it", which is what tells the delivery to leave the message for
+    redelivery, where a terminal row would have told it the work was done and
+    the message safe to acknowledge. Nothing the loser did reaches the ledger
+    either — one row, still in flight, with no result id and no completion — so
+    the second delivery cannot finish a job it never held.
+
+    Both claims are genuinely in flight: the first's statement has landed, the
+    second's is blocked on its uncommitted row — read off ``pg_stat_activity``
+    rather than slept at — and only then is the first commit released.
+    """
+    job_key = f"evt:{uuid4()}/photo:{uuid4()}"
+    first_engine = create_engine(str(config.postgres_dsn))
+    second_engine = create_engine(str(config.postgres_dsn))
+    first_reached = asyncio.Event()
+    release_first = asyncio.Event()
+    first_held = _UncommittedSession(first_engine, reached=first_reached, release=release_first)
+
+    try:
+        async with first_held as first, create_session_factory(second_engine)() as second:
+            second_pid = await second.scalar(text("SELECT pg_backend_pid()"))
+            claim_first = asyncio.create_task(
+                claim_job(
+                    first,
+                    job_key,
+                    _EVENT_ID,
+                    _PHOTO_ID,
+                    stale_after_seconds=60,
+                )
+            )
+            await asyncio.wait_for(first_reached.wait(), timeout=_POLL_TIMEOUT)
+            claim_second = asyncio.create_task(
+                claim_job(second, job_key, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+            )
+            await _await_waiting_on_a_lock(session, second_pid)
+            release_first.set()
+            claimed = await asyncio.gather(claim_first, claim_second)
+            observed = await existing_job(second, job_key)
+
+        assert claimed == [True, False], "exactly one of the two deliveries owns the job"
+        assert observed is not None
+        assert observed.status is JobStatus.PROCESSING
+        assert observed.completed_at is None
+        assert observed.result_id is None
+    finally:
+        await first_engine.dispose()
+        await second_engine.dispose()
+
+    assert await session.scalar(select(func.count()).select_from(ProcessedJob)) == 1
+
+
+async def test_a_takeover_racing_a_terminal_write_leaves_the_terminal_state_standing(
+    session: AsyncSession,
+) -> None:
+    """A claim arriving while the displaced worker's result is being written must lose.
+
+    The row the takeover is issued against is the one its window left behind:
+    ``processing``, and older than the window — so a claim that decided from a
+    read of the ledger would take it over and hand the job to a second worker
+    while the first was still finishing it. ``claim_job``'s condition rides in
+    its statement, and the statement waits on the terminal write's row lock
+    before re-evaluating it: the row it finds is ``completed``, and the claim is
+    refused. That is the order worth pinning, because the fence lets the other
+    one through: a takeover that landed first restores ``processing``, which
+    ``_finish_job``'s own fence still writes its verdict over — a stale claim is
+    not a veto on a result, and the result is the ledger's last word either way.
+
+    The assertions are about the state that promise is about: terminal, holding
+    that result id, and not returned to ``processing``. A claim that took the
+    row over would fail every one of them, and would fail them while leaving the
+    row count at one — the count alone would have missed it. The displaced
+    worker's statement has landed and its transaction is open while the
+    takeover's statement is blocked on that row, which ``pg_stat_activity``
+    reports and the test waits for rather than sleeps at.
+    """
+    job_key = f"evt:{uuid4()}/photo:{uuid4()}"
+    await claim_job(session, job_key, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+    # The claim outlives the window the deployment gives it, so the next
+    # delivery may take it over.
+    await session.execute(text("UPDATE processed_jobs SET received_at = now() - interval '1 hour'"))
+    await session.commit()
+
+    stale = await session.scalar(
+        text(
+            "SELECT received_at <= now() - interval '60 seconds' FROM processed_jobs "
+            "WHERE job_key = :key"
+        ),
+        {"key": job_key},
+    )
+    assert stale is True, "the premise: this claim is inside the window that may be taken over"
+
+    first_engine = create_engine(str(config.postgres_dsn))
+    second_engine = create_engine(str(config.postgres_dsn))
+    write_reached = asyncio.Event()
+    release_write = asyncio.Event()
+    displaced_held = _UncommittedSession(first_engine, reached=write_reached, release=release_write)
+
+    try:
+        async with displaced_held as displaced, create_session_factory(second_engine)() as taker:
+            taker_pid = await taker.scalar(text("SELECT pg_backend_pid()"))
+            write = asyncio.create_task(mark_job_completed(displaced, job_key, result_id="msg-a"))
+            await asyncio.wait_for(write_reached.wait(), timeout=_POLL_TIMEOUT)
+            takeover = asyncio.create_task(
+                claim_job(taker, job_key, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
+            )
+            await _await_waiting_on_a_lock(session, taker_pid)
+            release_write.set()
+            _, claimed = await asyncio.gather(write, takeover)
+            after = await existing_job(taker, job_key)
+
+        assert claimed is False, "a terminal row is not claimable, however stale its claim was"
+        assert after is not None
+        assert after.status is JobStatus.COMPLETED
+        assert after.result_id == "msg-a"
+        assert after.completed_at is not None
+    finally:
+        await first_engine.dispose()
+        await second_engine.dispose()
+
+    assert await session.scalar(select(func.count()).select_from(ProcessedJob)) == 1
+
+
 async def test_existing_job_reports_each_state_and_nothing_for_an_unknown_key(
     session: AsyncSession,
 ) -> None:
@@ -631,7 +839,9 @@ async def test_the_ledger_is_durable_across_sessions(
     assert await claim_job(session, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
 
     async with create_session_factory(engine)() as other:
-        assert (await existing_job(other, _JOB_KEY)).status is JobStatus.PROCESSING
+        visible = await existing_job(other, _JOB_KEY)
+        assert visible is not None, "the claim the first session committed is not visible here"
+        assert visible.status is JobStatus.PROCESSING
         assert not await claim_job(other, _JOB_KEY, _EVENT_ID, _PHOTO_ID, stale_after_seconds=60)
 
 

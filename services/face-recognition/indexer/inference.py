@@ -96,7 +96,7 @@ class InferenceEngine:
         self._num_jitters = num_jitters
         self._embedding_dim = embedding_dim
         # The library, kept only once a model has actually loaded.
-        self._face_recognition: ModuleType | None = None
+        self._face_recognition: ModuleType
         self._initialized = False
 
     @property
@@ -175,10 +175,10 @@ class InferenceEngine:
                 f"{len(encodings)} embeddings"
             )
 
-        faces: list[DetectedFace] = []
-        for encoding in encodings:
-            faces.append(DetectedFace(embedding=_checked_vector(encoding, self._embedding_dim)))
-        return faces
+        return [
+            DetectedFace(embedding=_checked_vector(encoding, self._embedding_dim))
+            for encoding in encodings
+        ]
 
     def _require_initialized(self) -> ModuleType:
         """The library handle, or the failure that says why there is none."""

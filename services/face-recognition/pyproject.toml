@@ -15,7 +15,6 @@ dependencies = [
     # turned into a key through it.
     "pyjwt>=2.15.1",
     "cryptography>=43.0.0",
-    "httpx>=0.25.0",
     "sqlalchemy[asyncio]>=2.1.4",
     "alembic>=1.20.0",
     "pgvector>=0.5.1",
@@ -31,6 +30,7 @@ dependencies = [
     # face_recognition_models imports pkg_resources, which setuptools provides.
     "setuptools<81",
     "psycopg>=3.3.6",
+    "httpx2>=2.13.1",
 ]
 
 [dependency-groups]
@@ -38,6 +38,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.16.10",
     "ty>=0.0.85",
 ]

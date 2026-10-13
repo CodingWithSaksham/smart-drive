@@ -43,14 +43,24 @@ both the consumer's contract (``JobConsumer.run``: the batch in hand completes)
 and ``docs/readiness.md``; what the entrypoint must never do is acknowledge a job
 it did not process, and that is the property pinned here.
 
-**The jitter count is raised, and nothing else is.** ``num_jitters`` is the one
-setting that widens the in-flight window without changing a single thing about
-the path under test: 50 jitters make a job take seconds instead of the ~0.2 s a
-single jitter needs, so "the signal arrives mid-flight" is an observed fact
-rather than a race that usually lands the right way. The setting is real
-configuration read from the environment like every other, and the seeded vector
-is the engine's own output under the same setting, so both sides of the cosine
-comparison come from one pipeline.
+**The jitter count is raised, and only where a test needs the window it buys.**
+``num_jitters`` is the one setting that widens the in-flight window without
+changing a single thing about the path under test: 50 jitters make a job take
+seconds instead of the ~0.2 s a single jitter needs, so "the signal arrives
+mid-flight" is an observed fact rather than a race that usually lands the right
+way. Only the test that delivers that signal needs the window, so only it pays
+for one; the rest run at the model's own default of one jitter, which is the
+setting a deployment runs and the one the encoding is cheapest at. Every test
+still seeds its vector from the engine's own output *under its own setting* —
+the jitter count is part of the recorded preprocessing version — so both sides
+of the cosine comparison come from one pipeline whichever count a test chose.
+
+The counts differ per test and are still real configuration read from the
+environment like every other: what changes between a slow test and a fast one is
+the value handed to the child, never the path it takes. Measured, that is what
+the module costs the host it shares: one job at 50 jitters burns ~24 s of CPU
+across dlib's threads to widen the window by ~1.6 s of wall clock, and the two
+jobs that never look inside the window were paying it too.
 
 LocalStack must serve **S3** for this module (``docker-compose.test.yml`` lists
 ``sqs,s3``); the bucket is created here, and what a test writes — the object it
@@ -63,9 +73,11 @@ the database.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import signal
+import socket
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -82,7 +94,7 @@ from botocore.exceptions import ClientError
 from conftest import create_queue, drain_queue, queue_depth, upgrade_to_head
 from sqlalchemy import delete, select
 
-from config import config
+from config import Config, config
 from database.models import JobStatus, ProcessedJob, UserFaceEmbedding
 from database.repositories import upsert_embedding
 from database.session import create_engine, create_session_factory
@@ -114,17 +126,17 @@ _AWS_KWARGS = {
 # allow-list carries, so a message naming anything else is refused by the repo.
 _BUCKET = "smartdrive-event-photos"
 
-# Raised from the model's default of 1 so a job takes seconds. See the module
-# docstring: it is the one knob that widens the in-flight window and changes
-# nothing about the path.
-_JITTERS = 50
+# What a test that does not ask for the widened window encodes with: the model's
+# own default, pinned here rather than read from ``config`` so an exported
+# NUM_JITTERS cannot change this module's runtime (the stance tests/conftest.py
+# takes for every other setting).
+_DEFAULT_JITTERS = 1
 
-# What the child worker will record and query with: this process's settings with
-# the jitter count the child's environment carries. The identity a row is written
-# under includes that count, so seeding the index from the wrong object would put
-# the row and the worker's query on two different identities — and the job would
-# fail with ``incompatible_vector`` rather than match.
-_CHILD_SETTINGS = config.model_copy(update={"num_jitters": _JITTERS})
+# Raised from that default so a job takes seconds. See the module docstring: it
+# is the one knob that widens the in-flight window and changes nothing about the
+# path, and only the signal test asks for it — ``jitters`` below is where a test
+# says which of the two it wants.
+_WINDOW_JITTERS = 50
 
 # The visibility timeout the queue and the child are both given. It is also the
 # window after which the consumer presumes a claim abandoned, so the two must
@@ -148,6 +160,16 @@ _WORKER_TIMEOUT = 45.0
 # doing its job, not to measure the machine, so a loaded runner only makes the
 # test slower.
 _QUEUE_TIMEOUT = 45.0
+
+# How long a wait sleeps between two looks. This is the granularity of the
+# observation and nothing else: what a wait asserts is what it finds, and a
+# tighter poll only shortens the gap between the state being reachable and it
+# being seen. A quarter of a second was that gap in the two waits below, and both
+# states — a record in the child's log, a message on a result queue — are reached
+# in well under a tenth of it.
+_QUEUE_POLL_SECONDS = 0.05
+# The same, for the wait that reads the child's log: a file read, no round trip.
+_LOG_POLL_SECONDS = 0.05
 
 # What the child writes when a job's result could not be sent: the consumer's
 # ERROR record stamped with the publication stage. It is the one state a worker
@@ -190,22 +212,61 @@ def portrait() -> bytes:
     return ARTIFACT.read_bytes()
 
 
-@pytest.fixture(scope="module")
-def embedding(portrait: bytes) -> np.ndarray:
-    """The real engine's vector for that portrait — the value the index is seeded with.
+@pytest.fixture
+def jitters(request: pytest.FixtureRequest) -> int:
+    """How many jitters the child encodes with, and the identity the index is seeded under.
+
+    The model's own default, unless a test asks for the widened window — which it
+    does with an indirect parameter, ``@pytest.mark.parametrize("jitters",
+    [_WINDOW_JITTERS], indirect=True)``, the one pytest-native way a single test
+    can choose the value of a fixture its neighbours depend on. Only
+    ``test_a_signal_mid_flight...`` asks; the module docstring says why, and why
+    the rest must not pay for a window they have nothing to do with.
+    """
+    return getattr(request, "param", _DEFAULT_JITTERS)
+
+
+@pytest.fixture
+def settings(jitters: int) -> Config:
+    """This process's settings as the child is handed them, and as the row is written.
+
+    One object for both, so the identity the index is seeded under and the
+    identity the worker queries with cannot drift apart: the jitter count is part
+    of ``recorded_preprocessing_version``, and a row written under another count
+    is invisible to the query — the job would fail with ``incompatible_vector``
+    rather than match.
+    """
+    return config.model_copy(update={"num_jitters": jitters})
+
+
+@functools.cache
+def _portrait_embedding(portrait: bytes, jitters: int) -> np.ndarray:
+    """The real engine's vector for the portrait at ``jitters`` — the value the index is seeded with.
 
     The engine is the real one, at the same jitter count the child worker runs
     with: the vector the index holds and the vector the worker computes have to
     come from one pipeline, or the distance between them would measure the
     difference between two pipelines instead of the match.
+
+    Cached on the two things the answer is a function of, because a real encode
+    is the most expensive thing in this module and two tests that chose the same
+    count are asking the same question. It is keyed by the jitter count rather
+    than the settings object, so the two counts (see ``jitters``) are two
+    entries and neither stands in for the other.
     """
     bgr = cv2.imdecode(np.frombuffer(portrait, dtype=np.uint8), cv2.IMREAD_COLOR)
     assert bgr is not None and bgr.size, f"{ARTIFACT} is not a decodable image"
-    engine = InferenceEngine(num_jitters=_JITTERS)
+    engine = InferenceEngine(num_jitters=jitters)
     engine.initialize()
     faces = engine.detect(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     assert len(faces) == 1, f"expected one face in {ARTIFACT.name}, found {len(faces)}"
     return faces[0].embedding
+
+
+@pytest.fixture
+def embedding(portrait: bytes, jitters: int) -> np.ndarray:
+    """``_portrait_embedding`` for this test's jitter count."""
+    return _portrait_embedding(portrait, jitters)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -295,9 +356,30 @@ class Worker:
         return text[-4000:]
 
 
+def _free_port() -> int:
+    """A port nothing is bound to, asked of the kernel.
+
+    Handed to the child as its metrics port. That port is fixed at 9100 in a
+    deployment, and a fixed one is the wrong thing here: two runs of this suite
+    on one host — a developer's run beside CI's, or two agents' — both spawn this
+    worker, and the second to bind logs a CRITICAL and serves no metrics. The
+    kernel's answer is free when it is given and the child binds it milliseconds
+    later; the window between the two is a port a third process would have to
+    take, and a child that loses that race is the one case this module already
+    tolerates, because a port that will not bind does not stop the worker.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("", 0))
+        return int(probe.getsockname()[1])
+
+
 @asynccontextmanager
 async def _worker_process(
-    queues: Queues, tmp_path: Path, *, env_overrides: dict[str, str] | None = None
+    queues: Queues,
+    tmp_path: Path,
+    settings: Config,
+    *,
+    env_overrides: dict[str, str] | None = None,
 ) -> AsyncIterator[Worker]:
     """``python worker.py`` in the service directory, configured by its environment.
 
@@ -313,7 +395,7 @@ async def _worker_process(
         sys.executable,
         "worker.py",
         cwd=SERVICE_ROOT,
-        env=_worker_env(queues, env_overrides),
+        env=_worker_env(queues, settings, env_overrides),
         stdout=handle,
         stderr=asyncio.subprocess.STDOUT,
     )
@@ -331,7 +413,9 @@ async def _worker_process(
         handle.close()
 
 
-def _worker_env(queues: Queues, overrides: dict[str, str] | None) -> dict[str, str]:
+def _worker_env(
+    queues: Queues, settings: Config, overrides: dict[str, str] | None
+) -> dict[str, str]:
     """The child's environment: this test's queues, and LocalStack for storage.
 
     Built from the process's own environment so the settings ``tests/conftest.py``
@@ -348,7 +432,16 @@ def _worker_env(queues: Queues, overrides: dict[str, str] | None) -> dict[str, s
         "SQS_ENDPOINT_URL": _ENDPOINT,
         "SQS_REGION": "us-east-1",
         # A short poll: this suite has nothing to gain from a 20-second long
-        # poll, and a stop request is only noticed between polls.
+        # poll, and a stop request is only noticed between polls. One second and
+        # not zero, which is shorter still: zero is short polling, an idle queue
+        # returns at once, and the loop spins as fast as the network allows — so
+        # the second a stop waits for is traded for a busy child in the window
+        # between its last batch and the signal, and that window is the test
+        # process's to close, so it grows with whatever else the host is running.
+        # Measured over paired runs of this module, zero shaved ~2 s of wall
+        # clock off it and raised its CPU from 84.7 s to 95.1 s, one run at 119 s.
+        # This suite is meant to share a host; CPU it does not have is the worse
+        # of the two to spend.
         "SQS_WAIT_TIME_SECONDS": "1",
         "SQS_VISIBILITY_TIMEOUT_SECONDS": str(_VISIBILITY_SECONDS),
         # SQS credentials come from botocore's standard chain — the configuration
@@ -363,7 +456,10 @@ def _worker_env(queues: Queues, overrides: dict[str, str] | None) -> dict[str, s
         "B2_ACCESS_KEY_ID": "test",
         "B2_SECRET_ACCESS_KEY": "test",
         "S3_ALLOWED_BUCKETS": json.dumps([_BUCKET]),
-        "NUM_JITTERS": str(_JITTERS),
+        "NUM_JITTERS": str(settings.num_jitters),
+        # This test's own port, so a second run of this suite on the same host
+        # does not fight this worker for 9100 — see ``_free_port``.
+        "WORKER_METRICS_PORT": str(_free_port()),
         "LOG_LEVEL": "INFO",
         "PYTHONUNBUFFERED": "1",
     }
@@ -443,7 +539,7 @@ async def _await_publish_refused(worker: Worker, *, timeout: float = _QUEUE_TIME
     while time.monotonic() < deadline:
         if _refused_publish(worker.log()):
             return
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(_LOG_POLL_SECONDS)
     pytest.fail(
         f"the worker never reported a refused publish within {timeout:.0f}s\n{worker.log()}"
     )
@@ -460,7 +556,7 @@ async def _await_result(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT
         delivered = await drain_queue(sqs, queue)
         if delivered:
             return delivered[0]
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(_QUEUE_POLL_SECONDS)
     return None
 
 
@@ -504,7 +600,9 @@ async def _job_row(session: AsyncSession, job_key: str) -> ProcessedJob | None:
 
 
 @pytest.fixture
-async def registered(session: AsyncSession, embedding: np.ndarray) -> AsyncIterator[UUID]:
+async def registered(
+    session: AsyncSession, embedding: np.ndarray, settings: Config
+) -> AsyncIterator[UUID]:
     """A user registered with the portrait's vector, and removed when the test ends.
 
     The row is written under the configured model identity and deleted afterwards,
@@ -515,18 +613,18 @@ async def registered(session: AsyncSession, embedding: np.ndarray) -> AsyncItera
     assumed — five accumulated rows of the same portrait pushed the sixth out of
     ``k=5`` and a run that should have matched its own user matched nobody.
 
-    The identity written is the child's own — ``_CHILD_SETTINGS`` carries the
-    jitter count the worker is started with — so the row and the query are one
-    pipeline by construction rather than by two settings happening to agree.
+    The identity written is the child's own — ``settings`` carries the jitter
+    count the worker is started with — so the row and the query are one pipeline
+    by construction rather than by two settings happening to agree.
     """
     user_id = uuid4()
     await upsert_embedding(
         session,
         user_id,
         embedding,
-        model_name=_CHILD_SETTINGS.face_model_name,
-        model_version=_CHILD_SETTINGS.face_model_version,
-        preprocessing_version=_CHILD_SETTINGS.recorded_preprocessing_version,
+        model_name=settings.face_model_name,
+        model_version=settings.face_model_version,
+        preprocessing_version=settings.recorded_preprocessing_version,
     )
     yield user_id
 
@@ -563,6 +661,7 @@ async def test_the_worker_takes_one_real_photo_to_the_results_queue(
     registered: UUID,
     job: JobMessage,
     portrait: bytes,
+    settings: Config,
     tmp_path: Path,
 ) -> None:
     """The whole plan in one run: bucket, model, index, queue, ledger.
@@ -572,11 +671,17 @@ async def test_the_worker_takes_one_real_photo_to_the_results_queue(
     the child process is the real entrypoint. What comes back is read the way
     Events reads it — through ``schemas.messages`` — and what the ledger holds is
     read back out of PostgreSQL.
+
+    It runs at the model's default jitter count, like a deployment: nothing here
+    observes the job while it runs, so the widened window the signal test buys
+    would be bought for nothing. What the distance assertion below loses by it —
+    nothing: at one jitter the same photo encodes to the same vector twice over,
+    measured at 0.0 rather than at the 1e-4 two fifty-jitter runs differ by.
     """
     await _upload(aws.s3, job.object_key, portrait)
     await _send(aws.sqs, queues.jobs, job)
 
-    async with _worker_process(queues, tmp_path) as worker:
+    async with _worker_process(queues, tmp_path, settings) as worker:
         delivered = await _await_result(aws.sqs, queues.results)
         assert delivered is not None, f"no result reached the results queue\n{worker.log()}"
         # The result is on the queue; the worker is stopped the way a supervisor
@@ -623,6 +728,7 @@ async def test_a_result_that_never_left_is_never_acknowledged(
     session: AsyncSession,
     job: JobMessage,
     portrait: bytes,
+    settings: Config,
     tmp_path: Path,
 ) -> None:
     """A job whose result could not be sent is left on the queue, not deleted.
@@ -644,6 +750,12 @@ async def test_a_result_that_never_left_is_never_acknowledged(
     assertion below reads is
     five minutes (``_VISIBILITY_SECONDS``), which is the other half of the same
     bet: the message cannot come back while the worker is still inside the job.
+    That record is what this test races, and it is written when the job is
+    *done*: nothing here observes the job while it runs, and the state asserted
+    next is one a correct worker holds for the rest of the delivery, so this test
+    runs at the model's default jitter count rather than buying a window it never
+    looks inside. What the count changes is when the record appears, and the
+    wait above is bounded in minutes for a job that takes a fraction of a second.
 
     **Why this test rather than one that watches the delete follow the publish.**
     That ordering cannot be observed from outside the worker: the two calls are
@@ -661,7 +773,7 @@ async def test_a_result_that_never_left_is_never_acknowledged(
     await _send(aws.sqs, queues.jobs, job)
 
     async with _worker_process(
-        queues, tmp_path, env_overrides={"SQS_RESULTS_QUEUE_URL": missing_results}
+        queues, tmp_path, settings, env_overrides={"SQS_RESULTS_QUEUE_URL": missing_results}
     ) as worker:
         await _await_in_flight(aws.sqs, queues.jobs)
         # Waited for and not slept for: the worker is in the state this test is
@@ -684,6 +796,7 @@ async def test_a_result_that_never_left_is_never_acknowledged(
     )
 
 
+@pytest.mark.parametrize("jitters", [_WINDOW_JITTERS], indirect=True)
 async def test_a_signal_mid_flight_leaves_the_job_unacknowledged_and_finishes_it(
     aws: Clients,
     queues: Queues,
@@ -691,6 +804,7 @@ async def test_a_signal_mid_flight_leaves_the_job_unacknowledged_and_finishes_it
     registered: UUID,
     job: JobMessage,
     portrait: bytes,
+    settings: Config,
     tmp_path: Path,
 ) -> None:
     """A shutdown that lands mid-flight: nothing acknowledged, the batch finished.
@@ -702,11 +816,21 @@ async def test_a_signal_mid_flight_leaves_the_job_unacknowledged_and_finishes_it
     the result is published, the ledger row is written, and the delete follows
     the publish. A worker that acknowledged a job it had not processed, or that
     dropped one mid-flight, fails one of the two halves.
+
+    **The one test that buys the widened window**, and it is the one that looks
+    inside it: between the child's receive and its delete, this test reads the
+    queue twice and the results queue once — three round trips, tens of
+    milliseconds — and the signal must land after the first of them and before
+    the publish. ``_WINDOW_JITTERS`` stretches that instant to seconds, which is
+    what makes "the signal arrives mid-flight" an observed fact rather than a
+    race that usually lands the right way; the module docstring has the rest.
+    The registered row is seeded from the same count, so the match asserted below
+    is one pipeline's output compared against itself.
     """
     await _upload(aws.s3, job.object_key, portrait)
     await _send(aws.sqs, queues.jobs, job)
 
-    async with _worker_process(queues, tmp_path) as worker:
+    async with _worker_process(queues, tmp_path, settings) as worker:
         await _await_in_flight(aws.sqs, queues.jobs)
 
         # Mid-flight: the message has been taken and not deleted, and no result
@@ -739,6 +863,7 @@ async def test_the_worker_refuses_an_object_past_the_configured_image_size(
     queues: Queues,
     session: AsyncSession,
     job: JobMessage,
+    settings: Config,
     tmp_path: Path,
 ) -> None:
     """``MAX_IMAGE_SIZE_MB`` bounds this process's fetch, as it bounds the API's upload.
@@ -761,7 +886,7 @@ async def test_the_worker_refuses_an_object_past_the_configured_image_size(
     await _send(aws.sqs, queues.jobs, job)
 
     async with _worker_process(
-        queues, tmp_path, env_overrides={"MAX_IMAGE_SIZE_MB": "1"}
+        queues, tmp_path, settings, env_overrides={"MAX_IMAGE_SIZE_MB": "1"}
     ) as worker:
         delivered = await _await_result(aws.sqs, queues.results)
 
@@ -781,6 +906,7 @@ async def test_a_model_that_will_not_load_exits_non_zero_without_taking_the_job(
     session: AsyncSession,
     job: JobMessage,
     portrait: bytes,
+    settings: Config,
     tmp_path: Path,
 ) -> None:
     """A worker whose model will not load refuses to start, and takes nothing with it.
@@ -802,7 +928,9 @@ async def test_a_model_that_will_not_load_exits_non_zero_without_taking_the_job(
     await _upload(aws.s3, job.object_key, portrait)
     await _send(aws.sqs, queues.jobs, job)
 
-    async with _worker_process(queues, tmp_path, env_overrides={"PYTHONPATH": str(tmp_path)}) as w:
+    async with _worker_process(
+        queues, tmp_path, settings, env_overrides={"PYTHONPATH": str(tmp_path)}
+    ) as w:
         exit_code = await w.wait()
         log = w.log()
 
