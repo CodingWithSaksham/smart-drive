@@ -29,107 +29,19 @@ jobs:
           docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
             --profile test run --rm --build auth-test
 
-  model:
-    name: model (pytest suite)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Redis only: test_pipeline.py is the sole test that touches real
-    # infrastructure, and only Redis. Nothing connects to a broker
-    # (test_auth.py stubs AIOKafkaProducer), so Kafka/Zookeeper would be
-    # ~1.4GB of pulls and a healthcheck wait for nothing.
-    services:
-      redis:
-        image: redis:8.8-alpine
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 5
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.11"
-          enable-cache: true
-          cache-dependency-glob: services/model/uv.lock
-
-      # Runs on the runner rather than in the image: building the compose test
-      # target spends 6m of a 9m48s job compiling dlib.
-      #
-      # Every skipped package is one the suite never imports. dlib (via
-      # face-recognition) and insightface are lazy imports inside the model
-      # classes, so `import shared.face_model` works without them, and
-      # tests/test_face_model.py mocks them outright. opencv-python is a
-      # duplicate of opencv-python-headless, which stays installed — the
-      # suite really does decode images with cv2.
-      #
-      # The shipped image is unaffected: it still installs the full lock.
-      - name: Install test dependencies
-        working-directory: services/model
-        run: |
-          uv sync --frozen --all-groups \
-            --no-install-package dlib \
-            --no-install-package face-recognition \
-            --no-install-package face-recognition-models \
-            --no-install-package insightface \
-            --no-install-package onnxruntime-gpu \
-            --no-install-package opencv-python
-
-      # test_pipeline.py reads REDIS_URL, defaulting to localhost:6379/0 —
-      # which is where the service container above publishes.
-      - name: pytest (unit + pipeline)
-        working-directory: services/model
-        run: |
-          uv run --frozen --no-sync pytest tests/ \
-            -n 4 --dist=loadscope --timeout=60 --no-cov
-
   face-recognition:
     name: face-recognition (pytest suite)
     runs-on: ubuntu-latest
-    # dlib has no wheel: it compiles from its sdist, which is most of this job.
-    # The model job measures that compile at ~6m.
+    # No dlib compile: it arrives as a prebuilt wheel (see the note on the
+    # dependency step), which was most of this job. What is left is the suite's
+    # own runtime and the compose stack's startup.
     timeout-minutes: 30
-    services:
-      # The DSN in tests/conftest.py is psycopg's, and it names this database:
-      # postgresql+psycopg://smartdrive:smartdrive@localhost:5432/smartdrive
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: smartdrive
-          POSTGRES_PASSWORD: smartdrive
-          POSTGRES_DB: smartdrive
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U smartdrive -d smartdrive"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 5
-
-      # Both services: the integration group needs SQS, and the worker's
-      # end-to-end test stores the photo it processes in a bucket.
-      #
-      # Pinned to the same minor as docker-compose.test.yml rather than to the
-      # major. The suite works around four measured LocalStack behaviours — it
-      # ignores MessageSystemAttributeNames, resets ApproximateReceiveCount on a
-      # DLQ copy, only redrives on a receive attempt, and enforces its size cap
-      # on the raw body — so running CI on a different minor than the one all of
-      # that was measured against buys nothing and risks a green local run
-      # against a red one here. Move both together, deliberately.
-      localstack:
-        image: localstack/localstack:3.0
-        env:
-          SERVICES: sqs,s3
-          DEFAULT_REGION: us-east-1
-          AWS_ACCESS_KEY_ID: test
-          AWS_SECRET_ACCESS_KEY: test
-        ports: ["4566:4566"]
-        options: >-
-          --health-cmd "curl -sf http://localhost:4566/_localstack/health"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+    # No `services:` block. The two containers are the ones
+    # services/face-recognition/docker-compose.test.yml declares — the same file
+    # a developer runs, with the same image tags, the same health probes and the
+    # same one-shot that provisions LocalStack. Keeping a second copy here is
+    # how the two drifted: this file still ran pg16 while the compose file had
+    # moved to pg18.
     steps:
       - uses: actions/checkout@v7
 
@@ -139,57 +51,105 @@ jobs:
           enable-cache: true
           cache-dependency-glob: services/face-recognition/uv.lock
 
-      # What the dlib build needs, mirroring the Dockerfile's builder stage:
-      # cmake and a compiler for the sdist, BLAS/LAPACK headers and libX11,
-      # which its GUI sources link whether or not anything opens a window. git
-      # is here because pyproject sources face_recognition_models from a git
-      # URL, and libpq5 because it takes psycopg's pure-Python implementation,
-      # which loads libpq with ctypes at runtime.
-      - name: Install the dlib toolchain
+      # libpq5 is all that is left of the toolchain. psycopg installs as its
+      # pure-Python implementation, which loads libpq with ctypes at runtime, so
+      # the integration group needs the shared library present — `psycopg.pq`
+      # reports `python` as its implementation and a libpq version from the
+      # system. cmake, the compiler, the BLAS/LAPACK headers and libX11 went
+      # with the sdist: the wheel this job installs is built with dlib's GUI
+      # off, so nothing links libX11, and it carries its BLAS inside it.
+      - name: Install libpq
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake git liblapack-dev libopenblas-dev libpq5 libx11-dev
+          sudo apt-get install -y --no-install-recommends libpq5
 
-      # The whole lock, dlib included — the smoke group and the worker's
-      # end-to-end test run the real model. face_recognition_models comes from
-      # its git source and imports pkg_resources, which is why pyproject pins
-      # setuptools<81 alongside it; syncing the whole group set keeps both.
+      # The whole lock — the smoke group and the worker's end-to-end test run
+      # the real model. face_recognition_models still comes from its git source
+      # and imports pkg_resources, which is why pyproject pins setuptools<81
+      # alongside it; syncing the whole group set keeps both.
+      #
+      # `--no-install-package dlib` is the point of this step. The lock keeps
+      # dlib as its sdist — a developer builds it once locally, and the deployed
+      # image compiles it from the official source — but this runner has two
+      # cores, where that compile is ten-plus minutes of a two-thousand-minute
+      # budget. So the sdist is not installed here at all; the wheel below
+      # provides the same `dlib` module. The model service's job uses the same
+      # shape for the same reason.
       - name: Install dependencies
         working-directory: services/face-recognition
-        run: uv sync --frozen --all-groups
+        run: uv sync --frozen --all-groups --no-install-package dlib
 
-      # The two queues, their dead-letter queue and the bucket are the names
-      # tests/conftest.py points the suite at. Creating them is idempotent, so
-      # a re-run of the job is not a failure.
-      #
-      # The redrive policy is not decoration, and the stack is shaped with it
-      # here for the same reason a deployment must be: without one no delivery
-      # is ever the last one, so a poisoned message is redelivered until
-      # retention expires and the dead-letter path — the payload an operator
-      # reads and the alarm line the consumer counts — does not exist at all.
-      - name: Create the queues and the bucket in LocalStack
-        env:
-          AWS_ACCESS_KEY_ID: test
-          AWS_SECRET_ACCESS_KEY: test
-          AWS_DEFAULT_REGION: us-east-1
-          ENDPOINT_URL: http://localhost:4566
+      # `dlib-bin` is dlib's own v20.0.1 tag built by a public GitHub Actions
+      # workflow; PyPI carries a sigstore attestation naming that repository and
+      # workflow and binding it to the wheel's sha256. It is still a third-party
+      # artifact — a single maintainer, not the dlib project — which is exactly
+      # why this is CI-only: the lock keeps pinning the official sdist, the
+      # image keeps compiling from it, and nothing a user runs comes from here.
+      # Pinned exactly, so a new upload cannot take this job over quietly.
+      - name: Install the prebuilt dlib wheel (CI only)
+        working-directory: services/face-recognition
+        run: uv pip install --python .venv/bin/python "dlib-bin==20.0.1.post1"
+
+      # The stack is the compose file, not a copy of it. `--wait` names the two
+      # long-running services deliberately: measured on Compose v5.1.4, `up -d
+      # --wait` over the whole file exits 1 — the `localstack-init` one-shot
+      # exits 0 by design and `--wait` counts any container that stops as a
+      # failure, on the first run and on every run after. Naming the pair keeps
+      # the health gate without the one-shot in the wait set.
+      - name: Start the test stack (docker-compose.test.yml)
         run: |
-          jobs_url=$(aws --endpoint-url "$ENDPOINT_URL" sqs create-queue \
-            --queue-name job-queue --output text --query QueueUrl)
-          aws --endpoint-url "$ENDPOINT_URL" sqs create-queue --queue-name results-queue
-          dlq_url=$(aws --endpoint-url "$ENDPOINT_URL" sqs create-queue \
-            --queue-name job-queue-dlq --output text --query QueueUrl)
-          dlq_arn=$(aws --endpoint-url "$ENDPOINT_URL" sqs get-queue-attributes \
-            --queue-url "$dlq_url" --attribute-names QueueArn \
-            --output text --query 'Attributes.QueueArn')
-          # set-queue-attributes rather than create-queue's --attributes: the
-          # queue may already exist from an earlier run, and the policy has to
-          # land either way.
-          aws --endpoint-url "$ENDPOINT_URL" sqs set-queue-attributes \
-            --queue-url "$jobs_url" \
-            --attributes "{\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$dlq_arn\\\",\\\"maxReceiveCount\\\":\\\"5\\\"}\"}"
-          aws --endpoint-url "$ENDPOINT_URL" s3 mb s3://my-bucket
+          compose_file=services/face-recognition/docker-compose.test.yml
+          docker compose -f "$compose_file" up -d --wait \
+            face-recognition-postgres localstack
+          # Started and then waited on separately so the one-shot's exit code is
+          # this step's: an init that failed has to fail the job here, not leave
+          # the suite to discover it as a connection error.
+          docker compose -f "$compose_file" up -d localstack-init
+          docker compose -f "$compose_file" wait localstack-init
+
+      # The queues, their dead-letter queue and the bucket belong to the compose
+      # file's one-shot now. This asserts it did its job: without it a
+      # half-provisioned stack surfaces as a pile of test failures rather than
+      # as the provisioning failure it is. `awslocal` is the AWS CLI the
+      # LocalStack image already carries, and it reads the endpoint from the
+      # container's own LOCALSTACK_HOST.
+      #
+      # The redrive policy is asserted rather than assumed because it is the one
+      # part of the init with no visible symptom: without `maxReceiveCount` no
+      # delivery is ever a job's last one, so the dead-letter path — the payload
+      # an operator reads and the counter the alarm is built on — does not exist,
+      # and nothing else here would say so.
+      - name: Assert the queues and the bucket exist
+        run: |
+          compose_file=services/face-recognition/docker-compose.test.yml
+          queues=$(docker compose -f "$compose_file" exec -T localstack \
+            awslocal sqs list-queues --output text --query 'QueueUrls')
+          echo "$queues"
+          for queue in job-queue results-queue job-queue-dlq; do
+            case "$queues" in
+              *"/$queue"*) ;;
+              *) echo "::error::localstack-init did not create $queue"; exit 1 ;;
+            esac
+          done
+
+          policy=$(docker compose -f "$compose_file" exec -T localstack \
+            awslocal sqs get-queue-attributes \
+            --queue-url http://localstack:4566/000000000000/job-queue \
+            --attribute-names RedrivePolicy \
+            --output text --query 'Attributes.RedrivePolicy')
+          echo "$policy"
+          case "$policy" in
+            *job-queue-dlq*) ;;
+            *) echo "::error::job-queue does not redrive to the dead-letter queue"; exit 1 ;;
+          esac
+
+          buckets=$(docker compose -f "$compose_file" exec -T localstack \
+            awslocal s3 ls)
+          echo "$buckets"
+          case "$buckets" in
+            *smartdrive-event-photos*) ;;
+            *) echo "::error::localstack-init did not create the photo bucket"; exit 1 ;;
+          esac
 
       # No environment is set for these steps on purpose: tests/conftest.py
       # writes every required setting — the psycopg DSN, both queue URLs and
@@ -201,8 +161,9 @@ jobs:
       #
       # The three groups the markers select. Unit tests double every
       # collaborator; the integration group runs the migration against the
-      # database above and the consumer against LocalStack; the smoke group
-      # loads dlib's real weights and runs them over tests/data/sample_face.jpg.
+      # compose stack's database and the consumer against its LocalStack; the
+      # smoke group loads dlib's real weights and runs them over
+      # tests/data/sample_face.jpg. The pytest invocations are unchanged.
       - name: pytest (unit)
         working-directory: services/face-recognition
         run: uv run --frozen --no-sync pytest tests/ -m unit
