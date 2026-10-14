@@ -1,0 +1,16 @@
+# The build context is services/face-recognition, so the repo-root
+# .dockerignore does not apply here — this file is what keeps the host venv,
+# the caches and the local stack's data out of the context and the image.
+.venv
+# Nested caches need the glob: a bare name matches only the context root, and
+# every package directory here has its own __pycache__.
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+.ruff_cache
+.coverage
+coverage.xml
+htmlcov
+volume
+# Never bake a local .env into an image layer.
+.env

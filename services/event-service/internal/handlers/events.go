@@ -92,10 +92,12 @@ type changedPhotosResponse struct {
 	// so sending back the id against an unchanged `since` would re-serve every
 	// row whose timestamp is later than it.
 	NextAfter uuid.UUID `json:"next_after,omitempty"`
-	NextSince time.Time `json:"next_since,omitempty"`
+	NextSince time.Time `json:"next_since"`
 }
 
 // Create handles POST / — an admin creates an event and becomes its owner.
+// TODO: Check if the user is actually an admin before creating the event
+// This can be done either by asking auth microservice via gRPC or REST or just encoding the data in the JWT
 func (h *EventHandler) Create(c fiber.Ctx) error {
 	caller, err := callerID(c)
 	if err != nil {
@@ -437,11 +439,21 @@ func mapServiceError(c fiber.Ctx, err error) error {
 		return utils.NotFoundError(c, "photo_not_found")
 
 	case errors.Is(err, service.ErrUploadRejected):
-		var rejection *service.UploadRejection
-		if errors.As(err, &rejection) {
-			return utils.ErrorResponse(c, fiber.StatusUnprocessableEntity, "upload_rejected", rejection.Reason)
+		rejection, ok := errors.AsType[*service.UploadRejection](err)
+		if ok {
+			return utils.ErrorResponse(
+				c,
+				fiber.StatusUnprocessableEntity,
+				"upload_rejected",
+				rejection.Reason,
+			)
 		}
-		return utils.ErrorResponse(c, fiber.StatusUnprocessableEntity, "upload_rejected", "")
+		return utils.ErrorResponse(
+			c,
+			fiber.StatusUnprocessableEntity,
+			"upload_rejected",
+			"",
+		)
 
 	default:
 		log.Printf("event handler: %v", err)

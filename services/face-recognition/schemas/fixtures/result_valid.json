@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "job_key": "evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f/photo:b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "event_id": "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f",
+  "photo_id": "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "status": "completed",
+  "faces_detected": 2,
+  "matches": [
+    {
+      "user_id": "3d1c9f7a-4b2e-4c8d-9f1a-6e5b2c7d8a90",
+      "distance": 0.18
+    },
+    {
+      "user_id": "9f2b7e5c-1a3d-4b6f-8c9e-2d4a6b8c0e1f",
+      "distance": 0.42
+    }
+  ],
+  "error": null,
+  "processed_at": 1730000004
+}

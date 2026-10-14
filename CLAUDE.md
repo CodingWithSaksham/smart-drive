@@ -33,30 +33,18 @@ Pre-commit runs ruff (lint+fix+format), commitizen, pytest unit-only (`-n 2`), a
 
 ## Architecture
 
-Polyglot monorepo: **Go 1.25 microservices** (workspace at `go.work`: auth-service, payment-service, anti-virus-service) + **Python CV/ML service** (`services/model`, requires-python ≥3.11). `services/event-service` owns events, their photos and the face matches found in them; it talks to the CV service over two SQS queues defined in `services/face-recognition/docs/contracts.md`, and its own `README.md` covers the routes and the upload flow.
+Polyglot monorepo: **Go 1.25 microservices** (workspace at `go.work`: auth-service, payment-service, anti-virus-service) + **Python services** (`services/model`, the CV gateway, and `services/face-recognition`, face registration and event-photo matching — both requires-python ≥3.11). `services/event-service` is a placeholder (compose file only — Caddy routes 502 until it ships).
 
 ### Request flow
 
 Clients → **Caddy** (`caddy/Caddyfile`, host `api.smartdrive.app`, `tls internal`) → services by path prefix:
 
-- `/api/auth/*` → auth-service:8081 · `/api/payments/*` → payment-service:8082 · `/api/av/*` → anti-virus-service:8083 · `/api/events/*` → event-service:8084 · `/api/model/*` → model-gateway:8000
-- gRPC on `:50052` → query-service (h2c passthrough) for external clients (mobile)
-
-### CV pipeline (services/model)
-
-From the model README: Go backend / REST clients hit the **gateway** (FastAPI REST↔Kafka bridge), which publishes to Kafka topics `sd.face.register`, `sd.image.index` (dlq: `sd.image.index.dlq`, 8 partitions/topic). Two consumers:
-
-- **embedding** (`embedding/server.py`, gRPC :50051) — face registration: ProcessPoolExecutor + face_recognition/dlib, embeddings written to Redis
-- **indexer** (`indexer/consumer.py`, ×N workers) — downloads event images (aiohttp, 32 concurrent), extracts faces + EXIF, adds to per-event **FAISS** index, persists FAISS blobs + image meta + event status to Redis, publishes `sd.image.indexed`
-
-**query** (`query/server.py`, gRPC :50052) — `filter_by_person` (FAISS ANN), `filter_by_timestamp` (EXIF scan), `filter_combined`, `event_index_status`; in-memory FAISS LRU cache (64 events), embeddings read from Redis.
-
-Redis doubles as the pipeline's storage (embeddings, FAISS blobs, image metadata, event status) and as the auth-service token store. `cvservice/cv_client.go` is a Go client for the query gRPC service.
+- `/api/auth/*` → auth-service:8081 · `/api/events/*` -> events-service · `/api/model/*` → model-gateway:8000 · `/api/faces/*` → face-recognition's API (`api:8000`, two processes from one image)
 
 ### Go services
 
 - Fiber v3 + GORM. **No migration files** — `AutoMigrate` in `internal/database/postgres.go` IS the schema history (use the `create-migration` skill for schema changes). Layering: `handlers → service → repository → models`, interfaces in `internal/interfaces`.
-- auth-service: OTP email registration, JWT (access + rotating refresh tokens in Redis), Google OAuth2, JWKS endpoint (`/.well-known/jwks.json`).
+- auth-service: JWT (access + rotating refresh tokens in Redis), Google OAuth2, JWKS endpoint (`/.well-known/jwks.json`).
 - Tests: `tests/unit` (testify mocks of interfaces, httptest + fiber) vs `tests/integration` (testcontainers postgres/redis). Use the `gen-test` skill.
 
 ### Python conventions

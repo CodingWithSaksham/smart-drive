@@ -1,0 +1,189 @@
+# The service itself: two processes from one image — the API and the worker.
+#
+# Every dependency is external, and that is the point of this file. A deployment
+# points the variables below at its own Postgres (RDS), SQS and object storage,
+# and this file describes only the two processes that talk to them; a local run
+# gets stand-ins from `docker-compose.test.yml`, which owns this directory's
+# pgvector Postgres, its LocalStack, and the one-shot that creates the queues and
+# the bucket. Start both together:
+#
+#   docker compose -f services/face-recognition/docker-compose.test.yml \
+#                  -f services/face-recognition/docker-compose.yml up -d
+#
+# This file used to carry those three services inline, because `make up` started
+# `docker-compose.yml` and `services/*/docker-compose.yml` and nothing else, so a
+# dependency no file in that set provided was a dependency the stack did not
+# have. That constraint is gone with the Makefile, and it was the wrong shape for
+# where this is going anyway: an orchestrator supplies the database and the queue
+# from outside, and a compose file that also defines them describes a deployment
+# nobody is going to run.
+#
+# **There is no `depends_on` here, deliberately.** Ordering against a service
+# this file does not define would make it invalid on its own — `docker compose -f
+# docker-compose.yml config` would fail on an undefined service — and a
+# deployment has no such dependency to express, because a managed database is
+# simply there. Locally the difference is visible and small: `/ready` answers 503
+# until Postgres is up, and the worker's first poll can be refused, which its
+# `restart: unless-stopped` turns into a retry. Start the test stack first if you
+# want to avoid seeing either.
+#
+# The API publishes no host port: Caddy owns the edge and proxies /api/faces/*
+# here (see caddy/Caddyfile). The worker publishes none and runs no server.
+
+x-face-env: &face-env
+  # PostgreSQL. This service needs the `vector` extension. The default names
+  # `face-recognition-postgres` rather than `postgres` because plain `postgres`
+  # on the shared networks is the Go services' instance — same user, same
+  # password, same database name, and no `vector` extension — so a default
+  # pointing at it would connect and then fail every vector query, which is worse
+  # than not connecting. The test stack answers to that name through a network
+  # alias on its own pgvector service.
+  POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg://smartdrive:smartdrive@face-recognition-postgres:5432/smartdrive}
+  # SQS. SQS_ENDPOINT_URL is what points the client at LocalStack; leave it
+  # unset against real AWS so the SDK builds the regional endpoint itself.
+  SQS_JOB_QUEUE_URL: ${SQS_JOB_QUEUE_URL:-http://localstack:4566/000000000000/job-queue}
+  SQS_RESULTS_QUEUE_URL: ${SQS_RESULTS_QUEUE_URL:-http://localstack:4566/000000000000/results-queue}
+  SQS_ENDPOINT_URL: ${SQS_ENDPOINT_URL:-http://localstack:4566}
+  SQS_REGION: ${SQS_REGION:-us-east-1}
+  # Face matching. config.py refuses to default either one — the deployment owns
+  # the tolerance, because a default there would silently decide who matches
+  # whom — so these two are local-development values and nothing more. They are
+  # also the one place the substitution bites: `${VAR:-default}` fills in on an
+  # empty value as well as an unset one, so `MATCH_MAX_DISTANCE=` yields the
+  # value below here rather than the startup failure an empty setting means. A
+  # deployment sets both, in its own environment rather than through this file.
+  #
+  # The tolerance is a **cosine** distance over unit-normalised vectors, which
+  # is the metric the matcher uses; dlib's 0.6 is an L2 distance and converts to
+  # 0.18 here (`cosine = L2² / 2` for unit vectors — convert, never copy). The
+  # value below is a **placeholder, not a calibration**: see `.env.example`,
+  # which carries the same number and the measurement behind it.
+  MATCH_MAX_DISTANCE: ${MATCH_MAX_DISTANCE:-0.078}
+  MATCH_NEIGHBOURS: ${MATCH_NEIGHBOURS:-5}
+  # Object storage. No credentials are listed: aiobotocore reads its standard
+  # AWS_* variables and credential chain, which is how a deployment supplies
+  # them without a secret ever appearing in this file. The allow-list is the
+  # only bucket setting there is: the bucket a reference names is checked
+  # against it, and a separate "the bucket" knob would only be able to disagree
+  # with it.
+  #
+  # The bucket named here is the one the job contract carries
+  # (``docs/contracts.md``, ``schemas/messages.py``): ``smartdrive-event-photos``.
+  # It was ``smartdrive-photos``, which no producer ever sends — and a bucket
+  # outside the allow-list is refused permanently, so the local stack published a
+  # terminal failure for every event photo and deleted it on first delivery.
+  S3_ALLOWED_BUCKETS: '${S3_ALLOWED_BUCKETS:-["smartdrive-event-photos"]}'
+  # Auth
+  JWKS_URL: ${JWKS_URL:-http://auth-service:8081/.well-known/jwks.json}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-face-recognition: &face-recognition
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: face-recognition:latest
+  restart: unless-stopped
+  networks:
+    # `default` is what makes the API routable, and only in the project the root
+    # compose runs in: the root gives Caddy no network of its own, so Caddy sits
+    # on that project's default network and this service has to be there too.
+    # `smartdrive` is where the rest of the stack lives — above all
+    # auth-service, whose JWKS endpoint this service verifies tokens against.
+    - default
+    - smartdrive
+  environment: *face-env
+  # Compose interpolates only the names this file mentions, so a setting a
+  # developer writes into `.env` that no line above names — the image cap, the
+  # detection model, the jitter count, the worker's bounds — was silently
+  # ignored: `MAX_IMAGE_SIZE_MB=50` still refused at 20 MiB, and a detector
+  # changed there changed what the recorded identity claims without changing what
+  # the process ran. `env_file` is what forwards the whole file.
+  #
+  # It is not the only way this directory's `.env` reaches a container, and the
+  # other way redirects the settings named above as well. Those lines are
+  # `${VAR:-default}`, which is *interpolation*: it reads this same `.env` while
+  # compose parses the file, before `env_file` is consulted at all. Measured with
+  # a host-run `.env` in place, `docker compose config` resolves every address
+  # this anchor names — the DSN, both queue URLs and the queue endpoint, the JWKS
+  # URL, and the object-storage endpoint on the worker — to `localhost` for both
+  # services, so a developer who does a host run and then a container run gets an
+  # API whose database is `localhost` inside its container (`/ready` answers 503)
+  # and a worker that cannot reach its queue. `environment` outranks `env_file`,
+  # which makes interpolation the only path by which `.env` can win here — and it
+  # wins on its own. A deployment is unaffected: it passes its values in the
+  # task's own environment, which outranks both, and has no `.env`.
+  # `required: false` is deliberate for that deployment — one that has no `.env`
+  # at all must not be stopped by a file that does not exist.
+  env_file:
+    - path: .env
+      required: false
+
+services:
+  # The API runs the image's own CMD (uvicorn main:app), which is what the
+  # Dockerfile exists to start by default.
+  api:
+    <<: *face-recognition
+    # No AWS_* or B2_* here, deliberately: no route of this service reads an
+    # object. It takes the signup photo as an upload and hands the bytes to the
+    # decoder; the bucket is read by the worker alone. An API credential would
+    # be a credential it never uses. (The anchor's `env_file` still forwards a
+    # developer's own `.env` wholesale, so a local run may carry one; this file
+    # defines none, and a deployment supplies this container's environment
+    # explicitly, which is where the distinction matters.)
+    #
+    # /healthz answers without touching the database, the model or storage, so
+    # it is the probe that says the process is alive; start_period covers the
+    # dlib model load the lifespan performs before it serves.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import httpx; httpx.get('http://localhost:8000/healthz', timeout=5).raise_for_status()",
+        ]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+  # No healthcheck: the worker runs no HTTP server. Its readiness is the line it
+  # logs once the model is loaded, and a model that will not load exits the
+  # process non-zero instead of half-serving the queue.
+  worker:
+    <<: *face-recognition
+    command: ["python", "worker.py"]
+    environment:
+      <<: *face-env
+      # LocalStack accepts any non-empty credentials, and in a container the
+      # botocore chain has nothing else to offer — no instance profile, no task
+      # role — so without these the worker cannot poll a queue at all.
+      #
+      # They are here, on the one service that reads a queue and a bucket, and
+      # NOT in the shared anchor above: botocore prefers environment credentials
+      # to an instance or task role, so a default in the anchor would silently
+      # outrank the role a deployment gave the task — a local convenience that
+      # becomes a production credential bug.
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      # The object-storage endpoint, and it is not optional: the `AWS_*`
+      # variables above are a key pair and a region, and neither is what points a
+      # client at LocalStack. With no endpoint the client is built for real AWS
+      # S3 and signs with LocalStack's `test`/`test`, so every fetch came back
+      # `403` from a bucket account that was never ours — and, before the
+      # credential-refusal fix, that was a terminal failure that deleted the
+      # message. This is also why the endpoint is here rather than in the anchor:
+      # a local default there would point a deployment's API at LocalStack. As
+      # with the two match settings above, `${VAR:-default}` fills in on an empty
+      # value as well as an unset one, so an empty `B2_ENDPOINT_URL` in a
+      # deployment's environment means this default and not "the regional
+      # endpoint the SDK would build".
+      B2_ENDPOINT_URL: ${B2_ENDPOINT_URL:-http://localstack:4566}
+      B2_REGION: ${B2_REGION:-us-east-1}
+
+networks:
+  # Declared here as the sibling service files declare it, so a multi-file
+  # run resolves to a single instance. `default` needs no declaration.
+  smartdrive:
+    driver: bridge

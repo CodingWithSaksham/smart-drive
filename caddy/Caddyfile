@@ -8,14 +8,13 @@
 #   /api/auth/       -> auth-service:8081
 #   /api/payments/   -> payment-service:8082
 #   /api/av/         -> anti-virus-service:8083
-#   /api/events/     -> event-service:8084
+#   /api/events/     -> event-service:8084   (placeholder upstream, 502 until it ships)
 #   /api/model/      -> model-gateway:8000
+#   /api/faces/      -> api:8000             (services/face-recognition; Caddy
+#                                             runs in the same compose project,
+#                                             so `api` is that service's name)
+#   /ws/             -> event-service:8084   (websockets upgrade automatically)
 #   :50052 (gRPC)    -> query-service:50052  (h2c passthrough)
-#
-# Note on the two /api/v1 services: the prefix above is stripped, so a client
-# path is /api/events/api/v1/events/... and /api/auth/api/v1/auth/... — the
-# doubling is real and both services have it. Left alone because they agree;
-# changing one alone would make them disagree.
 #
 # Dev TLS: `tls internal` generates a self-signed cert on first start —
 # no cert files needed. Point api.smartdrive.app at 127.0.0.1 in /etc/hosts.
@@ -39,9 +38,16 @@ api.smartdrive.app {
 		-Server
 	}
 
-	request_body {
+	# A default ceiling for requests that do not carry their own: Caddy applies a
+	# site-level request_body ahead of the routes below, and a route's own
+	# max_size can only tighten it, never loosen it — measured against 2.11.4.
+	# /api/faces/register needs to take a larger body than this, so it is
+	# excluded here and bounded by its own cap below instead; any future route
+	# that declares a cap above 10MB must list itself here the same way.
+	request_body @default_ceiling {
 		max_size 10MB
 	}
+	@default_ceiling not path /api/faces/register
 
 	# Health check (no auth)
 	handle /healthz {

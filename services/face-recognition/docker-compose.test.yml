@@ -1,0 +1,121 @@
+# This directory's local infrastructure: the pgvector Postgres, the LocalStack
+# standing in for SQS and B2, and the one-shot that creates the queues, the
+# dead-letter queue and the bucket.
+#
+# It serves both local workflows, which is why it is the only place they are
+# defined. The test suites connect to the host-published ports; a container run
+# of the service adds `docker-compose.yml` beside this file and reaches the same
+# containers by name. `docker-compose.yml` used to define a second pair of its
+# own, which meant two Postgres servers and two LocalStacks for one service and
+# two files competing for the same compose project.
+#
+#   docker compose -f docker-compose.test.yml up -d                    # tests
+#   docker compose -f docker-compose.test.yml \
+#                  -f docker-compose.yml up -d                         # + the service
+#
+# Nothing here is a deployment. A deployment uses its own Postgres, SQS and
+# object storage, and `docker-compose.yml` is the file that describes it.
+
+services:
+  # Named for what it is rather than `postgres`, and that is not cosmetic. The Go
+  # services declare a service called `postgres` too, and this stack runs in their
+  # compose project so the API can be reached through Caddy — so two files in one
+  # project both claiming that name reconcile to whichever ran last, and the one
+  # here mounts a different volume. The Go services' database would come back
+  # empty. It is also the name `docker-compose.yml` defaults POSTGRES_DSN to, and
+  # the only one that would work: plain `postgres` has no `vector` extension, so a
+  # DSN pointing at it connects and then fails every vector query.
+  face-recognition-postgres:
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_USER: smartdrive
+      POSTGRES_PASSWORD: smartdrive
+      POSTGRES_DB: smartdrive
+    ports:
+      - "5432:5432"
+    # The database is as disposable as the containers around it: the data
+    # directory is a tmpfs, so every start is an initdb into an empty one —
+    # nothing survives a stop, nothing is left behind by one, and there is no
+    # volume for a later run to inherit a half-migrated schema from. The schema
+    # is built per run: the integration suites rebuild it in their fixtures,
+    # and a service run gets it from `alembic upgrade head`.
+    #
+    # The mount is the parent directory, not the data path: postgres:18 puts
+    # PGDATA under /var/lib/postgresql/<major>, and the image refuses to start
+    # when something is mounted at the legacy /var/lib/postgresql/data. The
+    # size is a runaway guard, not a budget — the whole index is a few MB.
+    tmpfs:
+      - /var/lib/postgresql:size=512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smartdrive -d smartdrive"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  localstack:
+    image: localstack/localstack:3.0
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=sqs,s3
+      - DEBUG=1
+      - DOCKER_HOST=unix:///var/run/docker.sock
+    volumes:
+      - "${LOCALSTACK_VOLUME_DIR:-./volume}:/var/lib/localstack"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    # The same probe, the same numbers and the same image as the CI job's
+    # service container, so the flow a developer runs here is gated on the same
+    # thing CI is. Without it this file health-gates Postgres and nothing else,
+    # and `docker compose -f docker-compose.test.yml up` returns while LocalStack
+    # is still starting: the first test that creates a queue races the service it
+    # is aimed at, and only CI was protected from that.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # The two queues, their dead-letter queue and the bucket, because LocalStack
+  # starts empty. Without them a worker's first poll is refused — measured:
+  # `QueueDoesNotExist`, the loop reports it and the process exits 1 into its
+  # restart loop.
+  #
+  # The redrive policy is the reason this is a service and not a line in a
+  # README. Without `maxReceiveCount` no delivery is ever a job's last one, so a
+  # poisoned message is redelivered until retention expires and the dead-letter
+  # path — the payload an operator reads and the counter the alarm is built on —
+  # does not exist at all. The shape is CI's, step for step, including the
+  # dead-letter queue and the count; a deployment replaces all of it.
+  #
+  # The integration suites do not use these queues: they create their own under
+  # unique names and delete them again, so this one-shot and the tests cannot
+  # collide. What it provisions is what a host run of the service connects to.
+  localstack-init:
+    image: localstack/localstack:3.0
+    # The image's entrypoint starts a LocalStack of its own; this container only
+    # needs the `awslocal` on its path, which takes the endpoint from
+    # LOCALSTACK_HOST.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        until awslocal sqs list-queues > /dev/null 2>&1; do sleep 1; done
+        awslocal sqs create-queue --queue-name job-queue
+        awslocal sqs create-queue --queue-name results-queue
+        awslocal sqs create-queue --queue-name job-queue-dlq
+        dlq_arn=$$(awslocal sqs get-queue-attributes --queue-url http://localstack:4566/000000000000/job-queue-dlq --attribute-names QueueArn --output text --query 'Attributes.QueueArn')
+        # set-queue-attributes rather than create-queue's --attributes: the queue
+        # may already exist from an earlier run, and the policy has to land either
+        # way. `$$` is how a compose file escapes a `$` for the shell.
+        awslocal sqs set-queue-attributes --queue-url http://localstack:4566/000000000000/job-queue --attributes "{\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$$dlq_arn\\\",\\\"maxReceiveCount\\\":\\\"5\\\"}\"}"
+        awslocal s3 mb s3://smartdrive-event-photos
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+      LOCALSTACK_HOST: localstack:4566
+      DISABLE_EVENTS: "1"
+    depends_on: [localstack]
+    restart: "no"
+
+# No `volumes:` block: the database's data directory is a tmpfs (above), so
+# there is nothing here to outlive a run.
