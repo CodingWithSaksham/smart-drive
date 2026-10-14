@@ -723,7 +723,10 @@ async def test_a_cache_expiring_under_a_burst_is_refetched_once(rsa_keys, caplog
     async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as jwks_http:
         provider = JWKSProvider(_JWKS_URL, client=jwks_http)
         assert await provider.get_key(None)  # the warm fetch
-        provider._fetched_at = 0.0  # every request below now finds the cache stale
+        # Aged past the TTL by hand, against the same clock the provider reads:
+        # 0.0 is only "long ago" on a machine that has been up for a TTL, and a
+        # CI runner's monotonic clock starts at its own boot.
+        provider._fetched_at = time.monotonic() - provider._ttl - 1.0
 
         server.gate = asyncio.Event()
         pending = [asyncio.create_task(provider.get_key(None)) for _ in range(5)]
