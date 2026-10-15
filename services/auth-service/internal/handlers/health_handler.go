@@ -127,7 +127,7 @@ handler as an alias for clients that already poll it.
 The body names no dependency and carries no error: this route is unauthenticated,
 so it would tell an anonymous caller which stores this service keeps and where
 they are — a driver's error carries hosts, users and schema. The failure is
-logged for the operator instead.
+logged for the operator instead, by name and by type, never by its text.
 
 Returns:
 
@@ -138,14 +138,26 @@ func (h *HealthHandler) Check(c fiber.Ctx) error {
 	c.Set(fiber.HeaderCacheControl, "no-store")
 
 	if err := h.probes.Database(c.Context()); err != nil {
-		log.Printf("%s: readiness: database unreachable: %v", h.serviceName, err)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable"})
+		return h.unreachable(c, "database", err)
 	}
 
 	if err := h.probes.Redis(c.Context()); err != nil {
-		log.Printf("%s: readiness: redis unreachable: %v", h.serviceName, err)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable"})
+		return h.unreachable(c, "redis", err)
 	}
 
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{"status": "ok"})
+}
+
+// unreachable logs which dependency failed and what kind of failure it was, and
+// answers 503 with the one word any caller may have.
+//
+// It renders the error's type and never the error's text. A driver's connect
+// error is built from the connection config, so its text names the host, the
+// user and sometimes the password — and this is the one route in the service
+// where a driver error is guaranteed to occur, on a request anyone can send.
+// The type is the operator's whole answer: "the database refused us" from "the
+// probe itself is broken" is the distinction the line exists to make.
+func (h *HealthHandler) unreachable(c fiber.Ctx, dependency string, err error) error {
+	log.Printf("%s: readiness: %s unreachable: %T", h.serviceName, dependency, err)
+	return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable"})
 }

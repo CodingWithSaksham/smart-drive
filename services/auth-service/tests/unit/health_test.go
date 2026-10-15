@@ -13,8 +13,8 @@ package unit_test
 // sit at the service root and are unauthenticated, and the failure that produces
 // a 503 is exactly where a leak lives: a driver's own error names the host, the
 // user and the schema. So every body is asserted to be the minimal constant it
-// is meant to be — at every depth, in every verdict — and the failure text is
-// asserted to go to the log instead.
+// is meant to be — at every depth, in every verdict — and the failure's text is
+// asserted to stay out of the log as well, which is the other place it lands.
 
 import (
 	"bytes"
@@ -60,6 +60,14 @@ func answering() func(context.Context) error {
 func failing(err error) func(context.Context) error {
 	return func(context.Context) error { return err }
 }
+
+// probeFailure is the shape a driver's failure arrives in: a named type whose
+// text is built from the connection string it failed on. The name is the half an
+// operator can be shown — %T renders it and nothing else — while the text is the
+// half that carries the host, the user and sometimes the password.
+type probeFailure struct{ dsn string }
+
+func (e *probeFailure) Error() string { return "connect to " + e.dsn + ": connection refused" }
 
 // untouchable is a probe that fails the test the moment it is reached.
 //
@@ -343,19 +351,21 @@ func TestProbeBodiesCarryNoConnectionString(t *testing.T) {
 	}
 }
 
-// TestTheFailureIsLoggedAndNotReturned pins both halves of one rule. The driver's
-// own text is what an operator needs to fix the dependency, and this route is
-// unauthenticated, so the text goes to the log and never into the response.
-// Asserting only that the response is clean would pass for an implementation that
-// dropped the error on the floor and logged nothing at all.
-func TestTheFailureIsLoggedAndNotReturned(t *testing.T) {
+// TestTheFailureIsLoggedButNotItsText pins the log line as well as the body. The
+// line is the operator's, so it has to say something — which dependency failed,
+// and what kind of failure it was — but a driver's connect error renders the
+// connection config, password included, and this is the one route where a driver
+// error is guaranteed to occur. The type name is the safe half and the only half
+// that may be rendered; dropping the log line altogether would pass a test that
+// only looked at the response, which is why both are asserted here.
+func TestTheFailureIsLoggedButNotItsText(t *testing.T) {
 	// No t.Parallel: this swaps the process-wide logger.
 	var logged bytes.Buffer
 	log.SetOutput(&logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	h := handlers.NewHealthHandler(serviceName, handlers.HealthProbes{
-		Database: failing(errors.New(probeSecret)),
+		Database: failing(&probeFailure{dsn: probeSecret}),
 		Redis:    answering(),
 	})
 
@@ -363,7 +373,20 @@ func TestTheFailureIsLoggedAndNotReturned(t *testing.T) {
 
 	assertProbe(t, "/ready", got, http.StatusServiceUnavailable, "unavailable")
 
-	if !strings.Contains(logged.String(), probeSecret) {
-		t.Errorf("the failure was not logged, so nobody can see why it failed: %q", logged.String())
+	if !strings.Contains(logged.String(), "probeFailure") {
+		t.Errorf("the log names neither the dependency nor the failure's type: %q", logged.String())
+	}
+
+	// The fragments are asserted against the log and the body together: the body
+	// is public, and a credential is not safe in a log either.
+	for _, fragment := range probeSecrets {
+		if strings.Contains(logged.String(), fragment) {
+			t.Errorf("the log carries %q: %q", fragment, logged.String())
+		}
+		for _, value := range stringValues(got.body) {
+			if strings.Contains(value, fragment) {
+				t.Errorf("the body carries %q in %q", fragment, value)
+			}
+		}
 	}
 }
