@@ -80,12 +80,17 @@ func TestNewJWTService(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// The issuer and audience are the constructor's other refusal, and
+			// every case here is about a key: without them all three would fail
+			// on the config rather than on the file the case names.
 			cfg := &config.Config{
 				JWT: config.JWTConfig{
 					PrivateKeyPath:     tt.privateKey,
 					PublicKeyPath:      tt.publicKey,
 					AccessTokenExpiry:  15 * time.Minute,
 					RefreshTokenExpiry: 168 * time.Hour,
+					Issuer:             testIssuer,
+					Audience:           testAudience,
 				},
 			}
 
@@ -171,10 +176,14 @@ func TestNewJWTServiceRejectsMalformedKeys(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			// A configured issuer and audience, so the case fails on the key
+			// file it names rather than on the constructor's other refusal.
 			cfg := &config.Config{
 				JWT: config.JWTConfig{
 					PrivateKeyPath: keyFile(t, "private.pem", tc.privateKey),
 					PublicKeyPath:  keyFile(t, "public.pem", tc.publicKey),
+					Issuer:         testIssuer,
+					Audience:       testAudience,
 				},
 			}
 

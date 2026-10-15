@@ -27,14 +27,17 @@ type stubEmailer struct{}
 func (stubEmailer) SendOTPEmail(string, string) error { return nil }
 
 // workingConfig is a config that gets app.New as far as its dependencies. The
-// committed keypair loads, and the frontend URL keeps the CORS middleware from
-// panicking on an empty origin, so the only thing left that can fail is the
-// collaborator a case leaves nil.
+// committed keypair loads, the JWT settings the constructor refuses empty are
+// set, and the frontend URL keeps the CORS middleware from panicking on an
+// empty origin, so the only thing left that can fail is the collaborator a case
+// leaves nil.
 func workingConfig() *config.Config {
 	return &config.Config{
 		JWT: config.JWTConfig{
 			PrivateKeyPath: "../fixtures/rsa/private.pem",
 			PublicKeyPath:  "../fixtures/rsa/public.pem",
+			Issuer:         "test-issuer",
+			Audience:       "test-audience",
 		},
 		// The CORS middleware panics on an empty origin list, which would make
 		// every case fail on a zero Config for a reason that has nothing to do

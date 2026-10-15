@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -94,6 +95,22 @@ Returns:
 Loads RSA private and public keys from filesystem
 */
 func NewJWTService(cfg *config.Config) (*JWTService, error) {
+	// Checked here as well as in config.validate(), because validate() is only
+	// reachable through Load() and Load() cannot produce either of these empty:
+	// getEnv reads a set-but-empty variable as unset. The constructor is where a
+	// hand-built config actually arrives — an embedder, or a test — and an empty
+	// audience is the one that breaks silently: it is written into every token
+	// as aud:[""], the parser reads a single empty audience as a missing one, so
+	// the service refuses tokens it signed itself while login still answers 200.
+	// An empty issuer is quieter still, since jwt.WithIssuer("") stops requiring
+	// an issuer at all.
+	if cfg.JWT.Issuer == "" {
+		return nil, errors.New("JWT_ISSUER must not be empty")
+	}
+	if cfg.JWT.Audience == "" {
+		return nil, errors.New("JWT_AUDIENCE must not be empty")
+	}
+
 	privateKey, err := loadPrivateKey(cfg.JWT.PrivateKeyPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load private key: %w", err)

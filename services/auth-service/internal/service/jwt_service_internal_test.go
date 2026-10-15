@@ -3,6 +3,7 @@ package service
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,21 +20,68 @@ import (
 // written from. What a minted token carries is asserted in tests/unit, against
 // the token and not against the service.
 
-func internalJWTService(t *testing.T) *JWTService {
-	t.Helper()
-
-	svc, err := NewJWTService(&config.Config{JWT: config.JWTConfig{
+// internalJWTConfig is the configuration every service in this file is built
+// from: the committed fixture pair with a valid issuer and audience.
+func internalJWTConfig() *config.Config {
+	return &config.Config{JWT: config.JWTConfig{
 		PrivateKeyPath:     "../../tests/fixtures/rsa/private.pem",
 		PublicKeyPath:      "../../tests/fixtures/rsa/public.pem",
 		AccessTokenExpiry:  15 * time.Minute,
 		RefreshTokenExpiry: time.Hour,
 		Issuer:             "test-issuer",
 		Audience:           "test-audience",
-	}})
+	}}
+}
+
+func internalJWTService(t *testing.T) *JWTService {
+	t.Helper()
+
+	svc, err := NewJWTService(internalJWTConfig())
 	if err != nil {
 		t.Fatalf("NewJWTService() error = %v", err)
 	}
 	return svc
+}
+
+// TestNewJWTServiceRefusesAnEmptyIssuerOrAudience is the reachable half of the
+// guard config.validate() carries. validate() is only reached through Load(),
+// and getEnv treats a set-but-empty variable as unset — so the constructor is
+// where a config with an empty audience actually arrives: an embedder, or a
+// test, building the struct by hand.
+//
+// What it prevents is a service that mints tokens its own validator refuses.
+// The empty audience is written into every token as aud:[""], the parser reads
+// a single empty audience as a missing one, and /v1/me and /v1/refresh then
+// answer 401 to tokens this very process signed — while login answers 200, so
+// nothing looks broken until a request is made.
+func TestNewJWTServiceRefusesAnEmptyIssuerOrAudience(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		empty func(*config.Config)
+	}{
+		{"JWT_ISSUER", func(c *config.Config) { c.JWT.Issuer = "" }},
+		{"JWT_AUDIENCE", func(c *config.Config) { c.JWT.Audience = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := internalJWTConfig()
+			tc.empty(cfg)
+
+			svc, err := NewJWTService(cfg)
+			if err == nil {
+				t.Fatalf("NewJWTService() accepted an empty %s and returned a service that mints tokens its own validator refuses", tc.name)
+			}
+			if svc != nil {
+				t.Errorf("NewJWTService() returned a service alongside the error")
+			}
+			if !strings.Contains(err.Error(), tc.name) {
+				t.Errorf("NewJWTService() error = %q, want it to name %s", err, tc.name)
+			}
+		})
+	}
 }
 
 // jwksKid reads back the id the service publishes, failing on an empty one so a
