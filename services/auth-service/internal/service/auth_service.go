@@ -499,7 +499,11 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshTokenString strin
 		return nil, fmt.Errorf("failed to find user: %w", err)
 	}
 
-	s.tokenRepo.Revoke(tokenHash)
+	// The token being rotated is revoked by hash. Its owner is not needed here —
+	// the caller is being handed a fresh pair — and the error stays ignored, as
+	// it was before Revoke reported an owner: the token being replaced is
+	// bounded by its own expiry either way.
+	_, _ = s.tokenRepo.Revoke(tokenHash)
 
 	return s.generateTokens(ctx, user)
 }
@@ -513,11 +517,17 @@ var ErrRefreshTokenAlreadyRevoked = errors.New("refresh token already revoked")
 Logout user by revoking refresh token
 
 Returns the id of the user the token belonged to, so the caller can drop that
-user's cached profile. The id is read from the token itself: /logout is not
-behind RequireAuth (a client whose access token has expired must still be able
-to log out), so the refresh token on the request is the only identity there is.
-A token that cannot be parsed is still revoked — the stored row is what makes a
-token dead — it simply names no user to evict.
+user's cached profile. /logout is not behind RequireAuth (a client whose access
+token has expired must still be able to log out), so the refresh token on the
+request is the only identity there is — and the id is taken from the row the
+revoke just updated rather than from the token.
+
+That is the whole point: recovering the id by validating the token would name no
+user for every token this service refuses — an older format, an expired one, a
+token minted before an issuer or audience change — and those are exactly the
+sessions a validator change produces. Their profiles would stay in the cache
+until the TTL ran out, which is the stale-profile bug this eviction exists to
+close. A row that had something to revoke always names its owner.
 
 Args:
 
@@ -526,26 +536,21 @@ Args:
 
 Returns:
 
-	uuid.UUID: Owner of the revoked token, or uuid.Nil when it cannot be read.
-	error: Logout error if failed
+	uuid.UUID: Owner of the revoked token.
+	error: ErrRefreshTokenAlreadyRevoked when the token was already revoked or
+	       was never issued, wrapped db error otherwise.
 */
 func (s *AuthService) Logout(ctx context.Context, refreshTokenString string) (uuid.UUID, error) {
 	tokenHash := utils.HashToken(refreshTokenString)
-	if err := s.tokenRepo.Revoke(tokenHash); err != nil {
+
+	userID, err := s.tokenRepo.Revoke(tokenHash)
+	if err != nil {
 		if errors.Is(err, repository.ErrTokenNotFound) {
 			return uuid.Nil, ErrRefreshTokenAlreadyRevoked
 		}
 		return uuid.Nil, fmt.Errorf("failed to revoke token: %w", err)
 	}
 
-	claims, err := s.jwtService.ValidateToken(refreshTokenString)
-	if err != nil || claims.TokenType != "refresh" {
-		return uuid.Nil, nil
-	}
-	userID, err := uuid.Parse(claims.UserID)
-	if err != nil {
-		return uuid.Nil, nil
-	}
 	return userID, nil
 }
 

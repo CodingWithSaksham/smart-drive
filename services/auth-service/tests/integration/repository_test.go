@@ -184,7 +184,7 @@ func TestRepositoriesReportDatabaseFailuresAsErrors(t *testing.T) {
 		{"UserRepository.UpdateEmailVerified", users.UpdateEmailVerified("closed@example.com", true), repository.ErrUserNotFound},
 		{"TokenRepository.Create", tokens.Create(&models.RefreshToken{ID: id, UserID: id}), repository.ErrTokenNotFound},
 		{"TokenRepository.FindByTokenHash", errOf(tokens.FindByTokenHash("closed")), repository.ErrTokenNotFound},
-		{"TokenRepository.Revoke", tokens.Revoke("closed"), repository.ErrTokenNotFound},
+		{"TokenRepository.Revoke", errOf(tokens.Revoke("closed")), repository.ErrTokenNotFound},
 		{"TokenRepository.RevokeAllForUser", tokens.RevokeAllForUser(id), repository.ErrTokenNotFound},
 		{"TokenRepository.DeleteExpired", errOf(tokens.DeleteExpired()), repository.ErrTokenNotFound},
 	} {

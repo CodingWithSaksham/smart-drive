@@ -13,8 +13,8 @@ import (
 )
 
 // TestLogoutRevokesTokensItCannotRead pins the parse-failure half of Logout's
-// contract: the refresh token is revoked by its stored hash, and a token the
-// service cannot parse still names no user — but it has still been revoked.
+// contract: the refresh token is revoked by its stored hash, and the caller is
+// told who to evict even when the token itself is unreadable.
 //
 // The distinction the table draws is the one that matters at the edge of the
 // route. /logout is not behind RequireAuth precisely so that a client holding
@@ -22,6 +22,12 @@ import (
 // that moved, a token minted by a previous deploy — can still end its session.
 // Returning an error for those would turn a successful revoke into a 4xx and
 // strand exactly the clients that came to log out.
+//
+// The id therefore comes from the row the revoke updated, not from the token:
+// a token that cannot be parsed still names its owner in the database, and a
+// second parse is exactly the thing that leaves the cached profile behind for
+// these rows. The last row is the control for that — a token whose row names
+// somebody else, which only a service reading the row can get right.
 //
 // Each row seeds the store with the string it logs out with, because the only
 // way past the revoke is for a matching row to exist: a hash that is not in the
@@ -34,26 +40,9 @@ func TestLogoutRevokesTokensItCannotRead(t *testing.T) {
 	auth := registerAndVerify(t, env, "logout-tokens@example.com", "securepass1")
 	userID := auth.User.ID
 
-	// A refresh token that parses and whose signature is good, but whose exp is
-	// in the past. GenerateRefreshToken reads the expiry off the service, so a
-	// negative one mints the past token this row needs without a clock to move.
-	expiringJWT, err := service.NewJWTService(&config.Config{
-		JWT: config.JWTConfig{
-			PrivateKeyPath:     "../fixtures/rsa/private.pem",
-			PublicKeyPath:      "../fixtures/rsa/public.pem",
-			AccessTokenExpiry:  15 * time.Minute,
-			RefreshTokenExpiry: -time.Minute,
-			Issuer:             "auth-service",
-			Audience:           "smartdrive",
-		},
-	})
-	if err != nil {
-		t.Fatalf("init JWT service: %v", err)
-	}
-	expiredRefreshToken, err := expiringJWT.GenerateRefreshToken(auth.User)
-	if err != nil {
-		t.Fatalf("mint expired refresh token: %v", err)
-	}
+	// The row's owner, which is not the token's: nothing checks the two against
+	// each other, so a logout that reported the token's user would be believed.
+	strangerID := uuid.New()
 
 	for _, tc := range []struct {
 		name string
@@ -61,31 +50,45 @@ func TestLogoutRevokesTokensItCannotRead(t *testing.T) {
 		token string
 		// seeded is false for the token verify-otp already stored.
 		seeded bool
-		// want is the id Logout must report: the user for a readable token,
-		// uuid.Nil for one that parses into nothing.
+		// owner is the user the seeded row belongs to, and so the id Logout
+		// must report. The zero value means the token's own owner.
+		owner uuid.UUID
+		// want is the id Logout must report.
 		want uuid.UUID
 	}{
 		{
 			name:   "a string that is not a JWT at all",
 			token:  "not-a-jwt-and-never-was",
 			seeded: true,
-			want:   uuid.Nil,
+			want:   userID,
 		},
 		{
 			name:   "a valid access token, which is the wrong type",
 			token:  auth.AccessToken,
 			seeded: true,
-			want:   uuid.Nil,
+			want:   userID,
 		},
 		{
+			// The token a validator change leaves behind: the signature is good
+			// and the claim set is the one this service mints, but exp has passed.
 			name:   "an expired refresh token, whose signature is still good",
-			token:  expiredRefreshToken,
+			token:  mintRefreshToken(t, auth.User, -time.Minute),
 			seeded: true,
-			want:   uuid.Nil,
+			want:   userID,
 		},
 		{
-			// The control. Without it the three rows above are satisfied by a
-			// Logout that ignores its argument and returns uuid.Nil for
+			// The control for the rows above: a token that parses cleanly and
+			// whose row belongs to a different user. A logout that read the
+			// user out of the token would report auth.User here.
+			name:   "a readable refresh token whose row names somebody else",
+			token:  mintRefreshToken(t, auth.User, time.Hour),
+			seeded: true,
+			owner:  strangerID,
+			want:   strangerID,
+		},
+		{
+			// The other control. Without it the rows above are satisfied by a
+			// Logout that ignores its argument and returns the same id for
 			// everything, which is the opposite of the contract.
 			name:  "a live refresh token, which names its user",
 			token: auth.RefreshToken,
@@ -96,7 +99,11 @@ func TestLogoutRevokesTokensItCannotRead(t *testing.T) {
 			hash := utils.HashToken(tc.token)
 
 			if tc.seeded {
-				seedToken(t, env, tc.token, userID)
+				owner := tc.owner
+				if owner == uuid.Nil {
+					owner = userID
+				}
+				seedToken(t, env, tc.token, owner)
 			}
 
 			got, err := env.authSvc.Logout(ctx, tc.token)
@@ -116,6 +123,34 @@ func TestLogoutRevokesTokensItCannotRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mintRefreshToken signs a refresh token with the committed fixture key and the
+// configured issuer and audience — a token this service would accept, if the
+// lifetime it is given has not passed. A negative expiry mints the token a
+// validator change leaves behind, without a clock to move.
+func mintRefreshToken(t *testing.T, user *models.User, expiry time.Duration) string {
+	t.Helper()
+
+	jwtSvc, err := service.NewJWTService(&config.Config{
+		JWT: config.JWTConfig{
+			PrivateKeyPath:     "../fixtures/rsa/private.pem",
+			PublicKeyPath:      "../fixtures/rsa/public.pem",
+			AccessTokenExpiry:  15 * time.Minute,
+			RefreshTokenExpiry: expiry,
+			Issuer:             "auth-service",
+			Audience:           "smartdrive",
+		},
+	})
+	if err != nil {
+		t.Fatalf("init JWT service: %v", err)
+	}
+
+	token, err := jwtSvc.GenerateRefreshToken(user)
+	if err != nil {
+		t.Fatalf("mint refresh token: %v", err)
+	}
+	return token
 }
 
 // seedToken stores a refresh token row the way a login would, so the logout has
