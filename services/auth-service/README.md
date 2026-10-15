@@ -245,9 +245,14 @@ wants the same guarantee has to state them too:
   a token issued before the claim existed: failing closed costs an administrator one refusal, and failing
   open costs the platform its only authorization boundary.
 
-**Still outstanding:** there is no clock-skew leeway. A token is refused the instant its `exp` passes, so
-a verifier whose clock is a couple of seconds behind the issuer refuses tokens the issuer still considers
-live. The siblings allow 30 seconds; this service allows none.
+**Still outstanding:** there is no clock-skew leeway in this service, and the platform's tolerance is not
+uniform either. A token is refused the instant its `exp` passes, so a verifier whose clock is a couple
+of seconds behind the issuer's refuses tokens the issuer still considers live — and how much grace a
+consumer allows differs: **event-service allows 30 seconds** (`clockLeeway`,
+`internal/middleware/jwt.go`), while **the Python verifier allows none**, because `jwt.decode` is
+called without a `leeway` (`services/face-recognition/auth/jwks.py`). A token that expires in flight is
+therefore accepted by one consumer and refused by the other, and this service refuses it too — anyone
+planning around a 30-second grace period is planning around one verifier's behaviour, not the platform's.
 
 ### Upgrade note: tokens issued before this deploy are refused
 
@@ -304,9 +309,11 @@ make test-go SERVICE=auth-service
 ```
 
 Without a `SERVICE` the target walks every service and two directories that no longer exist, so pass
-one. On the host nothing supplies the two variables the integration package needs, and it **fails rather
-than skips** when they are unset — export a pair that can reach a Postgres and a Redis, or add `-short`
-to run the unit half alone.
+one. On the host nothing supplies the two variables the integration tests need, and what happens when
+they are unset is not the same in every file: `tests/integration/auth_flow_test.go` **fails rather than
+skips** (`startPostgres` returns the error, `newTestEnv` turns it into `t.Fatalf`, `:163`), while both
+tests in `tests/integration/health_test.go` skip (`t.Skip`, `:31` and `:125`). Export a
+pair that can reach a Postgres and a Redis, or add `-short` to run what needs neither.
 
 Stdlib `testing` for the assertions, with `testify` mocks of the `internal/interfaces` contracts for the
 unit half; the handlers are driven through `httptest` on a Fiber app. The integration half wires the

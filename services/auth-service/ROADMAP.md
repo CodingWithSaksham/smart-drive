@@ -250,7 +250,7 @@ criteria met · **todo** = not started.
 | 50 | Secure user registration | **partial** | Validation before the hash, bcrypt at cost 12, a unique index on `email`, the hash never serialized, and the one-account-under-a-race case covered by a test. Still open: a malformed field reaches the client as **500** rather than 400 — the handler maps only `"email already registered"` (`internal/handlers/auth_handler.go:95-98`) — a lost race surfaces the raw unique violation the same way, and the email is never normalized. |
 | 51 | Login and credential verification | **done** | One message, `"invalid email or password"`, for an unknown account, a wrong password and an OAuth-only account alike (`internal/service/auth_service.go:290-303`); an unverified account is a 403; the negative cases are covered in `tests/unit/handler_test.go`. |
 | 52 | Signed access tokens with stable `user_id` | **done** | Closed on this branch. `sub` plus an explicit `user_id`, `iss`, `aud`, `iat`, `exp`, `jti`, a `kid` in the header matching the published JWKS, and a validator that pins RS256 and requires `exp` and `sub` (`internal/service/jwt_service.go`). `README.md` states the contract; its upgrade note covers the forced re-authentication this costs. |
-| 53 | Shared token-validation contract | **partial** | The key set is served at both discovery paths, every token names the key that signed it, so a verifier selects by `kid` instead of guessing, and the rules a consumer must hold are written down in `README.md`. Still open: no clock-skew policy anywhere in the platform. |
+| 53 | Shared token-validation contract | **partial** | The key set is served at both discovery paths, every token names the key that signed it, so a verifier selects by `kid` instead of guessing, and the rules a consumer must hold are written down in `README.md`. Still open: no **shared** clock-skew policy — event-service allows 30 seconds, this service and the Python verifier allow none, so the same token can be live for one consumer and expired for another. |
 | 54 | Refresh-token lifecycle and revocation | **partial** | Rotation on use, the hash and nothing else stored, revocation checked on the read, expiry enforced, replay and logout covered by tests — and now documented for the first time. Still open: the rotation is not atomic (below), and there is no reuse detection or family revocation. |
 | 55 | Logout and active-session invalidation | **done** | Revokes the refresh token, maps a repeat to 401, with refresh-after-logout and double-logout covered. Its cache-eviction branch is dead code — recorded below rather than fixed here. |
 | 56 | Password reset with single-use tokens | **todo** | Not built, deliberately: the plan of record is that password sign-in is removed rather than extended, so a reset flow for a credential being retired is work that may be deleted. The pieces a reset would reuse — the secure-token helper, the OTP TTL/attempt pattern — exist and are unused. |
@@ -305,14 +305,18 @@ never know the OAuth path was broken.
   pair, and the revoke's error is discarded. The window is small and the consequence is a second live
   pair rather than a broken session, which is why it is reported rather than papered over here.
 - **No clock-skew leeway in `ValidateToken`.** `exp` is compared with no allowance for a verifier whose
-  clock runs behind the issuer's. Both siblings allow one (30 seconds and 0 respectively); this service
-  allows none, so a token is refused the instant it expires.
-- **Compose sets five variables nothing reads.** `JWT_SECRET`, `ENVIRONMENT`, `LOG_LEVEL`,
+  clock runs behind the issuer's. The tolerance is not uniform either: **event-service allows 30
+  seconds** (`clockLeeway`, `internal/middleware/jwt.go`), **the Python verifier allows none**
+  (`services/face-recognition/auth/jwks.py` calls `jwt.decode` without a `leeway`), and so does this
+  service — a token expiring in flight is refused by two of the three verifiers and accepted by one.
+- **Compose sets six variables nothing reads.** `JWT_SECRET`, `ENVIRONMENT`, `LOG_LEVEL`, `JWKS_URL`,
   `OTEL_ENDPOINT` and `SERVICE_NAME` are in the service's `environment:` block
-  (`services/auth-service/docker-compose.yml`), and `config.Load()` reads none of them — `ENVIRONMENT`
-  is a sibling of the real `ENV`, which is the one that reaches the code. `JWT_SECRET` is the one worth
-  naming: a secret-shaped setting nothing consults is worse than no setting, because it reads like
-  something that is protecting the tokens.
+  (`services/auth-service/docker-compose.yml:5-9,28,32`), and `config.Load()` reads none of them.
+  `ENVIRONMENT` is a sibling of the real `ENV`, which is the one that reaches the code; `JWKS_URL` is a
+  verifier's setting — the service that verifies tokens is the one that fetches a key set, and
+  event-service reads its own copy of that anchor — so here it is a line nobody consults. `JWT_SECRET`
+  is the one worth naming: a secret-shaped setting nothing reads is worse than no setting, because it
+  looks like something that is protecting the tokens.
 - **Dead code.** `AuthMiddleware.OptionalAuth` (`internal/middleware/auth.go:98-135`),
   `TokenRepository.RevokeAllForUser` and `DeleteExpired`
   (`internal/repository/token_repository.go:101-125`), `RateLimiter.APILimit`
@@ -324,10 +328,11 @@ never know the OAuth path was broken.
   tree — the Makefile names `payment-service`, `anti-virus-service` and `services/model`, and root
   `internal/` and `tools/`. Only `make test-go SERVICE=auth-service` works, which is why `README.md`
   documents that form and nothing else.
-- **Internal error text is returned to clients on 500s.** `internal/handlers/auth_handler.go:98,169,206,272`
-  pass `err.Error()` into the body, and a repository or driver error carries the connection config — the
-  same reasoning that keeps the readiness body to one word applies here and has not been applied. The
-  readiness handler is the one place this branch fixed it.
+- **Internal error text is returned to clients.** `internal/handlers/auth_handler.go:98,134,169,206,272`
+  pass `err.Error()` into a 500 body — one site per handler that can fail — and `:237` does the same
+  into a 401. A repository or driver error carries the connection config, so the reasoning that keeps
+  the readiness body to one word applies here and has not been applied; the readiness handler is the
+  one place this branch fixed it.
 
 ## Outside this service
 
@@ -346,7 +351,7 @@ Findings that belong to another file, another service or a console, verified her
   that the route rename was verified at the service level only: the end-to-end check through a running
   Caddy is blocked, not skipped.
 - **event-service's README contradicts itself about who may create an event.** Its route table
-  (`README.md:55`) says any authenticated user, while its ownership rule (`:65`) and
+  (`README.md:55`) says any authenticated user, while its ownership rule (`:68`) and
   `internal/handlers/events.go:103-105` say an administrator. That was a service with no way to answer the
   question; now that the `role` claim exists it is that service's decision to settle, and what it needs
   from here is only that the claim exists and is trustworthy.
