@@ -716,6 +716,31 @@ def test_allowed_buckets_cannot_be_empty() -> None:
         build_config(s3_allowed_buckets=[])
 
 
+def test_an_empty_audience_is_refused_rather_than_read_as_a_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``JWT_AUDIENCE=`` is the form auth-service's own template calls safe, and it is not here.
+
+    auth-service's ``getEnv`` reads a set-but-empty variable as unset, so an
+    operator who writes ``JWT_AUDIENCE=`` there still gets ``smartdrive`` stamped
+    into every token, and its ``.env.example`` says so in as many words.
+    ``pydantic-settings`` does the opposite with the same variable —
+    ``env_ignore_empty`` defaults to false, so the value read here is ``""``. An
+    empty audience is not what that operator meant: it is ``aud`` claimed for
+    nobody, which PyJWT refuses for every token auth-service mints, since a
+    matching audience has to be a non-empty one. The failure is a 401 on every
+    authenticated request with nothing failing at boot, on one service only,
+    while both suites stay green.
+
+    So the empty value is refused where every other unusable setting is refused:
+    at configuration, before the process serves anything.
+    """
+    monkeypatch.setenv("JWT_AUDIENCE", "")
+
+    with pytest.raises(ValidationError, match="jwt_audience"):
+        build_config()
+
+
 def test_config_is_frozen() -> None:
     cfg = build_config()
 

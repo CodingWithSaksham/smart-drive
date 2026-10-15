@@ -1,22 +1,24 @@
 """Signing keys for auth-service's RS256 access tokens.
 
 An access token carries ``sub``, ``email``, ``email_verified``, ``exp``, ``iat``,
-``jti``, ``iss`` and ``aud``. Verification therefore pins the algorithm to RS256,
-requires ``exp`` and the audience it is asked for, takes the user id from ``sub``,
-and never checks an issuer — the ``iss`` auth-service stamps is ignored here, the
-``aud`` is the claim the two services have to agree on, and naming one makes it
-required of every token. Refresh tokens are marked ``type: "refresh"`` and are
-not access tokens.
+``jti``, ``iss`` and ``aud``, and its header names the key that signed it: a
+``kid``, the id the JWKS document publishes for that key. Verification therefore
+pins the algorithm to RS256, requires ``exp`` and the audience it is asked for,
+takes the user id from ``sub``, and never checks an issuer — the ``iss``
+auth-service stamps is ignored here, the ``aud`` is the claim the two services
+have to agree on, and naming one makes it required of every token. Refresh
+tokens are marked ``type: "refresh"`` and are not access tokens; one is refused
+here whatever it carries, so access tokens are the only tokens this service ever
+verifies, and a lifetime stated for access tokens bounds everything it sees.
 
 Both shapes a rotation takes end in the same place — a second look at the
 document, once, behind a cooldown. A token that names a key the cached document
-does not hold misses it. A token that names nothing, which is every token Auth
-issues, is tried against every key the document holds: an RS256 signature
-verifies under at most one public key, so the candidates can only identify the
-signer, never accept a token the signer's own key would reject. When none of them
-verifies, the document is fetched once more and the token looked at again
-against what came back, rather than the rotation being spent as a 401 for the
-rest of the cached document's life.
+does not hold misses it. A token that names nothing is tried against every key
+the document holds: an RS256 signature verifies under at most one public key, so
+the candidates can only identify the signer, never accept a token the signer's
+own key would reject. When none of them verifies, the document is fetched once
+more and the token looked at again against what came back, rather than the
+rotation being spent as a 401 for the rest of the cached document's life.
 """
 
 from __future__ import annotations
@@ -108,7 +110,8 @@ class JWKSProvider:
     credential verdict about a credential that is fine. The failure has two
     shapes and one mechanism. A ``kid`` the document does not hold is a miss; no
     key in the document verifying the token is what a rotation looks like to a
-    token carrying no ``kid`` at all, which is every token auth-service signs.
+    token that names no key at all — the shape of every access token signed
+    before auth-service began stamping a ``kid``, for the rest of its lifetime.
     Both end in one refetch and a second verification against the document it
     brings, and the refetch is behind a cooldown armed before the fetch, so a
     flood of unverifiable tokens — a rotation's, or an attacker's forged
@@ -124,17 +127,21 @@ class JWKSProvider:
     GET of its own — which, against an auth-service that is slow or down, is a
     burst's worth of requests all held to the client timeout.
 
-    **A keyless token is tried against every key the document holds.** Auth's
-    tokens carry no ``kid``, so the signer is identified by what verifies the
-    signature rather than by what the token names: each candidate is tried in
-    turn and the first that verifies it is the signer. A document holding two
-    keys — what a rotation overlap looks like — is answered like any other, and
-    there is no question to ask about which key signed the token, because an
-    RS256 signature verifies under at most one public key. More candidates means
-    more chances to *reject* a forgery, never fewer, so this cannot accept
-    anything a single-key document would refuse. :class:`JWKSUnavailableError` is
-    left for what is still true of it: a document that cannot be read, or that
-    holds no keys at all.
+    **A token that names no key is tried against every key the document holds.**
+    The header's ``kid`` is what identifies the signer, and auth-service stamps
+    it into every token it signs; a token naming none is identified by what
+    verifies its signature instead, each candidate tried in turn and the first
+    that verifies it taken as the signer. The path is not vestigial and must not
+    be folded into the look-up above: it answers the access tokens minted before
+    auth-service started stamping a ``kid``, for the rest of their lifetime, and
+    it is what keeps a document mid-rotation answerable to a token that names
+    nothing. A document holding two keys — what a rotation overlap looks like —
+    is answered like any other, and there is no question to ask about which key
+    signed the token, because an RS256 signature verifies under at most one
+    public key. More candidates means more chances to *reject* a forgery, never
+    fewer, so this cannot accept anything a single-key document would refuse.
+    :class:`JWKSUnavailableError` is left for what is still true of it: a
+    document that cannot be read, or that holds no keys at all.
     """
 
     def __init__(
@@ -188,9 +195,11 @@ class JWKSProvider:
         """The cached keys that could have signed a token carrying this kid.
 
         A token naming a key gets that key alone, or no candidate at all when the
-        document does not hold it. A token naming nothing — every token
-        auth-service issues — gets every key in the document, because nothing in
-        the token can narrow the field and the signature is what decides.
+        document does not hold it. A token naming nothing gets every key in the
+        document, because nothing in the token can narrow the field and the
+        signature is what decides — which is what answers the access tokens
+        signed before auth-service stamped a ``kid``, and any other token that
+        carries none.
 
         Only called with a document that has been fetched and holds at least one
         key, so a keyless token always has at least one candidate.
@@ -278,11 +287,12 @@ class JWKSProvider:
     ) -> list[RSAPublicKey]:
         """The keys to verify a token with, refetching once if the cache has nothing better.
 
-        ``kid`` is absent from every token auth-service issues today, so a token
-        naming nothing is offered every key the document holds and the signature
-        decides between them. A ``kid`` the cached document does not hold is a
-        miss, and a miss refetches once — only then, still absent, is it a token
-        no known key can have signed.
+        ``kid`` is the header's key id, which auth-service stamps into every token
+        it signs, so a token naming a key is answered by that key alone. A token
+        that names no key is offered every key the document holds and the
+        signature decides between them. A ``kid`` the cached document does not
+        hold is a miss, and a miss refetches once — only then, still absent, is
+        it a token no known key can have signed.
 
         ``rejected`` is the candidate set this token has already failed
         verification against, handed back by the caller because nothing in the

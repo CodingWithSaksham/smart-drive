@@ -1,10 +1,10 @@
 """Unit tests for JWT verification, written against what auth-service issues.
 
 Access tokens carry ``sub``, ``email``, ``email_verified``, ``exp``, ``iat``,
-``jti``, ``iss`` and ``aud``. Tokens here are minted with ``cryptography``
-(never with pyjwt's own signing path, so a bug there cannot mask itself) and the
-JWKS is served by an ``httpx.MockTransport``, so no test needs the network or a
-running Auth service.
+``jti``, ``iss`` and ``aud``, and their header names the JWKS key that signed
+them (``kid``). Tokens here are minted with ``cryptography`` (never with pyjwt's
+own signing path, so a bug there cannot mask itself) and the JWKS is served by an
+``httpx.MockTransport``, so no test needs the network or a running Auth service.
 """
 
 from __future__ import annotations
@@ -61,9 +61,16 @@ def _now() -> int:
 
 
 def sign_token(
-    private_key, *, alg: str = "RS256", kid: str | None = None, claims: dict | None = None
+    private_key, *, alg: str = "RS256", kid: str | None = _KID, claims: dict | None = None
 ) -> str:
-    """Hand-rolled JWT signer. ``claims`` overrides the defaults; a None value drops the claim."""
+    """Hand-rolled JWT signer. ``claims`` overrides the defaults; a None value drops the claim.
+
+    The header names the key by id — the ``kid`` the JWKS publishes for it —
+    because that is what auth-service stamps into every token it signs, so that
+    is the path the verifier takes in production. ``kid=None`` mints the keyless
+    token the fallback exists for, and only the tests that are about that
+    fallback ask for it.
+    """
     header = {"alg": alg, "typ": "JWT"}
     if kid is not None:
         header["kid"] = kid
@@ -292,11 +299,58 @@ async def test_a_token_without_an_audience_is_rejected(client, rsa_keys):
     assert response.status_code == 401
 
 
+def test_every_token_the_helper_mints_by_default_names_its_key(rsa_keys):
+    """The suite mints production's shape, so production's look-up is the one under test.
+
+    auth-service stamps the JWKS's own key id into the header of every token it
+    signs (``jwt_service.go``: ``token.Header["kid"] = s.generateKeyID()``, the
+    same id the document publishes), so the look-up every authenticated request
+    now takes is the one by ``kid``. A suite minting only keyless tokens
+    exercises only the every-key fallback, and ``get_key`` could be reduced to
+    "the document's only key" — which breaks rotation, the defect this file
+    exists to catch — with all of it still green, because nothing here would
+    have minted the header that tells the two paths apart. The keyless cases
+    below pass ``kid=None`` on purpose, and keep the fallback covered.
+    """
+    private_key, public_key = rsa_keys
+
+    header = jwt.get_unverified_header(sign_token(private_key))
+
+    assert header["kid"] == jwks_for(public_key)["keys"][0]["kid"]
+
+
+async def test_a_kid_selects_the_key_it_names_among_the_documents_others(client, rsa_keys):
+    """The by-id look-up, where the id is the only thing that can pick the key out.
+
+    The signer is the second key the document lists and the token names it, so an
+    answer of "the document's first key" — or "the one cached key" — verifies
+    nothing, spends the refetch a failed verification earns, and is refused:
+    every rotation would break this way, and no test minting a keyless token
+    would see it, since a keyless token names no key to look up.
+    """
+    _, http, server = client
+    _, public_key = rsa_keys
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server.jwks = jwks_for(public_key, rotated.public_key())
+    token = sign_token(rotated, kid=f"{_KID}-1")
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 200
+    assert server.fetches == 1  # the named key, and no second look
+
+
 async def test_a_keyless_header_resolves_the_single_jwks_key(client, rsa_keys):
-    """Auth's token header carries no kid, so the JWKS's one key is the only candidate."""
+    """The fallback, kept covered: a token naming no key is answered by its signature.
+
+    Nothing auth-service signs today looks like this — every token carries the
+    ``kid`` of the key that signed it — but the access tokens signed before that
+    change do, for the rest of their lifetime, and so does any token that names
+    no key. Refusing them would be refusing a credential that is fine.
+    """
     _, http, _ = client
     private_key, _ = rsa_keys
-    token = sign_token(private_key)
+    token = sign_token(private_key, kid=None)
     assert "kid" not in jwt.get_unverified_header(token)
 
     response = await http.get("/me", headers=_bearer(token))
@@ -317,12 +371,15 @@ async def test_a_keyless_token_is_verified_against_every_key_the_document_holds(
     """A keyless token against a document holding two keys is checked, not refused.
 
     A rotation overlap looks exactly like this: the document holds the key being
-    retired and the one replacing it, and every token auth-service issues names
-    neither of them. An RS256 signature verifies under at most one public key, so
-    trying the candidates cannot accept a forgery — it finds the signer, or none
-    of them is it. Refusing instead would take authentication down for a document
-    that is merely mid-rotation, and it would do so for as long as the document
-    holds two keys, since no token carries a ``kid`` to choose between them with.
+    retired and the one replacing it, and a token that names no key — the shape
+    every access token had before auth-service stamped a ``kid`` — leaves nothing
+    in the token to choose between them. An RS256 signature verifies under at
+    most one public key, so trying the candidates cannot accept a forgery — it
+    finds the signer, or none of them is it. Refusing instead would take
+    authentication down for a document that is merely mid-rotation, and it would
+    do so for as long as no token names a key to choose between them with. This
+    is the fallback the by-``kid`` look-up above does not reach, and it has to
+    stay covered: it is what answers the tokens minted before the deploy.
     """
     _, http, server = client
     _, public_key = rsa_keys
@@ -330,7 +387,7 @@ async def test_a_keyless_token_is_verified_against_every_key_the_document_holds(
     # The signer is the *second* key in the document, so a verification that
     # stopped at the first candidate could not pass this test.
     server.jwks = jwks_for(public_key, rotated.public_key())
-    token = sign_token(rotated)
+    token = sign_token(rotated, kid=None)
     assert "kid" not in jwt.get_unverified_header(token)
 
     response = await http.get("/me", headers=_bearer(token))
@@ -353,7 +410,7 @@ async def test_a_keyless_token_no_cached_key_signed_is_rejected(client, rsa_keys
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     server.jwks = jwks_for(public_key, other.public_key())
     stranger = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    token = sign_token(stranger)
+    token = sign_token(stranger, kid=None)
     assert "kid" not in jwt.get_unverified_header(token)
 
     response = await http.get("/me", headers=_bearer(token))
@@ -380,7 +437,9 @@ async def test_no_cached_key_signed_the_token_never_yields_claims(rsa_keys, capl
         provider = JWKSProvider(_JWKS_URL, client=jwks_http)
 
         with pytest.raises(UnauthorizedException):
-            await verify_access_token(sign_token(stranger), provider, audience=config.jwt_audience)
+            await verify_access_token(
+                sign_token(stranger, kid=None), provider, audience=config.jwt_audience
+            )
 
     assert server.fetches == 2
 
@@ -417,15 +476,16 @@ async def test_a_kid_the_document_lacks_is_refetched_on_a_miss(client, rsa_keys)
 
 
 async def test_a_rotation_reaches_a_token_that_carries_no_kid(client, rsa_keys):
-    """The shape Auth issues: no kid, so a rotation is visible only as a failed verification.
+    """Where no header names the key, a rotation is visible only as a failed verification.
 
-    ``jwt_service.go`` signs access tokens without ever setting a key id, so
-    there is no header for auth-service's rotation to show up in — the token
-    names nothing, the cached document's single key is the only candidate, and
-    the rotation is exactly the fact that the verification against it fails. With
-    no second look behind that failure, every token signed with the new key is
-    answered "invalid token" until the TTL runs out: five minutes of telling
-    clients their good credentials are bad.
+    This is the fallback's rotation: the token names nothing, so there is no
+    header for the rotation to show up in, the cached document's single key is
+    the only candidate, and the rotation is exactly the fact that the
+    verification against it fails. With no second look behind that failure,
+    every token signed with the new key is answered "invalid token" until the
+    TTL runs out: five minutes of telling clients their good credentials are
+    bad. A ``kid``-bearing token names the key instead and misses the document
+    rather than failing against it — the same refetch by the other door.
     """
     _, http, server = client
     private_key, _ = rsa_keys
@@ -434,7 +494,7 @@ async def test_a_rotation_reaches_a_token_that_carries_no_kid(client, rsa_keys):
 
     rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     server.jwks = jwks_for(rotated.public_key(), kid="rotated")
-    token = sign_token(rotated)
+    token = sign_token(rotated, kid=None)
     assert "kid" not in jwt.get_unverified_header(token)
 
     response = await http.get("/me", headers=_bearer(token))
@@ -445,7 +505,9 @@ async def test_a_rotation_reaches_a_token_that_carries_no_kid(client, rsa_keys):
     # The document the refetch brought is the one now cached, so the next token
     # signed with the rotated key is served without another fetch: the refetch is
     # per rotation, not per token.
-    assert (await http.get("/me", headers=_bearer(sign_token(rotated)))).status_code == 200
+    assert (
+        await http.get("/me", headers=_bearer(sign_token(rotated, kid=None)))
+    ).status_code == 200
     assert server.fetches == 2
 
 
@@ -496,7 +558,7 @@ async def test_a_kidless_rotation_is_one_refetch_for_every_token_waiting_on_it(c
     rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     server.jwks = jwks_for(rotated.public_key(), kid="rotated")
     server.gate = asyncio.Event()
-    tokens = [sign_token(rotated) for _ in range(3)]
+    tokens = [sign_token(rotated, kid=None) for _ in range(3)]
     assert all("kid" not in jwt.get_unverified_header(token) for token in tokens)
 
     pending = [asyncio.create_task(http.get("/me", headers=_bearer(token))) for token in tokens]
@@ -815,7 +877,7 @@ async def test_the_provider_is_substitutable_without_touching_module_state(rsa_k
 
     class _StubProvider:
         async def get_key(self, kid: str | None):
-            assert kid is None  # auth-service's header carries no kid
+            assert kid == _KID  # the header's kid is what the middleware hands over
             return [public_key]
 
     app = FastAPI()
