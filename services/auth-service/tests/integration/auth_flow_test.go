@@ -16,14 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/app"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/database"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/middleware"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -188,6 +188,11 @@ func newTestEnv(t *testing.T) *testEnv {
 	// JWT service, backed by the committed test keypair. Issuer and audience are
 	// the configured pair a token must carry to be accepted at all.
 	cfg := &config.Config{
+		Server: config.ServerConfig{Env: "test"},
+		App:    config.AppConfig{FrontendURL: "http://localhost:5173"},
+		OAuth: config.OAuthConfig{
+			GoogleRedirectURL: "http://localhost:8081/v1/oauth/google/callback",
+		},
 		JWT: config.JWTConfig{
 			PrivateKeyPath:     "../fixtures/rsa/private.pem",
 			PublicKeyPath:      "../fixtures/rsa/public.pem",
@@ -203,70 +208,34 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("init JWT service: %v", err)
 	}
 
-	// Wire the AuthService
+	// The service the tests call directly, for the two paths an HTTP request
+	// cannot reach: CreateOAuthExchangeCode and ExchangeOAuthCode, whose codes
+	// live in Redis rather than in the instance, so this one and the app's are
+	// interchangeable.
 	userRepo := repository.NewUserRepository(db)
 	tokenRepo := repository.NewTokenRepository(db)
 	emailer := &captureEmailSender{}
-
 	authSvc := service.NewAuthService(userRepo, tokenRepo, jwtSvc, emailer, nil, redisClient)
 
-	// Fiber app
-	authHandler := handlers.NewAuthHandler(authSvc, handlers.NewRedisUserCache(redisClient), 15*time.Minute)
-	jwksHandler := handlers.NewJWKSHandler(jwtSvc)
-
-	app := fiber.New(fiber.Config{
-		ErrorHandler: func(c fiber.Ctx, err error) error {
-			code := fiber.StatusInternalServerError
-			if e, ok := err.(*fiber.Error); ok {
-				code = e.Code
-			}
-			return c.Status(code).JSON(fiber.Map{"error": err.Error()})
-		},
+	// The app under test is the service's own, assembled by the constructor
+	// cmd/api calls — not a second one built here. The routes, the prefixes and
+	// the middleware are therefore the ones a deployment serves, and the /me
+	// route answers through the real RequireAuth rather than a copy of it.
+	fiberApp, err := app.New(cfg, app.Deps{
+		DB:      db,
+		Redis:   redisClient,
+		Emailer: emailer,
+		// The real limiter at a ceiling this suite's request volume fits under.
+		// app.Test presents every request from one placeholder address, so the
+		// production ten a minute would throttle the suite rather than the
+		// thing it came to test. The middleware itself is unchanged.
+		Limit: middleware.NewRateLimiter(redisClient).Limit(1_000_000, time.Minute),
 	})
-	app.Use(recover.New())
-	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
+	if err != nil {
+		t.Fatalf("assemble the app: %v", err)
+	}
 
-	// Same prefix layout main.go declares: the edge strips /api/auth, so the
-	// service serves /v1/* and the public form is /api/auth/v1/*.
-	auth := app.Group("/v1")
-	auth.Post("/register", authHandler.Register)
-	auth.Post("/verify-otp", authHandler.VerifyOTP)
-	auth.Post("/resend-otp", authHandler.ResendOTP)
-	auth.Post("/login", authHandler.Login)
-	auth.Post("/refresh", authHandler.RefreshToken)
-	auth.Post("/logout", authHandler.Logout)
-
-	// /me uses the real JWT middleware
-	auth.Get("/me", func(c fiber.Ctx) error {
-		authHeader := c.Get("Authorization")
-		if !strings.HasPrefix(authHeader, "Bearer ") {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": "missing token",
-			})
-		}
-		token := strings.TrimPrefix(authHeader, "Bearer ")
-		claims, err := jwtSvc.ValidateToken(token)
-		if err != nil {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": err.Error(),
-			})
-		}
-		if claims.TokenType == "refresh" {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": "use access token",
-			})
-		}
-		user, err := userRepo.FindByEmail(claims.Email)
-		if err != nil {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": "user not found",
-			})
-		}
-		c.Locals("user", user)
-		return authHandler.GetMe(c)
-	})
-
-	return &testEnv{app: app, emailer: emailer, db: db, redis: redisClient, authSvc: authSvc}
+	return &testEnv{app: fiberApp, emailer: emailer, db: db, redis: redisClient, authSvc: authSvc}
 }
 
 // requestTimeout caps a single virtual request. The cap turns a wedged request
