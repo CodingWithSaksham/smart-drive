@@ -47,6 +47,43 @@ services:
     # integration half run instead of skipping.
     command: go test ./... -race -count=1
 
+  # A realistic environment for the service to assemble itself in: the six
+  # variables config.Load() refuses to start without, and the two signing keys.
+  # auth-test supplies only the first of the six, because the integration tests
+  # build config directly and never call Load(), so the refusal it implements is
+  # never exercised there. A placeholder that is merely non-empty is enough
+  # here, since only a real SMTP send or a Google round-trip would use them.
+  auth-smoke:
+    build:
+      context: .
+      target: builder
+    profiles: [smoke]
+    networks: [smartdrive]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
+      # Logical db 2: the smoke stack's own, so the count it keeps of its own
+      # requests cannot collide with the integration suite's db 1 or dev's db 0.
+      REDIS_URL: redis://redis:6379/2
+      SMTP_HOST: localhost
+      SMTP_USER: smoke
+      SMTP_PASSWORD: smoke
+      GOOGLE_CLIENT_ID: smoke-client-id
+      GOOGLE_CLIENT_SECRET: smoke-client-secret
+      # keys/ is gitignored and absent in a fresh clone, so the compile-time
+      # default (./keys/private.pem) resolves to nothing. The committed fixture
+      # pair is the one keypair this repository carries.
+      JWT_PRIVATE_KEY_PATH: /app/tests/fixtures/rsa/private.pem
+      JWT_PUBLIC_KEY_PATH: /app/tests/fixtures/rsa/public.pem
+      # The gate the group skips on. Only this service sets it, which is what
+      # keeps the same package skipping inside auth-test's `go test ./...`.
+      SMOKE_TEST: "1"
+    # Only the smoke package: `./...` here would run the integration half
+    # against this service's database, which DATABASE_URL points at.
+    command: go test ./tests/smoke/... -race -count=1 -v
+
   postgres:
     image: postgres:18-alpine
     environment:

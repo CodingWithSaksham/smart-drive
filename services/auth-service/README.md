@@ -304,6 +304,32 @@ tests, and owns a separate `smartdrive_test` database so a run cannot write the 
 goes to logical database 1 for the same reason: `FLUSHDB` must not reach the development keys in db 0.
 
 ```bash
+# from the repository root — the service assembled from a deployment's environment
+docker compose -p smartdrive-auth-smoke -f services/auth-service/docker-compose.yml \
+  --profile smoke run --rm --build auth-smoke
+```
+
+The smoke group is not another way to run the same tests, and it is not about the binary either. What it
+covers is the deployment contract: it calls the real `config.Load()` over a realistic environment — the
+six settings `validate()` refuses to start without, the signing-key paths, the stores — and then serves
+what `app.New` assembles from it. `tests/integration` builds its config by hand, so nothing there ever
+runs `Load()`; a service that cannot read its own environment is the failure a deploy actually sees, and
+this is the group that reproduces it. It then drives the token contract through the real route table:
+login → `/me` → refresh → logout, the three probes, and a JWKS round trip that verifies a token the
+service issued against the key the same service publishes, selected by `kid`. Two users are seeded
+directly — registration is not exercised here, because the OTP it sends needs a mail catcher this stack
+has no room for and the password-and-OTP path is on its way out.
+
+The app itself lives in `internal/app`, assembled by the constructor `cmd/api/main.go` calls. That is
+what makes this group and the integration half able to serve the real thing rather than a second copy of
+it — a route, a prefix or a middleware order that changes there changes both.
+
+It skips unless `SMOKE_TEST` is set, which only the `auth-smoke` service sets — that is what keeps
+`go test ./...` inside `auth-test`, which compiles this package too, passing. `--build` is not optional:
+without it the run tests the previous image. The stack keeps its own compose project, so its Postgres
+volume, its logical Redis database (db 2) and its containers are separate from the test run's.
+
+```bash
 # from the repository root — the same command on the host
 make test-go SERVICE=auth-service
 ```
@@ -318,4 +344,6 @@ pair that can reach a Postgres and a Redis, or add `-short` to run what needs ne
 Stdlib `testing` for the assertions, with `testify` mocks of the `internal/interfaces` contracts for the
 unit half; the handlers are driven through `httptest` on a Fiber app. The integration half wires the
 same layers against the real stores, which is what proves the repository queries rather than the mocks
-that stand in for them.
+that stand in for them. Both halves drive the app `internal/app` builds, so the routes, the prefixes and
+the middleware under test are the ones a deployment serves. The smoke group substitutes nothing but the
+environment: the real `Load()`, the real constructor, the real stores.

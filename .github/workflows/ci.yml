@@ -35,6 +35,20 @@ jobs:
           docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
             --profile test run --rm --build auth-test
 
+      # The deployment contract. The step above builds its config by hand, so
+      # nothing there ever runs config.Load() and its validate() — the six
+      # settings the process refuses to start without. This one serves what
+      # internal/app assembles from a realistic environment instead, real stores
+      # and all, and holds the token contract to what comes back.
+      #
+      # A project name of its own: the stack this starts gets its own volume, so
+      # it migrates a schema from nothing rather than inheriting the previous
+      # step's database, and the two steps cannot share a container.
+      - name: Smoke the assembled auth service (real env, real stores)
+        run: |
+          docker compose -p smartdrive-auth-smoke -f services/auth-service/docker-compose.yml \
+            --profile smoke run --rm --build auth-smoke
+
   face-recognition:
     name: face-recognition (pytest suite)
     runs-on: ubuntu-latest
