@@ -231,7 +231,14 @@ async def test_the_user_id_comes_from_sub_not_from_a_user_id_claim(client, rsa_k
 
 
 async def test_a_token_without_an_iss_claim_is_accepted(client, rsa_keys):
-    """The live defect: Auth never sets ``iss``, so requiring one rejects every real token."""
+    """No issuer is pinned here, so a token carrying none is accepted like any other.
+
+    Auth stamps an ``iss`` today; it did not when this test was written, and the
+    assertion below is the same either way — nothing in this service reads an
+    issuer, because there is no setting to compare the claim against. The token
+    here carries none, which is the shape a verifier that pinned one would
+    refuse.
+    """
     _, http, _ = client
     private_key, _ = rsa_keys
     token = sign_token(private_key)
@@ -284,10 +291,12 @@ async def test_a_token_without_an_audience_is_rejected(client, rsa_keys):
 
     PyJWT takes ``audience=`` as "this claim must be present *and* must be this
     value", so a token that carries no ``aud`` at all is refused rather than
-    waved through — which is exactly how a token signed before auth-service
-    started stamping one behaves here. The whole transition is that: every such
-    token is rejected, and the last of them is gone once auth-service's
-    ``ACCESS_TOKEN_EXPIRY`` (15 minutes by default) has passed since the deploy.
+    waved through — which is exactly how an access token signed before
+    auth-service started stamping one behaves here. The whole transition is
+    that: every such access token is rejected, and the last of them is gone once
+    auth-service's ``ACCESS_TOKEN_EXPIRY`` (15 minutes by default) has passed
+    since the deploy. A refresh token's far longer lifetime bounds nothing on
+    this side: this service refuses refresh tokens whatever they carry.
     """
     _, http, _ = client
     private_key, _ = rsa_keys
