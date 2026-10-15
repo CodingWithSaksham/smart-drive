@@ -20,7 +20,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
-      localstack: { condition: service_healthy }
+      event-service-localstack: { condition: service_healthy }
     ports:
       - "8084:8084"
     environment:
@@ -33,7 +33,7 @@ services:
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
       # Object storage. LocalStack stands in for Backblaze B2, and the AWS_*
       # pair is what the SDK's credential chain falls back to when B2_* is unset.
-      B2_ENDPOINT_URL: http://localstack:4566
+      B2_ENDPOINT_URL: http://event-service-localstack:4566
       B2_REGION: us-east-1
       B2_BUCKET: smartdrive-event-photos
       AWS_ACCESS_KEY_ID: test
@@ -42,14 +42,20 @@ services:
       UPLOAD_URL_TTL: 15m
       MAX_UPLOAD_BATCH: "100"
       SQS_REGION: us-east-1
-      SQS_ENDPOINT_URL: http://localstack:4566
-      SQS_JOB_QUEUE_URL: http://localstack:4566/000000000000/job-queue
-      SQS_RESULTS_QUEUE_URL: http://localstack:4566/000000000000/results-queue
+      SQS_ENDPOINT_URL: http://event-service-localstack:4566
+      SQS_JOB_QUEUE_URL: http://event-service-localstack:4566/000000000000/job-queue
+      SQS_RESULTS_QUEUE_URL: http://event-service-localstack:4566/000000000000/results-queue
       SQS_WAIT_TIME_SECONDS: "20"
       SQS_VISIBILITY_TIMEOUT: 60s
 
   # Full suite: unit plus anything that can reach the stack below. `make test`
   # runs the same thing without a container.
+  #
+  # `-p 1` runs one package at a time on purpose: `cmd/api` and `tests/integration`
+  # both open the database below and both AutoMigrate it, and two packages starting
+  # together race on the same CREATE — the loser dies with a duplicate key on
+  # `pg_type_typname_nsp_index`, intermittently, which is worse than slow. A host
+  # run with DATABASE_URL set needs the same flag for the same reason.
   event-test:
     build:
       context: .
@@ -60,21 +66,30 @@ services:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
     environment:
-      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive_test?sslmode=disable
+      # The stack's own database rather than a second one beside it: this
+      # Postgres is disposable local infrastructure, so the suite runs against
+      # it and removes only the rows it created. Production is RDS, where the
+      # DSN is configuration.
+      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
       REDIS_URL: redis://redis:6379/1
       JWKS_URL: http://auth-service:8081/jwks
       B2_BUCKET: smartdrive-event-photos
-      SQS_JOB_QUEUE_URL: http://localstack:4566/000000000000/job-queue
-      SQS_RESULTS_QUEUE_URL: http://localstack:4566/000000000000/results-queue
-    command: go test ./... -race -count=1
+      SQS_JOB_QUEUE_URL: http://event-service-localstack:4566/000000000000/job-queue
+      SQS_RESULTS_QUEUE_URL: http://event-service-localstack:4566/000000000000/results-queue
+    command: go test ./... -race -count=1 -p 1
 
   # ---- object storage and queue emulator for local development ----
   #
+  # Scoped to this service rather than plain `localstack`: a service name is
+  # global in its compose project, face-recognition's test stack claims
+  # `localstack`, and its suite refuses a name two files in one project both
+  # declare. Its Postgres is `face-recognition-postgres` for the same reason.
+  #
   # Presigned URLs are handed to the BROWSER, so the host in them has to resolve
   # from the developer's machine, not just from inside the compose network. Add
-  # `127.0.0.1 localstack` to /etc/hosts — the same trick the Caddyfile asks for
-  # with api.smartdrive.app. Without it uploads fail with a DNS error rather
-  # than anything that points at the cause.
+  # `127.0.0.1 event-service-localstack` to /etc/hosts — the same trick the
+  # Caddyfile asks for with api.smartdrive.app. Without it uploads fail with a
+  # DNS error rather than anything that points at the cause.
   # Pinned to the 4.x line on purpose, and it must not be bumped casually.
   #
   # LocalStack consolidated localstack/localstack and -pro into one image on
@@ -83,7 +98,7 @@ services:
   # to the last semver release, which still starts without a token. Moving to
   # `latest`, `stable` or any 2026.x tag means supplying a token here, or the
   # container exits at startup and every presigned URL points at nothing.
-  localstack:
+  event-service-localstack:
     image: localstack/localstack:4
     restart: unless-stopped
     networks: [smartdrive]

@@ -117,13 +117,14 @@ frontend has to do.
 ## Local development
 
 ```bash
-make up                       # postgres, redis, localstack, and this service
+make up                       # postgres, redis, event-service-localstack, and this service
 ```
 
-Add `127.0.0.1 localstack` to `/etc/hosts`. Presigned URLs are handed to the **browser**, so the host
-in them has to resolve from your machine and not only from inside the compose network — the same trick
-the Caddyfile asks for with `api.smartdrive.app`. Without it, uploads fail with a DNS error that
-points at nothing.
+Add `127.0.0.1 event-service-localstack` to `/etc/hosts`. Presigned URLs are handed to the **browser**,
+so the host in them has to resolve from your machine and not only from inside the compose network —
+the same trick the Caddyfile asks for with `api.smartdrive.app`. Without it, uploads fail with a DNS
+error that points at nothing. The service name is scoped because a compose name is global in its
+project and `face-recognition`'s test stack already claims `localstack`.
 
 LocalStack stands in for Backblaze B2 and SQS. `localstack/init-aws.sh` creates the photos bucket and
 the job/results queues with their dead-letter queues, so a fresh stack has somewhere to upload to.
