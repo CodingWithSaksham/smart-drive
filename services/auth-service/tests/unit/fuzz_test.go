@@ -29,6 +29,7 @@ import (
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/middleware"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
@@ -234,9 +235,10 @@ func (h *fuzzHarness) failOnPanic(t *testing.T, req *http.Request) {
 
 // fuzzErrorMarkers are strings only an internal failure writes. The status
 // assertion is the primary one; this catches the other half of the same defect
-// family — a body that answers 2xx or 4xx while quoting the fault underneath —
-// which is exactly what handlers/auth_handler.go's InternalError does with a
-// raw error string on the paths that do answer 5xx.
+// family — a body that answers 2xx or 4xx while quoting the fault underneath.
+// handlers/auth_handler.go used to do exactly that, rendering a raw repository
+// error into its 500 body; the constant it answers with now is what the
+// "internal_error" marker would catch if a raw error came back.
 var fuzzErrorMarkers = []string{
 	"internal_error",
 	"failed to",
@@ -325,13 +327,38 @@ func (fuzzUserLookup) FindByID(id uuid.UUID) (*models.User, error) {
 	return &models.User{ID: id, Email: "fuzz@example.com", Role: models.RoleUser}, nil
 }
 
-// FuzzRequireAuthHeaderIsNeverAFault fuzzes the middleware every authenticated
-// route runs with arbitrary Authorization header values.
+// fuzzBrokenUserLookup is the same store with nothing behind it: the failure the
+// middleware answers 503 for. A store error that is not ErrUserNotFound means
+// the lookup never ran, and telling the caller 401 would send them to
+// re-authenticate against the dependency that is already broken.
 //
-// Invariants: no panic; never 5xx; a header that is not a token this service
-// signed gets a 401 and nothing else; and the token this service did sign is
-// accepted, so the refusal above is a refusal of the input rather than of
-// everything.
+// It exists so the middleware's second answer is asserted rather than merely
+// permitted: with a stand-in that always answers, the 503 branch is unreachable
+// from here and the target would pass whatever the middleware did with a lookup
+// failure. The target drives every header the corpus can hold against it, and
+// the plain test below drives the one header that reaches a lookup at all.
+type fuzzBrokenUserLookup struct{}
+
+func (fuzzBrokenUserLookup) FindByID(uuid.UUID) (*models.User, error) {
+	return nil, errors.New("failed to find user by id: dial tcp 10.11.12.13:5432: connect: connection refused")
+}
+
+// FuzzRequireAuthHeaderIsNeverAFault fuzzes the middleware every authenticated
+// route runs with arbitrary Authorization header values, against two stores: one
+// that answers and one that does not.
+//
+// Invariants, no panic, and the header's own answer whatever the store does: a
+// header that is not a token this service signed is a 401 from the middleware's
+// own checks — never a 5xx, and identically a 401 when the store behind it is
+// unreachable, because a header refused before the lookup never reaches a store.
+//
+// The token this service did sign is the one case where the store decides, and
+// it is covered by TestTheMiddlewareAnswersAStoreThatCannotAnswerWith503 below
+// rather than here: the control token is minted for the run, so no seed can
+// carry it and no amount of fuzzing can produce it. What that leaves this target
+// asserting is the invariant that holds for every input the corpus can hold —
+// which is why it is not "never 5xx" but "401, or 200 for the one token this
+// service minted".
 //
 // Breaks if: the header parsing drops a guard (removing `len(parts) != 2` makes
 // "Bearer" — one part — index past the end and panic, which is the input the
@@ -355,32 +382,114 @@ func FuzzRequireAuthHeaderIsNeverAFault(f *testing.F) {
 		f.Fatalf("mint the control token: %v", err)
 	}
 
-	authMiddleware := middleware.NewAuthMiddleware(jwtService, fuzzUserLookup{})
+	// Two apps over one route, differing only in the store behind the
+	// middleware: the answering one is where the header's own refusals are
+	// asserted, and the broken one is the only way the 503 half is reachable.
+	me := func(c fiber.Ctx) error {
+		return c.Status(fiber.StatusOK).JSON(fiber.Map{"ok": true})
+	}
 	h := newFuzzHarness(func(app *fiber.App) {
-		app.Get("/v1/me", authMiddleware.RequireAuth(), func(c fiber.Ctx) error {
-			return c.Status(fiber.StatusOK).JSON(fiber.Map{"ok": true})
-		})
+		app.Get("/v1/me", middleware.NewAuthMiddleware(jwtService, fuzzUserLookup{}).RequireAuth(), me)
+	})
+	hBroken := newFuzzHarness(func(app *fiber.App) {
+		app.Get("/v1/me", middleware.NewAuthMiddleware(jwtService, fuzzBrokenUserLookup{}).RequireAuth(), me)
 	})
 
 	f.Fuzz(func(t *testing.T, header string) {
-		req := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
-		req.Header.Set(fiber.HeaderAuthorization, header)
+		// The control token is the only header that may be let through, minted
+		// once above so every iteration compares against the same one.
+		accepted := header == "Bearer "+controlToken
 
-		resp := h.do(t, req)
+		// A fresh request per app: app.Test consumes the one it is handed.
+		request := func() *http.Request {
+			req := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+			req.Header.Set(fiber.HeaderAuthorization, header)
+			return req
+		}
+
+		resp := h.do(t, request())
 		if resp.status == 0 {
 			return
 		}
 
-		if resp.status == fiber.StatusOK && header != "Bearer "+controlToken {
+		if resp.status == fiber.StatusOK && !accepted {
 			t.Fatalf("accepted Authorization %q for a token this service never signed", header)
 		}
-		if header == "Bearer "+controlToken && resp.status != fiber.StatusOK {
+		if accepted && resp.status != fiber.StatusOK {
 			t.Fatalf("refused the access token it issued (%d): %s", resp.status, resp.body)
 		}
-		if resp.status != fiber.StatusOK && resp.status != fiber.StatusUnauthorized {
+		if !accepted && resp.status != fiber.StatusUnauthorized {
 			t.Fatalf("Authorization %q answered %d, want 401: %s", header, resp.status, resp.body)
 		}
+
+		// The same header against the store that does not answer: refused
+		// identically, because a header the middleware refuses never reaches a
+		// store. Replacing a working store with a broken one must not turn a
+		// malformed header into a fault — that would be this service reporting
+		// its own dependency where the caller's input was the answer.
+		brokenResp := hBroken.do(t, request())
+		if brokenResp.status == 0 {
+			return
+		}
+		if brokenResp.status != fiber.StatusUnauthorized {
+			t.Fatalf("Authorization %q answered %d against a store that does not answer, want 401: %s",
+				header, brokenResp.status, brokenResp.body)
+		}
 	})
+}
+
+// TestTheMiddlewareAnswersAStoreThatCannotAnswerWith503 drives the one header
+// that reaches the user lookup — a token this service signed — against both
+// stores the target above distinguishes.
+//
+// It is a test rather than a corpus entry because the control token is minted
+// per run, so nothing in testdata/fuzz can carry one. Without it the 503 branch
+// would be exercised by nothing at all, and a middleware that reverted to
+// answering 401 for a lookup that never ran would pass every suite here — the
+// defect the branch fixed, back with no test to notice.
+func TestTheMiddlewareAnswersAStoreThatCannotAnswerWith503(t *testing.T) {
+	t.Parallel()
+
+	jwtService, err := service.NewJWTService(fuzzConfig())
+	if err != nil {
+		t.Fatalf("assemble the JWT service: %v", err)
+	}
+	token, err := jwtService.GenerateAccessToken(&models.User{ID: uuid.New(), Email: "fuzz@example.com"})
+	if err != nil {
+		t.Fatalf("mint the access token: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		lookup interfaces.UserLookup
+		want   int
+	}{
+		{"a store that answers", fuzzUserLookup{}, fiber.StatusOK},
+		{"a store that does not", fuzzBrokenUserLookup{}, fiber.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFuzzHarness(func(app *fiber.App) {
+				app.Get("/v1/me", middleware.NewAuthMiddleware(jwtService, tc.lookup).RequireAuth(),
+					func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).JSON(fiber.Map{"ok": true}) })
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+			req.Header.Set(fiber.HeaderAuthorization, "Bearer "+token)
+
+			resp := h.do(t, req)
+			if resp.status != tc.want {
+				t.Fatalf("an access token this service signed answered %d against %s, want %d: %s",
+					resp.status, tc.name, tc.want, resp.body)
+			}
+			// The 503 says the same thing whatever failed underneath it: the
+			// code a client can branch on, and no driver text. A body that
+			// carried the store's own error would hand an anonymous caller the
+			// address of a database this service owns.
+			if tc.want == fiber.StatusServiceUnavailable && !strings.Contains(string(resp.body), `"service_unavailable"`) {
+				t.Errorf("the 503 body = %s, want the service_unavailable code", resp.body)
+			}
+		})
+	}
 }
 
 // ─── Target C: the callback's redirect is not steerable ───────────────────────
