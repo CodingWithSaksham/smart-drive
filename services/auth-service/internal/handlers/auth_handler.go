@@ -75,7 +75,7 @@ func (h *AuthHandler) evictUser(ctx context.Context, userID string) {
 /*
 Register handles new user sign-up (email + password). Sends an OTP for verification.
 
-POST /api/v1/auth/register
+POST /api/auth/v1/register
 Body: {"email":"user@example.com","password":"password123"}
 
 Returns:
@@ -107,7 +107,7 @@ func (h *AuthHandler) Register(c fiber.Ctx) error {
 VerifyOTP validates the 6-digit OTP and activates the account, returning JWT tokens.
 On success the user profile is written to the cache so the first /me call is free.
 
-POST /api/v1/auth/verify-otp
+POST /api/auth/v1/verify-otp
 Body: {"email":"user@example.com","otp":"123456"}
 
 Returns:
@@ -143,7 +143,7 @@ func (h *AuthHandler) VerifyOTP(c fiber.Ctx) error {
 /*
 ResendOTP re-generates and emails a fresh OTP for an unverified account.
 
-POST /api/v1/auth/resend-otp
+POST /api/auth/v1/resend-otp
 Body: {"email":"user@example.com"}
 
 Returns:
@@ -178,7 +178,7 @@ func (h *AuthHandler) ResendOTP(c fiber.Ctx) error {
 Login authenticates a verified user with email + password and returns JWT tokens.
 On success the user profile is written to the cache so the first /me call is free.
 
-POST /api/v1/auth/login
+POST /api/auth/v1/login
 Body: {"email":"user@example.com","password":"password123"}
 
 Returns:
@@ -216,7 +216,7 @@ func (h *AuthHandler) Login(c fiber.Ctx) error {
 RefreshToken exchanges a valid refresh token for a new access + refresh token pair.
 The old refresh token is revoked (token rotation).
 
-POST /api/v1/auth/refresh
+POST /api/auth/v1/refresh
 Body: {"refresh_token":"..."}
 
 Returns:
@@ -243,7 +243,7 @@ func (h *AuthHandler) RefreshToken(c fiber.Ctx) error {
 /*
 Logout revokes the supplied refresh token and evicts the user's cached profile.
 
-POST /api/v1/auth/logout
+POST /api/auth/v1/logout
 Body: {"refresh_token":"..."}
 
 Returns:
@@ -283,7 +283,7 @@ Serves from the Redis cache when available; falls back to the value
 injected by RequireAuth middleware (which itself hit Postgres).
 The response is re-cached on every miss so subsequent calls are fast.
 
-GET /api/v1/auth/me
+GET /api/auth/v1/me
 Headers: Authorization: Bearer <access_token>
 
 Returns:

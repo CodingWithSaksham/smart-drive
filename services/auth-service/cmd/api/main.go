@@ -88,9 +88,10 @@ func main() {
 	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
 	app.Get("/jwks", jwksHandler.GetJWKS)
 
-	api := app.Group("/api/v1")
-
-	auth := api.Group("/auth")
+	// The edge's /api/auth/* route strips /api/auth before the request reaches
+	// the service, so the service serves what remains: /v1/*, published as
+	// /api/auth/v1/*. event-service follows the same invariant.
+	auth := app.Group("/v1")
 	auth.Use(rateLimiter.AuthLimit())
 
 	auth.Post("/register", authHandler.Register)
@@ -102,7 +103,7 @@ func main() {
 
 	auth.Get("/me", authMiddleware.RequireAuth(), authHandler.GetMe)
 
-	oauth := api.Group("/auth/oauth")
+	oauth := app.Group("/v1/oauth")
 	oauth.Use(rateLimiter.AuthLimit())
 
 	oauth.Get("/google", oauthHandler.GoogleAuth)

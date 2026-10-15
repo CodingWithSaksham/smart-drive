@@ -52,7 +52,7 @@ func NewOAuthHandler(authService interfaces.AuthServiceInterface, oauthService *
 /*
 GoogleAuth initiates the Google OAuth 2.0 authorization flow.
 
-GET /api/v1/auth/oauth/google
+GET /api/auth/v1/oauth/google
 
 Returns:
 
@@ -77,10 +77,10 @@ func (h *OAuthHandler) GoogleAuth(c fiber.Ctx) error {
 /*
 GoogleCallback handles the redirect from Google after user authorization.
 
-GET /api/v1/auth/oauth/google/callback?code=...&state=...
+GET /api/auth/v1/oauth/google/callback?code=...&state=...
 
 On success the frontend is handed a short-lived, single-use code which it trades
-for tokens via POST /api/v1/auth/oauth/exchange. Tokens are never placed in the
+for tokens via POST /api/auth/v1/oauth/exchange. Tokens are never placed in the
 URL, so they cannot leak through browser history, Referer headers, or access
 logs.
 
@@ -146,7 +146,7 @@ only for the browser that holds the binding cookie it was issued with.
 The frontend must send credentials on this request (fetch with
 credentials:"include"), or the binding cookie will not accompany it.
 
-POST /api/v1/auth/oauth/exchange
+POST /api/auth/v1/oauth/exchange
 Body: {"code":"..."}
 
 Returns:
