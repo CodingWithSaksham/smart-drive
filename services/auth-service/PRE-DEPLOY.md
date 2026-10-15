@@ -73,7 +73,7 @@ not a per-request lookup. A signed-in admin keeps their old claim until the toke
 
 ## 5. Point event-service's `JWKS_URL` at the discovery path
 
-The `/jwks` convenience alias is being deleted; only the standard discovery path remains.
+The `/jwks` convenience alias has been **deleted**; only the standard discovery path remains.
 
 ```
 JWKS_URL=http://auth-service:8081/.well-known/jwks.json
@@ -82,6 +82,12 @@ JWKS_URL=http://auth-service:8081/.well-known/jwks.json
 If it still points at `/jwks`, event-service gets a 404, caches nothing, and answers **503 on every
 request**. (It was already broken that way before this branch — `/jwks` never existed on `main`.)
 The session working on event-service has been notified.
+
+**Merge coordination — read this before merging `pr-23-events`.** That branch independently added the
+same `/jwks` route to *its* copy of auth-service (`cmd/api/main.go` registers both paths), and six
+references to the old URL live on it as required config. **Decide which side wins when the two
+land.** Merging `pr-23-events` without resolving it will resurrect the route this branch just
+deleted, and event-service will be configured for a path that no longer exists.
 
 ---
 
