@@ -98,6 +98,16 @@ func ensureTestDB(adminURL string) error {
 		return fmt.Errorf("connect to admin database: %w", err)
 	}
 
+	// This pool is opened for one statement and no caller keeps a handle on it,
+	// so it is closed here rather than handed on. Every newTestEnv opens one,
+	// and a pool nobody closes holds its connection open for the life of the
+	// test binary.
+	sqlDB, err := db.DB()
+	if err != nil {
+		return fmt.Errorf("admin database pool: %w", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
 	var exists bool
 	if err := db.Raw(
 		"SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = ?)", testDBName,
@@ -170,6 +180,15 @@ func newTestEnvTrusting(t *testing.T, trustedProxies []string) *testEnv {
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
+	// The pool is this test's and is released with it. Forty-one tests in this
+	// package each open one: left to the process's exit, they together hold
+	// more connections than the container's max_connections allows, and the
+	// test that asks for the last one gets "sorry, too many clients already".
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("underlying pool: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	redisClient, err := startRedis()
 	if err != nil {

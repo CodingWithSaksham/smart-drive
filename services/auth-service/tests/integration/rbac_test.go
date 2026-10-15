@@ -170,14 +170,10 @@ func withLegacyUsersTable(t *testing.T, env *testEnv, email string) {
 			t.Errorf("drop the legacy users table: %v", err)
 			return
 		}
-		if _, err := database.NewPostgresDB(rbacDatabaseURL(t)); err != nil {
-			t.Errorf("restore the migrated schema: %v", err)
-		}
+		rbacMigrate(t)
 	})
 
-	if _, err := database.NewPostgresDB(rbacDatabaseURL(t)); err != nil {
-		t.Fatalf("AutoMigrate: %v", err)
-	}
+	rbacMigrate(t)
 
 	var columns int64
 	if err := env.db.Raw(
@@ -187,6 +183,26 @@ func withLegacyUsersTable(t *testing.T, env *testEnv, email string) {
 	}
 	if columns == 0 {
 		t.Fatal("AutoMigrate did not add the role column to the existing users table")
+	}
+}
+
+// rbacMigrate runs the service's own migration over this test's database and
+// closes the pool it opened. The call is for AutoMigrate's effect — the handle
+// is discarded — so the pool goes with it rather than staying open for the rest
+// of the run.
+func rbacMigrate(t *testing.T) {
+	t.Helper()
+
+	db, err := database.NewPostgresDB(rbacDatabaseURL(t))
+	if err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("underlying pool: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("close the migration pool: %v", err)
 	}
 }
 
