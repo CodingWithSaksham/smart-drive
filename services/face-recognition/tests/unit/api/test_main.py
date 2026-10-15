@@ -185,6 +185,9 @@ def _token(
         "iat": now,
         "exp": now + expires_in,
         "jti": "tok-1",
+        # The middleware verifies against `config.jwt_audience`, and a token
+        # naming no audience is refused there rather than waved through.
+        "aud": [config.jwt_audience],
     }
     if type_ is not None:
         claims["type"] = type_

@@ -221,6 +221,27 @@ def test_the_shipped_allow_list_holds_the_bucket_the_job_contract_names() -> Non
     )
 
 
+def test_the_audience_this_service_requires_is_the_one_auth_stamps() -> None:
+    """``aud`` is an agreement between two deployments, and this is where both halves meet.
+
+    auth-service mints ``JWT_AUDIENCE`` (``smartdrive`` by default) into every
+    token it signs, and this service refuses a token that names anything else —
+    or names nothing at all. A value that drifted on either side is therefore
+    every authenticated request answered 401, while both services' own suites
+    stay green: each is self-consistent, and nothing but this reads both. So the
+    producer's default is taken from its source rather than remembered, anchored
+    on the environment lookup it is written in.
+    """
+    source = (
+        _REPO_ROOT / "services" / "auth-service" / "internal" / "config" / "config.go"
+    ).read_text(encoding="utf-8")
+
+    stamped = re.search(r'getEnv\("JWT_AUDIENCE", "([^"]+)"\)', source)
+    assert stamped is not None, "auth-service no longer defaults JWT_AUDIENCE in config.go"
+
+    assert build_config().jwt_audience == stamped.group(1)
+
+
 def test_the_shipped_dsn_names_something_this_service_own_files_provide() -> None:
     """A default that does not resolve is a deployment that never starts.
 

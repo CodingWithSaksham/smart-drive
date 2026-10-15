@@ -165,8 +165,20 @@ class Config(BaseSettings):
     # unbounded bitmap.
     max_image_pixels: int = Field(default=50_000_000, gt=0)
 
-    # Auth. There is no issuer setting: auth-service never sets an `iss` claim,
-    # so one could never be validated against.
+    # Auth.
+    #
+    # The audience is the one claim the two services have to agree on. auth-service
+    # mints `aud` from its own `JWT_AUDIENCE` into every token it signs — that
+    # environment variable and the default below are two halves of a single value —
+    # and a token naming any other audience is refused, as is one naming none at
+    # all: an audience is passed to the verifier, which is what makes the claim
+    # required rather than merely read. A deployment that overrides `JWT_AUDIENCE`
+    # on auth-service sets this to the same value. **Tokens signed before both
+    # halves deploy are rejected**, and the last of them is gone once auth-service's
+    # `ACCESS_TOKEN_EXPIRY` (15 minutes by default) has elapsed since the deploy.
+    jwt_audience: str = "smartdrive"
+    # There is no issuer setting: auth-service stamps an `iss`, and nothing here
+    # pins an issuer to check it against.
     jwks_url: AnyHttpUrl
     auth_enabled: bool = True  # dev-only bypass; disable at your own risk
 

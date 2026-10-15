@@ -973,7 +973,11 @@ def _png_bytes(image: np.ndarray) -> bytes:
 
 
 def _token(private_key: RSAPrivateKey, *, sub: str = _SUB) -> str:
-    """An access token shaped like the ones auth-service issues, signed with pyjwt."""
+    """An access token shaped like the ones auth-service issues, signed with pyjwt.
+
+    ``aud`` is required of every token the middleware verifies, so a token
+    without it is refused before any handler — or any record — is reached.
+    """
     now = int(time.time())
     return jwt.encode(
         {
@@ -983,6 +987,7 @@ def _token(private_key: RSAPrivateKey, *, sub: str = _SUB) -> str:
             "iat": now,
             "exp": now + 3600,
             "jti": "tok-1",
+            "aud": [config.jwt_audience],
         },
         private_key,
         algorithm="RS256",

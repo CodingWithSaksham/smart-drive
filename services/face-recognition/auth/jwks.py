@@ -1,10 +1,12 @@
 """Signing keys for auth-service's RS256 access tokens.
 
-An access token carries ``sub``, ``email``, ``email_verified``, ``exp``, ``iat``
-and ``jti`` — no ``iss``, no ``aud``, and no ``kid`` in the header; the ``kid``
-exists only in the JWKS document. Verification therefore pins the algorithm to
-RS256, requires ``exp``, takes the user id from ``sub``, and never checks an
-issuer. Refresh tokens are marked ``type: "refresh"`` and are not access tokens.
+An access token carries ``sub``, ``email``, ``email_verified``, ``exp``, ``iat``,
+``jti``, ``iss`` and ``aud``. Verification therefore pins the algorithm to RS256,
+requires ``exp`` and the audience it is asked for, takes the user id from ``sub``,
+and never checks an issuer — the ``iss`` auth-service stamps is ignored here, the
+``aud`` is the claim the two services have to agree on, and naming one makes it
+required of every token. Refresh tokens are marked ``type: "refresh"`` and are
+not access tokens.
 
 Both shapes a rotation takes end in the same place — a second look at the
 document, once, behind a cooldown. A token that names a key the cached document
@@ -325,7 +327,7 @@ class JWKSProvider:
         await self._client.aclose()
 
 
-def _claims_if_signed_by(token: str, key: RSAPublicKey) -> dict[str, Any] | None:
+def _claims_if_signed_by(token: str, key: RSAPublicKey, audience: str) -> dict[str, Any] | None:
     """The claims of a token this key verifies, or ``None`` if this key did not sign it.
 
     ``None`` is left to the caller because it is the one failure that is about the
@@ -333,12 +335,18 @@ def _claims_if_signed_by(token: str, key: RSAPublicKey) -> dict[str, Any] | None
     which keys have been looked at already. Everything else is the token's own
     problem — expired, an algorithm that is not allowed, unreadable — and is
     answered here, since no key will change it.
+
+    ``audience`` goes to ``decode`` rather than being compared here, because
+    passing it is what makes PyJWT read the claim at all: a token minted for
+    another audience is refused, and so is one that carries none, since naming an
+    audience is also what makes ``aud`` a required claim.
     """
     try:
         return jwt.decode(
             token,
             key,
             algorithms=["RS256"],
+            audience=audience,
             options={"verify_exp": True, "require": ["exp"]},
         )
     except InvalidSignatureError:
@@ -349,7 +357,9 @@ def _claims_if_signed_by(token: str, key: RSAPublicKey) -> dict[str, Any] | None
         raise UnauthorizedException("Invalid authentication token") from exc
 
 
-def _claims_signed_by_any(token: str, keys: list[RSAPublicKey]) -> dict[str, Any] | None:
+def _claims_signed_by_any(
+    token: str, keys: list[RSAPublicKey], audience: str
+) -> dict[str, Any] | None:
     """The claims of the first of ``keys`` that signed the token, or ``None`` for none.
 
     The signer among a keyless token's candidates is the key that verifies the
@@ -358,14 +368,22 @@ def _claims_signed_by_any(token: str, keys: list[RSAPublicKey]) -> dict[str, Any
     verifications are spent and never the verdict.
     """
     for key in keys:
-        claims = _claims_if_signed_by(token, key)
+        claims = _claims_if_signed_by(token, key, audience)
         if claims is not None:
             return claims
     return None
 
 
-async def verify_access_token(token: str, provider: JWKSProvider) -> dict[str, Any]:
+async def verify_access_token(
+    token: str, provider: JWKSProvider, *, audience: str
+) -> dict[str, Any]:
     """The claims of a valid access token; raises ``UnauthorizedException`` otherwise.
+
+    ``audience`` is the ``aud`` the token must carry — this service's
+    ``jwt_audience``, which is auth-service's ``JWT_AUDIENCE``. It comes from the
+    caller rather than from the provider because the provider is a cache of
+    *keys*: what a token has to say to be valid is the caller's to state, and the
+    middleware already reads the configuration it is stated in.
 
     ``JWKSUnavailableError`` travels up instead: no key that could still answer
     the token was reachable, so nothing has been said about the token itself. On
@@ -380,7 +398,8 @@ async def verify_access_token(token: str, provider: JWKSProvider) -> dict[str, A
     second look, and it gets exactly one: the provider refetches the document for
     it (see :meth:`JWKSProvider.get_key`), which is how a rotation reaches a
     token that names no key at all. Expiry and a disallowed algorithm are the
-    token's own problems, and no key will change either.
+    token's own problems, and no key will change either — nor will one change an
+    audience the caller did not ask for, which is the token's own problem too.
     """
     try:
         kid = jwt.get_unverified_header(token).get("kid")
@@ -393,9 +412,9 @@ async def verify_access_token(token: str, provider: JWKSProvider) -> dict[str, A
     # call that fetches them is the last one made here, whose answer is the only
     # thing that could still change the verdict.
     keys = await provider.get_key(kid)
-    claims = _claims_signed_by_any(token, keys)
+    claims = _claims_signed_by_any(token, keys, audience)
     if claims is None and keys:
-        claims = _claims_signed_by_any(token, await provider.get_key(kid, rejected=keys))
+        claims = _claims_signed_by_any(token, await provider.get_key(kid, rejected=keys), audience)
 
     if claims is None:
         raise UnauthorizedException("Invalid authentication token")

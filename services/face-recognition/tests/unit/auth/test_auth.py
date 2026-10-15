@@ -1,10 +1,10 @@
 """Unit tests for JWT verification, written against what auth-service issues.
 
-Access tokens carry ``sub``, ``email``, ``email_verified``, ``exp``, ``iat`` and
-``jti`` — no ``iss``, no ``aud``, and no ``kid`` in the header. Tokens here are
-minted with ``cryptography`` (never with pyjwt's own signing path, so a bug
-there cannot mask itself) and the JWKS is served by an ``httpx.MockTransport``,
-so no test needs the network or a running Auth service.
+Access tokens carry ``sub``, ``email``, ``email_verified``, ``exp``, ``iat``,
+``jti``, ``iss`` and ``aud``. Tokens here are minted with ``cryptography``
+(never with pyjwt's own signing path, so a bug there cannot mask itself) and the
+JWKS is served by an ``httpx.MockTransport``, so no test needs the network or a
+running Auth service.
 """
 
 from __future__ import annotations
@@ -40,6 +40,14 @@ _KID = "test-kid"
 _SUB = "9f8c1e2a-7b3d-4c5e-8f01-2a3b4c5d6e7f"
 _EMAIL = "u@example.com"
 
+# The audience auth-service stamps — its own `JWT_AUDIENCE` default
+# (`services/auth-service/internal/config/config.go`) — written out here rather
+# than read from this service's config, because this is the *producer's* half of
+# the agreement and the point of the tests below is that the two halves match.
+# As a list, because that is the shape it mints: the claim is a `ClaimStrings`,
+# which marshals to a JSON array even when it holds one audience.
+_AUDIENCE = "smartdrive"
+
 
 # ── Token / JWKS helpers ──────────────────────────────────────────────────────
 
@@ -66,6 +74,7 @@ def sign_token(
         "iat": _now(),
         "exp": _now() + 3600,
         "jti": "tok-1",
+        "aud": [_AUDIENCE],
     }
     for name, value in (claims or {}).items():
         if value is None:
@@ -226,6 +235,63 @@ async def test_a_token_without_an_iss_claim_is_accepted(client, rsa_keys):
     assert response.status_code == 200
 
 
+async def test_a_token_carrying_auth_services_audience_is_accepted(client, rsa_keys):
+    """The two halves of the ``aud`` agreement, asserted where they meet.
+
+    ``auth-service`` stamps ``aud`` into every token it signs, and PyJWT refuses
+    a token that carries one when the verifier names no audience at all — so the
+    decoder has to name auth-service's own value, or every real token is a 401.
+    The token here is minted with the producer's literal (``_AUDIENCE``) and the
+    middleware verifies it against this service's configured value — the real
+    pair, on the real path — and the assertion is that the second recognises the
+    first.
+    """
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key)
+    assert jwt.decode(token, options={"verify_signature": False})["aud"] == [_AUDIENCE]
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 200
+
+
+async def test_a_token_minted_for_another_audience_is_rejected(client, rsa_keys):
+    """The claim is *checked*, not merely tolerated: a token for someone else is a 401.
+
+    Naming an audience only makes PyJWT look at the claim — what it does with a
+    token that names a different one is refuse it. Without this, a decoder could
+    pass the audience check by naming the value it would accept anything for.
+    """
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, claims={"aud": ["someone-else"]})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
+async def test_a_token_without_an_audience_is_rejected(client, rsa_keys):
+    """Deliberate, and the price of checking the claim: naming one makes it required.
+
+    PyJWT takes ``audience=`` as "this claim must be present *and* must be this
+    value", so a token that carries no ``aud`` at all is refused rather than
+    waved through — which is exactly how a token signed before auth-service
+    started stamping one behaves here. The whole transition is that: every such
+    token is rejected, and the last of them is gone once auth-service's
+    ``ACCESS_TOKEN_EXPIRY`` (15 minutes by default) has passed since the deploy.
+    """
+    _, http, _ = client
+    private_key, _ = rsa_keys
+    token = sign_token(private_key, claims={"aud": None})
+    assert "aud" not in jwt.decode(token, options={"verify_signature": False})
+
+    response = await http.get("/me", headers=_bearer(token))
+
+    assert response.status_code == 401
+
+
 async def test_a_keyless_header_resolves_the_single_jwks_key(client, rsa_keys):
     """Auth's token header carries no kid, so the JWKS's one key is the only candidate."""
     _, http, _ = client
@@ -314,7 +380,7 @@ async def test_no_cached_key_signed_the_token_never_yields_claims(rsa_keys, capl
         provider = JWKSProvider(_JWKS_URL, client=jwks_http)
 
         with pytest.raises(UnauthorizedException):
-            await verify_access_token(sign_token(stranger), provider)
+            await verify_access_token(sign_token(stranger), provider, audience=config.jwt_audience)
 
     assert server.fetches == 2
 
