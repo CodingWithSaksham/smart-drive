@@ -57,10 +57,13 @@ entire point of issuing a token rather than running a session.
 hash and refuses an account that has not verified. A code lives 5 minutes, works once, and is refused
 after 3 wrong attempts — `resend-otp` issues a fresh one and resets that counter.
 
-**Still outstanding:** nothing runs the real binary end to end. The integration suite builds its own
-Fiber app and hand-rolls the `/me` check, so `main.go`'s wiring and the real `RequireAuth` are exercised
-nowhere; a smoke group that boots the compiled server, walks the flows over a real socket and verifies a
-token against the key the running service publishes does not exist yet.
+**The service itself is exercised; the process around it is not.** The integration suite and the smoke
+group below both serve the app assembled by `internal/app`'s constructor — the one `cmd/api/main.go`
+calls — so the routes, the prefixes and the real `RequireAuth` are the ones a deployment serves. What no
+test runs is `cmd/api/main.go` itself: opening the stores, calling that constructor and listening.
+`package main` is not importable, and the smoke group stops one call short of it, assembling the app
+in-process against a real Postgres and Redis rather than starting the binary and talking to it over a
+socket.
 
 ## Routes
 
@@ -83,7 +86,7 @@ deliberately the same for signing in and for refreshing a token. "Per client" is
 | POST | `/login` | none | password sign-in for a verified account |
 | POST | `/refresh` | a refresh token in the body | mint a new pair and revoke the one presented |
 | POST | `/logout` | a refresh token in the body | revoke that refresh token |
-| GET | `/me` | a bearer access token | the caller's own profile, and nobody else's |
+| GET | `/me` | a bearer access token | the caller's own profile, and nobody else's — or `503` when the account lookup cannot run (see [Errors](#errors)) |
 | GET | `/oauth/google` | none | start Google sign-in: set the CSRF state cookie, redirect |
 | GET | `/oauth/google/callback` | none — Google redirects here | trade Google's code for a single-use code |
 | POST | `/oauth/exchange` | the binding cookie | trade that code for the token pair |
@@ -97,9 +100,18 @@ deliberately the same for signing in and for refreshing a token. "Per client" is
 
 Every handler-produced error is one shape: `{"error": "<code>", "message": "<sentence>"}`, where `error`
 is a stable name and `message` is for a human. The names in the table above's flows include
-`validation_error`, `invalid_otp`, `email_exists`, `invalid_code`, `unauthorized` and
-`rate_limit_exceeded`; a 429 also carries `Retry-After`, and both rate-limit headers are exposed to the
-browser.
+`validation_error`, `invalid_otp`, `email_exists`, `invalid_code`, `unauthorized`,
+`service_unavailable` and `rate_limit_exceeded`; a 429 also carries `Retry-After`, and both rate-limit
+headers are exposed to the browser.
+
+**A credential this service refuses and a dependency this service cannot use are different answers.**
+A missing or malformed `Authorization` header, a token this service did not sign, an expired one, or one
+naming an account that is gone are all **401**. A lookup that could not run at all — Postgres
+unreachable, the pool exhausted — is **503** `service_unavailable`, because a client told 401 would
+discard a refresh token that is still good and go and re-authenticate against the thing that is already
+broken; event-service's middleware draws the same line for its key store (that service is on the
+unmerged `pr-23-events` branch, so its code is not in this tree). The 503 body is a constant: the code,
+and nothing about the failure underneath it.
 
 **One exception, and it is worth knowing about:** a failure with no handler behind it — an unmatched
 path, or anything the framework raises itself — is rendered by the app-level error handler as
@@ -130,6 +142,16 @@ built from the connection config and carries hosts, users and sometimes the pass
 **`/health` is an alias of readiness, not a third verdict.** It is wired to the same handler as `/ready`,
 so the two can never disagree; it exists because clients already poll that name. Both set
 `Cache-Control: no-store`, so a proxy cannot cache a `200` that stopped being true a second later.
+
+**The path is preserved and the body is not — a breaking change, and a deliberate one.** `/health` used
+to answer `{"status":"healthy","database":"connected","redis":"connected","timestamp":"…"}`, or on
+failure the same map with `unhealthy`/`disconnected` and an `error` field carrying the driver's own
+text. It now answers `{"status":"ok"}` or `{"status":"unavailable"}` and nothing else: the dependency
+names, the timestamp and the error text are all gone, because this route is unauthenticated and those
+fields tell an anonymous caller which stores this service keeps, where they are, and what a driver said
+about them. A client that reads `status == "healthy"`, or reads any dependency field, has to be updated
+— the alias keeps the route answering, not the document it returns. The failure goes to the log instead,
+by dependency name and by error *type*.
 
 ## Local development
 
@@ -251,29 +273,35 @@ wants the same guarantee has to state them too:
 **Still outstanding:** there is no clock-skew leeway in this service, and the platform's tolerance is not
 uniform either. A token is refused the instant its `exp` passes, so a verifier whose clock is a couple
 of seconds behind the issuer's refuses tokens the issuer still considers live — and how much grace a
-consumer allows differs: **event-service allows 30 seconds** (`clockLeeway`,
-`internal/middleware/jwt.go`), while **the Python verifier allows none**, because `jwt.decode` is
+consumer allows differs: **event-service allows 30 seconds** (`clockLeeway` in its
+`internal/middleware/jwt.go` — that service is on the unmerged `pr-23-events` branch, so the file is not
+in this tree), while **the Python verifier allows none**, because `jwt.decode` is
 called without a `leeway` (`services/face-recognition/auth/jwks.py`). A token that expires in flight is
 therefore accepted by one consumer and refused by the other, and this service refuses it too — anyone
 planning around a 30-second grace period is planning around one verifier's behaviour, not the platform's.
 
-### Upgrade note: tokens issued before this deploy are refused
+### What the validator requires, and what that would cost a live deployment
 
-**The validator was tightened to require `iss` and `aud`, and neither token type carried them before.**
-Both are rejected on deploy, and the two consequences are different sizes:
+**The validator requires `iss` and `aud` on both token types, and this service has never been
+deployed** — so there is no token population for the stricter rules to refuse, nothing to migrate, and
+nobody who has to sign in again. The note is here because the consequence is worth having written down
+before the first deploy rather than discovered at one: a deployment that tightened the same validator
+over tokens already in circulation would refuse both of them, and the two consequences are different
+sizes.
 
-- **Access tokens** issued before the deploy stop working immediately. This one is self-healing: the
+- **Access tokens** signed under the old rules stop working immediately. This one is self-healing: the
   window is bounded by `ACCESS_TOKEN_EXPIRY` — 15 minutes by default — because the client refreshes and
   gets a token that satisfies the new rules.
-- **Refresh tokens** issued before the deploy are refused as well, and this is the one that matters
-  operationally: `POST /v1/refresh` answers **401** for them, so **every signed-in user is forced to
-  authenticate again**. Someone holding only an old refresh token cannot recover by any means short of
+- **Refresh tokens** signed under the old rules are refused as well, and this is the one that matters
+  operationally: `POST /v1/refresh` answers **401** for them, so every signed-in user is forced to
+  authenticate again. Someone holding only an old refresh token cannot recover by any means short of
   signing in, and the window is bounded by `REFRESH_TOKEN_EXPIRY` — 168 hours by default.
 
-**It was accepted because the alternative is a validator that pins nothing.** Not requiring the issuer
-and the audience is exactly the state issue #52 asked this service to leave; a token that does not say
-who minted it and who it is for is a token any other party's key can satisfy. The cost is one forced
-sign-in per user, once.
+**The strictness itself is not negotiable, which is why the price is worth naming.** Not requiring the
+issuer and the audience is exactly the state issue #52 asked this service to leave; a token that does
+not say who minted it and who it is for is a token any other party's key can satisfy. The rules a
+consumer has to state are in [the token contract](#the-token-contract) — and no deployment has ever
+minted a token, so the bill above is one a live migration would pay and this one does not.
 
 ## Configuration
 
@@ -307,11 +335,27 @@ one. Read the address off the running container:
 docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' smartdrive-caddy-1
 ```
 
-**That address is read once, at startup, and has to survive a restart of Caddy.** Compose hands out an
-address from the network's subnet when it creates a container, so a `docker compose up` that recreates
-the proxy can hand it a different one — and the entry then matches nothing. Give the proxy a pinned
-address on the shared network, or re-read the address and restart this service after any recreation;
-what must not happen is the entry being set once from the running container and treated as settled.
+**That address is read once, at startup, and a routine recreate invalidates it — silently.** Compose
+hands out an address from the network's subnet when it creates a container, so any `docker compose up`
+that recreates the proxy — an image bump, a `--force-recreate` — can hand it a different one, and the
+entry then matches nothing. **Nothing detects this.** The route stays up, `/ready` keeps answering `200`
+(it pings Postgres and Redis, and has no opinion about the proxy), `validate()` only checks that each
+entry is an address written in its canonical form, and no log line mentions the trust list. The service
+quietly reverts to one shared bucket for every caller, which surfaces as `429`s under load from clients
+that should each have had their own ten a minute — and only then.
+
+**This repository does not pin the proxy's address, and the reason is worth stating.** A static
+`ipv4_address` needs the `smartdrive` network to declare a fixed subnet, and that declaration has to be
+identical in every compose file that defines the network — the root file and the auth-service,
+event-service and face-recognition ones. The Makefile brings those files up one at a time under a single
+project name, and Compose recreates a network whose configuration differs from the file it is applying,
+so one file declaring the subnet without another following it tears the network out from under the
+containers already attached to it. The subnet itself is the second problem: a fixed range can collide
+with something the host already runs, and Docker then refuses the network outright (`Pool overlaps with
+other one on this address space`). Until it is pinned deliberately — in the deployment, with the subnet
+recorded in every file that defines the network — the trust list is an environment fact an operator
+owns: re-read it after any recreation of the proxy, restart this service when it changes, and never set
+it once from the running container and treat it as settled.
 
 The failure is the safe one, and it is worth knowing which: a stale entry is an empty trust list, so
 callers go back to sharing the proxy's bucket. It never starts believing an address that is not in the
@@ -395,11 +439,12 @@ tests in `tests/integration/health_test.go` skip (`t.Skip`, `:31` and `:125`). E
 pair that can reach a Postgres and a Redis, or add `-short` to run what needs neither.
 
 Stdlib `testing` for the assertions, with `testify` mocks of the `internal/interfaces` contracts for the
-unit half; the handlers are driven through `httptest` on a Fiber app. The integration half wires the
-same layers against the real stores, which is what proves the repository queries rather than the mocks
-that stand in for them. Both halves drive the app `internal/app` builds, so the routes, the prefixes and
-the middleware under test are the ones a deployment serves. The smoke group substitutes nothing but the
-environment: the real `Load()`, the real constructor, the real stores.
+unit half; the handlers are driven through `httptest` on a Fiber app the unit tests assemble themselves,
+route by route, which is what keeps a handler test about its handler. The integration half serves the app
+`internal/app` builds — the one a deployment runs — and wires it to the real stores, so what it proves is
+the routes, the prefixes, the middleware and the repository queries rather than the mocks that stand in
+for them. The smoke group substitutes nothing but the environment: the real `Load()`, the real
+constructor, the real stores.
 
 ### Fuzz targets
 
@@ -407,7 +452,9 @@ Three native fuzz targets in `tests/unit/fuzz_test.go` fuzz the request surface 
 service layer's interface and no database: every body-taking endpoint (`FuzzInputTakingEndpointsNeverAnswerAServerFault`,
 asserting a malformed body is never answered with a 5xx), the `Authorization` header through `RequireAuth`
 (`FuzzRequireAuthHeaderIsNeverAFault`, asserting a header that is not a token this service signed is a
-401 and never a panic), and the OAuth callback's `code`, `state` and state cookie
+401 and never a panic, whatever the user store behind the middleware answers — the 503 a store that
+cannot answer produces is pinned by the plain test beside it, since the token it needs is minted per
+run), and the OAuth callback's `code`, `state` and state cookie
 (`FuzzOAuthCallbackRedirectIsPinned`, asserting the exchange is reached only after the state check and
 that the redirect never leaves the configured frontend origin).
 
