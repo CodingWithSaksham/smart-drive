@@ -239,6 +239,20 @@ func TestDecodeBase64URL(t *testing.T) {
 			want:  []byte("hi"),
 		},
 		{
+			// The padded arm's alphabet, which the cases around it do not pin: this
+			// value needs the padding *and* is spelled in the URL alphabet, so the
+			// characters '-_' stand for bytes "+/" would not — the two alphabets
+			// disagree about what it decodes to rather than only about the padding.
+			// "aGk=" above cannot tell them apart, because "hi" has no character on
+			// either side of the two spellings; the standard-alphabet case below
+			// only pins the refusal, so a fallback that refused the standard
+			// alphabet and then failed to read this one would pass everything else
+			// in this table.
+			name:  "padded url-safe encoding in the alphabet the standard one spells differently",
+			value: "-_8=",
+			want:  []byte{0xfb, 0xff},
+		},
+		{
 			// The standard alphabet is refused by both arms. A body that decodes
 			// under a different alphabet is a body from a different protocol.
 			name:    "standard base64 alphabet",

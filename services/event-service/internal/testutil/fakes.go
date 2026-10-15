@@ -185,6 +185,11 @@ type FakeEvents struct {
 	// row — which, against the real repository, aggregates every photo the event
 	// holds before answering.
 	ExistsCalls int
+	// LastExistsID is the id the last probe named. Recorded because the count
+	// alone cannot tell "asked about this event" from "asked about some other
+	// id" — the real query is `WHERE id = ?`, so a caller that passed the wrong
+	// one would still be probing.
+	LastExistsID uuid.UUID
 }
 
 func (f *FakeEvents) Create(_ context.Context, event *models.Event) error {
@@ -207,12 +212,19 @@ func (f *FakeEvents) FindByID(_ context.Context, _ uuid.UUID, visibleTo *uuid.UU
 // Exists answers the same question FindByID answers by succeeding: this fake
 // holds one event, so "is it there" and "does FindByID return it" are the same
 // fact, and a test that sets Event has set both.
-func (f *FakeEvents) Exists(_ context.Context, _ uuid.UUID) (bool, error) {
+//
+// The id is compared, as the real query's `WHERE id = ?` compares it, rather
+// than answered from "do I hold any event at all". Answering the latter made
+// every probe succeed whatever it named, so a caller that passed the wrong id
+// — or an event that had been deleted — read as present, and a test could not
+// tell the two apart.
+func (f *FakeEvents) Exists(_ context.Context, id uuid.UUID) (bool, error) {
 	f.ExistsCalls++
+	f.LastExistsID = id
 	if f.FindErr != nil {
 		return false, f.FindErr
 	}
-	return f.Event != nil, nil
+	return f.Event != nil && f.Event.ID == id, nil
 }
 
 func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {

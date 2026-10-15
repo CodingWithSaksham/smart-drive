@@ -84,7 +84,15 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if rng := r.Header.Get("Range"); rng != "" {
 			f.ranges = append(f.ranges, rng)
 			start, end, err := parseRange(rng)
-			if err != nil || start > len(body) {
+			// end < start is the range an unguarded ReadPrefix sends —
+			// "bytes=0--1" for n = 0, "bytes=0--2" for n = -1, whose parsed
+			// last byte is negative — so the slice below is out of bounds on
+			// exactly the input the guard's own test exists to refuse. A real
+			// store answers a range it cannot satisfy with 416; panicking here
+			// instead reaches the caller as a transport failure (the SDK
+			// retries the aborted connection three times), which reads as a
+			// broken endpoint rather than as the range that was refused.
+			if err != nil || end < start || start > len(body) {
 				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 				return
 			}

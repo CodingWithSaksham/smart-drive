@@ -195,13 +195,29 @@ func TestUploadsForAMissingEventIsANotFound(t *testing.T) {
 // request that runs once per upload batch. An event of fifty thousand photos
 // would aggregate all of them before signing a single URL.
 func TestUploadsAskWhetherTheEventExistsRatherThanReadingIt(t *testing.T) {
-	events := &testutil.FakeEvents{Event: &models.Event{ID: uuid.New(), Name: "Convocation"}}
+	eventID := uuid.New()
+	events := &testutil.FakeEvents{Event: &models.Event{ID: eventID, Name: "Convocation"}}
 	svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-	if _, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024}}); err != nil {
+	if _, err := svc.RequestUploads(context.Background(), eventID, []service.UploadRequest{{SizeBytes: 1024}}); err != nil {
 		t.Fatalf("RequestUploads: %v", err)
 	}
 	if events.ExistsCalls == 0 {
 		t.Error("the upload path read the whole event instead of asking whether it exists")
+	}
+	// Which id it asked about matters as much as that it asked. This case used
+	// to pass a fresh id and still succeed, because the fake answered "I hold
+	// an event" rather than comparing — and against the real query that id
+	// would have come back false, turning a signed batch into a refusal.
+	if events.LastExistsID != eventID {
+		t.Errorf("the upload path asked about event %s, want %s", events.LastExistsID, eventID)
+	}
+
+	// The refusal the comparison exists for. An id naming no event reaches the
+	// database as a foreign-key violation otherwise, which comes back a 500 for
+	// what is really a 404.
+	_, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024}})
+	if !errors.Is(err, service.ErrEventNotFound) {
+		t.Errorf("an upload batch for an event that is not there = %v, want %v", err, service.ErrEventNotFound)
 	}
 }

@@ -586,7 +586,7 @@ func TestStartKeepsTryingAfterTheInitialSyncFails(t *testing.T) {
 	store := NewJWKSService(nil, testRedisKey, endpoint.URL, time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	store.Start(ctx)
+	join := store.Start(ctx)
 
 	// Both of Start's arms log and carry on: the initial sync, and a tick that
 	// failed the same way. Nothing here is fatal, so the third thing to observe
@@ -613,6 +613,168 @@ func TestStartKeepsTryingAfterTheInitialSyncFails(t *testing.T) {
 	settled := settle()
 	if got := settle(); got != settled {
 		t.Errorf("the key endpoint saw %d requests after the context was cancelled, want it to stop at %d", got, settled)
+	}
+
+	// Joined last, and joined rather than dropped: the handle is the only thing
+	// that says the loop has *returned*, which is what a caller about to close the
+	// client underneath it is buying. It goes here rather than in a defer because a
+	// deferred join would run on the fatal path above — before the cleanup that
+	// cancels, and so against a loop with no reason to stop.
+	join()
+}
+
+// TestStartStartsNoRefreshAfterItsContextIsCancelled covers the refresh a
+// shutdown must not start, which the tests above cannot see.
+//
+// A tick buffered while the loop was inside a refresh is the input the
+// `ctx.Done` arm does not win on its own: with both arms ready the runtime picks
+// between them at random, so a refresh the cancellation should have stopped is
+// started anyway. That refresh leaves no request for a test to count — its fetch
+// runs on the cancelled context, and a request whose context is already done
+// never leaves the client — so what this asserts on is the loop's own record of
+// the attempt, which Refresh stamps before it does anything else.
+//
+// One round of this is a coin flip: a run that beats the odds looks exactly like
+// a loop that stopped. Rounds are what make that luck untenable — a loop that
+// starts the refresh at random has to win the flip in every round, 2^rounds
+// against — while a loop that never starts one passes every round.
+func TestStartStartsNoRefreshAfterItsContextIsCancelled(t *testing.T) {
+	// Enough rounds that a bug the runtime hides half the time cannot pass, and no
+	// more: each round costs one tick's worth of parking.
+	const rounds = 32
+
+	for round := range rounds {
+		// The first fetch belongs to the initial sync, which runs before the
+		// ticker exists at all; the second is a tick's, and it is the one parked,
+		// so that the ticker is running and buffering while the loop is inside it.
+		var fetches atomic.Int32
+		inRefresh := make(chan struct{})
+		release := make(chan struct{})
+		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if fetches.Add(1) == 2 {
+				close(inRefresh)
+				<-release
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(endpoint.Close)
+
+		// A nil client is enough: every fetch fails on its status before anything
+		// would reach Redis, and the point here is the loop rather than the store.
+		store := NewJWKSService(nil, testRedisKey, endpoint.URL, 2*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
+		join := store.Start(ctx)
+
+		// Waited for, not assumed: a loop that never reached its ticker has no
+		// tick buffered to race its cancellation with, and would let a broken
+		// select look like a correct stop.
+		select {
+		case <-inRefresh:
+		case <-time.After(2 * time.Second):
+			cancel()
+			close(release)
+			t.Fatalf("round %d: the refresher never refreshed on a tick, so this test would not notice one started after the cancellation", round)
+		}
+
+		// Read while the loop is parked inside that refresh, so the stamp in hand
+		// is that refresh's and nothing later can be mistaken for it.
+		store.mu.Lock()
+		attempt := store.lastAttempt
+		store.mu.Unlock()
+
+		// The loop is parked in a fetch and not reading its ticker, so a tick
+		// lands in the ticker's one-slot buffer and waits there. Ten ticks' worth
+		// of margin, because the round is only about the tick that is already
+		// buffered when the cancellation arrives.
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		close(release)
+
+		// Joined with a deadline rather than waited on directly: a refresher that
+		// never comes back is a result this test has to report, and waiting on the
+		// handle is how a test hangs instead. The join is also what makes the read
+		// below ordered against the loop's own writes.
+		joined := make(chan struct{})
+		go func() {
+			join()
+			close(joined)
+		}()
+		select {
+		case <-joined:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: the refresher never returned after its context was cancelled", round)
+		}
+
+		store.mu.Lock()
+		after := store.lastAttempt
+		store.mu.Unlock()
+
+		if after.After(attempt) {
+			t.Fatalf("round %d: the refresher recorded an attempt after its context was cancelled, want none: it started a refresh with its context already cancelled", round)
+		}
+	}
+}
+
+// TestStartReturnsOnTheCancellationRatherThanOnItsNextTick covers the arm the fix
+// above leans on: the return that does not wait for a tick.
+//
+// The interval is what it is because a rotation is not urgent — fifteen minutes —
+// and the join handle is what a shutdown waits on, so a loop that only looks at
+// its context when a tick arrives holds the shutdown for up to one whole
+// interval, in the sequence whose job is to close the Redis client this loop
+// writes through. The hour below is the assertion rather than the setup: nothing
+// that lands inside the deadline can be a tick.
+func TestStartReturnsOnTheCancellationRatherThanOnItsNextTick(t *testing.T) {
+	var requests atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(endpoint.Close)
+
+	// A nil client is enough: the fetch fails on its status before anything would
+	// reach Redis, and the point here is the loop rather than the store.
+	store := NewJWKSService(nil, testRedisKey, endpoint.URL, time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	joined := make(chan struct{})
+	join := store.Start(ctx)
+	go func() {
+		join()
+		close(joined)
+	}()
+
+	// Waited for, not assumed: a loop still busy with its initial sync would be
+	// stopped by the cancellation for the wrong reason, and would say nothing
+	// about whether the loop notices one while it is waiting.
+	deadline := time.Now().Add(5 * time.Second)
+	for requests.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if requests.Load() < 1 {
+		t.Fatal("the refresher never fetched its initial key set, so this test would not notice a loop that never stops")
+	}
+
+	// Checked before the cancellation, so that the return below is attributable to
+	// it: a loop that returned early would satisfy that deadline without having
+	// noticed anything, and the refresher has nothing to do here — no tick is due
+	// for an hour.
+	select {
+	case <-joined:
+		t.Fatal("the join handle returned with the context still alive, so the wait below would not be about the cancellation")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Cancelled with the refresher where a shutdown finds it: waiting on its
+	// select, its initial sync already failed.
+	cancel()
+
+	select {
+	case <-joined:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refresher did not return on the cancellation: it is waiting for a tick that is an hour away, and a shutdown waits with it")
 	}
 }
 

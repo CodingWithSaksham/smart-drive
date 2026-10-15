@@ -281,6 +281,131 @@ func TestStartReconcilerStopsWhenItsContextIsCancelled(t *testing.T) {
 	join()
 }
 
+// TestStartReconcilerStartsNoPassAfterItsContextIsCancelled covers the pass a
+// shutdown must not start, which the test above cannot see.
+//
+// A tick buffered while the sweeper was busy is the input the `ctx.Done` arm does
+// not win on its own: with both arms ready the runtime picks between them at
+// random, so a sweep the cancellation should have stopped is started anyway.
+// That pass leaves nothing else behind — it lists the stale photos, fails its own
+// per-photo check and queues nothing — so the query is the observable, and the
+// fake counts it.
+//
+// One round of this is a coin flip, which is how the bug outlived the test above:
+// a run that beats the odds looks exactly like a sweeper that stopped. Rounds are
+// what make that luck untenable — a sweeper that starts the pass at random has to
+// win the flip in every round, 2^rounds against — while a sweeper that never
+// starts one passes every round. They are also why the count is read after the
+// join: it is written on the sweeper's goroutine, and reading it while that
+// goroutine could still be sweeping is a data race.
+func TestStartReconcilerStartsNoPassAfterItsContextIsCancelled(t *testing.T) {
+	// Enough rounds that a bug the runtime hides half the time cannot pass, and no
+	// more: each round costs one tick's worth of parking.
+	const rounds = 32
+
+	for round := range rounds {
+		fixture := reconcileFixtureTicking(2*time.Millisecond, stuckPhoto())
+
+		inPass := make(chan struct{})
+		release := make(chan struct{})
+		var publishes atomic.Int32
+		fixture.jobs.OnPublish = func() {
+			if publishes.Add(1) == 1 {
+				// Parked inside the first pass, which is what keeps the sweeper
+				// somewhere other than its select while the tick below arrives.
+				close(inPass)
+				<-release
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		join := fixture.svc.StartReconciler(ctx)
+
+		// Waited for, not assumed: a sweeper that never reached a pass has no tick
+		// buffered to race its cancellation with, and would let a broken select
+		// look like a correct stop.
+		select {
+		case <-inPass:
+		case <-time.After(2 * time.Second):
+			cancel()
+			close(release)
+			t.Fatalf("round %d: the sweeper never started a pass, so this test would not notice one started after the cancellation", round)
+		}
+
+		// The sweeper is parked inside its pass and not reading its ticker, so a
+		// tick lands in the ticker's one-slot buffer and waits there. Ten ticks'
+		// worth of margin, because the round is only about the tick that is already
+		// buffered when the cancellation arrives.
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		close(release)
+
+		// Joined with a deadline rather than waited on directly: a sweeper that
+		// never comes back is a result this test has to report, and waiting on the
+		// handle is how a test hangs instead.
+		joined := make(chan struct{})
+		go func() {
+			join()
+			close(joined)
+		}()
+		select {
+		case <-joined:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: the sweeper never returned after its context was cancelled", round)
+		}
+
+		if got := fixture.photos.StaleCalls.Load(); got != 1 {
+			t.Fatalf("round %d: the sweeper queried the stale photos %d times, want only the pass it was already in: it started a pass with its context already cancelled", round, got)
+		}
+	}
+}
+
+// TestStartReconcilerReturnsOnTheCancellationRatherThanOnItsNextTick covers the
+// arm the fix above leans on: the return that does not wait for a tick.
+//
+// The interval is what it is because a sweep is rare — five minutes — and the
+// join handle is what a shutdown waits on, so a loop that only looks at its
+// context when a tick arrives holds the shutdown for up to one whole interval,
+// in the one sequence whose job is to close the pool this loop queries. The hour
+// below is the assertion rather than the setup: nothing that lands inside the
+// deadline can be a tick.
+func TestStartReconcilerReturnsOnTheCancellationRatherThanOnItsNextTick(t *testing.T) {
+	fixture := reconcileFixtureTicking(time.Hour, stuckPhoto())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	joined := make(chan struct{})
+	join := fixture.svc.StartReconciler(ctx)
+	go func() {
+		join()
+		close(joined)
+	}()
+
+	// Checked before the cancellation, so that the return below is attributable to
+	// it: a loop that returned early would satisfy that deadline without having
+	// noticed anything, and the sweeper has nothing to do here — no tick is due
+	// for an hour.
+	select {
+	case <-joined:
+		t.Fatal("the join handle returned with the context still alive, so the wait below would not be about the cancellation")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Cancelled with the sweeper where a shutdown finds it: waiting on its select.
+	cancel()
+
+	select {
+	case <-joined:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the sweeper did not return on the cancellation: it is waiting for a tick that is an hour away, and a shutdown waits with it")
+	}
+
+	if got := fixture.photos.StaleCalls.Load(); got != 0 {
+		t.Errorf("the sweeper started %d passes with no tick due, want none", got)
+	}
+}
+
 // TestTheReconcilersJoinHandleWaitsForThePassItInterrupted covers the handle
 // StartReconciler returns, which is how the process that starts this loop closes
 // the database pool without closing it under a running pass.

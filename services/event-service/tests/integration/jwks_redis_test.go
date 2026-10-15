@@ -349,9 +349,21 @@ func TestTheCacheFollowsARotation(t *testing.T) {
 	store := service.NewJWKSService(client, redisKey, httpServer.URL, 200*time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
 
-	store.Start(ctx)
+	join := store.Start(ctx)
+
+	// The handle is joined, not dropped: it returns once the refresher has
+	// stopped, which is what a caller about to close the Redis client under this
+	// loop waits for, and a handle nobody calls is a loop nobody waits for. The
+	// cancellation comes first, in the same deferred call, because the wait is for
+	// the loop to have returned: a join ordered ahead of it waits on a loop with
+	// no reason to stop, which on the t.Fatal paths this defer also serves is a
+	// hang out to the context's own timeout rather than a failure that names
+	// itself.
+	defer func() {
+		cancel()
+		join()
+	}()
 
 	// The first key arrives on the ticker.
 	waitForKey(t, ctx, store, "before-rotation")

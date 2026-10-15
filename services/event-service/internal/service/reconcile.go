@@ -53,8 +53,11 @@ const (
 // to recover work that would otherwise be lost. It waits for the loop to have
 // *returned*, so it must be called after ctx is cancelled: waiting on a sweeper
 // whose context is still alive is waiting for a loop that has no reason to stop.
-// A pass is bounded (reconcilePassTimeout, and the per-call storage timeouts
-// inside it), so the wait is finite.
+// A cancelled context also stops the loop from starting anything new — a tick
+// that was already buffered when the cancellation arrived is discarded rather
+// than swept — so the wait is for the pass that was already running and nothing
+// else. A pass is bounded (reconcilePassTimeout, and the per-call storage
+// timeouts inside it), so the wait is finite.
 func (s *EventService) StartReconciler(ctx context.Context) func() {
 	stopped := make(chan struct{})
 	go func() {
@@ -72,6 +75,30 @@ func (s *EventService) StartReconciler(ctx context.Context) func() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// A tick that was already buffered when the context was cancelled
+				// must not start a pass. A select with both arms ready picks between
+				// them at random, so the `ctx.Done` arm above does not win by being
+				// written first, and this is the only path into a pass: the check
+				// belongs here rather than before the select, where a cancellation
+				// landing between the check and the select would leave the same hole.
+				//
+				// The pass a tick starts after the cancellation is not harmlessly
+				// empty: the per-photo check inside ReconcileOnce stops it before it
+				// queues anything, but only *after* it has queried the photos table —
+				// against a pool the caller is entitled to close the moment this
+				// loop's handle returns. What it costs an uncancelled sweeper is one
+				// query; what it costs a shutting-down one is a query against a
+				// database that no longer exists.
+				//
+				// Only the start of a pass is at stake here. Cancellation arriving
+				// mid-pass is already covered: the per-photo check stops the pass
+				// before its next photo, and every call it is inside carries its own
+				// deadline, so it spends one call's worth of work rather than a whole
+				// batch's.
+				if ctx.Err() != nil {
+					return
+				}
+
 				// Guarded per pass: this goroutine parses what is in the photos
 				// table, and a panic in one sweep would otherwise end the sweeper
 				// for the life of the process — silently, since nothing else

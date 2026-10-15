@@ -117,10 +117,13 @@ func NewJWKSService(redisClient *redis.Client, redisKey, endpoint string, interv
 // client, and a refresh that lands after the client is closed is a key set that
 // silently stops being updated. It waits for the loop to have *returned*, so it
 // must be called after ctx is cancelled — waiting on a loop whose context is
-// still alive is waiting for a loop that has no reason to stop. Everything the
-// loop can be in the middle of is bounded (a fetch by the fetch timeout, a Redis
-// call by the client's own deadlines and the cancelled context), so the wait is
-// finite.
+// still alive is waiting for a loop that has no reason to stop. A cancelled
+// context also stops the loop from starting anything new — a tick that was
+// already buffered when the cancellation arrived is discarded rather than
+// served — so the wait is for the refresh that was already running and nothing
+// else. Everything the loop can be in the middle of is bounded (a fetch by the
+// fetch timeout, a Redis call by the client's own deadlines and the cancelled
+// context), so the wait is finite.
 func (s *JWKSService) Start(ctx context.Context) func() {
 	stopped := make(chan struct{})
 	go func() {
@@ -145,6 +148,25 @@ func (s *JWKSService) Start(ctx context.Context) func() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// A tick that was already buffered when the context was cancelled
+				// must not start a refresh, for the reason the reconciler's sweeper
+				// must not start a pass either: a select with both arms ready picks
+				// between them at random, so the `ctx.Done` arm above does not win
+				// by being written first — and the caller who cancelled this loop is
+				// entitled to close the Redis client underneath it the moment the
+				// handle returns.
+				//
+				// The refresh this refuses is a cheap one today: Refresh stamps its
+				// attempt and then fails in its fetch, because the fetch runs on the
+				// context that was just cancelled and so never reaches Redis at all.
+				// That is a property of the order inside Refresh rather than of this
+				// loop, and not one to leave this hole resting on — put anything
+				// ahead of the fetch that touches Redis and the write lands under a
+				// client its owner has closed.
+				if ctx.Err() != nil {
+					return
+				}
+
 				if err := utils.Guard("jwks: refresh", func() error { return s.Refresh(ctx) }); err != nil {
 					log.Printf("jwks: refresh failed, keeping the previous key set: %v", err)
 				}
