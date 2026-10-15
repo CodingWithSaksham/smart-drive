@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -143,6 +145,91 @@ func TestExchangeGoogleCode(t *testing.T) {
 	})
 }
 
+// TestGoogleAuthStart covers the entry point of the flow: the redirect to
+// Google and the CSRF token it must be paired with. The state cookie and the
+// state in the URL are the two halves of one control — Google echoes the query
+// parameter back, the browser sends the cookie, and the callback only proceeds
+// when they match — so a test that checked either half alone would pass while
+// the pair was broken.
+func TestGoogleAuthStart(t *testing.T) {
+	t.Parallel()
+
+	newHandler := func(env string) (*handlers.OAuthHandler, *config.Config) {
+		cfg := &config.Config{
+			Server: config.ServerConfig{Env: env},
+			App:    config.AppConfig{FrontendURL: "http://frontend.test"},
+			OAuth: config.OAuthConfig{
+				GoogleClientID:    "client-id-from-config",
+				GoogleRedirectURL: "http://localhost:8081/v1/oauth/google/callback",
+			},
+		}
+		return handlers.NewOAuthHandler(new(MockAuthService), service.NewOAuthService(cfg), cfg), cfg
+	}
+
+	stateCookie := func(t *testing.T, resp *http.Response) *http.Cookie {
+		t.Helper()
+		for _, ck := range resp.Cookies() {
+			if ck.Name == "oauth_state" {
+				return ck
+			}
+		}
+		t.Fatal("expected an oauth_state cookie")
+		return nil
+	}
+
+	t.Run("redirects to Google carrying the configured client and a state", func(t *testing.T) {
+		t.Parallel()
+
+		h, cfg := newHandler("test")
+		resp := do(t, newApp(http.MethodGet, "/google", h.GoogleAuth), getReq("/google"))
+		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+
+		authURL, err := url.Parse(resp.Header.Get("Location"))
+		require.NoError(t, err)
+		assert.Equal(t, "accounts.google.com", authURL.Host)
+		assert.Equal(t, "code", authURL.Query().Get("response_type"))
+		assert.Equal(t, cfg.OAuth.GoogleClientID, authURL.Query().Get("client_id"))
+		assert.Equal(t, cfg.OAuth.GoogleRedirectURL, authURL.Query().Get("redirect_uri"))
+		assert.Contains(t, authURL.Query().Get("scope"), "userinfo.email")
+
+		ck := stateCookie(t, resp)
+		state := authURL.Query().Get("state")
+		assert.NotEmpty(t, state, "the state Google echoes back must not be empty")
+		assert.Equal(t, state, ck.Value,
+			"the redirect must carry the same state the cookie does, or the callback can never match them")
+		assert.True(t, ck.HttpOnly, "page scripts must not read the state cookie")
+		assert.Equal(t, 300, ck.MaxAge, "the state cookie outlives the flow it guards if it is not short-lived")
+	})
+
+	t.Run("the state is different on every flow", func(t *testing.T) {
+		t.Parallel()
+
+		h, _ := newHandler("test")
+		app := newApp(http.MethodGet, "/google", h.GoogleAuth)
+
+		first := do(t, app, getReq("/google"))
+		second := do(t, app, getReq("/google"))
+
+		if stateCookie(t, first).Value == stateCookie(t, second).Value {
+			t.Error("two flows got the same state, so one user's callback can be replayed by another")
+		}
+	})
+
+	// Secure keeps the state cookie off any plain-HTTP leg of the flow, where
+	// the same control it protects would otherwise travel in the clear.
+	t.Run("the state cookie is Secure in production and not before", func(t *testing.T) {
+		t.Parallel()
+
+		h, _ := newHandler("production")
+		resp := do(t, newApp(http.MethodGet, "/google", h.GoogleAuth), getReq("/google"))
+		assert.True(t, stateCookie(t, resp).Secure, "production must set Secure on the state cookie")
+
+		h, _ = newHandler("development")
+		resp = do(t, newApp(http.MethodGet, "/google", h.GoogleAuth), getReq("/google"))
+		assert.False(t, stateCookie(t, resp).Secure, "a local HTTP dev flow cannot use a Secure cookie")
+	})
+}
+
 // TestGoogleCallbackRedirect covers the redirect the browser lands on after
 // Google sends the user back to us.
 func TestGoogleCallbackRedirect(t *testing.T) {
@@ -230,6 +317,38 @@ func TestGoogleCallbackRedirect(t *testing.T) {
 
 		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
 		assert.Contains(t, resp.Header.Get("Location"), "reason=invalid_state")
+	})
+
+	t.Run("missing code redirects to the error page", func(t *testing.T) {
+		t.Parallel()
+
+		// Google sends the user back with the state intact and no code when the
+		// user declines the consent screen. The state check has already passed,
+		// so the refusal must land on the error page rather than on a blank
+		// callback with an empty code handed to the exchange.
+		req := httptest.NewRequest(http.MethodGet, "/callback?state=st4te", nil)
+		req.AddCookie(&http.Cookie{Name: "oauth_state", Value: "st4te"})
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(new(MockAuthService)).GoogleCallback)
+		resp := do(t, app, req)
+
+		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Location"), "reason=no_code")
+	})
+
+	t.Run("Google refusing the code redirects to the error page", func(t *testing.T) {
+		t.Parallel()
+
+		svc := new(MockAuthService)
+		svc.On("GoogleOAuthLogin", "auth-code").
+			Return((*models.AuthResponse)(nil), errors.New("failed to exchange Google code: invalid_grant"))
+
+		app := newApp(http.MethodGet, "/callback", newOAuthHandler(svc).GoogleCallback)
+		resp := do(t, app, callbackReq("st4te", "st4te"))
+
+		assertStatus(t, http.StatusSeeOther, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Location"), "reason=oauth_failed")
+		svc.AssertNotCalled(t, "CreateOAuthExchangeCode", mock.Anything, mock.Anything)
 	})
 
 	t.Run("failure to mint a code redirects to the error page", func(t *testing.T) {

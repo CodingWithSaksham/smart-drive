@@ -260,3 +260,64 @@ func TestTrustedProxies(t *testing.T) {
 		}
 	})
 }
+
+// validLoadEnv sets every variable config.Load() requires, so a case can blank
+// or malform exactly one of them and know the refusal came from it.
+func validLoadEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
+	t.Setenv("SMTP_HOST", "smtp.test.com")
+	t.Setenv("SMTP_USER", "test@test.com")
+	t.Setenv("SMTP_PASSWORD", "testpass")
+	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
+	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+}
+
+// TestLoadRefusesEachRequiredVariableSeparately is the per-variable half of
+// TestLoad's aggregate check. That test blanks all six required variables at
+// once, so every one of the six guards in validate() satisfies it — the first
+// one to run is the only one ever executed, and deleting any of the other five
+// would leave it green. Each case here blanks exactly one variable and reads
+// the error for the name it must carry, so the variable removed is the only
+// thing that can have produced the refusal.
+func TestLoadRefusesEachRequiredVariableSeparately(t *testing.T) {
+	for _, missing := range requiredEnvVars {
+		t.Run("without "+missing, func(t *testing.T) {
+			validLoadEnv(t)
+			t.Setenv(missing, "")
+
+			_, err := config.Load()
+			if err == nil {
+				t.Fatalf("Load() started with %s unset", missing)
+			}
+			if !strings.Contains(err.Error(), missing) {
+				t.Errorf("Load() error = %q, want it to name %s", err, missing)
+			}
+		})
+	}
+}
+
+// TestLoadRefusesMalformedValues covers the three settings that are parsed
+// rather than merely read. Each gets its own case because they fail in the same
+// place and for the same reason — a typo — and a run that stops at the first
+// one would leave the other two unread.
+func TestLoadRefusesMalformedValues(t *testing.T) {
+	for _, tc := range []struct{ name, key, value string }{
+		{"ACCESS_TOKEN_EXPIRY", "ACCESS_TOKEN_EXPIRY", "fifteen-minutes"},
+		{"REFRESH_TOKEN_EXPIRY", "REFRESH_TOKEN_EXPIRY", "one week"},
+		{"SMTP_PORT", "SMTP_PORT", "five-eighty-seven"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			validLoadEnv(t)
+			t.Setenv(tc.key, tc.value)
+
+			_, err := config.Load()
+			if err == nil {
+				t.Fatalf("Load() started with %s=%q", tc.key, tc.value)
+			}
+			if !strings.Contains(err.Error(), tc.key) {
+				t.Errorf("Load() error = %q, want it to name %s", err, tc.key)
+			}
+		})
+	}
+}

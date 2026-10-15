@@ -819,6 +819,19 @@ func TestLogoutHandler(t *testing.T) {
 		assertStatus(t, http.StatusInternalServerError, do(t, app, postJSON(t, "/logout", validBody)).StatusCode)
 	})
 
+	// NewAuthHandler documents that a nil cache disables profile caching.
+	// Logout is the one route that reaches the cache on its success path, so
+	// this is where the disabled cache has to be survivable: without the nil
+	// guard the delete panics and a successful logout answers 500.
+	t.Run("cache disabled (nil) — logout still 200", func(t *testing.T) {
+		t.Parallel()
+		svc := new(MockAuthService)
+		svc.On("Logout", "header.refresh.sig").Return(uuid.New(), nil)
+		h := handlers.NewAuthHandler(svc, nil, 15*time.Minute)
+		app := newApp(http.MethodPost, "/logout", h.Logout)
+		assertStatus(t, http.StatusOK, do(t, app, postJSON(t, "/logout", validBody)).StatusCode)
+	})
+
 	t.Run("malformed JSON — 400", func(t *testing.T) {
 		t.Parallel()
 		svc := new(MockAuthService)
@@ -913,6 +926,30 @@ func TestGetMeHandler(t *testing.T) {
 		if body.Email != "me@example.com" {
 			t.Errorf("want me@example.com, got %q", body.Email)
 		}
+	})
+
+	// A stored value that is not a user — a truncated write, a key from another
+	// version of the struct — has to read as a miss. Without the Unmarshal
+	// check the handler would serve a zero-value user with a 200, which is
+	// worse than the cache fault: the caller cannot tell it apart from a real
+	// profile.
+	t.Run("corrupt cache entry — treated as a miss, serves from Locals", func(t *testing.T) {
+		t.Parallel()
+		user := &models.User{ID: uuid.New(), Email: "from-db@example.com", EmailVerified: true}
+		cache := new(MockUserCache)
+		cache.Test(t)
+		cache.On("Get", "user_profile:"+user.ID.String()).Return([]byte("{not a user"), nil)
+		cache.On("Set", "user_profile:"+user.ID.String(), mock.Anything, 15*time.Minute).Return(nil).Once()
+
+		resp := do(t, buildApp(user, cache, 15*time.Minute), getReq("/me"))
+		assertStatus(t, http.StatusOK, resp.StatusCode)
+
+		var body models.User
+		readBody(t, resp, &body)
+		if body.Email != "from-db@example.com" {
+			t.Errorf("want the Locals user, got %q", body.Email)
+		}
+		cache.AssertExpectations(t)
 	})
 
 	t.Run("no user in Locals — panic caught by recover → 500", func(t *testing.T) {

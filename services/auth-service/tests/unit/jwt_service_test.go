@@ -1,12 +1,16 @@
 package unit_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +92,89 @@ func TestNewJWTService(t *testing.T) {
 			_, err := service.NewJWTService(cfg)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("NewJWTService() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// keyFile writes content to a file of its own inside the test's temp directory
+// and returns the path, so a malformed key can be handed to the constructor
+// without touching the committed fixture pair.
+func keyFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+// TestNewJWTServiceRejectsMalformedKeys covers the ways a key file can be wrong
+// without being missing. Every one of them is a startup failure, and the point
+// of the assertion is which failure: a constructor that reported a read error
+// for a file it opened, or fell through to a nil key, would pass a test that
+// only checked for a non-nil error.
+func TestNewJWTServiceRejectsMalformedKeys(t *testing.T) {
+	t.Parallel()
+
+	validPrivate, err := os.ReadFile("../fixtures/rsa/private.pem")
+	if err != nil {
+		t.Fatalf("read fixture private key: %v", err)
+	}
+	validPublic, err := os.ReadFile("../fixtures/rsa/public.pem")
+	if err != nil {
+		t.Fatalf("read fixture public key: %v", err)
+	}
+
+	notPEM := "this file is not PEM at all\n"
+
+	// A well-formed PEM header around bytes that are not a key. pem.Decode
+	// succeeds, so only the parser can reject it.
+	badDER := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not key material")}))
+
+	// A real, parseable public key of the wrong algorithm. x509 parses it
+	// happily; only the RSA type assertion can refuse it.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate EC key: %v", err)
+	}
+	ecDER, err := x509.MarshalPKIXPublicKey(&ecKey.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal EC public key: %v", err)
+	}
+	ecPublic := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecDER}))
+
+	for _, tc := range []struct {
+		name            string
+		privateKey      string
+		publicKey       string
+		wantErrContains string
+	}{
+		{"private key that is not PEM", notPEM, string(validPublic), "failed to decode PEM block"},
+		{"private key whose PEM body is not a key", badDER, string(validPublic), "failed to parse private key"},
+		{"public key that is not PEM", string(validPrivate), notPEM, "failed to decode PEM block"},
+		{"public key whose PEM body is not a key", string(validPrivate), badDER, "failed to parse public key"},
+		{"public key that is not RSA", string(validPrivate), ecPublic, "not an RSA public key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{
+				JWT: config.JWTConfig{
+					PrivateKeyPath: keyFile(t, "private.pem", tc.privateKey),
+					PublicKeyPath:  keyFile(t, "public.pem", tc.publicKey),
+				},
+			}
+
+			svc, err := service.NewJWTService(cfg)
+			if err == nil {
+				t.Fatalf("NewJWTService() accepted a %s", tc.name)
+			}
+			if svc != nil {
+				t.Error("NewJWTService() returned a service alongside its error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrContains) {
+				t.Errorf("NewJWTService() error = %q, want it to say %q", err, tc.wantErrContains)
 			}
 		})
 	}
