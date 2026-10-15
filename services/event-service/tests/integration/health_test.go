@@ -37,11 +37,11 @@ func TestReadinessChecksTheRealDependencies(t *testing.T) {
 		t.Skip("DATABASE_URL and REDIS_URL are needed — this runs under the compose test profile")
 	}
 
-	db, err := database.NewPostgresDB(dsn)
+	db, err := database.NewPostgresDB(context.Background(), dsn)
 	if err != nil {
 		t.Fatalf("open the database: %v", err)
 	}
-	client, err := database.NewRedisClient(redisURL)
+	client, err := database.NewRedisClient(context.Background(), redisURL)
 	if err != nil {
 		t.Fatalf("open redis: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestRedisProbeFailsOnAClosedClient(t *testing.T) {
 		t.Skip("REDIS_URL is needed — this runs under the compose test profile")
 	}
 
-	client, err := database.NewRedisClient(redisURL)
+	client, err := database.NewRedisClient(context.Background(), redisURL)
 	if err != nil {
 		t.Fatalf("open redis: %v", err)
 	}

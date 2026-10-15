@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -184,6 +185,56 @@ func TestTheServiceRefusesAnUnreachableDatabase(t *testing.T) {
 // Without it Fiber answers in text/plain, so a service that returns JSON from
 // every handler answers a 404 and a recovered panic in a different shape — and a
 // client parsing the first has no reason to expect the second.
+// TestAFailureWithNoOtherWitnessReachesTheLog covers the two failures whose only
+// trace is a log line.
+//
+// A panic becomes a 500 that carries none of it, and an error the handler cannot
+// describe becomes one deliberately. Answering is all either of them does: with
+// nothing logged, a request fails, a client reads "internal server error", and no
+// record anywhere says which route, which value, or which line.
+func TestAFailureWithNoOtherWitnessReachesTheLog(t *testing.T) {
+	app := fiber.New(fiber.Config{ErrorHandler: customErrorHandler})
+	app.Use(recoverMiddleware())
+	app.Get("/panic", func(fiber.Ctx) error { panic("the map was nil") })
+	app.Get("/error", func(fiber.Ctx) error { return errors.New("the database is on fire") })
+
+	tests := []struct {
+		name    string
+		path    string
+		wantLog string
+		// wantStack is the panic case: a value with no stack says something broke
+		// without saying where, which is most of what the log is for.
+		wantStack bool
+	}{
+		{name: "a recovered panic", path: "/panic", wantLog: "the map was nil", wantStack: true},
+		{name: "an error the handler cannot describe", path: "/error", wantLog: "the database is on fire"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var logged strings.Builder
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, test.path, nil), fiber.TestConfig{Timeout: 5 * time.Second})
+			if err != nil {
+				t.Fatalf("app.Test: %v", err)
+			}
+			t.Cleanup(func() { _ = resp.Body.Close() })
+
+			if resp.StatusCode != fiber.StatusInternalServerError {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, fiber.StatusInternalServerError)
+			}
+			if !strings.Contains(logged.String(), test.wantLog) {
+				t.Errorf("nothing in the log names %q: %q", test.wantLog, logged.String())
+			}
+			if test.wantStack && !strings.Contains(logged.String(), "goroutine") {
+				t.Errorf("the panic was logged with no stack, so nothing says where it happened: %q", logged.String())
+			}
+		})
+	}
+}
+
 func TestTheErrorHandlerKeepsOneContract(t *testing.T) {
 	app := fiber.New(fiber.Config{ErrorHandler: customErrorHandler})
 	app.Get("/fiber", func(fiber.Ctx) error {

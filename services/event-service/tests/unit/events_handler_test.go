@@ -44,10 +44,16 @@ type fakeJobs struct {
 	// errOnCall fails a chosen attempt by its 1-based number, so a test can fail
 	// one photo in a sweep without failing the rest.
 	errOnCall func(attempt int) error
+	// onPublish runs on the goroutine that published, which is how a test
+	// observes a background sweeper without reading the slice it appends to.
+	onPublish func()
 	publish   []contract.Job
 }
 
 func (f *fakeJobs) PublishJob(_ context.Context, job contract.Job) error {
+	if f.onPublish != nil {
+		f.onPublish()
+	}
 	f.publish = append(f.publish, job)
 
 	if f.errOnCall != nil {
@@ -96,6 +102,11 @@ func (f *fakeResults) MarkApplied(_ context.Context, jobKey string) error {
 		return f.markErr
 	}
 	f.applied = append(f.applied, jobKey)
+	// The marker clears with the write, exactly as the SQL does it: a claim that
+	// has been applied is not one a redelivery may take again. A double that left
+	// it set would admit a delivery the database refuses, and would prove a rule
+	// the real ledger does not have.
+	f.unapplied = false
 	return nil
 }
 
@@ -246,10 +257,11 @@ type fakePhotos struct {
 	thumbnails      map[uuid.UUID]string
 
 	// the reconciler's work queue
-	stale         []models.Photo
-	staleErr      error
-	staleStatuses []models.PhotoStatus
-	staleCutoff   time.Time
+	stale            []models.Photo
+	staleErr         error
+	staleStatuses    []models.PhotoStatus
+	staleCutoff      time.Time
+	staleHadDeadline bool
 }
 
 func (f *fakePhotos) CountByEvent(_ context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error) {
@@ -313,11 +325,26 @@ func (f *fakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time
 	return f.changed, nil
 }
 
+// applyWrite is the stored write a mutator stands for.
+//
+// The service reads a row back after writing to it, so a double that only
+// recorded the call would answer with the state from before it — and an
+// assertion would then be checking a row that never moved. Every write touches
+// updated_at for the same reason the SQL does.
+func (f *fakePhotos) applyWrite(id uuid.UUID, change func(*models.Photo)) {
+	if f.photo == nil || f.photo.ID != id {
+		return
+	}
+	change(f.photo)
+	f.photo.UpdatedAt = time.Now()
+}
+
 func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
 	if f.uploadErr != nil {
 		return f.uploadErr
 	}
 	f.uploaded = append(f.uploaded, id)
+	f.applyWrite(id, func(photo *models.Photo) { photo.Status = models.PhotoStatusUploaded })
 	return nil
 }
 
@@ -329,6 +356,7 @@ func (f *fakePhotos) SetThumbnail(_ context.Context, id uuid.UUID, key string) e
 		f.thumbnails = map[uuid.UUID]string{}
 	}
 	f.thumbnails[id] = key
+	f.applyWrite(id, func(photo *models.Photo) { photo.ThumbnailKey = key })
 	return nil
 }
 
@@ -337,12 +365,21 @@ func (f *fakePhotos) MarkQueued(_ context.Context, id uuid.UUID) error {
 		return f.markErr
 	}
 	f.queued = append(f.queued, id)
+	f.applyWrite(id, func(photo *models.Photo) {
+		now := time.Now()
+		photo.Status = models.PhotoStatusQueued
+		photo.QueuedAt = &now
+		photo.FailureCode = ""
+	})
 	return nil
 }
 
-func (f *fakePhotos) ListStale(_ context.Context, statuses []models.PhotoStatus, cutoff time.Time, _ int) ([]models.Photo, error) {
+func (f *fakePhotos) ListStale(ctx context.Context, statuses []models.PhotoStatus, cutoff time.Time, _ int) ([]models.Photo, error) {
 	f.staleStatuses = statuses
 	f.staleCutoff = cutoff
+	// Recorded so a test can prove the sweeper bounded its own query: this one
+	// runs on the process context, which has no deadline of its own.
+	_, f.staleHadDeadline = ctx.Deadline()
 	if f.staleErr != nil {
 		return nil, f.staleErr
 	}
@@ -355,6 +392,13 @@ func (f *fakePhotos) MarkCompleted(_ context.Context, id uuid.UUID, facesDetecte
 	}
 	f.completed = append(f.completed, id)
 	f.facesDetected = facesDetected
+	f.applyWrite(id, func(photo *models.Photo) {
+		now := time.Now()
+		photo.Status = models.PhotoStatusCompleted
+		photo.FacesDetected = facesDetected
+		photo.CompletedAt = &now
+		photo.FailureCode = ""
+	})
 	return nil
 }
 
@@ -363,6 +407,10 @@ func (f *fakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) er
 		f.failed = map[uuid.UUID]string{}
 	}
 	f.failed[id] = code
+	f.applyWrite(id, func(photo *models.Photo) {
+		photo.Status = models.PhotoStatusFailed
+		photo.FailureCode = code
+	})
 	return f.markErr
 }
 
@@ -856,6 +904,10 @@ func TestCompleteUpload(t *testing.T) {
 		// when a job was published, false when the publish failed and the photo
 		// is left for the reconciler.
 		wantQueued bool
+		// wantThumbnailDropped is the one accepted upload that still removed
+		// something: a thumbnail over the limit is deleted rather than recorded,
+		// and the photo is queued without one.
+		wantThumbnailDropped bool
 	}{
 		{
 			name:       "a stranger cannot confirm an upload",
@@ -910,6 +962,22 @@ func TestCompleteUpload(t *testing.T) {
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusOK,
 			wantQueued: true,
+		},
+		{
+			// The thumbnail is an object in the same bucket and passes the same
+			// gate. One over the limit is dropped and the photo is queued anyway:
+			// a thumbnail is optional, so losing it costs the grid view a
+			// downscale rather than failing an upload whose original is fine.
+			name:                 "an oversized thumbnail is dropped and the photo is still queued",
+			userID:               owner,
+			owns:                 true,
+			photo:                &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			statSize:             1024,
+			thumbnailSize:        1<<20 + 1,
+			prefix:               pngSignature,
+			wantStatus:           fiber.StatusOK,
+			wantQueued:           true,
+			wantThumbnailDropped: true,
 		},
 		{
 			// Publishing failed, so the photo stays where the reconciler will
@@ -1084,6 +1152,18 @@ func TestCompleteUpload(t *testing.T) {
 					if job.Bucket == "" {
 						t.Error("job carries no bucket, so the peer cannot fetch the object")
 					}
+
+					// The body is the row as it now is, not the snapshot this
+					// request read: the move to `queued` writes queued_at, and
+					// updated_at moves with every write. A client comparing this
+					// body with a later listing of the same photo has to see one
+					// row, and the in-memory value carried neither.
+					if photo.QueuedAt == nil {
+						t.Error("the queued photo came back with no queued_at, so the body is the row from before the write")
+					}
+					if photo.UpdatedAt.IsZero() {
+						t.Error("the queued photo came back with no updated_at, so the body is the row from before the write")
+					}
 				} else {
 					// The attempt is what has to happen; the status above is what
 					// has to reflect that it failed.
@@ -1114,6 +1194,27 @@ func TestCompleteUpload(t *testing.T) {
 					t.Errorf("failure code = %q, want %q", reason, test.wantReason)
 				}
 				return
+			}
+
+			// An accepted upload that still removes something: the oversized
+			// thumbnail went, and the row must not name it afterwards.
+			if test.wantThumbnailDropped {
+				want := []string{fmt.Sprintf("events/%s/thumbnails/%s.jpg", test.photo.EventID, test.photo.ID)}
+				if !reflect.DeepEqual(fixture.blobs.deleted, want) {
+					t.Errorf("deleted = %v, want %v", fixture.blobs.deleted, want)
+				}
+				if key := fixture.photos.photo.ThumbnailKey; key != "" {
+					t.Errorf("an oversized thumbnail was recorded as %q", key)
+				}
+				return
+			}
+
+			// Every object-store lookup from the request path is bounded, the
+			// thumbnail's included. That one used to inherit the request's own
+			// thirty seconds rather than this call's fifteen, so a stalled bucket
+			// cost the whole request.
+			if fixture.blobs.statCalls > 0 && !fixture.blobs.statHadDeadline {
+				t.Error("an object-store lookup from the request path carried no deadline of its own")
 			}
 
 			if len(fixture.blobs.deleted) != 0 {
@@ -1560,6 +1661,40 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 		// an unchanged `since` re-serves every row with a later timestamp.
 		if body.NextSince.IsZero() {
 			t.Error("the page carried no time half, so the cursor cannot advance")
+		}
+	})
+
+	t.Run("an empty page gives the caller its own cursor back", func(t *testing.T) {
+		// Nothing changed, so the poller must not move. The zero value would move
+		// it backwards: omitempty cannot omit a [16]byte uuid, so it reaches the
+		// client as the nil uuid and the beginning of time, and the next poll is
+		// then served the event's whole history from its first row — forever.
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+
+		since := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		response := send(t, fixture.app, http.MethodGet,
+			"/events/"+eventID.String()+"/photos/stale?after="+cursor.String()+"&since="+since.Format(time.RFC3339), "")
+
+		if response.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusOK)
+		}
+
+		var body struct {
+			Photos    []service.PhotoView `json:"photos"`
+			NextAfter uuid.UUID           `json:"next_after"`
+			NextSince time.Time           `json:"next_since"`
+		}
+		decodeResponse(t, response, &body)
+
+		if len(body.Photos) != 0 {
+			t.Fatalf("photos = %v, want none", body.Photos)
+		}
+		if body.NextAfter != cursor {
+			t.Errorf("next_after = %s, want the caller's own cursor %s", body.NextAfter, cursor)
+		}
+		if !body.NextSince.Equal(since) {
+			t.Errorf("next_since = %s, want %s", body.NextSince, since)
 		}
 	})
 

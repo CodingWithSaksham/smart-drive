@@ -87,11 +87,16 @@ type photoListResponse struct {
 // ever changed is not a fact the poller can use.
 type changedPhotosResponse struct {
 	Photos []service.PhotoView `json:"photos"`
-	// NextAfter and NextSince are the cursor for the following poll, present
-	// when the page was not empty. Both are needed: they are compared as a row,
-	// so sending back the id against an unchanged `since` would re-serve every
-	// row whose timestamp is later than it.
-	NextAfter uuid.UUID `json:"next_after,omitempty"`
+	// NextAfter and NextSince are the cursor for the following poll: the last row
+	// of a page that had one, and the caller's own cursor back when nothing
+	// changed. Both are needed, because they are compared as a row — sending back
+	// the id against an unchanged `since` would re-serve every row whose
+	// timestamp is later than it.
+	//
+	// No omitempty on NextAfter: a uuid.UUID is a [16]byte array, which no
+	// encoder reads as empty, so the tag would only suggest an absence that
+	// cannot happen.
+	NextAfter uuid.UUID `json:"next_after"`
 	NextSince time.Time `json:"next_since"`
 }
 
@@ -309,7 +314,16 @@ func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
 	// `(updated_at, id) > (since, lastID)` is decided by the *first* element — so
 	// every row with a later timestamp would be served again on every poll and
 	// the stream would never advance past its first page.
-	response := changedPhotosResponse{Photos: photos}
+	//
+	// An empty page answers with the cursor it was asked about, so "nothing
+	// changed" leaves the poller exactly where it was. The zero value would not:
+	// it reaches the client as the nil uuid and the beginning of time, and the
+	// next poll is then served the event's whole history from its first row.
+	response := changedPhotosResponse{
+		Photos:    photos,
+		NextAfter: after,
+		NextSince: since,
+	}
 	if last := len(photos) - 1; last >= 0 {
 		response.NextAfter = photos[last].ID
 		response.NextSince = photos[last].UpdatedAt
@@ -431,11 +445,10 @@ func mapServiceError(c fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrNotOwner), errors.Is(err, service.ErrEventNotFound):
 		return utils.NotFoundError(c, "event_not_found")
 
-	// Both sentinels: the service's own, and the repository's, which surfaces
-	// when a guarded UPDATE matched no row because the photo was deleted while
-	// the request was in flight. Mapping only one of them answered 500 to a
-	// client that had done nothing wrong and could do nothing about it.
-	case errors.Is(err, service.ErrPhotoNotFound), errors.Is(err, interfaces.ErrPhotoNotFound):
+	// One value, not two: the service re-exports the repository's sentinel, so
+	// this also answers the not-found a guarded UPDATE raises when it matches no
+	// row because the photo was deleted while the request was in flight.
+	case errors.Is(err, service.ErrPhotoNotFound):
 		return utils.NotFoundError(c, "photo_not_found")
 
 	case errors.Is(err, service.ErrUploadRejected):

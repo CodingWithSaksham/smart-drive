@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -409,6 +410,26 @@ func TestUnfixturedBodiesAreRefused(t *testing.T) {
 		{"a matches that is null", mutate(t, "result_valid.json", func(m map[string]any) {
 			m["matches"] = nil
 		}), decodeResult, "invalid_message", "matches"},
+
+		// The two numbers a result carries are bounded, and neither bound is a
+		// product limit. A count beyond what a photograph can hold is stored in a
+		// column with no check constraint; a timestamp that outranks every later
+		// result for its job key cannot be corrected by one.
+		{"a result with a negative count of faces", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["faces_detected"] = -1
+		}), decodeResult, "invalid_message", "faces_detected"},
+		{"a processed_at in milliseconds", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["processed_at"] = 1750000000000
+		}), decodeResult, "invalid_message", "processed_at"},
+		{"a processed_at in nanoseconds", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["processed_at"] = 1750000000000000000
+		}), decodeResult, "invalid_message", "processed_at"},
+		{"a processed_at before this contract existed", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["processed_at"] = 0
+		}), decodeResult, "invalid_message", "processed_at"},
+		{"a processed_at in the future", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["processed_at"] = time.Now().Add(48 * time.Hour).Unix()
+		}), decodeResult, "invalid_message", "processed_at"},
 	}
 
 	for _, tt := range cases {
@@ -435,6 +456,29 @@ func TestUnfixturedBodiesAreRefused(t *testing.T) {
 // match carrying one could not be read back off the queue — after the peer had
 // already recorded the job as finished. JSON cannot spell either literal: the
 // bodies below spell them anyway, and every one is refused.
+// TestALargeFaceCountIsAccepted covers the asymmetry between the two numeric
+// fields a result carries.
+//
+// faces_detected is refused when it is negative and accepted however large it is.
+// The producer's half of the contract bounds it not at all, and a refusal here is
+// permanent — the message goes to the dead-letter queue and the photo never
+// leaves `queued` — so a ceiling invented on this side could lose a result the
+// peer considers valid. A count that is merely large is an odd number in a
+// listing, which is the cheaper mistake by a wide margin.
+func TestALargeFaceCountIsAccepted(t *testing.T) {
+	const many = int64(1) << 40
+
+	result, err := DecodeResult(mutate(t, "result_valid.json", func(m map[string]any) {
+		m["faces_detected"] = many
+	}))
+	if err != nil {
+		t.Fatalf("a count of %d was refused, and a refusal is permanent: %v", many, err)
+	}
+	if result.FacesDetected != many {
+		t.Errorf("faces_detected = %d, want %d", result.FacesDetected, many)
+	}
+}
+
 func TestANonFiniteDistanceIsRefused(t *testing.T) {
 	cases := []bodyCase{
 		// What NaN, +Inf and -Inf each serialise to.

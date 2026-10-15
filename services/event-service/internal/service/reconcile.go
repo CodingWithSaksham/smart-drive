@@ -26,6 +26,15 @@ const (
 	// reconcileBatch bounds one pass, so a backlog is worked down over several
 	// rather than in one unbounded query.
 	reconcileBatch = 100
+
+	// reconcilePassTimeout bounds one pass.
+	//
+	// The row writes inside a pass run on the process context, which has no
+	// deadline: one query that stops making progress would end the sweeper for
+	// the life of the process rather than for one tick. Generous next to the
+	// work — a full batch against a healthy database — because it is a backstop
+	// against a hang, not a budget for the pass.
+	reconcilePassTimeout = 2 * time.Minute
 )
 
 // StartReconciler sweeps until ctx is cancelled.
@@ -36,7 +45,7 @@ const (
 // failure becomes a permanent one.
 func (s *EventService) StartReconciler(ctx context.Context) {
 	go func() {
-		ticker := time.NewTicker(reconcileInterval)
+		ticker := time.NewTicker(s.settings.ReconcileInterval)
 		defer ticker.Stop()
 
 		for {
@@ -70,6 +79,13 @@ func (s *EventService) StartReconciler(ctx context.Context) {
 // second result. That is a property of the contract rather than an omission
 // here, and pretending otherwise would spend requests to no effect.
 func (s *EventService) ReconcileOnce(ctx context.Context) (int, error) {
+	// The pass is bounded here rather than by whoever started it: the queries
+	// below run on the sweeper's context, which is the process's and carries no
+	// deadline, so one that stops making progress would end the sweeper for the
+	// life of the process rather than for one tick.
+	ctx, cancelPass := context.WithTimeout(ctx, reconcilePassTimeout)
+	defer cancelPass()
+
 	stuck, err := s.photos.ListStale(ctx,
 		[]models.PhotoStatus{models.PhotoStatusUploaded},
 		time.Now().Add(-reconcileMinAge),

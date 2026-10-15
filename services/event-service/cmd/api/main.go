@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -35,6 +36,22 @@ const shutdownTimeout = 10 * time.Second
 // the service is starting.
 const queueSetupTimeout = 5 * time.Second
 
+// bootTimeout bounds everything the process checks before it starts listening:
+// the database connect, ping and migration, the Redis handshake, and the object
+// store's client setup. None of those carries a deadline of its own, and a host
+// that stops answering without refusing the connection would hold run() for the
+// OS TCP timeout — so /healthz never answers and an orchestrator with a liveness
+// probe restart-loops a pod that has nothing wrong with it.
+const bootTimeout = 30 * time.Second
+
+// applyTimeout bounds one result as the consumer applies it.
+//
+// The queue bounds a delivery by its visibility timeout; this is the tighter of
+// the two, so a database call that has stopped making progress fails the
+// delivery transiently — and is redelivered — rather than stopping the consumer
+// for the life of the process and pinning one of the pool's connections with it.
+const applyTimeout = 30 * time.Second
+
 func main() {
 	// The signal handling lives here rather than in run, so run can be handed a
 	// context by anything — including a test, which otherwise has no way to stop
@@ -56,7 +73,13 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	db, err := database.NewPostgresDB(cfg.DatabaseURL)
+	// One bounded context for the boot path's dependencies, for the reason the
+	// constant gives. It covers the migration too: a schema change that cannot
+	// finish is a boot that should fail rather than one that never reports.
+	bootCtx, cancelBoot := context.WithTimeout(ctx, bootTimeout)
+	defer cancelBoot()
+
+	db, err := database.NewPostgresDB(bootCtx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("initialize database: %w", err)
 	}
@@ -69,7 +92,7 @@ func run(ctx context.Context) error {
 	// One Redis client for the process: the JWKS cache and the health check
 	// share it. Opening a second one from the same URL doubles the connection
 	// pool and gives the process two independent ways to be half-connected.
-	redisClient, err := database.NewRedisClient(cfg.RedisURL)
+	redisClient, err := database.NewRedisClient(bootCtx, cfg.RedisURL)
 	if err != nil {
 		return fmt.Errorf("initialize redis: %w", err)
 	}
@@ -83,7 +106,7 @@ func run(ctx context.Context) error {
 	jwksService := service.NewJWKSService(redisClient, cfg.RedisKey, cfg.JWKSURL, cfg.JWKSRefreshInterval)
 	jwksService.Start(ctx)
 
-	blobs, err := storage.New(ctx, storage.Settings{
+	blobs, err := storage.New(bootCtx, storage.Settings{
 		Endpoint:        cfg.B2EndpointURL,
 		Region:          cfg.B2Region,
 		AccessKeyID:     cfg.B2AccessKeyID,
@@ -137,7 +160,7 @@ func run(ctx context.Context) error {
 		AppName:      "Event Microservice",
 		ErrorHandler: customErrorHandler,
 	})
-	app.Use(recover.New())
+	app.Use(recoverMiddleware())
 	// Before everything that touches a dependency: the request context carries
 	// no deadline of its own, so without this a stalled read has nothing to stop
 	// it and the connection behind it is never released.
@@ -160,7 +183,14 @@ func run(ctx context.Context) error {
 	// transport decides what happens to the message that carried it.
 	go func() {
 		handle := func(ctx context.Context, result contract.Result, _ queue.Delivery) error {
-			return eventService.ApplyResult(ctx, result)
+			// Bounded per message. The database calls underneath run on the
+			// process context otherwise, and this loop is the only place they do:
+			// the request path has the timeout middleware and the sweeper has its
+			// own pass bound.
+			applyCtx, cancelApply := context.WithTimeout(ctx, applyTimeout)
+			defer cancelApply()
+
+			return eventService.ApplyResult(applyCtx, result)
 		}
 		if err := queues.ConsumeResults(ctx, handle); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("queue: the results consumer stopped: %v", err)
@@ -184,7 +214,13 @@ func run(ctx context.Context) error {
 	app.Get("/health", healthHandler.Check)
 
 	eventHandler := handlers.NewEventHandler(eventService)
-	api := app.Group("/api/v1/events")
+	// The service's own prefix, composed with the edge's. Caddy publishes this
+	// service under /api/events and strips that prefix, so these routes answer at
+	// /api/events/v1/... from outside and at /v1/... on the port itself. The
+	// "events" segment deliberately lives on the edge's side alone: carrying it
+	// here as well is what made the published path /api/events/api/v1/events,
+	// where the client had to know both prefixes and send one through the other.
+	api := app.Group("/v1")
 	api.Use(middleware.JWT(jwksService))
 
 	api.Post("/", eventHandler.Create)
@@ -221,6 +257,23 @@ func run(ctx context.Context) error {
 	return nil
 }
 
+// recoverMiddleware turns a panic into a logged 500.
+//
+// A recovered panic is the one failure with no other witness: fiber converts it
+// to an error and hands it to the ErrorHandler, which answers a 500 that carries
+// none of it — and the middleware's default configuration drops the stack on the
+// way, so the panic value and the line it happened on reach nobody. The default
+// handler writes to stderr; this writes through the logger everything else uses,
+// so a panic lands beside the request that caused it.
+func recoverMiddleware() fiber.Handler {
+	return recover.New(recover.Config{
+		EnableStackTrace: true,
+		StackTraceHandler: func(_ fiber.Ctx, e any) {
+			log.Printf("panic: %v\n%s", e, debug.Stack())
+		},
+	})
+}
+
 // customErrorHandler keeps every response on one contract. Fiber's default
 // handler answers unmatched routes and recovered panics as text/plain, so
 // without this the service emits JSON for a route's own errors and plain text
@@ -232,6 +285,12 @@ func customErrorHandler(c fiber.Ctx, err error) error {
 	if e, ok := err.(*fiber.Error); ok {
 		code = e.Code
 		message = e.Message
+	} else {
+		// Everything that is not a route's own error — a recovered panic above
+		// all — is answered with a 500 that carries none of the real error, so
+		// without this line the failure would reach nobody: the response is the
+		// only other place it appears, and it deliberately says nothing.
+		log.Printf("unhandled error: %v", err)
 	}
 
 	return utils.ErrorResponse(c, code, fmt.Sprintf("%d", code), message)

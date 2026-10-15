@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -79,6 +80,35 @@ const (
 // signed URL looks legitimate *inside* a legitimate field, so the unknown-field
 // check passes it straight through; this is the separate guard that refuses it.
 const urlScheme = "://"
+
+// The bounds on the numeric fields a result carries.
+//
+// They are checked here rather than at the write because a value that is wrong
+// is wrong the moment it is read, and neither column can correct it afterwards:
+// faces_detected has no check constraint, and processed_at is the value every
+// later delivery of the same job key is compared against.
+//
+// faces_detected has a floor and deliberately no ceiling. The producer's half of
+// this contract bounds it not at all — `faces_detected: int` in
+// services/face-recognition/schemas/messages.py, "how many faces the detection
+// stage found" — and a refusal here is permanent: the delivery goes to the
+// dead-letter queue, the photo never leaves `queued`, and the reconciler does not
+// re-queue it. A count that is merely large is an odd number in a listing;
+// refusing a count the producer considers valid loses the result for good.
+const (
+	// minPlausibleUnix is 2020-01-01T00:00:00Z, before which no result this
+	// contract describes can have been produced. A value below it is the wrong
+	// unit: milliseconds and nanoseconds both land far outside the range a Unix
+	// timestamp in seconds occupies.
+	minPlausibleUnix = 1577836800
+
+	// maxClockSkew is how far ahead of this service's own clock a peer's
+	// processed_at may be. A peer's clock is not this one's, so demanding "not
+	// after now" would refuse honest results — but a timestamp beyond the skew is
+	// one that outranks every later result for its job key, which is a claim
+	// nothing downstream can supersede.
+	maxClockSkew = 24 * time.Hour
+)
 
 // jobKeyReason is why a malformed key is refused. It names the shape rather
 // than repeating the key, which is caller text like any other value.
@@ -289,6 +319,11 @@ func DecodeResult(body []byte) (Result, error) {
 	if result.FacesDetected, err = field[int64](obj, "faces_detected"); err != nil {
 		return Result{}, err
 	}
+	if result.FacesDetected < 0 {
+		// A count cannot be negative. It is the one value here that is impossible
+		// rather than merely implausible, which is what makes refusing it safe.
+		return Result{}, refuse("faces_detected", "must be a count of faces, and a count cannot be negative")
+	}
 	if result.Matches, err = matches(obj); err != nil {
 		return Result{}, err
 	}
@@ -298,7 +333,26 @@ func DecodeResult(body []byte) (Result, error) {
 	if result.ProcessedAt, err = field[int64](obj, "processed_at"); err != nil {
 		return Result{}, err
 	}
+	if err = checkProcessedAt(result.ProcessedAt); err != nil {
+		return Result{}, err
+	}
 	return result, nil
+}
+
+// checkProcessedAt refuses a timestamp no result could honestly carry.
+//
+// The ledger keeps the newest processed_at it has seen for a job key and admits
+// only something newer, so a timestamp far in the future is not a wrong number
+// in a field — it is a claim that can never be superseded. Every later result for
+// that job key would be dropped as stale, without an error and without a log,
+// and the photo would never leave the state it is in. The floor catches the same
+// field sent in milliseconds or nanoseconds, which lands in the same place.
+func checkProcessedAt(processedAt int64) *Error {
+	if processedAt < minPlausibleUnix || processedAt > time.Now().Add(maxClockSkew).Unix() {
+		return refuse("processed_at",
+			"must be a Unix timestamp in seconds, not before 2020 and not in the future")
+	}
+	return nil
 }
 
 // EncodeJob serialises a job for the queue, and reads its own output back

@@ -11,15 +11,10 @@ services:
       - caddy-data:/data # certs (tls internal), config
 
   # Dev Tools (profile: tools)
-
-  kafdrop:
-    image: obsidiandynamics/kafdrop:4.0.2
-    environment:
-      KAFKA_BROKERCONNECT: kafka:9092
-    ports:
-      - "9000:9000"
-    networks: [smartdrive]
-    profiles: [tools]
+  #
+  # kafdrop was here, pointed at a `kafka:9092` no compose file defines any more:
+  # the pipeline moved to SQS, and the only broker left in the project is
+  # LocalStack, which event-service's own stack owns.
 
   pgadmin:
     image: dpage/pgadmin4:9.17

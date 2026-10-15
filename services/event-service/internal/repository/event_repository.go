@@ -6,6 +6,7 @@ import (
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -89,21 +90,25 @@ func (r *EventRepository) OwnsEvent(ctx context.Context, id, userID uuid.UUID) (
 }
 
 // ListObjectKeys returns every object key in the event — each photo's original
-// and its thumbnail, where it has one — so a delete can clean up storage after
-// the rows are gone.
+// and its thumbnail — so a delete can clean up storage after the rows are gone.
 //
-// The thumbnails matter as much as the originals and are easier to forget: once
-// the cascade has removed the rows, the key in thumbnail_key is the only thing
-// that names them.
+// The thumbnails matter as much as the originals and are easier to forget. Their
+// key is derived from the two ids rather than recorded, so a client that uploaded
+// one and then abandoned the batch leaves an object that no row names: every
+// thumbnail's key is therefore returned whether or not the row records it, and
+// the recorded one as well when it is something else. Deleting a key that was
+// never written is a no-op, and the alternative is bytes that nothing can ever
+// name again once the cascade has run.
 func (r *EventRepository) ListObjectKeys(ctx context.Context, id uuid.UUID) ([]interfaces.ObjectRef, error) {
 	var rows []struct {
+		ID           uuid.UUID
 		Bucket       string
 		ObjectKey    string
 		ThumbnailKey string
 	}
 	err := r.db.WithContext(ctx).
 		Model(&models.Photo{}).
-		Select("bucket", "object_key", "thumbnail_key").
+		Select("id", "bucket", "object_key", "thumbnail_key").
 		Where("event_id = ?", id).
 		Scan(&rows).Error
 	if err != nil {
@@ -113,9 +118,12 @@ func (r *EventRepository) ListObjectKeys(ctx context.Context, id uuid.UUID) ([]i
 	refs := make([]interfaces.ObjectRef, 0, len(rows)*2)
 	for _, row := range rows {
 		refs = append(refs, interfaces.ObjectRef{Bucket: row.Bucket, Key: row.ObjectKey})
-		if row.ThumbnailKey != "" {
+
+		derived := objectkey.Thumbnail(id, row.ID)
+		if row.ThumbnailKey != "" && row.ThumbnailKey != derived {
 			refs = append(refs, interfaces.ObjectRef{Bucket: row.Bucket, Key: row.ThumbnailKey})
 		}
+		refs = append(refs, interfaces.ObjectRef{Bucket: row.Bucket, Key: derived})
 	}
 	return refs, nil
 }

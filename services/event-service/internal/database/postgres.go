@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -16,12 +17,23 @@ import (
 // column, change a column's type, or drop a table, so the rename from the
 // string-keyed `uploads` table to the UUID-keyed `photos` table is not
 // something this call performs — see the note in README.md.
-func NewPostgresDB(databaseURL string) (*gorm.DB, error) {
+//
+// The context bounds the whole call. Every step here talks to a host this
+// service is about to depend on, and none of them carries a deadline of its own:
+// a host that accepts the connection and then stops answering would hold the
+// caller before it ever listens, so /healthz answers nothing while an
+// orchestrator restart-loops a pod that has nothing wrong with it.
+func NewPostgresDB(ctx context.Context, databaseURL string) (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 		// Without this, a unique-constraint violation arrives as an opaque
 		// driver error and the handler cannot tell a duplicate from a failure.
 		TranslateError: true,
+		// GORM's own connect-time ping runs on context.Background(). It is turned
+		// off so that the ping below, which carries the caller's deadline, is the
+		// one that happens — otherwise the context would bound everything except
+		// the step most likely to hang.
+		DisableAutomaticPing: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
@@ -32,10 +44,10 @@ func NewPostgresDB(databaseURL string) (*gorm.DB, error) {
 	}
 	sqlDB.SetMaxOpenConns(25)
 	sqlDB.SetMaxIdleConns(5)
-	if err := sqlDB.Ping(); err != nil {
+	if err := sqlDB.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
-	if err := db.AutoMigrate(
+	if err := db.WithContext(ctx).AutoMigrate(
 		&models.Event{},
 		&models.Photo{},
 		&models.PhotoFace{},

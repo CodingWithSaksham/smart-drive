@@ -13,6 +13,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -23,15 +24,6 @@ const (
 	// here rather than by the database, so the client gets a validation error
 	// instead of a driver error.
 	maxNameBytes = 200
-
-	// objectKeyPrefix and defaultObjectExtension are the two halves of the
-	// photo object key convention: events/<event_id>/<photo_id>.<ext>.
-	objectKeyPrefix = "events"
-	// defaultObjectExtension is what a key carries until the client says what it
-	// uploaded. The extension is a hint for a human reading the bucket: the
-	// format that counts is the one sniffed from the stored bytes, and that is
-	// what CompleteUpload decides on.
-	defaultObjectExtension = "jpg"
 
 	// Page bounds. They are constants rather than configuration because nothing
 	// has needed to change them; a deployment that does can have them promoted.
@@ -54,14 +46,15 @@ const (
 	// confirmed, found by the reconciler rather than by a request.
 	reasonObjectMissing = "object_missing"
 
-	// storageTimeout bounds every call to the object store from a request.
+	// storageTimeout bounds one object-store call.
 	//
-	// The request context cannot do it: fiber v3's Ctx.Context() returns a bare
-	// context.Background() unless something has called SetContext, and nothing
-	// here does. A bucket that accepts a connection and then stalls would pin
-	// the handler goroutine and its connection for good — and enough of those
-	// exhaust the database pool behind them, at which point the service stops
-	// answering anything at all.
+	// The request context does carry a deadline — middleware.RequestTimeout
+	// installs one on every request — but it is a whole-request backstop, not a
+	// per-call budget: a batch that presigns a hundred photos would spend the
+	// request's entire allowance on the first stall and leave nothing for the
+	// rest. A bucket that accepts a connection and then stalls has to cost one
+	// call rather than the request, or enough of them exhaust the database pool
+	// behind the handlers and the service stops answering anything at all.
 	storageTimeout = 15 * time.Second
 )
 
@@ -69,10 +62,16 @@ const (
 // a fact the HTTP layer knows how to answer. Anything not derived from one of
 // these is an internal failure, and its text must never reach a client.
 var (
-	// ErrEventNotFound reports that no event has the requested id.
-	ErrEventNotFound = errors.New("event not found")
-	// ErrPhotoNotFound reports that no photo with that id belongs to the event.
-	ErrPhotoNotFound = errors.New("photo not found")
+	// ErrEventNotFound and ErrPhotoNotFound are the repositories' sentinels,
+	// re-exported rather than declared again beside them.
+	//
+	// A second pair with the same text meant a not-found had to be recognised
+	// twice — once per package — with a translation at every boundary, two
+	// errors.Is arms in the handler for one failure, and a repository sentinel
+	// that reached the handler untranslated answering 500. One value cannot
+	// drift from itself.
+	ErrEventNotFound = interfaces.ErrEventNotFound
+	ErrPhotoNotFound = interfaces.ErrPhotoNotFound
 	// ErrNotOwner reports that the caller does not own the event. It exists as
 	// its own error so the handler can answer it as a 404 rather than a 403:
 	// confirming that an event exists but belongs to someone else is itself a
@@ -181,6 +180,10 @@ type ServiceSettings struct {
 	UploadURLTTL time.Duration
 	// MaxBatchSize bounds one batch of presigned uploads.
 	MaxBatchSize int
+	// ReconcileInterval is how often the sweeper looks for photos whose job was
+	// never published. Zero takes the default; a shorter one exists so a test can
+	// watch a tick happen rather than wait five minutes for one.
+	ReconcileInterval time.Duration
 }
 
 // withDefaults fills in the settings a zero value would turn into a missing
@@ -188,6 +191,9 @@ type ServiceSettings struct {
 func (s ServiceSettings) withDefaults() ServiceSettings {
 	if s.MaxBatchSize <= 0 {
 		s.MaxBatchSize = fallbackMaxBatchSize
+	}
+	if s.ReconcileInterval <= 0 {
+		s.ReconcileInterval = reconcileInterval
 	}
 	return s
 }
@@ -287,7 +293,7 @@ func (s *EventService) List(ctx context.Context, page Page) ([]models.Event, int
 func (s *EventService) Get(ctx context.Context, id uuid.UUID) (*models.Event, error) {
 	event, err := s.events.FindByID(ctx, id)
 	if err != nil {
-		return nil, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
+		return nil, err
 	}
 	return event, nil
 }
@@ -388,7 +394,7 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 			Bucket:  s.settings.Bucket,
 			// The key is built from ids, never from anything the client sent:
 			// a caller-supplied name is what lets one upload overwrite another.
-			ObjectKey: photoObjectKey(eventID, photoID, defaultObjectExtension),
+			ObjectKey: objectkey.Original(eventID, photoID, objectkey.DefaultExtension),
 			// Set now rather than when the job is published. A result is
 			// correlated by this key, and a fast peer can answer before the
 			// publish that would have written it returns — the result would find
@@ -413,7 +419,7 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 		}
 
 		if sizes[i].ThumbnailBytes > 0 {
-			thumbnailKey := thumbnailObjectKey(eventID, photo.ID)
+			thumbnailKey := objectkey.Thumbnail(eventID, photo.ID)
 			thumbnailCtx, cancelThumbnail := storageCtx(ctx)
 			thumbnail, err := s.blobs.PresignUpload(thumbnailCtx, photo.Bucket, thumbnailKey, sizes[i].ThumbnailBytes)
 			cancelThumbnail()
@@ -455,7 +461,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 
 	photo, err := s.photos.FindByID(ctx, photoID)
 	if err != nil {
-		return nil, translateNotFound(err, interfaces.ErrPhotoNotFound, ErrPhotoNotFound)
+		return nil, err
 	}
 	if photo.EventID != eventID {
 		// A real photo of another event is answered exactly as a photo that does
@@ -504,7 +510,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	// confirmable again rather than recording a confirmation for a thumbnail
 	// that was dropped. A thumbnail is optional, and its absence is not a
 	// failure: the grid view falls back to the original.
-	thumbnailKey := thumbnailObjectKey(photo.EventID, photo.ID)
+	thumbnailKey := objectkey.Thumbnail(photo.EventID, photo.ID)
 	present, err := thumbnailPresent(ctx, s.blobs, photo.Bucket, thumbnailKey, s.settings.MaxUploadBytes)
 	if err != nil {
 		return nil, err
@@ -571,8 +577,11 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 		}
 		photo.ThumbnailKey = thumbnailKey
 	}
-	// The row is the authority, but the repository only moves the stored status;
-	// the caller gets the photo as it now is, not as it was read.
+	// The row is the authority, and the response is read back from it below: the
+	// writes above move columns this value does not carry — queued_at,
+	// updated_at, a cleared failure_code — so a client comparing this body with a
+	// later listing would otherwise see two different rows for one state. The
+	// patches here are what the response falls back to if that read fails.
 	photo.Status = models.PhotoStatusUploaded
 
 	// The job is published only now: the object exists and the row is committed,
@@ -594,7 +603,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 		// so the work is delayed, not lost, and the response says uploaded
 		// rather than claiming it is queued.
 		log.Printf("complete upload: publish job for photo %s: %v", photo.ID, err)
-		return photo, nil
+		return s.currentPhoto(ctx, photo), nil
 	}
 
 	if err := s.photos.MarkQueued(ctx, photo.ID); err != nil {
@@ -611,7 +620,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 	}
 	photo.Status = models.PhotoStatusQueued
 
-	return photo, nil
+	return s.currentPhoto(ctx, photo), nil
 }
 
 // storageCtx bounds one object-store call. Every caller cancels it rather than
@@ -619,6 +628,18 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 // time rather than a hundred.
 func storageCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, storageTimeout)
+}
+
+// currentPhoto reads a row back after writing to it, so the caller of a write is
+// handed the row as it is rather than as it was when the request read it.
+//
+// A read that fails is not worth failing the request over: the work is done and
+// committed, and the value in hand is only missing the columns the write added.
+func (s *EventService) currentPhoto(ctx context.Context, photo *models.Photo) *models.Photo {
+	if current, err := s.photos.FindByID(ctx, photo.ID); err == nil {
+		return current
+	}
+	return photo
 }
 
 // signatureBytes is how much of an object's head the format check reads.
@@ -652,7 +673,12 @@ func acceptedImage(prefix []byte) bool {
 // than an error the caller has to handle. An oversized one is deleted, for the
 // same reason a rejected original is.
 func thumbnailPresent(ctx context.Context, blobs interfaces.Blobs, bucket, key string, maxBytes int64) (bool, error) {
-	size, err := blobs.Stat(ctx, bucket, key)
+	// Bounded like every other object-store call: this lookup used to be the one
+	// that inherited whatever the request context carried, which is a whole
+	// request's budget rather than one call's.
+	statCtx, cancelStat := storageCtx(ctx)
+	size, err := blobs.Stat(statCtx, bucket, key)
+	cancelStat()
 	switch {
 	case errors.Is(err, interfaces.ErrObjectNotFound):
 		// The ordinary case: a client is not obliged to send a downscaled copy.
@@ -664,9 +690,11 @@ func thumbnailPresent(ctx context.Context, blobs interfaces.Blobs, bucket, key s
 		return false, fmt.Errorf("look up thumbnail %q: %w", key, err)
 	case size > maxBytes:
 		log.Printf("complete upload: thumbnail %q is %d bytes, over the limit; deleting it", key, size)
-		if err := blobs.Delete(ctx, bucket, key); err != nil {
+		deleteCtx, cancelDelete := storageCtx(ctx)
+		if err := blobs.Delete(deleteCtx, bucket, key); err != nil {
 			log.Printf("complete upload: delete oversized thumbnail %q: %v", key, err)
 		}
+		cancelDelete()
 		return false, nil
 	default:
 		return true, nil
@@ -683,7 +711,7 @@ func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, re
 	// the thumbnail's key is derived rather than stored, so this is the only
 	// place that knows to remove it — the row never recorded it, and nothing
 	// enumerating stored keys would find it.
-	for _, key := range []string{photo.ObjectKey, thumbnailObjectKey(photo.EventID, photo.ID)} {
+	for _, key := range []string{photo.ObjectKey, objectkey.Thumbnail(photo.EventID, photo.ID)} {
 		deleteCtx, cancelDelete := storageCtx(ctx)
 		if err := s.blobs.Delete(deleteCtx, photo.Bucket, key); err != nil {
 			cancelDelete()
@@ -710,15 +738,21 @@ func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, re
 // private, and a URL that outlives the request is a credential that leaks into
 // browser history, chat logs and screenshots.
 type PhotoView struct {
-	ID            uuid.UUID          `json:"id"`
-	Status        models.PhotoStatus `json:"status"`
-	ObjectKey     string             `json:"object_key"`
-	ThumbnailKey  string             `json:"thumbnail_key,omitempty"`
-	FacesDetected int                `json:"faces_detected"`
-	URL           string             `json:"url"`
-	ThumbnailURL  string             `json:"thumbnail_url,omitempty"`
-	CreatedAt     time.Time          `json:"created_at"`
-	UpdatedAt     time.Time          `json:"updated_at"`
+	ID     uuid.UUID          `json:"id"`
+	Status models.PhotoStatus `json:"status"`
+	// FailureCode is the machine-readable reason a photo failed — object_missing
+	// from the reconciler, too_large or unsupported_format from the upload gate,
+	// processing_failed from the peer. Without it a failed photo is a state with
+	// no explanation: the 422 that carried the reason at confirmation time is
+	// long past by the time a client lists the event.
+	FailureCode   string    `json:"failure_code,omitempty"`
+	ObjectKey     string    `json:"object_key"`
+	ThumbnailKey  string    `json:"thumbnail_key,omitempty"`
+	FacesDetected int       `json:"faces_detected"`
+	URL           string    `json:"url"`
+	ThumbnailURL  string    `json:"thumbnail_url,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // ListPhotos returns one page of an event's photos. Any authenticated caller may
@@ -734,7 +768,7 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 	// Read for its existence rather than its contents: a listing of an unknown
 	// event is a not-found, not an empty list.
 	if _, err := s.events.FindByID(ctx, eventID); err != nil {
-		return nil, 0, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
+		return nil, 0, err
 	}
 
 	page = page.Normalize(defaultPageSize, maxPageSize)
@@ -777,7 +811,7 @@ func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since
 	// client waits for progress on something that no longer exists. Every other
 	// route that names an event answers 404 for a missing one.
 	if _, err := s.events.FindByID(ctx, eventID); err != nil {
-		return nil, translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
+		return nil, err
 	}
 
 	page = page.Normalize(defaultPageSize, maxPageSize)
@@ -813,7 +847,7 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID, callerID uuid.U
 	}
 
 	if err := s.events.Delete(ctx, eventID); err != nil {
-		return translateNotFound(err, interfaces.ErrEventNotFound, ErrEventNotFound)
+		return err
 	}
 
 	if len(objects) == 0 {
@@ -863,6 +897,7 @@ func (s *EventService) photoViews(ctx context.Context, photos []models.Photo) ([
 		view := PhotoView{
 			ID:            photo.ID,
 			Status:        photo.Status,
+			FailureCode:   photo.FailureCode,
 			ObjectKey:     photo.ObjectKey,
 			ThumbnailKey:  photo.ThumbnailKey,
 			FacesDetected: photo.FacesDetected,
@@ -887,20 +922,6 @@ func (s *EventService) photoViews(ctx context.Context, photos []models.Photo) ([
 	return views, nil
 }
 
-// photoObjectKey builds a photo's object key. The convention lives in one place
-// because it is a contract with the face-recognition service and with whatever
-// has already been written into the bucket: events/<event_id>/<photo_id>.<ext>.
-func photoObjectKey(eventID, photoID uuid.UUID, extension string) string {
-	return fmt.Sprintf("%s/%s/%s.%s", objectKeyPrefix, eventID, photoID, extension)
-}
-
-// thumbnailObjectKey builds the key of a photo's downscaled copy, under its own
-// prefix so the two are separable in the bucket and neither can be mistaken for
-// the other.
-func thumbnailObjectKey(eventID, photoID uuid.UUID) string {
-	return fmt.Sprintf("%s/%s/thumbnails/%s.jpg", objectKeyPrefix, eventID, photoID)
-}
-
 // validateName trims a requested name and refuses one that cannot be stored.
 //
 // A name must not contain a separator even though no object key is built from
@@ -919,14 +940,4 @@ func validateName(name string) (string, error) {
 	}
 
 	return trimmed, nil
-}
-
-// translateNotFound turns a repository's not-found sentinel into this package's,
-// and leaves every other error exactly as it is: swallowing an unknown failure
-// into a 404 would report a database that is down as a resource that is missing.
-func translateNotFound(err, from, to error) error {
-	if errors.Is(err, from) {
-		return to
-	}
-	return err
 }

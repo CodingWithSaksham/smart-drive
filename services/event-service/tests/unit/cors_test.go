@@ -20,7 +20,7 @@ func corsApp() *fiber.App {
 	app := fiber.New()
 	app.Use(middleware.ConfigureCORS(frontendOrigin))
 
-	api := app.Group("/api/v1/events")
+	api := app.Group("/v1")
 	api.Use(middleware.JWT(trustedStore()))
 	api.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 
@@ -30,7 +30,7 @@ func corsApp() *fiber.App {
 func preflight(t *testing.T, app *fiber.App, origin string) *http.Response {
 	t.Helper()
 
-	req := httptest.NewRequest(http.MethodOptions, "/api/v1/events/", nil)
+	req := httptest.NewRequest(http.MethodOptions, "/v1/", nil)
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}

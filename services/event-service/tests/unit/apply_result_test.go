@@ -25,14 +25,19 @@ type applyFixture struct {
 	blobs   *fakeBlobs
 }
 
-func newApplyFixture() *applyFixture {
+func newApplyFixture() *applyFixture { return newApplyFixtureWith(eventsSettings()) }
+
+// newApplyFixtureWith is the same fixture over different settings, for the one
+// test that has to change one — the sweeper's interval, which is otherwise the
+// only part of the sweeper nothing can observe.
+func newApplyFixtureWith(settings service.ServiceSettings) *applyFixture {
 	photos := &fakePhotos{}
 	faces := &fakeFaces{}
 	results := &fakeResults{}
 	jobs := &fakeJobs{}
 	blobs := &fakeBlobs{}
 
-	svc, err := service.NewEventService(&fakeEvents{}, photos, faces, results, blobs, jobs, eventsSettings())
+	svc, err := service.NewEventService(&fakeEvents{}, photos, faces, results, blobs, jobs, settings)
 	if err != nil {
 		panic(err)
 	}

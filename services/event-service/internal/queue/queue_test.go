@@ -649,6 +649,13 @@ func TestMaxReceiveCount(t *testing.T) {
 func TestRedrivePolicyIsReadFromTheQueue(t *testing.T) {
 	valid := fixture(t, "result_valid.json")
 
+	// A permanent failure is what makes the last-delivery rule observable. It is
+	// the one polarity a delivery is acknowledged for, so "the message was
+	// deleted" says the delivery was *not* read as the redrive's last — while a
+	// success is deleted whatever the count, and would prove nothing about the
+	// policy it was supposed to be testing.
+	permanent := &contract.Error{Code: "invalid_message", Permanent: true}
+
 	t.Run("a success is acknowledged even on the delivery redrive will not repeat", func(t *testing.T) {
 		// The redrive limit is a rule about failures: contracts.md excepts one
 		// delivery from the delete "in either polarity", and the polarities it
@@ -680,7 +687,7 @@ func TestRedrivePolicyIsReadFromTheQueue(t *testing.T) {
 			attributeErr: errors.New("access denied"),
 		}
 		var calls atomic.Int32
-		running := start(t, clientFor(t, fake), handleReturning(nil, &calls))
+		running := start(t, clientFor(t, fake), handleReturning(permanent, &calls))
 
 		waitFor(t, "the message to be acknowledged", func() bool { return len(fake.deleted()) == 1 })
 		running.stop(t)
@@ -696,7 +703,7 @@ func TestRedrivePolicyIsReadFromTheQueue(t *testing.T) {
 			attributes: map[string]string{string(types.QueueAttributeNameRedrivePolicy): "not a policy"},
 		}
 		var calls atomic.Int32
-		running := start(t, clientFor(t, fake), handleReturning(nil, &calls))
+		running := start(t, clientFor(t, fake), handleReturning(permanent, &calls))
 
 		waitFor(t, "the message to be acknowledged", func() bool { return len(fake.deleted()) == 1 })
 		running.stop(t)
@@ -716,7 +723,7 @@ func TestRedrivePolicyIsReadFromTheQueue(t *testing.T) {
 			attributes: redrivePolicy("1"),
 		}
 		var calls atomic.Int32
-		running := start(t, clientFor(t, fake), handleReturning(nil, &calls))
+		running := start(t, clientFor(t, fake), handleReturning(permanent, &calls))
 
 		waitFor(t, "the message to be acknowledged", func() bool { return len(fake.deleted()) == 1 })
 		running.stop(t)

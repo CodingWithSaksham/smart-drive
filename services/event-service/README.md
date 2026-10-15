@@ -44,8 +44,11 @@ for the storage and queue paths. `ROADMAP.md` tracks both.
 
 ## Routes
 
-All are behind `Authorization: Bearer <token>`, where the token is one auth-service issued. Routes are
-mounted under `/api/v1/events`.
+All are behind `Authorization: Bearer <token>`, where the token is one auth-service issued — the two
+probes excepted. The paths below are relative to `/api/events/v1`: the service serves this API under
+`/v1`, and Caddy publishes it under `/api/events`, stripping that prefix on the way through, so the
+same routes answer at `/v1/...` on the port itself. The two probes sit at the service's root and are
+published at `/api/events/healthz` and `/api/events/health`.
 
 | Method | Path | Who | What |
 |---|---|---|---|
@@ -73,7 +76,7 @@ to someone else is itself a disclosure.
 ### Requesting uploads
 
 ```jsonc
-// POST /api/v1/events/{eventID}/uploads
+// POST /api/events/v1/{eventID}/uploads
 {"photos": [
   {"size_bytes": 5242880},
   {"size_bytes": 4194304, "thumbnail_size_bytes": 81920}
@@ -98,7 +101,7 @@ is what lets one upload overwrite another photo's object.
 ### Polling for progress
 
 ```
-GET /api/v1/events/{eventID}/photos/stale?since=<RFC3339>&after=<photo_id>&limit=<n>
+GET /api/events/v1/{eventID}/photos/stale?since=<RFC3339>&after=<photo_id>&limit=<n>
 ```
 
 The cursor is a **pair** and both halves matter: a batch is inserted in one statement and every row
@@ -149,8 +152,15 @@ need.
 ## Tests
 
 ```bash
-cd services/event-service && go test ./... -race -count=1
+cd services/event-service && go test ./... -race -count=1 -p 1
 ```
+
+`-p 1` runs one package at a time, and with `DATABASE_URL` set it is not optional: `cmd/api` and
+`tests/integration` both open that database and both `AutoMigrate` it, so two packages starting
+together race on the same `CREATE` and the loser dies on `pg_type_typname_nsp_index` — intermittently,
+which is worse than slow. Without `DATABASE_URL` the integration tests skip and the flag only costs
+time. The compose test profile passes it; `make test-go SERVICE=event-service` runs on the host and
+does not, so add it there too when `DATABASE_URL` points at the compose database.
 
 Stdlib `testing` only — table-driven, with hand-written fakes that implement the `internal/interfaces`
 contracts. There is no mocking framework, and new tests should not add one.

@@ -3,6 +3,7 @@ package unit_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,17 @@ func stuckPhoto() models.Photo {
 
 func reconcileFixture(photos ...models.Photo) *applyFixture {
 	fixture := newApplyFixture()
+	fixture.photos.stale = photos
+	return fixture
+}
+
+// reconcileFixtureTicking is reconcileFixture with the sweeper's interval turned
+// down, so a test can watch ticks happen rather than wait minutes for one.
+func reconcileFixtureTicking(interval time.Duration, photos ...models.Photo) *applyFixture {
+	settings := eventsSettings()
+	settings.ReconcileInterval = interval
+
+	fixture := newApplyFixtureWith(settings)
 	fixture.photos.stale = photos
 	return fixture
 }
@@ -70,6 +82,12 @@ func TestReconcileRepublishesAPhotoLeftUnqueued(t *testing.T) {
 	// no later tick would run.
 	if !fixture.blobs.statHadDeadline {
 		t.Error("the sweeper's storage call carried no deadline, so one stall would end it for the life of the process")
+	}
+	// And the query that found the photo, for the same reason: the sweeper's own
+	// context is the process's, so a query that stops making progress would end
+	// the sweeper rather than one pass.
+	if !fixture.photos.staleHadDeadline {
+		t.Error("the sweeper's own query carried no deadline, so one stall would end it for the life of the process")
 	}
 }
 
@@ -182,20 +200,41 @@ func TestReconcileStopsWhenTheContextIsCancelled(t *testing.T) {
 //
 // It is stopped by the same context the server is, so a shutdown takes it with
 // it rather than leaving a ticker running against a closed database pool.
+//
+// The interval is turned down and the test waits for a pass to land first. At
+// the real interval the first tick is minutes away, so a sweeper that never
+// started and one that ignored its context both look exactly like a sweeper that
+// stopped: the test passed with the goroutine deleted, and it passed with the
+// ctx.Done arm deleted.
 func TestStartReconcilerStopsWhenItsContextIsCancelled(t *testing.T) {
-	fixture := reconcileFixture(stuckPhoto())
+	fixture := reconcileFixtureTicking(5*time.Millisecond, stuckPhoto())
+
+	// Counted on the publishing goroutine: reading the slice it appends to while
+	// it runs is a data race, and the race detector is right to say so.
+	var passes atomic.Int32
+	fixture.jobs.onPublish = func() { passes.Add(1) }
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	fixture.svc.StartReconciler(ctx)
 
-	// Nothing has been swept: the first tick is minutes away, and the point is
-	// that cancelling ends the goroutine rather than that it did work.
+	deadline := time.Now().Add(2 * time.Second)
+	for passes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if passes.Load() == 0 {
+		t.Fatal("the sweeper never ran a pass, so this test would not notice one that never stops")
+	}
+
 	cancel()
 
-	// Give it a moment to observe the cancellation and return.
-	time.Sleep(20 * time.Millisecond)
+	// Two windows rather than one sleep: a ticker still running at five
+	// milliseconds would add a pass to the second window every time.
+	time.Sleep(50 * time.Millisecond)
+	settled := passes.Load()
+	time.Sleep(50 * time.Millisecond)
 
-	if len(fixture.jobs.publish) != 0 {
-		t.Errorf("the sweeper ran before its first tick: %v", fixture.jobs.publish)
+	if got := passes.Load(); got != settled {
+		t.Errorf("the sweeper ran %d more passes after its context was cancelled", got-settled)
 	}
 }

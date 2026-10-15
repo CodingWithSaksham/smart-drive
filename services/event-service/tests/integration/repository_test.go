@@ -258,6 +258,44 @@ func TestEventRepositoryListsBothObjectsOfAPhoto(t *testing.T) {
 	}
 }
 
+// TestEventRepositoryListsAThumbnailNoRowRecords covers the object the delete
+// would otherwise leave behind.
+//
+// A client that uploads a thumbnail and abandons the batch leaves bytes in the
+// bucket with thumbnail_key still empty, and the key is derived rather than
+// stored — so the row names nothing, the listing is the last chance to find it,
+// and after the cascade there is no second one.
+func TestEventRepositoryListsAThumbnailNoRowRecords(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusPending, 1)
+	derived := "events/" + f.event.ID.String() + "/thumbnails/" + photos[0].ID.String() + ".jpg"
+
+	if got := photos[0].ThumbnailKey; got != "" {
+		t.Fatalf("the fixture recorded %q, so this test is not covering an unrecorded thumbnail", got)
+	}
+
+	refs, err := f.events.ListObjectKeys(ctx, f.event.ID)
+	if err != nil {
+		t.Fatalf("ListObjectKeys: %v", err)
+	}
+
+	found := map[string]bool{}
+	for _, ref := range refs {
+		found[ref.Key] = true
+	}
+	if !found[photos[0].ObjectKey] {
+		t.Errorf("listed %v, want the original %q", found, photos[0].ObjectKey)
+	}
+	if !found[derived] {
+		t.Errorf("listed %v, want the derived thumbnail %q: nothing else can name it once the rows are gone", found, derived)
+	}
+	if len(refs) != 2 {
+		t.Errorf("listed %d objects, want the original and its derived thumbnail: %+v", len(refs), refs)
+	}
+}
+
 func TestEventRepositoryDeleteCascades(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

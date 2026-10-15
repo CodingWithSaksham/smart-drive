@@ -25,21 +25,21 @@ cd services/auth-service && go test ./tests/unit -run TestLogin -race -count=1
 cd services/model && uv run pytest tests/test_config.py::TestConfigDefaults::test_default_kafka_brokers
 ```
 
-Python in the model service always runs through `uv` (`uv run ...`, deps in `services/model/pyproject.toml` + `uv.lock`; there is a `.venv` at `services/model/.venv`). Go builds through the workspace (`go.work`).
+Python in the model service always runs through `uv` (`uv run ...`, deps in `services/model/pyproject.toml` + `uv.lock`; there is a `.venv` at `services/model/.venv`). Go builds per module (`cd services/<service> && go test ./...`; each service owns its `go.mod`, and there is no `go.work` — it is gitignored).
 
-Compose extras: `docker compose --profile tools up -d` adds kafdrop (:9000) and pgadmin (:5050). Each service owns a self-contained `docker-compose.yml` with its deps inline — the Makefile chains them one at a time under the shared project name `smartdrive`; a single merged `-f` run breaks build contexts.
+Compose extras: `docker compose --profile tools up -d` adds pgadmin (:5050). Each service owns a self-contained `docker-compose.yml` with its deps inline — the Makefile chains them one at a time under the shared project name `smartdrive`; a single merged `-f` run breaks build contexts.
 
 Pre-commit runs ruff (lint+fix+format), commitizen, pytest unit-only (`-n 2`), and `docker compose config` lint.
 
 ## Architecture
 
-Polyglot monorepo: **Go 1.25 microservices** (workspace at `go.work`: auth-service, payment-service, anti-virus-service) + **Python services** (`services/model`, the CV gateway, and `services/face-recognition`, face registration and event-photo matching — both requires-python ≥3.11). `services/event-service` is a placeholder (compose file only — Caddy routes 502 until it ships).
+Polyglot monorepo: **Go 1.26 microservices** (`services/auth-service`, `services/event-service` — each its own module) + **Python services** (`services/face-recognition`, face registration and event-photo matching — requires-python ≥3.11). The Caddyfile routes `/api/model/*` to `model-gateway:8000`, which no service in this repository provides yet — those requests answer 502.
 
 ### Request flow
 
 Clients → **Caddy** (`caddy/Caddyfile`, host `api.smartdrive.app`, `tls internal`) → services by path prefix:
 
-- `/api/auth/*` → auth-service:8081 · `/api/events/*` -> events-service · `/api/model/*` → model-gateway:8000 · `/api/faces/*` → face-recognition's API (`api:8000`, two processes from one image)
+- `/api/auth/*` → auth-service:8081 · `/api/events/*` → event-service:8084 · `/api/model/*` → model-gateway:8000 · `/api/faces/*` → face-recognition's API (`api:8000`, two processes from one image)
 
 ### Go services
 

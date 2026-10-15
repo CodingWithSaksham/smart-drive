@@ -34,7 +34,7 @@ func testDB(t *testing.T) *gorm.DB {
 		t.Skip("DATABASE_URL is not set — these run under the compose test profile")
 	}
 
-	db, err := database.NewPostgresDB(dsn)
+	db, err := database.NewPostgresDB(context.Background(), dsn)
 	if err != nil {
 		t.Fatalf("open the test database: %v", err)
 	}

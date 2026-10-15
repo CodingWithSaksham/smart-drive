@@ -23,13 +23,28 @@ services:
       event-service-localstack: { condition: service_healthy }
     ports:
       - "8084:8084"
+    # The file .env.example tells a developer to copy here. Without this the file
+    # is still read for ${POSTGRES_PASSWORD} interpolation but nothing in it ever
+    # reaches the container, so FRONTEND_URL silently keeps its built-in default —
+    # and a browser is refused by CORS for the default origin while the
+    # developer's own setting sits unread on disk. Not required: CI runs this
+    # stack with no .env at all.
+    #
+    # Anything an entry in `environment` below also names is not carried by this
+    # file: compose resolves those last, so a fixed value there would win over the
+    # developer's in silence. The tunables below are therefore interpolated with
+    # their defaults, and only the topology — service names, ports, bucket,
+    # credentials — is pinned, because those are what make this stack a stack.
+    env_file:
+      - path: .env
+        required: false
     environment:
       <<: *go-env
       SERVICE_NAME: event-service
       PORT: "8084"
       REDIS_URL: redis://redis:6379
       JWKS_REDIS_KEY: auth:jwks
-      JWKS_REFRESH_INTERVAL: 15m
+      JWKS_REFRESH_INTERVAL: "${JWKS_REFRESH_INTERVAL:-15m}"
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
       # Object storage. LocalStack stands in for Backblaze B2, and the AWS_*
       # pair is what the SDK's credential chain falls back to when B2_* is unset.
@@ -38,15 +53,18 @@ services:
       B2_BUCKET: smartdrive-event-photos
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
-      MAX_IMAGE_SIZE_MB: "20"
-      UPLOAD_URL_TTL: 15m
-      MAX_UPLOAD_BATCH: "100"
-      SQS_REGION: us-east-1
-      SQS_ENDPOINT_URL: http://event-service-localstack:4566
+      MAX_IMAGE_SIZE_MB: "${MAX_IMAGE_SIZE_MB:-20}"
+      UPLOAD_URL_TTL: "${UPLOAD_URL_TTL:-15m}"
+      MAX_UPLOAD_BATCH: "${MAX_UPLOAD_BATCH:-100}"
+      SQS_REGION: "${SQS_REGION:-us-east-1}"
+      SQS_ENDPOINT_URL: "${SQS_ENDPOINT_URL:-http://event-service-localstack:4566}"
+      # Pinned rather than interpolated: these name this stack's own queue
+      # emulator, and a value from a developer's shell would send the service
+      # looking for queues that are not in this project.
       SQS_JOB_QUEUE_URL: http://event-service-localstack:4566/000000000000/job-queue
       SQS_RESULTS_QUEUE_URL: http://event-service-localstack:4566/000000000000/results-queue
-      SQS_WAIT_TIME_SECONDS: "20"
-      SQS_VISIBILITY_TIMEOUT: 60s
+      SQS_WAIT_TIME_SECONDS: "${SQS_WAIT_TIME_SECONDS:-20}"
+      SQS_VISIBILITY_TIMEOUT: "${SQS_VISIBILITY_TIMEOUT:-60s}"
 
   # Full suite: unit plus anything that can reach the stack below. `make test`
   # runs the same thing without a container.

@@ -201,7 +201,7 @@ func mapClaims(overrides map[string]any) jwt.MapClaims {
 func newTestApp(store interfaces.KeyStore) *fiber.App {
 	app := fiber.New()
 
-	api := app.Group("/api/v1/events")
+	api := app.Group("/v1")
 	api.Use(middleware.JWT(store))
 	api.Get("/", func(c fiber.Ctx) error {
 		userID, _ := c.Locals("user_id").(string)
@@ -217,7 +217,7 @@ func newTestApp(store interfaces.KeyStore) *fiber.App {
 func get(t *testing.T, app *fiber.App, authorization string) (int, map[string]any) {
 	t.Helper()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/events/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/", nil)
 	if authorization != "" {
 		req.Header.Set(fiber.HeaderAuthorization, authorization)
 	}
