@@ -22,6 +22,14 @@ type HealthProbes struct {
 	Redis    func(ctx context.Context) error
 }
 
+// missingProbe is the failure a dependency with no check reports. The type is
+// what the readiness log renders — %T, never the text — and it says the handler
+// was assembled without a check for this dependency, which the operator has to
+// tell apart from the dependency having refused us.
+type missingProbe string
+
+func (e missingProbe) Error() string { return "no " + string(e) + " check is configured" }
+
 /*
 PostgresProbe checks the connection pool answers, within pingTimeout.
 
@@ -121,8 +129,12 @@ GET /health
 
 It reports whether everything a request needs can be used right now and answers
 503 when any of it cannot, so a load balancer stops sending traffic here instead
-of sending it to a replica that will fail it. /health is routed to this same
-handler as an alias for clients that already poll it.
+of sending it to a replica that will fail it. A dependency with no check at all
+counts as one that cannot be used: HealthProbes is a plain struct, so describing
+one dependency and forgetting the other compiles, and the question this route
+answers is whether every dependency is usable — not whether anyone remembered to
+configure it. /health is routed to this same handler as an alias for clients that
+already poll it.
 
 The body names no dependency and carries no error: this route is unauthenticated,
 so it would tell an anonymous caller which stores this service keeps and where
@@ -132,15 +144,21 @@ logged for the operator instead, by name and by type, never by its text.
 Returns:
 
 	200: every dependency answered.
-	503: at least one did not.
+	503: at least one did not, or was never given a check.
 */
 func (h *HealthHandler) Check(c fiber.Ctx) error {
 	c.Set(fiber.HeaderCacheControl, "no-store")
 
+	if h.probes.Database == nil {
+		return h.unreachable(c, "database", missingProbe("database"))
+	}
 	if err := h.probes.Database(c.Context()); err != nil {
 		return h.unreachable(c, "database", err)
 	}
 
+	if h.probes.Redis == nil {
+		return h.unreachable(c, "redis", missingProbe("redis"))
+	}
 	if err := h.probes.Redis(c.Context()); err != nil {
 		return h.unreachable(c, "redis", err)
 	}

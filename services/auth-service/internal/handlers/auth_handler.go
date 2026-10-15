@@ -73,6 +73,21 @@ func (h *AuthHandler) evictUser(ctx context.Context, userID string) {
 	h.cache.Del(ctx, userCachePrefix+userID)
 }
 
+// internalError answers an error this service cannot put at the caller's door:
+// a store that did not answer, a token that could not be minted, a hash that
+// could not be computed.
+//
+// The body carries a constant and never the error's own text. A service error
+// wraps whatever failed underneath it, and what fails underneath is a driver —
+// whose message is built from the connection config and names the host, the
+// port, and sometimes the user and the password. Every route here answers an
+// unauthenticated caller, so the text would hand a stranger the address of a
+// store this service owns; the 500 is the caller's whole answer, and /ready
+// renders the same failure for the operator by type and never by text.
+func internalError(c fiber.Ctx) error {
+	return utils.InternalError(c, "Internal Server Error")
+}
+
 /*
 Register handles new user sign-up (email + password). Sends an OTP for verification.
 
@@ -102,7 +117,7 @@ func (h *AuthHandler) Register(c fiber.Ctx) error {
 		if err.Error() == "email already registered" {
 			return utils.ErrorResponse(c, fiber.StatusConflict, "email_exists", err.Error())
 		}
-		return utils.InternalError(c, err.Error())
+		return internalError(c)
 	}
 
 	return utils.SuccessResponse(c, fiber.StatusOK, fiber.Map{
@@ -144,7 +159,7 @@ func (h *AuthHandler) VerifyOTP(c fiber.Ctx) error {
 		case "too many failed attempts, please request a new OTP":
 			return utils.ErrorResponse(c, fiber.StatusTooManyRequests, "too_many_attempts", err.Error())
 		}
-		return utils.InternalError(c, err.Error())
+		return internalError(c)
 	}
 
 	// Prime the cache so the first GET /me after verification hits Redis, not Postgres.
@@ -185,7 +200,7 @@ func (h *AuthHandler) ResendOTP(c fiber.Ctx) error {
 		case "email already verified":
 			return utils.ErrorResponse(c, fiber.StatusBadRequest, "already_verified", err.Error())
 		}
-		return utils.InternalError(c, err.Error())
+		return internalError(c)
 	}
 
 	return utils.SuccessResponse(c, fiber.StatusOK, fiber.Map{
@@ -227,7 +242,7 @@ func (h *AuthHandler) Login(c fiber.Ctx) error {
 		case "email not verified, please verify your email first":
 			return utils.ErrorResponse(c, fiber.StatusForbidden, "email_not_verified", err.Error())
 		}
-		return utils.InternalError(c, err.Error())
+		return internalError(c)
 	}
 
 	// Prime the cache so the first GET /me after login hits Redis, not Postgres.
@@ -258,7 +273,19 @@ func (h *AuthHandler) RefreshToken(c fiber.Ctx) error {
 
 	authResp, err := h.authService.RefreshToken(c.Context(), req.RefreshToken)
 	if err != nil {
-		return utils.UnauthorizedError(c, err.Error())
+		// The refusals the service produces for a token it will not exchange are
+		// the caller's own credential being bad, and they are named here. What
+		// is left is a lookup or a store that failed underneath, and reporting
+		// that as a 401 sends the client to re-authenticate against the thing
+		// that is already broken — so it falls through to the internal error,
+		// where an unrecognized failure lands rather than being attributed to
+		// the caller by default.
+		switch err.Error() {
+		case "invalid refresh token", "invalid token type", "refresh token not found",
+			"refresh token expired", "invalid user ID in token", "user not found":
+			return utils.UnauthorizedError(c, err.Error())
+		}
+		return internalError(c)
 	}
 
 	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
@@ -292,7 +319,7 @@ func (h *AuthHandler) Logout(c fiber.Ctx) error {
 		if errors.Is(err, service.ErrRefreshTokenAlreadyRevoked) {
 			return utils.UnauthorizedError(c, "refresh token already revoked")
 		}
-		return utils.InternalError(c, err.Error())
+		return internalError(c)
 	}
 
 	// uuid.Nil is the service saying the token was revoked but named no user to

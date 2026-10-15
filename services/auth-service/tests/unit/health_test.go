@@ -233,6 +233,47 @@ func TestReadinessIs503WhenBothAreDown(t *testing.T) {
 	assertProbe(t, "/ready", callProbe(t, healthApp(h), "/ready"), http.StatusServiceUnavailable, "unavailable")
 }
 
+// TestReadinessIs503WhenAProbeIsMissing covers the assembly mistake HealthProbes
+// invites: it is a bare struct of two funcs, so describing one dependency and
+// forgetting the other compiles, and a nil func is not a check that answers
+// "fine" — it is no check at all, on the route whose whole answer is whether
+// every dependency can be used right now.
+//
+// The alternative is what a nil call does instead: it panics, and the process
+// answers 500 on /ready while /healthz keeps telling the orchestrator it is
+// alive. A load balancer reads the 500 as this replica being broken in some way
+// it cannot act on, and the verdict it needs — do not send traffic here — is
+// exactly the 503 it did not get.
+//
+// Breaks if: the nil checks in Check are removed, or a missing probe is treated
+// as an answering one.
+func TestReadinessIs503WhenAProbeIsMissing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		probes handlers.HealthProbes
+	}{
+		{"the database was never given a check", handlers.HealthProbes{Redis: answering()}},
+		{"redis was never given a check", handlers.HealthProbes{Database: answering()}},
+		{"neither was given a check", handlers.HealthProbes{}},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			app := healthApp(handlers.NewHealthHandler(serviceName, tc.probes))
+
+			// Both paths, because /health is the alias existing clients poll and
+			// it is the same handler: a verdict that differed here would be the
+			// drift TestHealthRepeatsTheReadinessVerdict exists to catch, on the
+			// one input that has no responses to compare against.
+			assertProbe(t, "/ready", callProbe(t, app, "/ready"), http.StatusServiceUnavailable, "unavailable")
+			assertProbe(t, "/health", callProbe(t, app, "/health"), http.StatusServiceUnavailable, "unavailable")
+		})
+	}
+}
+
 func TestReadinessProbesAgainOnEveryRequest(t *testing.T) {
 	t.Parallel()
 
