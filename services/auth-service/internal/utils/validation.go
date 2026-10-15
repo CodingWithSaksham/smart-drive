@@ -6,7 +6,12 @@ import (
 	"regexp"
 )
 
-var emailRegex = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
+var (
+	emailRegex = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
+	// Package-level like emailRegex: this one guards every verify-otp call, so
+	// compiling it per call is work the caller pays on each login.
+	otpRegex = regexp.MustCompile(`^\d{6}$`)
+)
 
 // InvalidInputError is a refusal of the caller's own input: an unparseable
 // email, a password outside the accepted length, a code that is not six digits.
@@ -101,7 +106,6 @@ func ValidateOTP(otp string) error {
 	if len(otp) != 6 {
 		return InvalidInputError("OTP must be 6 digits")
 	}
-	otpRegex := regexp.MustCompile(`^\d{6}$`)
 	if !otpRegex.MatchString(otp) {
 		return InvalidInputError("OTP must contain only digits")
 	}
