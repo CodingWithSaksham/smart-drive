@@ -434,8 +434,8 @@ make test-go SERVICE=auth-service
 Without a `SERVICE` the target walks every service and two directories that no longer exist, so pass
 one. On the host nothing supplies the two variables the integration tests need, and what happens when
 they are unset is not the same in every file: `tests/integration/auth_flow_test.go` **fails rather than
-skips** (`startPostgres` returns the error, `newTestEnv` turns it into `t.Fatalf`, `:163`), while both
-tests in `tests/integration/health_test.go` skip (`t.Skip`, `:31` and `:125`). Export a
+skips** (`startPostgres` returns the error, `newTestEnvTrusting` turns it into `t.Fatalf`, `:181`),
+while both tests in `tests/integration/health_test.go` skip (`t.Skip`, `:31` and `:125`). Export a
 pair that can reach a Postgres and a Redis, or add `-short` to run what needs neither.
 
 Stdlib `testing` for the assertions, with `testify` mocks of the `internal/interfaces` contracts for the

@@ -122,7 +122,7 @@ func TestDeleteExpired(t *testing.T) {
 
 // TestFindByIDUnknownUser pins the sentinel the middleware keys its 401 on.
 // RequireAuth turns ErrUserNotFound into "User not found" and any other error
-// into the same 401 — so what is asserted here is not the 401 but that the
+// into a 503 — so what is asserted here is not the 401 but that the
 // repository reports absence as absence rather than as an infrastructure
 // failure.
 func TestFindByIDUnknownUser(t *testing.T) {
