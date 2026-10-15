@@ -332,8 +332,8 @@ the route and the status are, which is what an operator gets.
   seconds** (`clockLeeway`, `internal/middleware/jwt.go`), **the Python verifier allows none**
   (`services/face-recognition/auth/jwks.py` calls `jwt.decode` without a `leeway`), and so does this
   service — a token expiring in flight is refused by two of the three verifiers and accepted by one.
-- **Compose sets six variables nothing reads.** `JWT_SECRET`, `ENVIRONMENT`, `LOG_LEVEL`, `JWKS_URL`,
-  `OTEL_ENDPOINT` and `SERVICE_NAME` are in the service's `environment:` block — the first four in the
+- **Compose sets six variables nothing reads.** `ENVIRONMENT`, `LOG_LEVEL`, `JWKS_URL`, `OTEL_ENDPOINT`,
+  `SERVICE_NAME` and `JWT_SECRET` are in the service's `environment:` block — the first four in the
   `x-go-env` anchor (`services/auth-service/docker-compose.yml:5-9`), the last two beside `PORT` and the
   stores (`:40`, `:44`) — and `config.Load()` reads none of them.
   `ENVIRONMENT` is a sibling of the real `ENV`, which is the one that reaches the code; `JWKS_URL` is a
