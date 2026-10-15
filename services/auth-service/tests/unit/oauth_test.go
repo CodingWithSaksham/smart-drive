@@ -215,6 +215,26 @@ func TestGoogleAuthStart(t *testing.T) {
 		}
 	})
 
+	// The state is compared, never parsed, so its format is free — but it leaves
+	// in a Set-Cookie value and comes back as a query parameter, and base64
+	// padding is an "=" that has to be escaped on the way out and can be lost on
+	// the way back. 32 random bytes in unpadded base64url is exactly 43
+	// characters; a padded encoding of the same bytes would be 44 and end in "=".
+	// Pinning the length and the charset is what keeps a weaker generator from
+	// slipping back in unnoticed.
+	t.Run("the state is 32 random bytes of unpadded URL-safe base64", func(t *testing.T) {
+		t.Parallel()
+
+		h, _ := newHandler("test")
+		resp := do(t, newApp(http.MethodGet, "/google", h.GoogleAuth), getReq("/google"))
+
+		state := stateCookie(t, resp).Value
+		assert.Len(t, state, 43, "32 random bytes base64url-encode to 43 characters while unpadded")
+		assert.NotContains(t, state, "=", "padding in the state is an escape it should not need")
+		assert.Regexp(t, `^[A-Za-z0-9_-]+$`, state,
+			"the state travels in a cookie and a URL, so every character must be URL-safe")
+	})
+
 	// Secure keeps the state cookie off any plain-HTTP leg of the flow, where
 	// the same control it protects would otherwise travel in the clear.
 	t.Run("the state cookie is Secure in production and not before", func(t *testing.T) {

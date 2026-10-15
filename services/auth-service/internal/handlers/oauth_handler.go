@@ -1,8 +1,6 @@
 package handlers
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"net/url"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
@@ -59,7 +57,14 @@ Returns:
 	303: Redirect to Google's authorization page with CSRF state cookie set.
 */
 func (h *OAuthHandler) GoogleAuth(c fiber.Ctx) error {
-	state := generateState()
+	// Google echoes this back and the callback only proceeds when the echo
+	// matches the cookie. A state that came from a failed or short read is a
+	// CSRF control that is not there, so the flow stops here instead of
+	// continuing with a weaker one.
+	state, err := utils.GenerateSecureToken()
+	if err != nil {
+		return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/error?reason=oauth_failed")
+	}
 
 	c.Cookie(&fiber.Cookie{
 		Name:     "oauth_state",
@@ -177,10 +182,4 @@ func (h *OAuthHandler) GoogleExchange(c fiber.Ctx) error {
 	})
 
 	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
-}
-
-func generateState() string {
-	b := make([]byte, 32)
-	rand.Read(b)
-	return base64.URLEncoding.EncodeToString(b)
 }
