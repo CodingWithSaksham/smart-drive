@@ -26,9 +26,12 @@ type User struct {
 	// value outside the two roles is a typo in an operator's statement, and the
 	// database is the only place that can refuse it before it becomes a role
 	// every service has to interpret.
-	Role          string    `json:"role"                     gorm:"type:varchar(16);not null;default:user;check:role IN ('user','admin')"`
-	OAuthProvider *string   `json:"oauth_provider,omitempty" gorm:"type:varchar(50)"`
-	OAuthID       *string   `json:"oauth_id,omitempty"       gorm:"type:varchar(255)"`
+	Role string `json:"role"                     gorm:"type:varchar(16);not null;default:user;check:role IN ('user','admin')"`
+	// The names are pinned because GORM's naming strategy would split
+	// OAuthProvider into o_auth_provider — a name the JSON contract, the
+	// repository lookup and every reader of the table disagree with.
+	OAuthProvider *string   `json:"oauth_provider,omitempty" gorm:"column:oauth_provider;type:varchar(50)"`
+	OAuthID       *string   `json:"oauth_id,omitempty"       gorm:"column:oauth_id;type:varchar(255)"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }

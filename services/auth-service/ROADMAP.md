@@ -279,13 +279,15 @@ again.
 ### A fixed defect, recorded because the fix has no other trace
 
 **Google sign-in was 500ing on any real database, and this branch fixed it.** `FindByOAuth` queried
-`oauth_provider`/`oauth_id` while `AutoMigrate` derives `o_auth_provider`/`o_auth_id` from the model's
+`oauth_provider`/`oauth_id` while `AutoMigrate` derived `o_auth_provider`/`o_auth_id` from the model's
 field names, so the first call `GoogleOAuthLogin` makes raised `SQLSTATE 42703 column
-"oauth_provider" does not exist` (`internal/repository/user_repository.go:108`). The query is what
-changed, not the schema: adding `column:` tags would have made `AutoMigrate` add a second pair of
-columns beside the existing ones and orphan every Google identity already stored. It is written down
-here because the defect predates this branch and nothing else records it — a reader of `main` would
-never know the OAuth path was broken.
+"oauth_provider" does not exist`. Both ends name those columns explicitly now: `models.User` pins them
+with `column:` tags (`internal/models/user.go:33-34`), so `AutoMigrate` creates `oauth_provider` and
+`oauth_id`, and the lookup queries them (`internal/repository/user_repository.go:107`). The first fix
+corrected only the query, to avoid orphaning the identities in an already-migrated table; the service
+has never been deployed, so there was no such table, and the schema was corrected too. It is written
+down here because the defect predates this branch and nothing else records it — a reader of `main`
+would never know the OAuth path was broken.
 
 ### The deviations
 

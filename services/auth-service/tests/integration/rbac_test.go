@@ -146,8 +146,8 @@ func withLegacyUsersTable(t *testing.T, env *testEnv, email string) {
 			email text NOT NULL,
 			password_hash text,
 			email_verified boolean DEFAULT false,
-			o_auth_provider varchar(50),
-			o_auth_id varchar(255),
+			oauth_provider varchar(50),
+			oauth_id varchar(255),
 			created_at timestamptz,
 			updated_at timestamptz
 		)`).Error

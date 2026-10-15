@@ -101,11 +101,10 @@ Returns:
 */
 func (r *UserRepository) FindByOAuth(provider, oauthID string) (*models.User, error) {
 	var user models.User
-	// The column names are the ones AutoMigrate derives from the model's field
-	// names, not the ones the JSON tags carry: OAuthProvider/OAuthID become
-	// o_auth_provider/o_auth_id under GORM's naming strategy. Naming them
-	// anything else finds no column and no account.
-	err := r.db.Where("o_auth_provider = ? AND o_auth_id = ?", provider, oauthID).First(&user).Error
+	// These are the names models.User pins its columns to. Naming anything else
+	// — including what GORM's naming strategy would have derived — finds no
+	// column and no account.
+	err := r.db.Where("oauth_provider = ? AND oauth_id = ?", provider, oauthID).First(&user).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrUserNotFound
 	}
