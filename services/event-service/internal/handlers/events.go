@@ -100,9 +100,12 @@ type changedPhotosResponse struct {
 	NextSince time.Time `json:"next_since"`
 }
 
-// Create handles POST / — an admin creates an event and becomes its owner.
-// TODO: Check if the user is actually an admin before creating the event
-// This can be done either by asking auth microservice via gRPC or REST or just encoding the data in the JWT
+// Create handles POST / — an administrator creates an event and becomes its
+// owner.
+//
+// This reaches for the caller's id to record it as the owner, not to decide
+// anything: the route carries RequireAdmin, so anybody who gets this far is an
+// administrator already, and the handler holds no rule of its own about that.
 func (h *EventHandler) Create(c fiber.Ctx) error {
 	caller, err := callerID(c)
 	if err != nil {
@@ -122,9 +125,11 @@ func (h *EventHandler) Create(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusCreated, event)
 }
 
-// List handles GET / — every event, newest first, one page at a time.
+// List handles GET / — events newest first, one page at a time, narrowed to the
+// ones this caller may see.
 func (h *EventHandler) List(c fiber.Ctx) error {
-	if _, err := callerID(c); err != nil {
+	caller, err := callerFrom(c)
+	if err != nil {
 		return mapServiceError(c, err)
 	}
 
@@ -133,7 +138,7 @@ func (h *EventHandler) List(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	events, total, err := h.events.List(c.Context(), page)
+	events, total, err := h.events.List(c.Context(), caller, page)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -141,9 +146,10 @@ func (h *EventHandler) List(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusOK, eventListResponse{Events: events, Total: total})
 }
 
-// Get handles GET /:eventID — any authenticated caller may read an event.
+// Get handles GET /:eventID — an event this caller may see.
 func (h *EventHandler) Get(c fiber.Ctx) error {
-	if _, err := callerID(c); err != nil {
+	caller, err := callerFrom(c)
+	if err != nil {
 		return mapServiceError(c, err)
 	}
 
@@ -152,7 +158,7 @@ func (h *EventHandler) Get(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	event, err := h.events.Get(c.Context(), eventID)
+	event, err := h.events.Get(c.Context(), eventID, caller)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -160,33 +166,29 @@ func (h *EventHandler) Get(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusOK, event)
 }
 
-// Delete handles DELETE /:eventID — the owner removes the event and its objects.
+// Delete handles DELETE /:eventID — an administrator removes the event and its
+// objects.
+//
+// No caller is read: the route carries RequireAdmin, and the service holds no
+// rule about who may delete. The id is the only thing this needs.
 func (h *EventHandler) Delete(c fiber.Ctx) error {
-	caller, err := callerID(c)
-	if err != nil {
-		return mapServiceError(c, err)
-	}
-
 	eventID, err := pathID(c, "eventID")
 	if err != nil {
 		return mapServiceError(c, err)
 	}
 
-	if err := h.events.DeleteEvent(c.Context(), eventID, caller); err != nil {
+	if err := h.events.DeleteEvent(c.Context(), eventID); err != nil {
 		return mapServiceError(c, err)
 	}
 
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
-// RequestUploads handles POST /:eventID/uploads — the owner asks for one
-// presigned upload per photo it is about to send.
+// RequestUploads handles POST /:eventID/uploads — one presigned upload per photo
+// the caller is about to send to any event.
+//
+// Administrator, by the route's RequireAdmin. No caller is read.
 func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
-	caller, err := callerID(c)
-	if err != nil {
-		return mapServiceError(c, err)
-	}
-
 	eventID, err := pathID(c, "eventID")
 	if err != nil {
 		return mapServiceError(c, err)
@@ -205,7 +207,7 @@ func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
 		})
 	}
 
-	batch, err := h.events.RequestUploads(c.Context(), eventID, caller, sizes)
+	batch, err := h.events.RequestUploads(c.Context(), eventID, sizes)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -213,14 +215,9 @@ func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusCreated, batch)
 }
 
-// CompleteUpload handles POST /:eventID/photos/:photoID/complete — the owner
-// confirms an object landed, and it passes the format gate.
+// CompleteUpload handles POST /:eventID/photos/:photoID/complete — an
+// administrator confirms an object landed, and that it passes the format gate.
 func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
-	caller, err := callerID(c)
-	if err != nil {
-		return mapServiceError(c, err)
-	}
-
 	eventID, err := pathID(c, "eventID")
 	if err != nil {
 		return mapServiceError(c, err)
@@ -231,7 +228,7 @@ func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	photo, err := h.events.CompleteUpload(c.Context(), eventID, photoID, caller)
+	photo, err := h.events.CompleteUpload(c.Context(), eventID, photoID)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -239,10 +236,10 @@ func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusOK, photo)
 }
 
-// ListPhotos handles GET /:eventID/photos — any authenticated caller may see an
-// event's photos, and only their own when they ask for mine.
+// ListPhotos handles GET /:eventID/photos — the photos of an event this caller
+// may see.
 func (h *EventHandler) ListPhotos(c fiber.Ctx) error {
-	caller, err := callerID(c)
+	caller, err := callerFrom(c)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -257,10 +254,10 @@ func (h *EventHandler) ListPhotos(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	// Only an explicit "true" narrows the listing. Anything else means the whole
-	// event, because the failure modes are not symmetric: a filter applied by
-	// accident hides photos a viewer expects, while a filter missed by accident
-	// shows photos the viewer is in but nobody else's.
+	// Only an explicit "true" asks for the caller's own photos. It is a narrowing
+	// the client requests, not one it can decline: for an ordinary user the
+	// service scopes the listing to their own photos whatever this says, because
+	// the alternative to that scope is every photo anybody uploaded.
 	mine := c.Query("mine") == "true"
 
 	photos, total, err := h.events.ListPhotos(c.Context(), eventID, caller, mine, page)
@@ -273,11 +270,11 @@ func (h *EventHandler) ListPhotos(c fiber.Ctx) error {
 
 // StalePhotos handles GET /:eventID/photos/stale — the photos of an event whose
 // row changed after ?since, which is what a client polls while uploading.
+//
+// An administrator's route despite being a read, because the activity it reports
+// on is: only an administrator uploads, so only an administrator has progress to
+// poll for. No caller is read.
 func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
-	if _, err := callerID(c); err != nil {
-		return mapServiceError(c, err)
-	}
-
 	eventID, err := pathID(c, "eventID")
 	if err != nil {
 		return mapServiceError(c, err)
@@ -361,6 +358,32 @@ func afterQuery(c fiber.Ctx) (uuid.UUID, error) {
 // user may view an event" is a requirement, and this is where it is enforced —
 // a read route that skipped the check would answer 200 to a request whose
 // middleware never ran, which is the difference between signed-in and public.
+// callerFrom reads everything the reads are scoped by: the user the JWT
+// middleware identified, and the role it decided.
+//
+// The two are read together because a read needs both and neither alone is
+// enough — the id says whose photos to look for, the role says whether to look
+// for anyone's. callerID stays underneath it for the routes that want only the
+// id, and keeps its contract: a missing or unparseable id is an error rather
+// than a zero UUID, so a caller cannot be invented by omission.
+//
+// is_admin is read as a plain bool with the failure ignored, and that is the
+// fail-closed choice. Every request behind the verifier carries the local, so
+// the ignored failure is unreachable in practice — and if it ever were reached,
+// the answer is "ordinary user", which scopes a read to the caller's own photos.
+// RequireAdmin is what turns a missing role into a refusal, on the routes that
+// need one; a read route is not behind it, and treating the absence as an error
+// here would fail every read an ordinary user makes.
+func callerFrom(c fiber.Ctx) (service.Caller, error) {
+	id, err := callerID(c)
+	if err != nil {
+		return service.Caller{}, err
+	}
+
+	admin, _ := c.Locals("is_admin").(bool)
+	return service.Caller{ID: id, Admin: admin}, nil
+}
+
 func callerID(c fiber.Ctx) (uuid.UUID, error) {
 	value, ok := c.Locals("user_id").(string)
 	if !ok || value == "" {
@@ -437,12 +460,12 @@ func mapServiceError(c fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrEventExists):
 		return utils.ConflictError(c, "event_exists", "an event with that name already exists")
 
-	// A caller who does not own an event is answered exactly as one who named an
-	// event that does not exist. The disclosure is the whole reason this is a
-	// 404 and not a 403: confirming that an event exists but belongs to somebody
-	// else tells the caller that an event of that id is real, and that is a fact
-	// about another admin's work.
-	case errors.Is(err, service.ErrNotOwner), errors.Is(err, service.ErrEventNotFound):
+	// One answer for both halves of the same fact: there is no event here for
+	// you. The service reports an event that does not exist and one the caller
+	// may not see with the same sentinel, so a client cannot tell them apart —
+	// and the reason it must not is that confirming "that event exists, you just
+	// cannot look at it" is itself a fact about somebody else's work.
+	case errors.Is(err, service.ErrEventNotFound):
 		return utils.NotFoundError(c, "event_not_found")
 
 	// One value, not two: the service re-exports the repository's sentinel, so

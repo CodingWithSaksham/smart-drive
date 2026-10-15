@@ -104,7 +104,7 @@ func TestEventRepositoryRoundTrip(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 
-	found, err := f.events.FindByID(ctx, f.event.ID)
+	found, err := f.events.FindByID(ctx, f.event.ID, nil)
 	if err != nil {
 		t.Fatalf("FindByID: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestEventRepositoryRoundTrip(t *testing.T) {
 	}
 
 	t.Run("a missing event is not found", func(t *testing.T) {
-		if _, err := f.events.FindByID(ctx, uuid.New()); !errors.Is(err, interfaces.ErrEventNotFound) {
+		if _, err := f.events.FindByID(ctx, uuid.New(), nil); !errors.Is(err, interfaces.ErrEventNotFound) {
 			t.Errorf("err = %v, want ErrEventNotFound", err)
 		}
 	})
@@ -129,7 +129,7 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("no photos is zero", func(t *testing.T) {
-		found, err := f.events.FindByID(ctx, f.event.ID)
+		found, err := f.events.FindByID(ctx, f.event.ID, nil)
 		if err != nil {
 			t.Fatalf("FindByID: %v", err)
 		}
@@ -141,7 +141,7 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 	f.photo(t, models.PhotoStatusPending, 3)
 
 	t.Run("the count is the photos that exist", func(t *testing.T) {
-		found, err := f.events.FindByID(ctx, f.event.ID)
+		found, err := f.events.FindByID(ctx, f.event.ID, nil)
 		if err != nil {
 			t.Fatalf("FindByID: %v", err)
 		}
@@ -151,7 +151,7 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 	})
 
 	t.Run("the listing carries it too", func(t *testing.T) {
-		events, err := f.events.List(ctx, 100, 0)
+		events, err := f.events.List(ctx, 100, 0, nil)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -178,7 +178,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		}
 	})
 
-	first, err := f.events.List(ctx, 1, 0)
+	first, err := f.events.List(ctx, 1, 0, nil)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -186,7 +186,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		t.Fatalf("a limit of one returned %d rows", len(first))
 	}
 
-	second, err := f.events.List(ctx, 1, 1)
+	second, err := f.events.List(ctx, 1, 1, nil)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		t.Error("the second page repeated the first page's row")
 	}
 
-	total, err := f.events.Count(ctx)
+	total, err := f.events.Count(ctx, nil)
 	if err != nil {
 		t.Fatalf("Count: %v", err)
 	}
@@ -203,25 +203,97 @@ func TestEventRepositoryListPages(t *testing.T) {
 	}
 }
 
-func TestEventRepositoryOwnership(t *testing.T) {
+// TestEventRepositoryVisibility is the query the two roles turn on: an ordinary
+// user is shown the events they appear in, and an administrator — who passes no
+// filter at all — sees the catalogue.
+//
+// It belongs here rather than above a fake, because the filter is an EXISTS over
+// photo_faces folded into a paging query and an EXISTS is exactly what a fake
+// cannot check: a fake can report the argument it was handed, and nothing more,
+// so a clause that named the wrong column would satisfy every test above this
+// tier while filtering nothing.
+func TestEventRepositoryVisibility(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 
-	owns, err := f.events.OwnsEvent(ctx, f.event.ID, f.owner)
-	if err != nil {
-		t.Fatalf("OwnsEvent: %v", err)
+	// A second event, so "filtered out" has something to leave out that is not
+	// merely a row nobody created.
+	other := &models.Event{ID: uuid.New(), OwnerID: uuid.New(), Name: "repo-test-" + uuid.New().String()}
+	if err := f.events.Create(ctx, other); err != nil {
+		t.Fatalf("create the second event: %v", err)
 	}
-	if !owns {
-		t.Error("the owner was not recognised as owning the event")
+	t.Cleanup(func() {
+		if err := f.db.Exec("DELETE FROM events WHERE id = ?", other.ID).Error; err != nil {
+			t.Errorf("clean up the second event: %v", err)
+		}
+	})
+
+	appears := uuid.New()
+	absent := uuid.New()
+
+	photos := f.photo(t, models.PhotoStatusCompleted, 1)
+	if err := f.faces.ReplaceMatches(ctx, photos[0].ID, f.event.ID, []models.Match{
+		{UserID: appears, Distance: 0.1},
+	}); err != nil {
+		t.Fatalf("record a match: %v", err)
 	}
 
-	owns, err = f.events.OwnsEvent(ctx, f.event.ID, uuid.New())
-	if err != nil {
-		t.Fatalf("OwnsEvent: %v", err)
-	}
-	if owns {
-		t.Error("a stranger was recognised as owning the event")
-	}
+	t.Run("no filter reads an event the reader is not in", func(t *testing.T) {
+		found, err := f.events.FindByID(ctx, f.event.ID, nil)
+		if err != nil {
+			t.Fatalf("FindByID with no filter: %v", err)
+		}
+		if found.ID != f.event.ID {
+			t.Errorf("read event %s, want %s", found.ID, f.event.ID)
+		}
+	})
+
+	t.Run("a user the event holds a match for reads it", func(t *testing.T) {
+		if _, err := f.events.FindByID(ctx, f.event.ID, &appears); err != nil {
+			t.Errorf("FindByID for a user matched in the event: %v", err)
+		}
+	})
+
+	t.Run("a user it does not match gets the same answer as a missing event", func(t *testing.T) {
+		_, err := f.events.FindByID(ctx, f.event.ID, &absent)
+		// The identity matters as much as the refusal: a distinct sentinel here
+		// would be a second answer a client could tell from "no such event", and
+		// the two must be indistinguishable.
+		if !errors.Is(err, interfaces.ErrEventNotFound) {
+			t.Errorf("err = %v, want ErrEventNotFound", err)
+		}
+	})
+
+	t.Run("the listing is narrowed and the total with it", func(t *testing.T) {
+		visible, err := f.events.List(ctx, 100, 0, &appears)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(visible) != 1 || visible[0].ID != f.event.ID {
+			t.Fatalf("a user matched in one event was listed %d events, want just that one", len(visible))
+		}
+
+		total, err := f.events.Count(ctx, &appears)
+		if err != nil {
+			t.Fatalf("Count: %v", err)
+		}
+		// Count is handed the same filter as List, and this is what says so: a
+		// total over the whole catalogue next to a page of one leaves a client
+		// paging for rows the query will never return.
+		if total != 1 {
+			t.Errorf("Count = %d beside a page of %d, want 1", total, len(visible))
+		}
+	})
+
+	t.Run("a user in nothing is listed nothing", func(t *testing.T) {
+		visible, err := f.events.List(ctx, 100, 0, &absent)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(visible) != 0 {
+			t.Errorf("a user matched in no event was listed %d", len(visible))
+		}
+	})
 }
 
 // TestEventRepositoryListsBothObjectsOfAPhoto covers the key a delete has to
@@ -363,7 +435,7 @@ func TestEventRepositoryDeleteCascades(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	if _, err := f.events.FindByID(ctx, f.event.ID); !errors.Is(err, interfaces.ErrEventNotFound) {
+	if _, err := f.events.FindByID(ctx, f.event.ID, nil); !errors.Is(err, interfaces.ErrEventNotFound) {
 		t.Errorf("the event survives its own delete: %v", err)
 	}
 	if _, err := f.photos.FindByID(ctx, photos[0].ID); !errors.Is(err, interfaces.ErrPhotoNotFound) {

@@ -45,17 +45,31 @@ type ObjectRef struct {
 }
 
 // EventRepository is the event catalogue contract used by the handlers.
+//
+// Three of its reads take a visibleTo: the user whose eyes the answer is for,
+// or nil for a caller who is shown everything. Nil is the spelling of "no
+// filter" — the same one PhotoRepository.ListByEvent uses — so a caller reading
+// either interface meets one convention rather than two.
 type EventRepository interface {
 	Create(ctx context.Context, event *models.Event) error
-	FindByID(ctx context.Context, id uuid.UUID) (*models.Event, error)
-	List(ctx context.Context, limit, offset int) ([]models.Event, error)
-	Count(ctx context.Context) (int64, error)
-	Delete(ctx context.Context, id uuid.UUID) error
 
-	// OwnsEvent reports whether userID created the event. It is the whole of
-	// the write authorization: any authenticated caller may read an event, and
-	// only its owner may change it.
-	OwnsEvent(ctx context.Context, id, userID uuid.UUID) (bool, error)
+	// FindByID returns one event. A non-nil visibleTo narrows it to an event the
+	// named user appears in, and answers ErrEventNotFound for any other — the
+	// same answer as an event that does not exist, so the two cannot be told
+	// apart from outside.
+	FindByID(ctx context.Context, id uuid.UUID, visibleTo *uuid.UUID) (*models.Event, error)
+
+	// List returns events newest first. The limit is required rather than
+	// optional so an unbounded table scan cannot be requested by leaving a
+	// parameter out. A non-nil visibleTo narrows the page to the events the
+	// named user appears in.
+	List(ctx context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error)
+
+	// Count takes the same filter as List, so the total and the page can never
+	// disagree about what is being counted.
+	Count(ctx context.Context, visibleTo *uuid.UUID) (int64, error)
+
+	Delete(ctx context.Context, id uuid.UUID) error
 
 	// ListObjectKeys returns every object an event owns, so storage can be
 	// cleaned up after the rows are gone.

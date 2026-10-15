@@ -52,26 +52,40 @@ published at `/api/events/healthz` and `/api/events/health`.
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| POST | `/` | any authenticated user | create an event; the caller becomes its owner |
-| GET | `/` | any authenticated user | list events, newest first (`?limit`, `?offset`) |
-| GET | `/:eventID` | any authenticated user | one event |
-| DELETE | `/:eventID` | **owner** | delete the event, its photos and their objects |
-| POST | `/:eventID/uploads` | **owner** | create a batch of photos and return one presigned upload each |
-| POST | `/:eventID/photos/:photoID/complete` | **owner** | confirm an upload landed and passed the format gate |
-| GET | `/:eventID/photos` | any authenticated user | list photos; `?mine=true` narrows to yours |
-| GET | `/:eventID/photos/stale` | any authenticated user | photos changed since a cursor, for progress polling |
+| POST | `/` | **admin** | create an event; the caller is recorded as its owner |
+| GET | `/` | authenticated | list events, newest first (`?limit`, `?offset`) — an admin sees all of them, a user only the ones they appear in |
+| GET | `/:eventID` | authenticated | one event, on the same terms |
+| DELETE | `/:eventID` | **admin** | delete any event, its photos and their objects |
+| POST | `/:eventID/uploads` | **admin** | create a batch of photos in any event and return one presigned upload each |
+| POST | `/:eventID/photos/:photoID/complete` | **admin** | confirm an upload landed and passed the format gate |
+| GET | `/:eventID/photos` | authenticated | list photos — an admin sees all of them, a user only their own; `?mine=true` narrows anyone to their own |
+| GET | `/:eventID/photos/stale` | **admin** | photos changed since a cursor, for progress polling |
 | GET | `/healthz` | none | liveness: is the process serving, checked against nothing else |
 | GET | `/health` | none | readiness: database, Redis and a populated key set |
 
-### The ownership rule
+### Who may do what
 
-An **admin** creates an event and owns it. Only the owner may add photos, confirm uploads, or delete
-the event. **Any** authenticated user may view an event and its photos. A viewer asking for
-`mine=true` sees only the photos they appear in, and nothing in that response says who else is in a
-photo.
+Both kinds of caller below are authenticated. The difference is the `role` claim auth-service puts in
+the access token it issues, which is either `admin` or `user`, and it is the whole of the difference.
 
-A caller who does not own an event gets **404**, not 403: confirming that an event exists but belongs
-to someone else is itself a disclosure.
+An **admin** creates events and manages every one of them — adding photos, confirming uploads,
+deleting — whether or not they created it. An ordinary **user** is read-only.
+
+What a user may *read* is narrower than the catalogue. A user is shown the events they appear in, an
+event becoming visible to them when it holds a photo their face was matched in, and within one they
+are shown only their own photos. An admin is shown everything. `?mine=true` narrows an admin to their
+own photos as well; a user is scoped to their own whichever way that parameter is set, because the
+alternative to that scope is every photo anybody uploaded. Nothing in a response says who else is in
+a photo.
+
+A caller naming an event they may not see gets **404**, not 403 — "no such event" and "not one you
+appear in" are answered identically, since confirming that an event exists but is not yours is itself
+a disclosure. A write attempted by an ordinary user gets **403**, which says only that they are not an
+administrator and nothing about any event.
+
+Anything in that claim that is not exactly `admin` — absent, unrecognised, or a value from some later
+version — reads as an ordinary user. Failing closed costs an administrator one refusal; failing open
+costs the platform its only authorization boundary.
 
 ### Requesting uploads
 

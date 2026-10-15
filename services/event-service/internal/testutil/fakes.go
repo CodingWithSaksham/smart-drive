@@ -154,8 +154,6 @@ type FakeEvents struct {
 	ChangedErr error
 	Listed     []models.Event
 	Total      int64
-	Owns       bool
-	OwnsErr    error
 	Keys       []string
 	KeysErr    error
 	DeleteErr  error
@@ -164,6 +162,22 @@ type FakeEvents struct {
 	DeletedIDs  []uuid.UUID
 	LastListLim int
 	LastListOff int
+
+	// What each read was asked to narrow to, recorded rather than applied.
+	//
+	// Recorded because this fake holds one event and no face rows, so it has
+	// nothing to filter by — and applied would be worse than recorded, since a
+	// fake that invented an answer would let a scoping test pass without the
+	// service having scoped anything. The query that actually honours the filter
+	// is proven against Postgres in the integration tier, which is the only place
+	// a join over photo_faces can be proven at all.
+	//
+	// Separate fields per read, because List calls the repository twice — once
+	// for the page and once for the total — and one field would only remember the
+	// second.
+	LastFindVisibleTo  *uuid.UUID
+	LastListVisibleTo  *uuid.UUID
+	LastCountVisibleTo *uuid.UUID
 }
 
 func (f *FakeEvents) Create(_ context.Context, event *models.Event) error {
@@ -171,7 +185,8 @@ func (f *FakeEvents) Create(_ context.Context, event *models.Event) error {
 	return f.CreateErr
 }
 
-func (f *FakeEvents) FindByID(_ context.Context, _ uuid.UUID) (*models.Event, error) {
+func (f *FakeEvents) FindByID(_ context.Context, _ uuid.UUID, visibleTo *uuid.UUID) (*models.Event, error) {
+	f.LastFindVisibleTo = visibleTo
 	if f.FindErr != nil {
 		return nil, f.FindErr
 	}
@@ -182,8 +197,9 @@ func (f *FakeEvents) FindByID(_ context.Context, _ uuid.UUID) (*models.Event, er
 	return &event, nil
 }
 
-func (f *FakeEvents) List(_ context.Context, limit, offset int) ([]models.Event, error) {
+func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
 	f.LastListLim, f.LastListOff = limit, offset
+	f.LastListVisibleTo = visibleTo
 	if f.ListErr != nil {
 		return nil, f.ListErr
 	}
@@ -197,7 +213,8 @@ func (f *FakeEvents) List(_ context.Context, limit, offset int) ([]models.Event,
 // narrow. A test that wants a filtered total states that total, and reads back
 // what it asked for through LastListLim/LastListOff — the listing tests do
 // exactly that to prove the page and the total were given the same window.
-func (f *FakeEvents) Count(_ context.Context) (int64, error) {
+func (f *FakeEvents) Count(_ context.Context, visibleTo *uuid.UUID) (int64, error) {
+	f.LastCountVisibleTo = visibleTo
 	// Its own error field, so a test can fail the count without failing the
 	// page — the listing reads one and then the other, and only a separate
 	// failure tells the two paths apart.
@@ -213,10 +230,6 @@ func (f *FakeEvents) Count(_ context.Context) (int64, error) {
 func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) error {
 	f.DeletedIDs = append(f.DeletedIDs, id)
 	return f.DeleteErr
-}
-
-func (f *FakeEvents) OwnsEvent(_ context.Context, _, _ uuid.UUID) (bool, error) {
-	return f.Owns, f.OwnsErr
 }
 
 func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {

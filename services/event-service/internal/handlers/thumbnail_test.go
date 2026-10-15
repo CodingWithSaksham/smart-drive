@@ -50,7 +50,11 @@ func TestUploadBatchOffersAThumbnailWhenAsked(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, callerID.String())
-			fixture.events.Owns = true
+			// The event has to exist: the batch is inserted against its id, so
+			// the service reads it first and a fake holding none answers 404
+			// before this test's subject — the thumbnail each upload carries — is
+			// ever reached.
+			fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
 
 			response := send(t, fixture.app, http.MethodPost,
 				"/events/"+eventID.String()+"/uploads", test.body)
@@ -101,7 +105,6 @@ func TestCompleteUploadRecordsAThumbnailThatLanded(t *testing.T) {
 	thumbnailKey := fmt.Sprintf("events/%s/thumbnails/%s.jpg", eventID, photoID)
 
 	fixture := newEventsFixture(t, callerID.String())
-	fixture.events.Owns = true
 	// Pending, which is where a client that has just been handed its upload URLs
 	// leaves the row. The status is named rather than left off because the
 	// confirmation's first write is guarded on it: a row with no status is one
@@ -132,7 +135,6 @@ func TestCompleteUploadSucceedsWithoutAThumbnail(t *testing.T) {
 	photoID := uuid.New()
 
 	fixture := newEventsFixture(t, callerID.String())
-	fixture.events.Owns = true
 	fixture.photos.Photo = &models.Photo{
 		ID: photoID, EventID: eventID, Bucket: "test-bucket",
 		ObjectKey: fmt.Sprintf("events/%s/%s.jpg", eventID, photoID),

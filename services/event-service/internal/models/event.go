@@ -6,14 +6,19 @@ import (
 	"github.com/google/uuid"
 )
 
-// Event is an album an admin created and uploaded photos into.
+// Event is an album an administrator created and uploaded photos into.
 //
 // Name is the human-readable handle and stays unique; ID is what everything
 // else references, because the job contract addresses events by UUID.
 type Event struct {
 	ID uuid.UUID `json:"id"      gorm:"type:uuid;primaryKey"`
-	// OwnerID is the admin who created the event. Anyone authenticated may view
-	// an event and its photos; only the owner may add to it or manage it.
+	// OwnerID is the administrator who created the event.
+	//
+	// It records who, and no longer decides anything. Any administrator may add
+	// to or manage any event, and an ordinary user may not write at all — so
+	// nothing reads this column to answer "may they?". What a caller may READ is
+	// a different question again, and is answered by the photo_faces rows that
+	// place them in an event rather than by this one.
 	OwnerID uuid.UUID `json:"owner_id" gorm:"type:uuid;not null;index"`
 	Name    string    `json:"name"     gorm:"uniqueIndex;not null;size:200"`
 

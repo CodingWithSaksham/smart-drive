@@ -73,6 +73,11 @@ var fakeKeyPair = sync.OnceValue(func() *rsa.PrivateKey {
 // AccessToken mints an access token of the shape auth-service issues, signed
 // with the key FakeKeyStore's zero value verifies against.
 //
+// It carries no role, which is what auth-service mints for every account that is
+// not an administrator — so this is the ordinary user's token, and the one every
+// write route has to refuse. A test that needs an administrator says
+// AccessTokenWithRole.
+//
 // It reuses middleware.Claims rather than restating the payload: a field the
 // service reads that a test did not set would otherwise be a difference between
 // the two, and a test would pass on a token-shaped thing the real issuer never
@@ -80,8 +85,22 @@ var fakeKeyPair = sync.OnceValue(func() *rsa.PrivateKey {
 func AccessToken(t *testing.T, userID string) string {
 	t.Helper()
 
+	return AccessTokenWithRole(t, userID, "")
+}
+
+// AccessTokenWithRole mints the same token carrying a role claim.
+//
+// The role is written verbatim rather than checked against the two values
+// auth-service issues, because the tokens a test wants are sometimes ones it
+// never would: a role nobody recognises, a capitalised one, anything that is not
+// exactly the administrator string. Those are the cases the service has to fail
+// closed on, and a helper that refused to mint them would put them out of reach.
+func AccessTokenWithRole(t *testing.T, userID, role string) string {
+	t.Helper()
+
 	claims := middleware.Claims{
 		UserID:    userID,
+		Role:      role,
 		TokenType: "access",
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(time.Now()),

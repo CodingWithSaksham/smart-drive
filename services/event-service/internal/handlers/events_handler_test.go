@@ -16,6 +16,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/middleware"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
@@ -43,10 +44,34 @@ type eventsFixture struct {
 	app     *fiber.App
 }
 
-// newEventsFixture builds the app with userID as the authenticated caller; an
-// empty userID leaves the local unset, which is what a route missing the JWT
+// newEventsFixture builds the app with userID as the authenticated caller, an
+// administrator.
+//
+// Administrator is the default because most of these tests ask what a handler
+// does rather than who may reach it, and the routes they drive are writes — a
+// write is refused before the handler is entered unless the caller is an
+// administrator, so an ordinary-user default would turn most of this file into
+// tests of the guard. A test that wants the other role says so with
+// newUserEventsFixture; the role boundary itself is proven in the middleware
+// test and in the smoke tier, not here.
+//
+// An empty userID leaves the locals unset, which is what a route missing the JWT
 // middleware would look like.
 func newEventsFixture(t *testing.T, userID string) *eventsFixture {
+	t.Helper()
+
+	return newRoleEventsFixture(t, userID, true)
+}
+
+// newUserEventsFixture is the same app with an ordinary user as the caller: the
+// one every write route refuses, and the one a read is scoped by.
+func newUserEventsFixture(t *testing.T, userID string) *eventsFixture {
+	t.Helper()
+
+	return newRoleEventsFixture(t, userID, false)
+}
+
+func newRoleEventsFixture(t *testing.T, userID string, admin bool) *eventsFixture {
 	t.Helper()
 
 	events := &testutil.FakeEvents{}
@@ -62,22 +87,26 @@ func newEventsFixture(t *testing.T, userID string) *eventsFixture {
 	handler := handlers.NewEventHandler(eventService)
 
 	app := fiber.New()
-	// A stand-in for middleware.JWT: it sets the same local the real middleware
+	// A stand-in for middleware.JWT: it sets the same locals the real middleware
 	// does, and nothing else.
 	api := app.Group("/events", func(c fiber.Ctx) error {
 		if userID != "" {
 			c.Locals("user_id", userID)
+			c.Locals("is_admin", admin)
 		}
 		return c.Next()
 	})
-	api.Post("/", handler.Create)
+	// The real guard, on the same five routes the real router puts it on. Spelled
+	// out rather than assumed, so a test that reaches a write has reached it the
+	// way a request does — through the middleware, not around it.
+	api.Post("/", middleware.RequireAdmin(), handler.Create)
 	api.Get("/", handler.List)
 	api.Get("/:eventID", handler.Get)
-	api.Delete("/:eventID", handler.Delete)
-	api.Post("/:eventID/uploads", handler.RequestUploads)
-	api.Post("/:eventID/photos/:photoID/complete", handler.CompleteUpload)
+	api.Delete("/:eventID", middleware.RequireAdmin(), handler.Delete)
+	api.Post("/:eventID/uploads", middleware.RequireAdmin(), handler.RequestUploads)
+	api.Post("/:eventID/photos/:photoID/complete", middleware.RequireAdmin(), handler.CompleteUpload)
 	api.Get("/:eventID/photos", handler.ListPhotos)
-	api.Get("/:eventID/photos/stale", handler.StalePhotos)
+	api.Get("/:eventID/photos/stale", middleware.RequireAdmin(), handler.StalePhotos)
 
 	return &eventsFixture{events: events, photos: photos, faces: faces, results: results, blobs: blobs, jobs: jobs, app: app}
 }
@@ -245,9 +274,11 @@ func TestRequestUploads(t *testing.T) {
 	owner := callerID.String()
 
 	tests := []struct {
-		name        string
-		userID      string
-		owns        bool
+		name string
+		// asUser asks for the ordinary user's app rather than the
+		// administrator's, which is the only difference the role makes to this
+		// route: it decides whether the request reaches the handler at all.
+		asUser      bool
 		body        string
 		wantStatus  int
 		wantCode    string
@@ -255,58 +286,48 @@ func TestRequestUploads(t *testing.T) {
 		wantSizes   []int64
 	}{
 		{
-			name:        "an owner gets one presigned upload per declared size",
-			userID:      owner,
-			owns:        true,
+			name:        "an administrator gets one presigned upload per declared size",
 			body:        `{"photos":[{"size_bytes":1024},{"size_bytes":524288}]}`,
 			wantStatus:  fiber.StatusCreated,
 			wantUploads: 2,
 			wantSizes:   []int64{1024, 524288},
 		},
 		{
-			name:       "a stranger cannot add photos",
-			userID:     strangerID.String(),
-			owns:       false,
+			// The guard rather than the handler: an ordinary user is refused
+			// before the service is asked anything, which is why this one is a
+			// 403 and not the 404 a service-side refusal would have produced.
+			name:       "an ordinary user cannot add photos",
+			asUser:     true,
 			body:       `{"photos":[{"size_bytes":1024}]}`,
-			wantStatus: fiber.StatusNotFound,
-			wantCode:   "event_not_found",
+			wantStatus: fiber.StatusForbidden,
+			wantCode:   "forbidden",
 		},
 		{
 			name:       "an empty batch is refused",
-			userID:     owner,
-			owns:       true,
 			body:       `{"photos":[]}`,
 			wantStatus: fiber.StatusBadRequest,
 			wantCode:   "validation_error",
 		},
 		{
 			name:       "a body with no photos is refused",
-			userID:     owner,
-			owns:       true,
 			body:       `{}`,
 			wantStatus: fiber.StatusBadRequest,
 			wantCode:   "validation_error",
 		},
 		{
 			name:       "a batch larger than the maximum is refused",
-			userID:     owner,
-			owns:       true,
 			body:       `{"photos":[{"size_bytes":1},{"size_bytes":2},{"size_bytes":3},{"size_bytes":4}]}`,
 			wantStatus: fiber.StatusBadRequest,
 			wantCode:   "validation_error",
 		},
 		{
 			name:       "a size above the maximum is refused",
-			userID:     owner,
-			owns:       true,
 			body:       `{"photos":[{"size_bytes":1048577}]}`,
 			wantStatus: fiber.StatusBadRequest,
 			wantCode:   "validation_error",
 		},
 		{
 			name:       "a size of zero is refused",
-			userID:     owner,
-			owns:       true,
 			body:       `{"photos":[{"size_bytes":0}]}`,
 			wantStatus: fiber.StatusBadRequest,
 			wantCode:   "validation_error",
@@ -315,8 +336,14 @@ func TestRequestUploads(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newEventsFixture(t, test.userID)
-			fixture.events.Owns = test.owns
+			newFixture := newEventsFixture
+			if test.asUser {
+				newFixture = newUserEventsFixture
+			}
+			fixture := newFixture(t, owner)
+			// The event exists, so each refusal below is the rule it names rather
+			// than a not-found arriving first.
+			fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
 
 			response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads", test.body)
 
@@ -397,7 +424,11 @@ func TestCompleteUpload(t *testing.T) {
 	tests := []struct {
 		name   string
 		userID string
-		owns   bool
+		// mayWrite is whether the caller is an administrator, which is the whole
+		// of what the role decides on this route: the guard refuses an ordinary
+		// user before the handler is entered, so the cases that set it false
+		// expect a 403 and never reach the service at all.
+		mayWrite bool
 		// photo is the row this service already holds for the id being
 		// confirmed, and every case names its status.
 		//
@@ -433,19 +464,19 @@ func TestCompleteUpload(t *testing.T) {
 		wantThumbnailDropped bool
 	}{
 		{
-			name:       "a stranger cannot confirm an upload",
+			name:       "an ordinary user cannot confirm an upload",
 			userID:     strangerID.String(),
-			owns:       false,
+			mayWrite:   false,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
-			wantStatus: fiber.StatusNotFound,
-			wantCode:   "event_not_found",
+			wantStatus: fiber.StatusForbidden,
+			wantCode:   "forbidden",
 		},
 		{
 			name:       "a photo of another event is not found",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: otherEventID, Bucket: "test-bucket", ObjectKey: fmt.Sprintf("events/%s/%s.jpg", otherEventID, photoID), Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
@@ -455,7 +486,7 @@ func TestCompleteUpload(t *testing.T) {
 		{
 			name:       "an oversized object is rejected and deleted",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1<<20 + 1,
 			prefix:     pngSignature,
@@ -467,7 +498,7 @@ func TestCompleteUpload(t *testing.T) {
 		{
 			name:       "a zip wearing a .jpg name is rejected and deleted",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     zipSignature,
@@ -479,7 +510,7 @@ func TestCompleteUpload(t *testing.T) {
 		{
 			name:       "a png is accepted",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
@@ -493,7 +524,7 @@ func TestCompleteUpload(t *testing.T) {
 			// downscale rather than failing an upload whose original is fine.
 			name:                 "an oversized thumbnail is dropped and the photo is still queued",
 			userID:               owner,
-			owns:                 true,
+			mayWrite:             true,
 			photo:                &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:             1024,
 			thumbnailSize:        1<<20 + 1,
@@ -509,7 +540,7 @@ func TestCompleteUpload(t *testing.T) {
 			// claim a job nothing enqueued.
 			name:       "a publish failure leaves the photo uploaded",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
@@ -525,7 +556,7 @@ func TestCompleteUpload(t *testing.T) {
 			// be retried.
 			name:       "a confirmation for an object that is not there",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statErr:    interfaces.ErrObjectNotFound,
 			prefix:     pngSignature,
@@ -540,7 +571,7 @@ func TestCompleteUpload(t *testing.T) {
 			// 500 the client can do nothing with.
 			name:       "a rejection whose cleanup fails is still a rejection",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     zipSignature,
@@ -556,7 +587,7 @@ func TestCompleteUpload(t *testing.T) {
 			// down is ours, and answering 422 would blame the wrong side.
 			name:       "storage refuses the size lookup",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statErr:    errors.New("connection refused"),
 			prefix:     pngSignature,
@@ -566,7 +597,7 @@ func TestCompleteUpload(t *testing.T) {
 		{
 			name:       "storage refuses the format read",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
@@ -580,7 +611,7 @@ func TestCompleteUpload(t *testing.T) {
 			// the confirmation can simply be retried.
 			name:         "the thumbnail cannot be recorded",
 			userID:       owner,
-			owns:         true,
+			mayWrite:     true,
 			photo:        &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:     1024,
 			prefix:       pngSignature,
@@ -593,7 +624,7 @@ func TestCompleteUpload(t *testing.T) {
 			// even when the move is retried.
 			name:       "confirming a photo whose upload was rejected is a conflict",
 			userID:     owner,
-			owns:       true,
+			mayWrite:   true,
 			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusFailed},
 			statSize:   1024,
 			prefix:     pngSignature,
@@ -606,8 +637,11 @@ func TestCompleteUpload(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newEventsFixture(t, test.userID)
-			fixture.events.Owns = test.owns
+			newFixture := newEventsFixture
+			if !test.mayWrite {
+				newFixture = newUserEventsFixture
+			}
+			fixture := newFixture(t, test.userID)
 			fixture.photos.Photo = test.photo
 			fixture.blobs.StatSize = test.statSize
 			fixture.blobs.StatErr = test.statErr
@@ -745,11 +779,12 @@ func TestCompleteUpload(t *testing.T) {
 			}
 
 			switch {
-			case !test.owns:
-				// The ownership check runs before the photo is read, so a
-				// stranger never learns whether the id exists at all.
+			case !test.mayWrite:
+				// The guard runs before the handler is entered, so an ordinary
+				// user's request never reaches the photo — the same protection
+				// the ownership check used to give, one layer earlier.
 				if len(fixture.photos.Finds) != 0 {
-					t.Errorf("a stranger's request read %d photos", len(fixture.photos.Finds))
+					t.Errorf("an ordinary user's request read %d photos", len(fixture.photos.Finds))
 				}
 			case test.wantStatus == fiber.StatusOK:
 				if !reflect.DeepEqual(fixture.photos.Uploaded, []uuid.UUID{photoID}) {
@@ -803,7 +838,6 @@ func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
 			thumbnailKey := objectkey.Thumbnail(eventID, photoID)
 
 			fixture := newEventsFixture(t, callerID.String())
-			fixture.events.Owns = true
 			// Already uploaded with nothing recorded against the thumbnail: the
 			// state a client leaves behind when its first confirmation succeeded
 			// and the response never reached it.
@@ -1051,9 +1085,13 @@ func TestDeleteEvent(t *testing.T) {
 	keys := []string{"events/" + eventID.String() + "/a.jpg", "events/" + eventID.String() + "/b.jpg"}
 
 	tests := []struct {
-		name        string
-		userID      string
-		owns        bool
+		name   string
+		userID string
+		// mayWrite is whether the caller is an administrator. False means the
+		// ordinary user's app, where the guard refuses the request before the
+		// handler runs — so the case that sets it expects a 403, not the 404 the
+		// service used to answer a caller who did not own the event.
+		mayWrite    bool
 		deleteErr   error
 		keysErr     error
 		wantStatus  int
@@ -1063,16 +1101,16 @@ func TestDeleteEvent(t *testing.T) {
 		{
 			name:        "an owner deletes the event and its objects",
 			userID:      callerID.String(),
-			owns:        true,
+			mayWrite:    true,
 			wantStatus:  fiber.StatusNoContent,
 			wantDeleted: true,
 		},
 		{
-			name:       "a stranger cannot delete an event",
+			name:       "an ordinary user cannot delete an event",
 			userID:     strangerID.String(),
-			owns:       false,
-			wantStatus: fiber.StatusNotFound,
-			wantCode:   "event_not_found",
+			mayWrite:   false,
+			wantStatus: fiber.StatusForbidden,
+			wantCode:   "forbidden",
 		},
 		{
 			// The keys are read before the rows go, because afterwards nothing
@@ -1080,7 +1118,7 @@ func TestDeleteEvent(t *testing.T) {
 			// leave objects no row points at.
 			name:       "the object list cannot be read",
 			userID:     callerID.String(),
-			owns:       true,
+			mayWrite:   true,
 			keysErr:    errors.New("connection refused"),
 			wantStatus: fiber.StatusInternalServerError,
 			wantCode:   "internal_error",
@@ -1088,7 +1126,7 @@ func TestDeleteEvent(t *testing.T) {
 		{
 			name:      "a storage failure does not resurrect the event",
 			userID:    callerID.String(),
-			owns:      true,
+			mayWrite:  true,
 			deleteErr: fmt.Errorf("storage is unreachable"),
 			// The rows are the record; the objects are a cache of them. An
 			// event that still exists because the bucket was briefly
@@ -1100,8 +1138,11 @@ func TestDeleteEvent(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newEventsFixture(t, test.userID)
-			fixture.events.Owns = test.owns
+			newFixture := newEventsFixture
+			if !test.mayWrite {
+				newFixture = newUserEventsFixture
+			}
+			fixture := newFixture(t, test.userID)
 			fixture.events.Keys = keys
 			fixture.events.KeysErr = test.keysErr
 			fixture.blobs.DeleteErr = test.deleteErr
@@ -1184,7 +1225,6 @@ func TestARetriedConfirmationIsNotAConflict(t *testing.T) {
 	photoID := uuid.New()
 
 	fixture := newEventsFixture(t, callerID.String())
-	fixture.events.Owns = true
 	fixture.photos.Photo = &models.Photo{
 		ID: photoID, EventID: eventID, Bucket: "test-bucket",
 		ObjectKey: fmt.Sprintf("events/%s/%s.jpg", eventID, photoID),

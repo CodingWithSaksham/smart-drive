@@ -217,14 +217,16 @@ func sendAs(t *testing.T, router *fiber.App, method, path, token string) *http.R
 // The reads are the other half. Gating one by accident would look like
 // tightening, and would instead lock every ordinary user out of the product —
 // their whole part in it is reading.
+// anyEvent is any well-formed event id.
+//
+// The gate runs before the path is read, so the value only has to be shaped like
+// one — which is what lets the cases below assert a status with no database
+// behind them.
+const anyEvent = "8b1d0f3a-2c4e-4a6b-9d7f-1e2a3b4c5d6e"
+
 func TestTheAdminRoutesAdmitOnlyAdministrators(t *testing.T) {
 	router := testutil.Router(t)
 	ordinary := testutil.AccessToken(t, smokeUser.String())
-
-	// Any well-formed event id. The gate runs before the path is read, so the
-	// value only has to be shaped like one — which is also why these cases can
-	// assert a status without a database behind them.
-	const anyEvent = "8b1d0f3a-2c4e-4a6b-9d7f-1e2a3b4c5d6e"
 
 	tests := []struct {
 		method string
@@ -259,4 +261,39 @@ func TestTheAdminRoutesAdmitOnlyAdministrators(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAnAdministratorPassesTheGuard is the half that says the guard is not
+// simply turning everybody away.
+//
+// Every refusal above holds just as well if RequireAdmin refuses every caller
+// alive. The middleware's own test seeds the request context by hand, so what it
+// proves is what the middleware does with a role — not that a token
+// auth-service would mint for an administrator survives the trip through the
+// verifier and the guard. This one mints that token and sends it, and asserts a
+// status only the handler can produce.
+func TestAnAdministratorPassesTheGuard(t *testing.T) {
+	router := testutil.Router(t)
+	admin := testutil.AccessTokenWithRole(t, smokeUser.String(), roleAdmin)
+
+	t.Run("a delete reaches the handler and happens", func(t *testing.T) {
+		// 204 is the fake repository's answer to a delete that reached it, so
+		// passing the guard and running are the same fact here.
+		resp := sendAs(t, router, http.MethodDelete, "/v1/"+anyEvent, admin)
+		if resp.StatusCode != fiber.StatusNoContent {
+			t.Errorf("DELETE as an administrator = %d, want %d — the guard admitted nobody, or the verifier refused the token",
+				resp.StatusCode, fiber.StatusNoContent)
+		}
+	})
+
+	t.Run("a create reaches the handler", func(t *testing.T) {
+		// A body that cannot be bound, so the answer is the handler's own
+		// validation refusal rather than anything a middleware would produce:
+		// 400 is unreachable without having got past both of them.
+		resp := sendAs(t, router, http.MethodPost, "/v1/", admin)
+		if resp.StatusCode != fiber.StatusBadRequest {
+			t.Errorf("POST as an administrator with an unreadable body = %d, want %d",
+				resp.StatusCode, fiber.StatusBadRequest)
+		}
+	})
 }

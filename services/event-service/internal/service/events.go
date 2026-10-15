@@ -58,6 +58,36 @@ const (
 	storageTimeout = 15 * time.Second
 )
 
+// Caller is the authenticated user a request acts as: the id from the token, and
+// whether that token carried the administrator role.
+//
+// It is what a read is scoped by, and that is why the service takes one at all.
+// "Which events and photos may this person see" is a question about rows, so it
+// cannot be answered where the token is verified the way the role alone can —
+// the answer differs per event, and only the database knows which.
+//
+// The writes take no Caller. They are administrators' routes, the route table
+// enforces that before a handler runs, and a parameter the service would only
+// ever be handed one value of is a parameter that documents a rule it is not
+// actually holding.
+type Caller struct {
+	ID    uuid.UUID
+	Admin bool
+}
+
+// visibleTo is the user whose events and photos this caller may see: themselves
+// for an ordinary user, and nil for an administrator, who is shown everything.
+//
+// Nil is the repositories' spelling of "no filter" — the same one
+// PhotoRepository.ListByEvent already takes — so a caller reading either
+// interface meets one convention rather than two.
+func (c Caller) visibleTo() *uuid.UUID {
+	if c.Admin {
+		return nil
+	}
+	return &c.ID
+}
+
 // The service's sentinel errors are its contract with the handlers: each one is
 // a fact the HTTP layer knows how to answer. Anything not derived from one of
 // these is an internal failure, and its text must never reach a client.
@@ -72,11 +102,6 @@ var (
 	// drift from itself.
 	ErrEventNotFound = interfaces.ErrEventNotFound
 	ErrPhotoNotFound = interfaces.ErrPhotoNotFound
-	// ErrNotOwner reports that the caller does not own the event. It exists as
-	// its own error so the handler can answer it as a 404 rather than a 403:
-	// confirming that an event exists but belongs to someone else is itself a
-	// disclosure, and the caller learns nothing by being told "not found".
-	ErrNotOwner = errors.New("caller does not own this event")
 	// ErrEventExists reports that the name is taken.
 	ErrEventExists = errors.New("an event with that name already exists")
 	// ErrInvalidName reports a name that cannot be stored.
@@ -300,15 +325,22 @@ func (s *EventService) Create(ctx context.Context, ownerID uuid.UUID, name strin
 
 // List returns one page of events, newest first, with the total so a client can
 // tell whether another page exists.
-func (s *EventService) List(ctx context.Context, page Page) ([]models.Event, int64, error) {
+//
+// What it returns depends on who is asking: an administrator sees the catalogue,
+// an ordinary user sees the events they appear in. The total is filtered with
+// the page, so a client paging through is never promised a page the query would
+// then refuse.
+func (s *EventService) List(ctx context.Context, caller Caller, page Page) ([]models.Event, int64, error) {
 	page = page.Normalize(defaultPageSize, maxPageSize)
 
-	events, err := s.events.List(ctx, page.Limit, page.Offset)
+	visibleTo := caller.visibleTo()
+
+	events, err := s.events.List(ctx, page.Limit, page.Offset, visibleTo)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	total, err := s.events.Count(ctx)
+	total, err := s.events.Count(ctx, visibleTo)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -316,9 +348,15 @@ func (s *EventService) List(ctx context.Context, page Page) ([]models.Event, int
 	return events, total, nil
 }
 
-// Get returns one event. Any authenticated caller may read it.
-func (s *EventService) Get(ctx context.Context, id uuid.UUID) (*models.Event, error) {
-	event, err := s.events.FindByID(ctx, id)
+// Get returns one event, if this caller may see it.
+//
+// An event an ordinary user does not appear in is answered exactly as one that
+// never existed, and the filter is part of the lookup rather than a check after
+// it: there is no moment here where the row is known to exist and then withheld,
+// which is what keeps the two answers from being told apart by timing or by
+// anything else.
+func (s *EventService) Get(ctx context.Context, id uuid.UUID, caller Caller) (*models.Event, error) {
+	event, err := s.events.FindByID(ctx, id, caller.visibleTo())
 	if err != nil {
 		return nil, err
 	}
@@ -365,21 +403,21 @@ type UploadTarget struct {
 // presigned upload for each, so the browser can send the bytes straight to
 // storage.
 //
-// Owner-only: adding to an event is the owner's privilege, and the check happens
-// before anything is written.
+// Adding to an event is an administrator's, which the route established before
+// this was reached.
 //
 // The sizes arrive from the client because a presigned PUT signs the content
 // length into the URL — there is no policy document to carry a range, so the
 // only pre-upload size check is the one the client declares. That declaration is
 // therefore checked here and checked again against the stored object by
 // CompleteUpload, which is what sees what actually landed.
-func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uuid.UUID, sizes []UploadRequest) (*UploadBatch, error) {
-	owns, err := s.events.OwnsEvent(ctx, eventID, callerID)
-	if err != nil {
+//
+// The event is read first because nothing below proves it exists: the photos are
+// inserted against its id, so an id naming no event reaches the database as a
+// foreign-key violation and comes back a 500 for what is really a 404.
+func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, sizes []UploadRequest) (*UploadBatch, error) {
+	if _, err := s.events.FindByID(ctx, eventID, nil); err != nil {
 		return nil, err
-	}
-	if !owns {
-		return nil, ErrNotOwner
 	}
 
 	// An empty batch and an oversized one are refused rather than trimmed: the
@@ -474,18 +512,10 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID, callerID uui
 // CompleteUpload confirms that an uploaded object exists and is an image, which
 // is what moves a photo out of pending.
 //
-// Owner-only, and the ownership check comes before the photo is even read: a
-// caller who does not own the event must not be able to tell a photo of it from
-// a photo id that was never used.
-func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, callerID uuid.UUID) (*models.Photo, error) {
-	owns, err := s.events.OwnsEvent(ctx, eventID, callerID)
-	if err != nil {
-		return nil, err
-	}
-	if !owns {
-		return nil, ErrNotOwner
-	}
-
+// The photo is read and held against the event before anything else, and a photo
+// of another event is answered exactly as a photo id that was never used: saying
+// which of the two it is would confirm an object this caller has no claim on.
+func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid.UUID) (*models.Photo, error) {
 	photo, err := s.photos.FindByID(ctx, photoID)
 	if err != nil {
 		return nil, err
@@ -800,30 +830,36 @@ type PhotoView struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
-// ListPhotos returns one page of an event's photos. Any authenticated caller may
-// see them: the event is public to the signed-in.
+// ListPhotos returns one page of an event's photos.
 //
-// With mine set, the listing narrows to the photos the caller appears in — the
-// query joins the caller's own face rows, so a response cannot contain a photo
-// they are not in, and nothing in it says who else is.
-func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UUID, mine bool, page Page) ([]PhotoView, int64, error) {
-	// Reading the event first is what makes a listing of an unknown event a
-	// not-found rather than an empty list, and photo_count — which the same
-	// query computes — is the total it reports.
-	// Read for its existence rather than its contents: a listing of an unknown
-	// event is a not-found, not an empty list.
-	if _, err := s.events.FindByID(ctx, eventID); err != nil {
+// What comes back depends on who is asking. An administrator sees the event's
+// photos, and mine narrows that to the ones they appear in. An ordinary user
+// sees only the photos they appear in, whatever they asked for: that filter is
+// not a preference they can decline, because the alternative to it is every
+// photo anybody ever uploaded to the event.
+//
+// Either listing joins the caller's own face rows, so a response cannot contain
+// a photo they are not in, and nothing in it says who else is.
+func (s *EventService) ListPhotos(ctx context.Context, eventID uuid.UUID, caller Caller, mine bool, page Page) ([]PhotoView, int64, error) {
+	// Read for its existence and its visibility in one question: an event this
+	// caller does not appear in answers as a not-found, exactly as one that never
+	// existed. photo_count, which the same query computes, is a property of the
+	// event and is reported whole.
+	if _, err := s.events.FindByID(ctx, eventID, caller.visibleTo()); err != nil {
 		return nil, 0, err
 	}
 
 	page = page.Normalize(defaultPageSize, maxPageSize)
 
-	var caller *uuid.UUID
-	if mine {
-		caller = &callerID
+	var scope *uuid.UUID
+	switch {
+	case !caller.Admin:
+		scope = &caller.ID
+	case mine:
+		scope = &caller.ID
 	}
 
-	photos, err := s.photos.ListByEvent(ctx, eventID, caller, page.Limit, page.Offset)
+	photos, err := s.photos.ListByEvent(ctx, eventID, scope, page.Limit, page.Offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -836,7 +872,7 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID, callerID uuid.UU
 	// The total counts the same rows the page came from. Reporting the event's
 	// photo count here would tell a client paging `mine` that there are more
 	// photos to fetch and leave it walking pages that never fill.
-	total, err := s.photos.CountByEvent(ctx, eventID, caller)
+	total, err := s.photos.CountByEvent(ctx, eventID, scope)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -855,7 +891,10 @@ func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since
 	// this, polling a deleted event answers 200 with an empty list forever and a
 	// client waits for progress on something that no longer exists. Every other
 	// route that names an event answers 404 for a missing one.
-	if _, err := s.events.FindByID(ctx, eventID); err != nil {
+	//
+	// Unfiltered, because this route is an administrator's throughout: it reports
+	// what changed during an upload, and only an administrator uploads.
+	if _, err := s.events.FindByID(ctx, eventID, nil); err != nil {
 		return nil, err
 	}
 
@@ -871,21 +910,16 @@ func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since
 
 // DeleteEvent removes an event, its photos and the objects behind them.
 //
-// Owner-only. The object keys are collected before the rows go, because after
+// The object keys are collected before the rows go, because after
 // the cascade there is nothing left that names them; the row delete is what the
 // request depends on, so a storage failure is logged rather than returned, and
 // never undoes it. A failure here leaves objects in the bucket — recoverable,
 // and much better than an event that still exists because the bucket was
 // briefly unreachable.
-func (s *EventService) DeleteEvent(ctx context.Context, eventID, callerID uuid.UUID) error {
-	owns, err := s.events.OwnsEvent(ctx, eventID, callerID)
-	if err != nil {
-		return err
-	}
-	if !owns {
-		return ErrNotOwner
-	}
-
+func (s *EventService) DeleteEvent(ctx context.Context, eventID uuid.UUID) error {
+	// No existence check of its own: ListObjectKeys answers empty for an event
+	// that is not there, and the guarded delete below is what reports the
+	// not-found — the same one a delete of an already-deleted event answers.
 	objects, err := s.events.ListObjectKeys(ctx, eventID)
 	if err != nil {
 		return err
