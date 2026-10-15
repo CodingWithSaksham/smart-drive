@@ -6,11 +6,27 @@ import (
 	"github.com/google/uuid"
 )
 
+// The two roles. They are the two values of a single column and a single claim,
+// and nothing in the system reads a role as anything else.
+const (
+	// RoleUser is what every account is until an operator says otherwise: the
+	// column's default, and what the generator writes for any other value.
+	RoleUser = "user"
+	// RoleAdmin is the administrator bit a downstream service reads off the
+	// token. Inside this service it grants nothing extra.
+	RoleAdmin = "admin"
+)
+
 type User struct {
 	ID            uuid.UUID `json:"id"                       gorm:"type:uuid;primaryKey"`
 	Email         string    `json:"email"                    gorm:"uniqueIndex;not null"`
 	PasswordHash  *string   `json:"-"                        gorm:"type:text"`
 	EmailVerified bool      `json:"email_verified"           gorm:"default:false"`
+	// Role is constrained at the schema level as well as in the generator: a
+	// value outside the two roles is a typo in an operator's statement, and the
+	// database is the only place that can refuse it before it becomes a role
+	// every service has to interpret.
+	Role          string    `json:"role"                     gorm:"type:varchar(16);not null;default:user;check:role IN ('user','admin')"`
 	OAuthProvider *string   `json:"oauth_provider,omitempty" gorm:"type:varchar(50)"`
 	OAuthID       *string   `json:"oauth_id,omitempty"       gorm:"type:varchar(255)"`
 	CreatedAt     time.Time `json:"created_at"`

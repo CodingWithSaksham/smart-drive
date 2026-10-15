@@ -40,7 +40,13 @@ type Claims struct {
 	UserIDClaim   string `json:"user_id"`
 	Email         string `json:"email"`
 	EmailVerified bool   `json:"email_verified"`
-	TokenType     string `json:"type,omitempty"`
+	// Role is the account's role, copied from the row when the token is signed.
+	// It is written on access tokens only: a refresh token is not used for
+	// authorization, so it carries no role (and the validator below must not
+	// require one, or every refresh token would fail). Absent reads as an
+	// ordinary user at every verifier.
+	Role      string `json:"role,omitempty"`
+	TokenType string `json:"type,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -111,6 +117,7 @@ func (s *JWTService) GenerateAccessToken(user *models.User) (string, error) {
 		UserIDClaim:   user.ID.String(),
 		Email:         user.Email,
 		EmailVerified: user.EmailVerified,
+		Role:          accessTokenRole(user.Role),
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    s.issuer,
 			Audience:  jwt.ClaimStrings{s.audience},
@@ -169,6 +176,23 @@ func (s *JWTService) GenerateRefreshToken(user *models.User) (string, error) {
 	}
 
 	return signedToken, nil
+}
+
+/*
+accessTokenRole maps an account's role to the two values the claim may carry.
+
+Nothing else is ever written: a value that is not exactly "admin" — an operator's
+typo, a hand-edited row, the zero value an in-memory User holds because the
+database applied the column's default — is written as an ordinary user, so no
+verifier anywhere has to decide what an unrecognized role means. The database
+refuses the third value at the point it would be written; this is the guarantee
+for the ones that are already in memory.
+*/
+func accessTokenRole(role string) string {
+	if role == models.RoleAdmin {
+		return models.RoleAdmin
+	}
+	return models.RoleUser
 }
 
 /*
