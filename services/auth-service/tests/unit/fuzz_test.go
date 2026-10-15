@@ -201,20 +201,33 @@ func (h *fuzzHarness) do(t *testing.T, req *http.Request) fuzzResponse {
 	h.panicked, h.reached = nil, false
 
 	resp, err := h.app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	// Before either early return below: a recovered panic leaves no response of
+	// its own, so the paths that give up on the response are exactly the paths
+	// that would swallow it.
+	h.failOnPanic(t, req)
 	if err != nil || !h.reached {
 		return fuzzResponse{}
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
+	body, readErr := io.ReadAll(resp.Body)
+	h.failOnPanic(t, req)
+	if readErr != nil {
 		return fuzzResponse{}
 	}
+	return fuzzResponse{status: resp.StatusCode, header: resp.Header, body: body}
+}
 
+// failOnPanic fails the target if the request panicked. The record is written
+// on the transport's connection goroutine and read here: app.Test's own
+// channel handoff orders the two, and one iteration runs at a time — a fuzz
+// worker drives its target from a single goroutine, and t.Parallel is not
+// allowed inside one.
+func (h *fuzzHarness) failOnPanic(t *testing.T, req *http.Request) {
+	t.Helper()
 	if h.panicked != nil {
 		t.Fatalf("%s %s panicked: %v", req.Method, req.URL, h.panicked)
 	}
-	return fuzzResponse{status: resp.StatusCode, header: resp.Header, body: body}
 }
 
 // ─── Target A: no request body may produce a 5xx ──────────────────────────────
@@ -255,18 +268,19 @@ func FuzzInputTakingEndpointsNeverAnswerAServerFault(f *testing.F) {
 	auth := handlers.NewAuthHandler(fuzzAuthService{}, nil, 0)
 	oauth := handlers.NewOAuthHandler(fuzzAuthService{}, service.NewOAuthService(cfg), cfg)
 
+	// The order is the corpus's: a seed's byte selects the endpoint it drives,
+	// so an entry added here renumbers the ones after it.
 	endpoints := []struct {
-		name    string
 		path    string
 		handler fiber.Handler
 	}{
-		{"register", "/v1/register", auth.Register},
-		{"verify-otp", "/v1/verify-otp", auth.VerifyOTP},
-		{"resend-otp", "/v1/resend-otp", auth.ResendOTP},
-		{"login", "/v1/login", auth.Login},
-		{"refresh", "/v1/refresh", auth.RefreshToken},
-		{"logout", "/v1/logout", auth.Logout},
-		{"oauth-exchange", "/v1/oauth/exchange", oauth.GoogleExchange},
+		{"/v1/register", auth.Register},
+		{"/v1/verify-otp", auth.VerifyOTP},
+		{"/v1/resend-otp", auth.ResendOTP},
+		{"/v1/login", auth.Login},
+		{"/v1/refresh", auth.RefreshToken},
+		{"/v1/logout", auth.Logout},
+		{"/v1/oauth/exchange", oauth.GoogleExchange},
 	}
 
 	h := newFuzzHarness(func(app *fiber.App) {
