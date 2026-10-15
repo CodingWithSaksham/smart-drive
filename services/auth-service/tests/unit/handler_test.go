@@ -248,9 +248,16 @@ func TestRegisterHandler(t *testing.T) {
 
 	t.Run("service refuses the input — 400 validation_error", func(t *testing.T) {
 		t.Parallel()
+		// The refusal is the one the real validator produces, so the text
+		// asserted below moves with the validator rather than being a copy of
+		// it that can outlive it — which is what a hard-coded string was.
+		refusal := utils.ValidatePassword(strings.Repeat("a", 73))
+		if refusal == nil {
+			t.Fatal("the validator does not refuse a 73-byte password, so this test has no refusal to pass through")
+		}
+
 		svc := new(MockAuthService)
-		svc.On("Register", mock.Anything, mock.Anything).
-			Return(utils.InvalidInputError("password must be at most 72 bytes long"))
+		svc.On("Register", mock.Anything, mock.Anything).Return(refusal)
 		resp := do(t, mk(svc), postJSON(t, "/register", validBody))
 		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
 		var body map[string]string
@@ -258,8 +265,8 @@ func TestRegisterHandler(t *testing.T) {
 		if body["error"] != "validation_error" {
 			t.Errorf("want validation_error, got %q", body["error"])
 		}
-		if body["message"] != "password must be at most 72 bytes long" {
-			t.Errorf("message = %q, want the validator's own text", body["message"])
+		if body["message"] != refusal.Error() {
+			t.Errorf("message = %q, want the validator's own text %q", body["message"], refusal.Error())
 		}
 	})
 
@@ -630,9 +637,15 @@ func TestLoginHandler(t *testing.T) {
 
 	t.Run("service refuses the input — 400 validation_error", func(t *testing.T) {
 		t.Parallel()
+		// Obtained from the validator rather than written out, so the text this
+		// test asserts is one the validator actually produces.
+		refusal := utils.ValidatePassword(strings.Repeat("a", 73))
+		if refusal == nil {
+			t.Fatal("the validator does not refuse a 73-byte password, so this test has no refusal to pass through")
+		}
+
 		svc := new(MockAuthService)
-		svc.On("Login", mock.Anything, mock.Anything).
-			Return((*models.AuthResponse)(nil), utils.InvalidInputError("password must be at most 72 bytes long"))
+		svc.On("Login", mock.Anything, mock.Anything).Return((*models.AuthResponse)(nil), refusal)
 		cache := new(MockUserCache)
 		cache.Test(t)
 
@@ -642,6 +655,9 @@ func TestLoginHandler(t *testing.T) {
 		readBody(t, resp, &body)
 		if body["error"] != "validation_error" {
 			t.Errorf("want validation_error, got %q", body["error"])
+		}
+		if body["message"] != refusal.Error() {
+			t.Errorf("message = %q, want the validator's own text %q", body["message"], refusal.Error())
 		}
 	})
 

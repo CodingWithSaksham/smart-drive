@@ -45,14 +45,23 @@ var defaultedEnvVars = []string{
 // required" failures. t.Setenv restores each variable automatically and scopes
 // the change to the test that made it.
 
+// validLoadEnv sets every variable config.Load() requires, so a case can blank
+// or malform exactly one of them and know the refusal came from it. Every test
+// that needs a load to get past the required-variable guards calls this rather
+// than repeating the list, so a seventh required variable is one edit.
+func validLoadEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
+	t.Setenv("SMTP_HOST", "smtp.test.com")
+	t.Setenv("SMTP_USER", "test@test.com")
+	t.Setenv("SMTP_PASSWORD", "testpass")
+	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
+	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+}
+
 func TestLoad(t *testing.T) {
 	t.Run("loads with valid config", func(t *testing.T) {
-		t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-		t.Setenv("SMTP_HOST", "smtp.test.com")
-		t.Setenv("SMTP_USER", "test@test.com")
-		t.Setenv("SMTP_PASSWORD", "testpass")
-		t.Setenv("GOOGLE_CLIENT_ID", "test-client-id")
-		t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+		validLoadEnv(t)
 
 		cfg, err := config.Load()
 		if err != nil {
@@ -81,13 +90,7 @@ func TestConfigDefaults(t *testing.T) {
 	for _, key := range defaultedEnvVars {
 		t.Setenv(key, "")
 	}
-
-	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-	t.Setenv("SMTP_HOST", "smtp.test.com")
-	t.Setenv("SMTP_USER", "test@test.com")
-	t.Setenv("SMTP_PASSWORD", "testpass")
-	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
-	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+	validLoadEnv(t)
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -124,12 +127,7 @@ func TestConfigDefaults(t *testing.T) {
 func TestJWTSettingsAreRead(t *testing.T) {
 	t.Setenv("JWT_ISSUER", "someone-else")
 	t.Setenv("JWT_AUDIENCE", "somewhere-else")
-	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-	t.Setenv("SMTP_HOST", "smtp.test.com")
-	t.Setenv("SMTP_USER", "test@test.com")
-	t.Setenv("SMTP_PASSWORD", "testpass")
-	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
-	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+	validLoadEnv(t)
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -157,13 +155,8 @@ func TestJWTSettingsAreRead(t *testing.T) {
 func TestTrustedProxies(t *testing.T) {
 	validEnv := func(t *testing.T) {
 		t.Helper()
+		validLoadEnv(t)
 		t.Setenv("TRUSTED_PROXIES", "")
-		t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-		t.Setenv("SMTP_HOST", "smtp.test.com")
-		t.Setenv("SMTP_USER", "test@test.com")
-		t.Setenv("SMTP_PASSWORD", "testpass")
-		t.Setenv("GOOGLE_CLIENT_ID", "test-id")
-		t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
 	}
 
 	t.Run("unset trusts nothing", func(t *testing.T) {
@@ -259,18 +252,6 @@ func TestTrustedProxies(t *testing.T) {
 			}
 		}
 	})
-}
-
-// validLoadEnv sets every variable config.Load() requires, so a case can blank
-// or malform exactly one of them and know the refusal came from it.
-func validLoadEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-	t.Setenv("SMTP_HOST", "smtp.test.com")
-	t.Setenv("SMTP_USER", "test@test.com")
-	t.Setenv("SMTP_PASSWORD", "testpass")
-	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
-	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
 }
 
 // TestLoadRefusesEachRequiredVariableSeparately is the per-variable half of
