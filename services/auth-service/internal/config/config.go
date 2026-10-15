@@ -165,6 +165,26 @@ func (c *Config) validate() error {
 		return fmt.Errorf("GOOGLE_CLIENT_SECRET is required")
 	}
 
+	// An empty issuer and an empty audience are both unusable, and they are not
+	// unusable in the same way — which is why both are refused here rather than
+	// left to the validator, where only one of them fails loudly.
+	//
+	// jwt.WithIssuer("") compares an expected issuer of "" against the token's,
+	// so a service configured that way stops requiring one at all: it is a lax
+	// mode, and it is the operator's to choose. jwt.WithAudience("") disables
+	// nothing. v5 treats a single empty audience as a missing one
+	// (verifyAudience), so a service configured with an empty audience mints
+	// every token carrying aud:[""] and then refuses all of them itself: login
+	// answers 200 while /v1/me and /v1/refresh answer 401, for tokens this very
+	// process signed. That is a silent breakage rather than a relaxed check,
+	// and it is why the value has to be non-empty.
+	if c.JWT.Issuer == "" {
+		return fmt.Errorf("JWT_ISSUER must not be empty")
+	}
+	if c.JWT.Audience == "" {
+		return fmt.Errorf("JWT_AUDIENCE must not be empty")
+	}
+
 	// A trust list is the one setting here whose mistakes are silent. An entry
 	// that is not an address is dropped by the server's own parser with no more
 	// than a log line, and the deployment then runs with a trust list shorter
