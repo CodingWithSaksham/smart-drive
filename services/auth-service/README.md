@@ -400,3 +400,26 @@ same layers against the real stores, which is what proves the repository queries
 that stand in for them. Both halves drive the app `internal/app` builds, so the routes, the prefixes and
 the middleware under test are the ones a deployment serves. The smoke group substitutes nothing but the
 environment: the real `Load()`, the real constructor, the real stores.
+
+### Fuzz targets
+
+Three native fuzz targets in `tests/unit/fuzz_test.go` fuzz the request surface in-process, against the
+service layer's interface and no database: every body-taking endpoint (`FuzzInputTakingEndpointsNeverAnswerAServerFault`,
+asserting a malformed body is never answered with a 5xx), the `Authorization` header through `RequireAuth`
+(`FuzzRequireAuthHeaderIsNeverAFault`, asserting a header that is not a token this service signed is a
+401 and never a panic), and the OAuth callback's `code`, `state` and state cookie
+(`FuzzOAuthCallbackRedirectIsPinned`, asserting the exchange is reached only after the state check and
+that the redirect never leaves the configured frontend origin).
+
+`go test` runs each target's seed corpus under `tests/unit/testdata/fuzz/` as ordinary tests, which is
+all CI does — `-fuzz` is opt-in and unbounded, so it is not part of the suite. Run one out of band,
+bounded, when a target is worth exploring:
+
+```bash
+# from services/auth-service — 30s of input generation for one target, then a report
+go test ./tests/unit/ -fuzz FuzzOAuthCallbackRedirectIsPinned -fuzztime 30s
+```
+
+A failing input is written to `tests/unit/testdata/fuzz/<target>/` and should be committed with the fix:
+that file is then a permanent regression case, run by CI like every other seed. Running a target without
+`-fuzz` also re-runs everything the corpus holds, so a fix is verified by the input that found the bug.
