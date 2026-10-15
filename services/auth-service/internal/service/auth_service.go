@@ -512,6 +512,13 @@ var ErrRefreshTokenAlreadyRevoked = errors.New("refresh token already revoked")
 /*
 Logout user by revoking refresh token
 
+Returns the id of the user the token belonged to, so the caller can drop that
+user's cached profile. The id is read from the token itself: /logout is not
+behind RequireAuth (a client whose access token has expired must still be able
+to log out), so the refresh token on the request is the only identity there is.
+A token that cannot be parsed is still revoked — the stored row is what makes a
+token dead — it simply names no user to evict.
+
 Args:
 
 	ctx (context.Context): Request context
@@ -519,17 +526,27 @@ Args:
 
 Returns:
 
+	uuid.UUID: Owner of the revoked token, or uuid.Nil when it cannot be read.
 	error: Logout error if failed
 */
-func (s *AuthService) Logout(ctx context.Context, refreshTokenString string) error {
+func (s *AuthService) Logout(ctx context.Context, refreshTokenString string) (uuid.UUID, error) {
 	tokenHash := utils.HashToken(refreshTokenString)
 	if err := s.tokenRepo.Revoke(tokenHash); err != nil {
 		if errors.Is(err, repository.ErrTokenNotFound) {
-			return ErrRefreshTokenAlreadyRevoked
+			return uuid.Nil, ErrRefreshTokenAlreadyRevoked
 		}
-		return fmt.Errorf("failed to revoke token: %w", err)
+		return uuid.Nil, fmt.Errorf("failed to revoke token: %w", err)
 	}
-	return nil
+
+	claims, err := s.jwtService.ValidateToken(refreshTokenString)
+	if err != nil || claims.TokenType != "refresh" {
+		return uuid.Nil, nil
+	}
+	userID, err := uuid.Parse(claims.UserID)
+	if err != nil {
+		return uuid.Nil, nil
+	}
+	return userID, nil
 }
 
 func (s *AuthService) generateTokens(ctx context.Context, user *models.User) (*models.AuthResponse, error) {

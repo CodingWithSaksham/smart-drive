@@ -53,8 +53,10 @@ func (m *MockAuthService) RefreshToken(_ context.Context, refreshToken string) (
 	return resp, args.Error(1)
 }
 
-func (m *MockAuthService) Logout(_ context.Context, refreshToken string) error {
-	return m.Called(refreshToken).Error(0)
+func (m *MockAuthService) Logout(_ context.Context, refreshToken string) (uuid.UUID, error) {
+	args := m.Called(refreshToken)
+	id, _ := args.Get(0).(uuid.UUID)
+	return id, args.Error(1)
 }
 
 func (m *MockAuthService) GoogleOAuthLogin(_ context.Context, code string) (*models.AuthResponse, error) {
@@ -740,7 +742,7 @@ func TestLogoutHandler(t *testing.T) {
 	t.Run("success — 200 with logged-out message", func(t *testing.T) {
 		t.Parallel()
 		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(nil)
+		svc.On("Logout", "header.refresh.sig").Return(uuid.New(), nil)
 		h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
 		app := newApp(http.MethodPost, "/logout", h.Logout)
 		resp := do(t, app, postJSON(t, "/logout", validBody))
@@ -752,56 +754,66 @@ func TestLogoutHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("already-revoked token — 401", func(t *testing.T) {
-		t.Parallel()
-		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(service.ErrRefreshTokenAlreadyRevoked)
-		h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
-		app := newApp(http.MethodPost, "/logout", h.Logout)
-		resp := do(t, app, postJSON(t, "/logout", validBody))
-		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
-	})
-
-	t.Run("logout evicts user cache when userID is in Locals", func(t *testing.T) {
+	// The regression this task exists for. /logout is not behind RequireAuth —
+	// a client whose access token has expired must still be able to log out —
+	// so nothing populates Locals on the route, and the handler's old
+	// c.Locals("userID") branch could never fire: the cached profile stayed in
+	// Redis until its TTL. The identity has to come from the refresh token the
+	// request carries, which the service reads and hands back.
+	t.Run("evicts the cached profile of the token's user", func(t *testing.T) {
 		t.Parallel()
 		userID := uuid.New()
 		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(nil)
+		svc.On("Logout", "header.refresh.sig").Return(userID, nil)
 		cache := new(MockUserCache)
 		cache.Test(t)
 		cache.On("Del", "user_profile:"+userID.String()).Return(nil).Once()
 
 		h := handlers.NewAuthHandler(svc, cache, 15*time.Minute)
-		app := fiber.New()
-		app.Use(recover.New())
-		app.Post("/logout", func(c fiber.Ctx) error {
-			c.Locals("userID", userID.String())
-			return c.Next()
-		}, h.Logout)
+		resp := do(t, newApp(http.MethodPost, "/logout", h.Logout), postJSON(t, "/logout", validBody))
 
-		do(t, app, postJSON(t, "/logout", validBody))
-
+		assertStatus(t, http.StatusOK, resp.StatusCode)
 		cache.AssertExpectations(t)
 	})
 
-	t.Run("logout without userID in Locals — cache untouched, still 200", func(t *testing.T) {
+	// uuid.Nil is what the service returns for a token it revoked but could read
+	// no subject from. There is no key to delete, and the logout still succeeds
+	// — the token is dead either way.
+	t.Run("token with no readable subject — cache untouched, still 200", func(t *testing.T) {
 		t.Parallel()
 		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(nil)
+		svc.On("Logout", "header.refresh.sig").Return(uuid.Nil, nil)
 		cache := new(MockUserCache)
 		cache.Test(t)
 
 		h := handlers.NewAuthHandler(svc, cache, 15*time.Minute)
-		app := newApp(http.MethodPost, "/logout", h.Logout)
-		resp := do(t, app, postJSON(t, "/logout", validBody))
+		resp := do(t, newApp(http.MethodPost, "/logout", h.Logout), postJSON(t, "/logout", validBody))
+
 		assertStatus(t, http.StatusOK, resp.StatusCode)
+		cache.AssertNumberOfCalls(t, "Del", 0)
+	})
+
+	// A failed revoke must not evict: the profile may belong to a session that
+	// is still live (a logout with an already-revoked token says nothing about
+	// the pair a later login minted).
+	t.Run("already-revoked token — 401 and no eviction", func(t *testing.T) {
+		t.Parallel()
+		svc := new(MockAuthService)
+		svc.On("Logout", "header.refresh.sig").Return(uuid.New(), service.ErrRefreshTokenAlreadyRevoked)
+		cache := new(MockUserCache)
+		cache.Test(t)
+
+		h := handlers.NewAuthHandler(svc, cache, 15*time.Minute)
+		resp := do(t, newApp(http.MethodPost, "/logout", h.Logout), postJSON(t, "/logout", validBody))
+
+		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
 		cache.AssertNumberOfCalls(t, "Del", 0)
 	})
 
 	t.Run("service error — 500", func(t *testing.T) {
 		t.Parallel()
 		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(errors.New("db error"))
+		svc.On("Logout", "header.refresh.sig").Return(uuid.Nil, errors.New("db error"))
 		h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
 		app := newApp(http.MethodPost, "/logout", h.Logout)
 		assertStatus(t, http.StatusInternalServerError, do(t, app, postJSON(t, "/logout", validBody)).StatusCode)

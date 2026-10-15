@@ -11,6 +11,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
 )
 
 const userCachePrefix = "user_profile:"
@@ -259,17 +260,22 @@ func (h *AuthHandler) Logout(c fiber.Ctx) error {
 		return utils.ValidationError(c, "Invalid request body")
 	}
 
-	// Grab the userID from Locals before revoking — middleware may have set it.
-	// If not present we skip eviction (the token is being revoked anyway).
-	if userID, ok := c.Locals("userID").(string); ok && userID != "" {
-		h.evictUser(c.Context(), userID)
-	}
-
-	if err := h.authService.Logout(c.Context(), req.RefreshToken); err != nil {
+	// /logout is deliberately not behind RequireAuth — a client whose access
+	// token has expired must still be able to log out and revoke its session —
+	// so Locals carries no identity on this route. The refresh token the body
+	// carries is the only one, and Logout reads the owner back out of it.
+	userID, err := h.authService.Logout(c.Context(), req.RefreshToken)
+	if err != nil {
 		if errors.Is(err, service.ErrRefreshTokenAlreadyRevoked) {
 			return utils.UnauthorizedError(c, "refresh token already revoked")
 		}
 		return utils.InternalError(c, err.Error())
+	}
+
+	// uuid.Nil is the service saying the token was revoked but named no user to
+	// evict; there is no cache key to build.
+	if userID != uuid.Nil {
+		h.evictUser(c.Context(), userID.String())
 	}
 
 	return utils.SuccessResponse(c, fiber.StatusOK, fiber.Map{
