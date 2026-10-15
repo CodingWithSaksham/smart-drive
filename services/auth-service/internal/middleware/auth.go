@@ -1,10 +1,11 @@
 package middleware
 
 import (
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/repository"
+	"strings"
+
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
-	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
@@ -12,7 +13,7 @@ import (
 
 type AuthMiddleware struct {
 	jwtService *service.JWTService
-	userRepo   *repository.UserRepository
+	userRepo   interfaces.UserLookup
 }
 
 /*
@@ -21,13 +22,13 @@ Create new auth middleware
 Args:
 
 	jwtService (*service.JWTService): JWT service
-	userRepo (*repository.UserRepository): User repository
+	userRepo (interfaces.UserLookup): User lookup, usually *repository.UserRepository
 
 Returns:
 
 	*AuthMiddleware: Initialized auth middleware
 */
-func NewAuthMiddleware(jwtService *service.JWTService, userRepo *repository.UserRepository) *AuthMiddleware {
+func NewAuthMiddleware(jwtService *service.JWTService, userRepo interfaces.UserLookup) *AuthMiddleware {
 	return &AuthMiddleware{
 		jwtService: jwtService,
 		userRepo:   userRepo,

@@ -34,6 +34,18 @@ type JWKSProvider interface {
 	GetJWKS() (*service.JWKS, error)
 }
 
+// UserLookup resolves the user id a validated access token carries to the
+// account it names. RequireAuth depends on this rather than on the concrete
+// repository for the same reason the handler depends on UserCache: the
+// middleware's contract is "the token's subject exists", and a caller that can
+// stand in for Postgres is what keeps that edge testable — including from a
+// fuzz target, which cannot open a database.
+//
+// *repository.UserRepository satisfies it unchanged.
+type UserLookup interface {
+	FindByID(id uuid.UUID) (*models.User, error)
+}
+
 // UserCache is a minimal key-value store for user profile caching.
 // The handler uses only Set, Get, and Del — keeping the interface
 // narrow makes it trivially mockable in tests without a real Redis server.
