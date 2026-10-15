@@ -1063,6 +1063,45 @@ func TestGetJWKSHandler(t *testing.T) {
 	})
 }
 
+// TestJWKSIsServedOnBothPaths pins the alias. event-service is configured with
+// JWKS_URL=http://auth-service:8081/jwks and its fetcher refuses redirects, so a
+// path that 404s or answers with one caches no key and turns every request it
+// fronts into a 503. Both paths therefore have to answer the same document in a
+// single 200: the alias is a second route to the same handler, not a link to
+// the discovery path.
+//
+// Unlike the tests above, this one runs the real JWT service rather than the
+// stub, so what is compared is the document the service actually publishes.
+func TestJWKSIsServedOnBothPaths(t *testing.T) {
+	t.Parallel()
+
+	jwksHandler := handlers.NewJWKSHandler(setupJWTService(t))
+
+	// Routed as cmd/api/main.go routes them.
+	discovery := newApp(http.MethodGet, "/.well-known/jwks.json", jwksHandler.GetJWKS)
+	alias := newApp(http.MethodGet, "/jwks", jwksHandler.GetJWKS)
+
+	serve := func(app *fiber.App, path string) []byte {
+		t.Helper()
+		resp := do(t, app, getReq(path))
+		assertStatus(t, http.StatusOK, resp.StatusCode)
+		return rawBody(t, resp)
+	}
+
+	body := serve(discovery, "/.well-known/jwks.json")
+	if got := serve(alias, "/jwks"); !bytes.Equal(got, body) {
+		t.Errorf("/jwks served %s, /.well-known/jwks.json served %s — one handler, one document", got, body)
+	}
+
+	var jwks service.JWKS
+	if err := json.Unmarshal(body, &jwks); err != nil {
+		t.Fatalf("unmarshal %q: %v", body, err)
+	}
+	if len(jwks.Keys) != 1 || jwks.Keys[0].Kid == "" {
+		t.Errorf("the published document is not the single signed key: %s", body)
+	}
+}
+
 // ─── Error response shape contract ───────────────────────────────────────────
 
 func TestErrorResponseShape(t *testing.T) {

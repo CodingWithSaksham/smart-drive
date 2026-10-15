@@ -86,6 +86,7 @@ func main() {
 	app.Get("/ready", healthHandler.Check)
 	app.Get("/health", healthHandler.Check)
 	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
+	app.Get("/jwks", jwksHandler.GetJWKS)
 
 	api := app.Group("/api/v1")
 

@@ -37,6 +37,11 @@ type JWTConfig struct {
 	PublicKeyPath      string
 	AccessTokenExpiry  time.Duration
 	RefreshTokenExpiry time.Duration
+	// Issuer and Audience are minted into every token and required of every
+	// token this service accepts. Both are optional: they default to the values
+	// consumers pin, so an environment that sets neither keeps working.
+	Issuer   string
+	Audience string
 }
 
 type EmailConfig struct {
@@ -100,6 +105,8 @@ func Load() (*Config, error) {
 			PublicKeyPath:      getEnv("JWT_PUBLIC_KEY_PATH", "./keys/public.pem"),
 			AccessTokenExpiry:  accessTokenExpiry,
 			RefreshTokenExpiry: refreshTokenExpiry,
+			Issuer:             getEnv("JWT_ISSUER", "auth-service"),
+			Audience:           getEnv("JWT_AUDIENCE", "smartdrive"),
 		},
 		Email: EmailConfig{
 			SMTPHost:     getEnv("SMTP_HOST", ""),

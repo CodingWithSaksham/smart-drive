@@ -23,10 +23,21 @@ type JWTService struct {
 	publicKey          *rsa.PublicKey
 	accessTokenExpiry  time.Duration
 	refreshTokenExpiry time.Duration
+	issuer             string
+	audience           string
 }
 
+// Claims is the token payload. UserID carries `sub`, which event-service reads
+// as the user id; UserIDClaim repeats the same UUID under an explicit `user_id`,
+// the name a consumer that does not want to know about `sub` reads instead.
+//
+// iss and aud are not fields here: they live on RegisteredClaims, because the
+// parser's own validators read them through the Claims interface, and a field
+// shadowing them would be the one encoding/json fills while the interface
+// methods keep reading the empty embedded one.
 type Claims struct {
 	UserID        string `json:"sub"`
+	UserIDClaim   string `json:"user_id"`
 	Email         string `json:"email"`
 	EmailVerified bool   `json:"email_verified"`
 	TokenType     string `json:"type,omitempty"`
@@ -76,6 +87,8 @@ func NewJWTService(cfg *config.Config) (*JWTService, error) {
 		publicKey:          publicKey,
 		accessTokenExpiry:  cfg.JWT.AccessTokenExpiry,
 		refreshTokenExpiry: cfg.JWT.RefreshTokenExpiry,
+		issuer:             cfg.JWT.Issuer,
+		audience:           cfg.JWT.Audience,
 	}, nil
 }
 
@@ -95,9 +108,12 @@ func (s *JWTService) GenerateAccessToken(user *models.User) (string, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID:        user.ID.String(),
+		UserIDClaim:   user.ID.String(),
 		Email:         user.Email,
 		EmailVerified: user.EmailVerified,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    s.issuer,
+			Audience:  jwt.ClaimStrings{s.audience},
 			ExpiresAt: jwt.NewNumericDate(now.Add(s.accessTokenExpiry)),
 			IssuedAt:  jwt.NewNumericDate(now),
 			ID:        uuid.New().String(),
@@ -105,6 +121,9 @@ func (s *JWTService) GenerateAccessToken(user *models.User) (string, error) {
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	// Stamp the key id the JWKS publishes, so a verifier selects the key by id
+	// instead of falling back to "the only cached key".
+	token.Header["kid"] = s.generateKeyID()
 	signedToken, err := token.SignedString(s.privateKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign access token: %w", err)
@@ -128,9 +147,12 @@ Returns:
 func (s *JWTService) GenerateRefreshToken(user *models.User) (string, error) {
 	now := time.Now()
 	claims := Claims{
-		UserID:    user.ID.String(),
-		TokenType: "refresh",
+		UserID:      user.ID.String(),
+		UserIDClaim: user.ID.String(),
+		TokenType:   "refresh",
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    s.issuer,
+			Audience:  jwt.ClaimStrings{s.audience},
 			ExpiresAt: jwt.NewNumericDate(now.Add(s.refreshTokenExpiry)),
 			IssuedAt:  jwt.NewNumericDate(now),
 			ID:        uuid.New().String(),
@@ -138,6 +160,9 @@ func (s *JWTService) GenerateRefreshToken(user *models.User) (string, error) {
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	// Stamp the key id the JWKS publishes, so a verifier selects the key by id
+	// instead of falling back to "the only cached key".
+	token.Header["kid"] = s.generateKeyID()
 	signedToken, err := token.SignedString(s.privateKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign refresh token: %w", err)
@@ -159,21 +184,33 @@ Returns:
 	error: Validation error if token is invalid or expired
 */
 func (s *JWTService) ValidateToken(tokenString string) (*Claims, error) {
-	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return s.publicKey, nil
-	})
+	token, err := jwt.ParseWithClaims(tokenString, &Claims{},
+		// The key needs no algorithm check of its own: the parser rejects a
+		// token whose alg is not the pinned RS256 before it asks for the key,
+		// where the old RSA type check accepted RS256, RS384 and RS512 alike.
+		func(*jwt.Token) (interface{}, error) { return s.publicKey, nil },
+		jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}),
+		jwt.WithIssuer(s.issuer),
+		jwt.WithAudience(s.audience),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse token: %w", err)
 	}
 
-	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-		return claims, nil
+	claims, ok := token.Claims.(*Claims)
+	if !ok || !token.Valid {
+		return nil, fmt.Errorf("invalid token")
 	}
 
-	return nil, fmt.Errorf("invalid token")
+	// The library has no "subject must be present" option — WithSubject asserts a
+	// value, and this subject is a per-user UUID — so the presence requirement is
+	// checked here, the same shape event-service uses.
+	if claims.UserID == "" {
+		return nil, fmt.Errorf("invalid token: missing subject")
+	}
+
+	return claims, nil
 }
 
 /*

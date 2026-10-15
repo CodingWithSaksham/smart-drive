@@ -19,11 +19,18 @@ var requiredEnvVars = []string{
 
 // defaultedEnvVars are read with a fallback, so blanking them exercises the
 // documented default rather than whatever the developer's shell happens to set.
+//
+// JWT_ISSUER and JWT_AUDIENCE are in this set rather than requiredEnvVars on
+// purpose: an existing environment that sets neither must keep starting, which
+// is what makes the tightening of the validator a deploy-time change and not a
+// configuration one.
 var defaultedEnvVars = []string{
 	"PORT",
 	"ENV",
 	"ACCESS_TOKEN_EXPIRY",
 	"REFRESH_TOKEN_EXPIRY",
+	"JWT_ISSUER",
+	"JWT_AUDIENCE",
 }
 
 // These tests are deliberately NOT parallel. They mutate process-wide
@@ -95,5 +102,40 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if cfg.JWT.RefreshTokenExpiry != 168*time.Hour {
 		t.Errorf("JWT.RefreshTokenExpiry = %v, want 168h", cfg.JWT.RefreshTokenExpiry)
+	}
+
+	// The values every consumer pins. They are a cross-service contract, so the
+	// default is asserted here rather than left to whichever environment happens
+	// to set them.
+	if cfg.JWT.Issuer != "auth-service" {
+		t.Errorf("JWT.Issuer = %q, want auth-service", cfg.JWT.Issuer)
+	}
+	if cfg.JWT.Audience != "smartdrive" {
+		t.Errorf("JWT.Audience = %q, want smartdrive", cfg.JWT.Audience)
+	}
+}
+
+// TestJWTSettingsAreRead pins that the two values are read from the
+// environment rather than fixed at the default.
+func TestJWTSettingsAreRead(t *testing.T) {
+	t.Setenv("JWT_ISSUER", "someone-else")
+	t.Setenv("JWT_AUDIENCE", "somewhere-else")
+	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
+	t.Setenv("SMTP_HOST", "smtp.test.com")
+	t.Setenv("SMTP_USER", "test@test.com")
+	t.Setenv("SMTP_PASSWORD", "testpass")
+	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
+	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if cfg.JWT.Issuer != "someone-else" {
+		t.Errorf("JWT.Issuer = %q, want someone-else", cfg.JWT.Issuer)
+	}
+	if cfg.JWT.Audience != "somewhere-else" {
+		t.Errorf("JWT.Audience = %q, want somewhere-else", cfg.JWT.Audience)
 	}
 }

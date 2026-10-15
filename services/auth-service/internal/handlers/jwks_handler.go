@@ -32,9 +32,11 @@ func NewJWKSHandler(jwtService JWKSProvider) *JWKSHandler {
 }
 
 /*
-GetJWKS serves the public RSA key set used to verify JWT signatures.
+GetJWKS serves the public RSA key set used to verify JWT signatures, on both the
+standard discovery path and its alias.
 
 GET /.well-known/jwks.json
+GET /jwks
 
 Returns:
 

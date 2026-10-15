@@ -185,13 +185,16 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("flush redis: %v", err)
 	}
 
-	// JWT service, backed by the committed test keypair.
+	// JWT service, backed by the committed test keypair. Issuer and audience are
+	// the configured pair a token must carry to be accepted at all.
 	cfg := &config.Config{
 		JWT: config.JWTConfig{
 			PrivateKeyPath:     "../fixtures/rsa/private.pem",
 			PublicKeyPath:      "../fixtures/rsa/public.pem",
 			AccessTokenExpiry:  15 * time.Minute,
 			RefreshTokenExpiry: 7 * 24 * time.Hour,
+			Issuer:             "auth-service",
+			Audience:           "smartdrive",
 		},
 	}
 
