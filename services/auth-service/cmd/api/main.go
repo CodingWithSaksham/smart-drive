@@ -60,7 +60,10 @@ func main() {
 	authHandler := handlers.NewAuthHandler(authService, handlers.NewRedisUserCache(redisClient), cfg.JWT.AccessTokenExpiry)
 	oauthHandler := handlers.NewOAuthHandler(authService, oauthService, cfg)
 	jwksHandler := handlers.NewJWKSHandler(jwtService)
-	healthHandler := handlers.NewHealthHandler(db, redisClient)
+	healthHandler := handlers.NewHealthHandler("auth-service", handlers.HealthProbes{
+		Database: handlers.PostgresProbe(db),
+		Redis:    handlers.RedisProbe(redisClient),
+	})
 
 	authMiddleware := middleware.NewAuthMiddleware(jwtService, userRepo)
 	rateLimiter := middleware.NewRateLimiter(redisClient)
@@ -76,6 +79,11 @@ func main() {
 	}))
 	app.Use(middleware.ConfigureCORS(cfg))
 
+	// The probes sit at the service root, unauthenticated, and the edge's
+	// /api/auth/* route reaches them (/api/auth/healthz). /health is the alias
+	// existing clients poll: same handler, same verdict.
+	app.Get("/healthz", healthHandler.Live)
+	app.Get("/ready", healthHandler.Check)
 	app.Get("/health", healthHandler.Check)
 	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
 

@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"context"
+	"log"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -8,9 +10,73 @@ import (
 	"gorm.io/gorm"
 )
 
+// pingTimeout bounds each dependency check. A probe that can hang is worse than
+// one that fails: the orchestrator's own timeout kills it and reports nothing at
+// all, which is indistinguishable from a process that is not listening.
+const pingTimeout = 2 * time.Second
+
+// HealthProbes are the checks readiness runs, separated from how they are built
+// so a test can describe a dependency that fails without needing one.
+type HealthProbes struct {
+	Database func(ctx context.Context) error
+	Redis    func(ctx context.Context) error
+}
+
+/*
+PostgresProbe checks the connection pool answers, within pingTimeout.
+
+Args:
+
+	db (*gorm.DB): GORM database instance.
+
+Returns:
+
+	func(ctx context.Context) error: A check that reports the pool unusable.
+*/
+func PostgresProbe(db *gorm.DB) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		sqlDB, err := db.DB()
+		if err != nil {
+			return err
+		}
+
+		// The deadline is applied here rather than taken from the caller: a
+		// request context has none, so a hung socket would hold the probe open
+		// until the orchestrator killed it — which reports nothing at all, and
+		// reads exactly like a process that is not listening.
+		ctx, cancel := context.WithTimeout(ctx, pingTimeout)
+		defer cancel()
+
+		return sqlDB.PingContext(ctx)
+	}
+}
+
+/*
+RedisProbe checks the Redis connection answers, within pingTimeout.
+
+Args:
+
+	client (*redis.Client): Redis client.
+
+Returns:
+
+	func(ctx context.Context) error: A check that reports the client unusable.
+*/
+func RedisProbe(client *redis.Client) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, pingTimeout)
+		defer cancel()
+
+		return client.Ping(ctx).Err()
+	}
+}
+
+// HealthHandler serves liveness and readiness. It holds the checks as functions
+// rather than as a database handle, so a test can describe a dependency that
+// fails without needing one.
 type HealthHandler struct {
-	db    *gorm.DB
-	redis *redis.Client
+	serviceName string
+	probes      HealthProbes
 }
 
 /*
@@ -18,51 +84,68 @@ NewHealthHandler creates the health-check handler.
 
 Args:
 
-	db    (*gorm.DB):      GORM database instance.
-	redis (*redis.Client): Redis client.
+	serviceName (string):       Name of this service, for the log lines.
+	probes      (HealthProbes): The checks readiness runs.
 
 Returns:
 
 	*HealthHandler: Initialized health handler.
 */
-func NewHealthHandler(db *gorm.DB, redis *redis.Client) *HealthHandler {
-	return &HealthHandler{db: db, redis: redis}
+func NewHealthHandler(serviceName string, probes HealthProbes) *HealthHandler {
+	return &HealthHandler{serviceName: serviceName, probes: probes}
 }
 
 /*
-Check responds with the liveness status of downstream dependencies.
+Live answers whether the process is running at all.
 
-GET /health
+GET /healthz
+
+It checks nothing else on purpose. A liveness probe that fails when a dependency
+is briefly unreachable restarts every replica of a service that was working, and
+turns one dependency's bad minute into an outage of this one.
 
 Returns:
 
-	200: {"status":"healthy","database":"connected","redis":"connected","timestamp":"..."}
-	503: Service unavailable when DB or Redis is unreachable.
+	200: the process is serving.
+*/
+func (h *HealthHandler) Live(c fiber.Ctx) error {
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{"status": "ok"})
+}
+
+/*
+Check answers whether this instance can serve a request.
+
+GET /ready
+GET /health
+
+It reports whether everything a request needs can be used right now and answers
+503 when any of it cannot, so a load balancer stops sending traffic here instead
+of sending it to a replica that will fail it. /health is routed to this same
+handler as an alias for clients that already poll it.
+
+The body names no dependency and carries no error: this route is unauthenticated,
+so it would tell an anonymous caller which stores this service keeps and where
+they are — a driver's error carries hosts, users and schema. The failure is
+logged for the operator instead.
+
+Returns:
+
+	200: every dependency answered.
+	503: at least one did not.
 */
 func (h *HealthHandler) Check(c fiber.Ctx) error {
-	health := fiber.Map{
-		"status":    "healthy",
-		"timestamp": time.Now().Format(time.RFC3339),
+	c.Set(fiber.HeaderCacheControl, "no-store")
+
+	if err := h.probes.Database(c.Context()); err != nil {
+		log.Printf("%s: readiness: database unreachable: %v", h.serviceName, err)
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable"})
 	}
 
-	sqlDB, err := h.db.DB()
-	if err != nil || sqlDB.Ping() != nil {
-		health["status"] = "unhealthy"
-		health["database"] = "disconnected"
-		if err != nil {
-			health["error"] = err.Error()
-		}
-		return c.Status(fiber.StatusServiceUnavailable).JSON(health)
+	if err := h.probes.Redis(c.Context()); err != nil {
+		log.Printf("%s: readiness: redis unreachable: %v", h.serviceName, err)
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable"})
 	}
-	health["database"] = "connected"
 
-	if err := h.redis.Ping(c.Context()).Err(); err != nil {
-		health["status"] = "unhealthy"
-		health["redis"] = "disconnected"
-		health["error"] = err.Error()
-		return c.Status(fiber.StatusServiceUnavailable).JSON(health)
-	}
-	health["redis"] = "connected"
-
-	return c.Status(fiber.StatusOK).JSON(health)
+	return c.Status(fiber.StatusOK).JSON(fiber.Map{"status": "ok"})
 }
