@@ -11,6 +11,9 @@ package app
 import (
 	"errors"
 	"fmt"
+	"log"
+	"reflect"
+	"runtime/debug"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
@@ -47,12 +50,18 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 	// the call site, and the failure it causes otherwise surfaces far from the
 	// mistake: a nil emailer serves every route normally until the first
 	// /v1/register panics into the recover middleware.
+	//
+	// The emailer is the one that arrives as an interface, where "is it nil" and
+	// "does it hold a nil" are different questions: a (*service.EmailService)(nil)
+	// satisfies EmailSender and is not == nil, so the comparison that catches the
+	// other two would let it through to that same first register. The two stores
+	// are concrete pointers, where the comparison is the whole test.
 	switch {
 	case deps.DB == nil:
 		return nil, errors.New("init app: Deps.DB is nil")
 	case deps.Redis == nil:
 		return nil, errors.New("init app: Deps.Redis is nil")
-	case deps.Emailer == nil:
+	case isNil(deps.Emailer):
 		return nil, errors.New("init app: Deps.Emailer is nil")
 	}
 
@@ -113,7 +122,25 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 
 	app := fiber.New(fiberConfig)
 
-	app.Use(recover.New())
+	// A recovered panic has to leave a record: the value it was raised with and
+	// the stack it was raised on. Fiber's default configuration records nothing
+	// at all — EnableStackTrace is false — and nothing else here records one
+	// either: the access logger sits inside this middleware, so a panicked
+	// request never returns through it and never gets a line. A panic therefore
+	// answers 500 with no trace anywhere, and an intermittent nil dereference
+	// becomes undiagnosable — the value says what was raised, and only the stack
+	// says which line raised it.
+	//
+	// The record is the logging logger's, not the response's. What a caller sees
+	// is unchanged — the error handler still renders the fixed 500 envelope — so
+	// a panic still tells a client nothing about this service's internals.
+	app.Use(recover.New(recover.Config{
+		EnableStackTrace: true,
+		StackTraceHandler: func(c fiber.Ctx, e any) {
+			log.Printf("auth-service: recovered panic: %v: %s %s\n%s",
+				e, c.Method(), c.Path(), debug.Stack())
+		},
+	}))
 	app.Use(logger.New(logger.Config{
 		Format: "[${time}] ${status} - ${method} ${path} (${latency})\n",
 	}))
@@ -143,14 +170,37 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 
 	auth.Get("/me", authMiddleware.RequireAuth(), authHandler.GetMe)
 
+	// The OAuth group carries no limiter of its own. Fiber's Use on a path is a
+	// prefix match, so the one above already runs for every /v1/oauth/* request,
+	// and a second registration here runs the same guard a second time over the
+	// same request: the counter is one key per client address, so the documented
+	// ten a minute became five on these three routes and the headers reported
+	// half the window that was left. See
+	// tests/integration/oauth_rate_limit_test.go.
 	oauth := app.Group("/v1/oauth")
-	oauth.Use(limit)
 
 	oauth.Get("/google", oauthHandler.GoogleAuth)
 	oauth.Get("/google/callback", oauthHandler.GoogleCallback)
 	oauth.Post("/exchange", oauthHandler.GoogleExchange)
 
 	return app, nil
+}
+
+// isNil reports whether v is nil, including the typed nil an interface value can
+// hold: (*service.EmailService)(nil) satisfies EmailSender and is not == nil, so
+// a plain interface comparison lets it past a guard whose whole point is to catch
+// a collaborator that will fail far from the call site that supplied it.
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+
+	value := reflect.ValueOf(v)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	}
+	return false
 }
 
 // errorHandler renders every error no handler dealt with itself.
