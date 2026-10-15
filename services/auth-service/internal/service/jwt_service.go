@@ -19,8 +19,14 @@ import (
 )
 
 type JWTService struct {
-	privateKey         *rsa.PrivateKey
-	publicKey          *rsa.PublicKey
+	privateKey *rsa.PrivateKey
+	publicKey  *rsa.PublicKey
+	// keyID names publicKey above: it is what the JWKS publishes and what every
+	// token stamps in its header. It cannot change while the process runs, so it
+	// is worked out once, in the constructor — it is on the path of every login,
+	// OTP verification and refresh, and deriving it is a PKIX marshal, a SHA-256
+	// and a base64 encode.
+	keyID              string
 	accessTokenExpiry  time.Duration
 	refreshTokenExpiry time.Duration
 	issuer             string
@@ -48,6 +54,16 @@ type Claims struct {
 	Role      string `json:"role,omitempty"`
 	TokenType string `json:"type,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// setSubject writes the user id under both names the contract carries it under:
+// `sub`, which event-service reads as the user id, and the explicit `user_id`
+// issue #52 asks for. Both are set from one value in one place, so a token
+// cannot be minted carrying two spellings that disagree — the drift a second
+// hand-written assignment at a second mint site would produce.
+func (c *Claims) setSubject(id uuid.UUID) {
+	c.UserID = id.String()
+	c.UserIDClaim = id.String()
 }
 
 type JWKSKey struct {
@@ -91,6 +107,7 @@ func NewJWTService(cfg *config.Config) (*JWTService, error) {
 	return &JWTService{
 		privateKey:         privateKey,
 		publicKey:          publicKey,
+		keyID:              keyIDFor(publicKey),
 		accessTokenExpiry:  cfg.JWT.AccessTokenExpiry,
 		refreshTokenExpiry: cfg.JWT.RefreshTokenExpiry,
 		issuer:             cfg.JWT.Issuer,
@@ -113,8 +130,6 @@ Returns:
 func (s *JWTService) GenerateAccessToken(user *models.User) (string, error) {
 	now := time.Now()
 	claims := Claims{
-		UserID:        user.ID.String(),
-		UserIDClaim:   user.ID.String(),
 		Email:         user.Email,
 		EmailVerified: user.EmailVerified,
 		Role:          accessTokenRole(user.Role),
@@ -126,11 +141,12 @@ func (s *JWTService) GenerateAccessToken(user *models.User) (string, error) {
 			ID:        uuid.New().String(),
 		},
 	}
+	claims.setSubject(user.ID)
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	// Stamp the key id the JWKS publishes, so a verifier selects the key by id
 	// instead of falling back to "the only cached key".
-	token.Header["kid"] = s.generateKeyID()
+	token.Header["kid"] = s.keyID
 	signedToken, err := token.SignedString(s.privateKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign access token: %w", err)
@@ -154,9 +170,7 @@ Returns:
 func (s *JWTService) GenerateRefreshToken(user *models.User) (string, error) {
 	now := time.Now()
 	claims := Claims{
-		UserID:      user.ID.String(),
-		UserIDClaim: user.ID.String(),
-		TokenType:   "refresh",
+		TokenType: "refresh",
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    s.issuer,
 			Audience:  jwt.ClaimStrings{s.audience},
@@ -165,11 +179,12 @@ func (s *JWTService) GenerateRefreshToken(user *models.User) (string, error) {
 			ID:        uuid.New().String(),
 		},
 	}
+	claims.setSubject(user.ID)
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	// Stamp the key id the JWKS publishes, so a verifier selects the key by id
 	// instead of falling back to "the only cached key".
-	token.Header["kid"] = s.generateKeyID()
+	token.Header["kid"] = s.keyID
 	signedToken, err := token.SignedString(s.privateKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign refresh token: %w", err)
@@ -251,14 +266,12 @@ func (s *JWTService) GetJWKS() (*JWKS, error) {
 	n := base64.RawURLEncoding.EncodeToString(s.publicKey.N.Bytes())
 	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(s.publicKey.E)).Bytes())
 
-	keyID := s.generateKeyID()
-
 	jwks := &JWKS{
 		Keys: []JWKSKey{
 			{
 				Kty: "RSA",
 				Use: "sig",
-				Kid: keyID,
+				Kid: s.keyID,
 				Alg: "RS256",
 				N:   n,
 				E:   e,
@@ -269,8 +282,8 @@ func (s *JWTService) GetJWKS() (*JWKS, error) {
 	return jwks, nil
 }
 
-func (s *JWTService) generateKeyID() string {
-	pubKeyBytes, _ := x509.MarshalPKIXPublicKey(s.publicKey)
+func keyIDFor(publicKey *rsa.PublicKey) string {
+	pubKeyBytes, _ := x509.MarshalPKIXPublicKey(publicKey)
 	hash := sha256.Sum256(pubKeyBytes)
 	return base64.RawURLEncoding.EncodeToString(hash[:8])
 }
