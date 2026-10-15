@@ -33,11 +33,15 @@ import (
 //  3. Claim the result in the ledger, which is what decides staleness. The claim
 //     is one conditional upsert, so of two deliveries racing on one job key
 //     exactly one proceeds; a read taken before the write would let both.
-//  4. Apply. The writes here are idempotent by construction — matches are
-//     replaced rather than appended, and the status moves through a guarded
-//     transition — so a redelivery of a claimed result is harmless. A failure
-//     withdraws the claim, because a claim with no outcome behind it would make
-//     every redelivery look stale.
+//  4. Apply, then mark the claim applied. The writes here are idempotent by
+//     construction — matches are replaced rather than appended, and the status
+//     moves through a guarded transition — so a redelivery of a claimed result
+//     is harmless. A failure leaves the claim unapplied rather than withdrawing
+//     it, and that is what makes the redelivery land: Record admits a claim
+//     whose applied_at is null, so the next delivery retries an attempt that
+//     died instead of reading it as the duplicate it is not. The marker is
+//     written only once the outcome is durable, so nothing is ever marked
+//     applied that did not land.
 func (s *EventService) ApplyResult(ctx context.Context, result contract.Result) error {
 	photo, err := s.photos.FindByJobKey(ctx, result.JobKey)
 	if err != nil {

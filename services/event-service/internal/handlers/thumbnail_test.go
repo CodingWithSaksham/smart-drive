@@ -1,4 +1,4 @@
-package unit_test
+package handlers_test
 
 import (
 	"fmt"
@@ -50,7 +50,7 @@ func TestUploadBatchOffersAThumbnailWhenAsked(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, callerID.String())
-			fixture.events.owns = true
+			fixture.events.Owns = true
 
 			response := send(t, fixture.app, http.MethodPost,
 				"/events/"+eventID.String()+"/uploads", test.body)
@@ -101,10 +101,16 @@ func TestCompleteUploadRecordsAThumbnailThatLanded(t *testing.T) {
 	thumbnailKey := fmt.Sprintf("events/%s/thumbnails/%s.jpg", eventID, photoID)
 
 	fixture := newEventsFixture(t, callerID.String())
-	fixture.events.owns = true
-	fixture.photos.photo = &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey}
-	fixture.blobs.statSize = 1024
-	fixture.blobs.prefix = pngSignature
+	fixture.events.Owns = true
+	// Pending, which is where a client that has just been handed its upload URLs
+	// leaves the row. The status is named rather than left off because the
+	// confirmation's first write is guarded on it: a row with no status is one
+	// Postgres cannot hold, and the move it would be asked for is refused —
+	// which quietly sends this down the retry path instead of the ordinary one
+	// this test is about.
+	fixture.photos.Photo = &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending}
+	fixture.blobs.StatSize = 1024
+	fixture.blobs.Prefix = pngSignature
 
 	response := send(t, fixture.app, http.MethodPost,
 		fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
@@ -113,7 +119,7 @@ func TestCompleteUploadRecordsAThumbnailThatLanded(t *testing.T) {
 		t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusOK)
 	}
 
-	if got := fixture.photos.thumbnails[photoID]; got != thumbnailKey {
+	if got := fixture.photos.Thumbnails[photoID]; got != thumbnailKey {
 		t.Errorf("recorded thumbnail key = %q, want %q", got, thumbnailKey)
 	}
 }
@@ -126,16 +132,19 @@ func TestCompleteUploadSucceedsWithoutAThumbnail(t *testing.T) {
 	photoID := uuid.New()
 
 	fixture := newEventsFixture(t, callerID.String())
-	fixture.events.owns = true
-	fixture.photos.photo = &models.Photo{
+	fixture.events.Owns = true
+	fixture.photos.Photo = &models.Photo{
 		ID: photoID, EventID: eventID, Bucket: "test-bucket",
 		ObjectKey: fmt.Sprintf("events/%s/%s.jpg", eventID, photoID),
+		// Named, not defaulted: the confirmation's first write is guarded on the
+		// state it finds, and a row without one is a row Postgres cannot hold.
+		Status: models.PhotoStatusPending,
 	}
-	fixture.blobs.statSize = 1024
-	fixture.blobs.prefix = pngSignature
+	fixture.blobs.StatSize = 1024
+	fixture.blobs.Prefix = pngSignature
 	// The original resolves; the thumbnail beside it does not, which is what a
 	// lookup for something never uploaded finds.
-	fixture.blobs.statErrOnCall = func(call int, _ string) error {
+	fixture.blobs.StatErrOnCall = func(call int, _ string) error {
 		if call == 1 {
 			return nil
 		}
@@ -148,7 +157,7 @@ func TestCompleteUploadSucceedsWithoutAThumbnail(t *testing.T) {
 	if response.StatusCode != fiber.StatusOK {
 		t.Fatalf("status = %d, want %d — a missing thumbnail is not a failure", response.StatusCode, fiber.StatusOK)
 	}
-	if _, recorded := fixture.photos.thumbnails[photoID]; recorded {
+	if _, recorded := fixture.photos.Thumbnails[photoID]; recorded {
 		t.Error("a thumbnail key was recorded for a photo whose thumbnail never arrived")
 	}
 }

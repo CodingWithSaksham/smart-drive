@@ -296,6 +296,60 @@ func TestEventRepositoryListsAThumbnailNoRowRecords(t *testing.T) {
 	}
 }
 
+// TestEventRepositoryListsARecordedThumbnailUnderAnotherKey covers the arm that
+// TestEventRepositoryListsBothObjectsOfAPhoto cannot reach.
+//
+// That one records the key objectkey.Thumbnail derives, which is what this
+// revision writes, so the two always agree and the branch that returns the
+// recorded key is never taken. A key from an older revision, or from a client
+// following a convention of its own, is the case the branch exists for: there
+// the derived key names an object that was never written, and the recorded one
+// is the only name the bytes that did land have.
+func TestEventRepositoryListsARecordedThumbnailUnderAnotherKey(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusUploaded, 1)
+	derived := "events/" + f.event.ID.String() + "/thumbnails/" + photos[0].ID.String() + ".jpg"
+	recorded := "events/" + f.event.ID.String() + "/thumbs/" + photos[0].ID.String() + ".jpeg"
+
+	// The two have to differ, or this test is the one above with a longer name.
+	if recorded == derived {
+		t.Fatalf("the recorded key is the derived one, so the branch under test is not reached")
+	}
+	if err := f.photos.SetThumbnail(ctx, photos[0].ID, recorded); err != nil {
+		t.Fatalf("SetThumbnail: %v", err)
+	}
+
+	refs, err := f.events.ListObjectKeys(ctx, f.event.ID)
+	if err != nil {
+		t.Fatalf("ListObjectKeys: %v", err)
+	}
+
+	found := map[string]bool{}
+	for _, ref := range refs {
+		found[ref.Key] = true
+		if ref.Bucket != "photo-bucket" {
+			t.Errorf("object %q came back in bucket %q, want the photo's own", ref.Key, ref.Bucket)
+		}
+	}
+	if !found[photos[0].ObjectKey] {
+		t.Errorf("listed %v, want the original %q", found, photos[0].ObjectKey)
+	}
+	if !found[recorded] {
+		t.Errorf("listed %v, want the recorded thumbnail %q: that is the object that exists, and the cleanup would leave it in the bucket for ever", found, recorded)
+	}
+	// The derived key is returned whether or not it was recorded — deleting a key
+	// nobody wrote is a no-op, and the alternative is guessing which of the two
+	// the row meant.
+	if !found[derived] {
+		t.Errorf("listed %v, want the derived key %q as well", found, derived)
+	}
+	if len(refs) != 3 {
+		t.Errorf("listed %d objects for one photo, want the original, the recorded thumbnail and the derived key: %+v", len(refs), refs)
+	}
+}
+
 func TestEventRepositoryDeleteCascades(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
@@ -532,6 +586,111 @@ func TestPhotoRepositoryListStale(t *testing.T) {
 	})
 }
 
+// TestPhotoRepositoryListStaleTakesAStatusSetAndALimit covers the two arguments
+// the test above never varies.
+//
+// ListStale takes a set of statuses, and what is pinned here is the contract for
+// one: a row matches when its status is any of those given. The sweeper that
+// calls it today names a single status — it deliberately does not sweep
+// `queued`, because a queued photo whose result was lost cannot be recovered by
+// republishing — so the set is a property of this query rather than of that
+// caller, and a second caller naming two statuses gets a query that already
+// means the right thing.
+//
+// The limit is what bounds a pass on a deployment with more stale rows than one
+// process should load at a time.
+func TestPhotoRepositoryListStaleTakesAStatusSetAndALimit(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	uploaded := f.photo(t, models.PhotoStatusUploaded, 2)
+	queued := f.photo(t, models.PhotoStatusQueued, 2)
+	unconfirmed := f.photo(t, models.PhotoStatusPending, 1)
+
+	wanted := []models.PhotoStatus{models.PhotoStatusUploaded, models.PhotoStatusQueued}
+	cutoff := time.Now().Add(time.Minute)
+
+	// The sweep is not scoped to an event, so every assertion below counts only
+	// the rows this fixture created rather than trusting the whole result.
+	isMine := map[uuid.UUID]bool{}
+	inserted := map[models.PhotoStatus]int{}
+	for _, photo := range uploaded {
+		isMine[photo.ID] = true
+		inserted[photo.Status]++
+	}
+	for _, photo := range queued {
+		isMine[photo.ID] = true
+		inserted[photo.Status]++
+	}
+	// The pending photo is in the id set so the control can recognise it, and out
+	// of `inserted` so a sweep that returned one is still a failure.
+	for _, photo := range unconfirmed {
+		isMine[photo.ID] = true
+	}
+	mineByStatus := func(photos []models.Photo) map[models.PhotoStatus]int {
+		byStatus := map[models.PhotoStatus]int{}
+		for _, photo := range photos {
+			if isMine[photo.ID] {
+				byStatus[photo.Status]++
+			}
+		}
+		return byStatus
+	}
+
+	t.Run("every status in the slice is swept, and nothing else", func(t *testing.T) {
+		// The pending photo is the control: it is exactly as old as the others, so
+		// a sweep that filtered on the cut-off and not on the statuses would return
+		// it — which is what makes its absence below an assertion rather than an
+		// accident of the fixture.
+		control, err := f.photos.ListStale(ctx, []models.PhotoStatus{models.PhotoStatusPending}, cutoff, 1000)
+		if err != nil {
+			t.Fatalf("ListStale: %v", err)
+		}
+		if got := mineByStatus(control)[models.PhotoStatusPending]; got != len(unconfirmed) {
+			t.Fatalf("the control swept %d of this event's %d pending photos: with those rows unreachable, their absence from the sweep below would prove nothing", got, len(unconfirmed))
+		}
+
+		stale, err := f.photos.ListStale(ctx, wanted, cutoff, 1000)
+		if err != nil {
+			t.Fatalf("ListStale: %v", err)
+		}
+
+		swept := mineByStatus(stale)
+		for status, want := range inserted {
+			if swept[status] != want {
+				t.Errorf("swept %d %s photos, want the %d this event has: a status the slice names is being ignored", swept[status], status, want)
+			}
+		}
+		for status, count := range swept {
+			if _, asked := inserted[status]; !asked {
+				t.Errorf("swept %d %s photos, which were not asked for", count, status)
+			}
+		}
+	})
+
+	t.Run("a limit smaller than the matching set truncates", func(t *testing.T) {
+		stale, err := f.photos.ListStale(ctx, wanted, cutoff, 2)
+		if err != nil {
+			t.Fatalf("ListStale: %v", err)
+		}
+		if len(stale) != 2 {
+			t.Errorf("a limit of 2 returned %d rows, want 2", len(stale))
+		}
+
+		// And the set it was told to cut is larger than that. Counted over this
+		// event's rows, because the sweep is table-wide: without it, a sweep whose
+		// matching set really was two rows would pass the check above.
+		all, err := f.photos.ListStale(ctx, wanted, cutoff, 1000)
+		if err != nil {
+			t.Fatalf("ListStale: %v", err)
+		}
+		ours := mineByStatus(all)
+		if total := ours[models.PhotoStatusUploaded] + ours[models.PhotoStatusQueued]; total <= 2 {
+			t.Errorf("this event has %d sweepable photos, so a limit of 2 truncated nothing", total)
+		}
+	})
+}
+
 // TestPhotoRepositoryTransitionGuard is the state machine, in the place it is
 // actually enforced: the guard lives in the UPDATE's WHERE clause, not in Go.
 func TestPhotoRepositoryTransitionGuard(t *testing.T) {
@@ -596,6 +755,85 @@ func TestPhotoRepositoryTransitionGuard(t *testing.T) {
 			t.Error("a failed photo lost its object reference, so the bytes can never be found or cleaned up")
 		}
 	})
+}
+
+// TestPhotoRepositoryCompletesAResultThatOvertookThePublish is the race that
+// `uploaded -> completed` exists for, and the only way to reach it.
+//
+// The job is published before the status that records it is written, so a fast
+// peer can answer while the row still reads uploaded. A completion refused there
+// is refused permanently: the message has already been consumed, so nothing will
+// deliver it again and the photo would sit unprocessed with the answer thrown
+// away.
+func TestPhotoRepositoryCompletesAResultThatOvertookThePublish(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photo := f.photo(t, models.PhotoStatusUploaded, 1)[0]
+
+	if err := f.photos.MarkCompleted(ctx, photo.ID, 3); err != nil {
+		t.Fatalf("uploaded -> completed: %v", err)
+	}
+
+	found, err := f.photos.FindByID(ctx, photo.ID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if found.Status != models.PhotoStatusCompleted {
+		t.Errorf("status = %s, want completed", found.Status)
+	}
+	if found.FacesDetected != 3 {
+		t.Errorf("faces_detected = %d, want the 3 the result reported — it is the only record of a photo with no matches but faces in it", found.FacesDetected)
+	}
+	if found.CompletedAt == nil {
+		t.Error("no completion timestamp was recorded, so this terminal row reads as one still in flight")
+	}
+}
+
+// TestPhotoRepositoryFailsFromEveryStateAResultCanArriveIn covers both starts a
+// failure has, where the guard's own failure case covers only one.
+//
+// A result can fail before the publish is recorded — `uploaded`, the same race
+// completion faces — or after it, in `queued`. Both go through one guarded write
+// whose predecessor list is derived from the transition table, so a state
+// missing from that list is a failure the peer reports and nobody can record.
+func TestPhotoRepositoryFailsFromEveryStateAResultCanArriveIn(t *testing.T) {
+	cases := []struct {
+		name string
+		from models.PhotoStatus
+	}{
+		{"a failure that overtook the publish", models.PhotoStatusUploaded},
+		{"a failure after the publish", models.PhotoStatusQueued},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+
+			photo := f.photo(t, tc.from, 1)[0]
+
+			if err := f.photos.MarkFailed(ctx, photo.ID, "unsupported_format"); err != nil {
+				t.Fatalf("%s -> failed: %v", tc.from, err)
+			}
+
+			found, err := f.photos.FindByID(ctx, photo.ID)
+			if err != nil {
+				t.Fatalf("FindByID: %v", err)
+			}
+			if found.Status != models.PhotoStatusFailed {
+				t.Errorf("status = %s, want failed", found.Status)
+			}
+			if found.FailureCode != "unsupported_format" {
+				t.Errorf("failure_code = %q, want the reason it was given", found.FailureCode)
+			}
+			// Keeping the object is what makes a failed row investigable and, where
+			// the reason is retryable, retryable: only the event delete removes it.
+			if found.ObjectKey != photo.ObjectKey {
+				t.Errorf("object_key = %q, want the uploaded object %q", found.ObjectKey, photo.ObjectKey)
+			}
+		})
+	}
 }
 
 func TestPhotoRepositoryCreateBatchOfNothing(t *testing.T) {

@@ -1,10 +1,10 @@
-package unit_test
+package handlers_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/testutil"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +17,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 
 	"github.com/gofiber/fiber/v3"
@@ -24,510 +25,21 @@ import (
 	"gorm.io/gorm"
 )
 
-// The fakes below are hand-written. They record the calls that matter to an
-// assertion and return whatever the test configured, which is all these routes
-// need — and the compile-time assertions keep a fake honest when an interface
-// grows a method.
-var (
-	_ interfaces.EventRepository           = (*fakeEvents)(nil)
-	_ interfaces.PhotoRepository           = (*fakePhotos)(nil)
-	_ interfaces.PhotoFaceRepository       = (*fakeFaces)(nil)
-	_ interfaces.ProcessedResultRepository = (*fakeResults)(nil)
-	_ interfaces.Blobs                     = (*fakeBlobs)(nil)
-	_ interfaces.JobPublisher              = (*fakeJobs)(nil)
-)
-
-// fakeJobs records what was published, so a test can assert the message rather
-// than only that something was sent.
-type fakeJobs struct {
-	err error
-	// errOnCall fails a chosen attempt by its 1-based number, so a test can fail
-	// one photo in a sweep without failing the rest.
-	errOnCall func(attempt int) error
-	// onPublish runs on the goroutine that published, which is how a test
-	// observes a background sweeper without reading the slice it appends to.
-	onPublish func()
-	publish   []contract.Job
-}
-
-func (f *fakeJobs) PublishJob(_ context.Context, job contract.Job) error {
-	if f.onPublish != nil {
-		f.onPublish()
-	}
-	f.publish = append(f.publish, job)
-
-	if f.errOnCall != nil {
-		if err := f.errOnCall(len(f.publish)); err != nil {
-			return err
-		}
-	}
-	return f.err
-}
-
-// fakeFaces records what a result asked to store, which is how a test asserts
-// that matches were replaced rather than appended.
-type fakeFaces struct {
-	replaceErr     error
-	replaceCalls   int
-	replacePhotoID uuid.UUID
-	replaceEventID uuid.UUID
-	replaced       []models.Match
-}
-
-func (f *fakeFaces) ReplaceMatches(_ context.Context, photoID, eventID uuid.UUID, matches []models.Match) error {
-	f.replaceCalls++
-	f.replacePhotoID = photoID
-	f.replaceEventID = eventID
-	if f.replaceErr != nil {
-		return f.replaceErr
-	}
-	f.replaced = matches
-	return nil
-}
-
-// fakeResults is the delivery ledger: it keeps one timestamp per job key, which
-// is exactly the rule the real one enforces in SQL.
-type fakeResults struct {
-	latest    time.Time
-	seen      bool
-	unapplied bool
-	recordErr error
-	markErr   error
-	applied   []string
-	recorded  []string
-}
-
-func (f *fakeResults) MarkApplied(_ context.Context, jobKey string) error {
-	if f.markErr != nil {
-		return f.markErr
-	}
-	f.applied = append(f.applied, jobKey)
-	// The marker clears with the write, exactly as the SQL does it: a claim that
-	// has been applied is not one a redelivery may take again. A double that left
-	// it set would admit a delivery the database refuses, and would prove a rule
-	// the real ledger does not have.
-	f.unapplied = false
-	return nil
-}
-
-func (f *fakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, processedAt time.Time) (bool, error) {
-	if f.recordErr != nil {
-		return false, f.recordErr
-	}
-	// The rule the repository enforces in SQL, restated — and it has to stay
-	// restated correctly, because nothing else checks it: the repository's own
-	// guard runs in Postgres and these tests never reach a database.
-	//
-	// A write lands when the result is newer than the record, or when the record
-	// was claimed and never applied. That second branch is what makes a crashed
-	// attempt retryable, and it applies only to a result that is not *older* than
-	// the claim — otherwise a redelivered older result would take the unapplied
-	// claim and overwrite a newer one's work.
-	newer := processedAt.After(f.latest)
-	retryOfClaim := f.unapplied && !processedAt.Before(f.latest)
-	if f.seen && !newer && !retryOfClaim {
-		return false, nil
-	}
-	f.seen = true
-	f.latest = processedAt
-	f.recorded = append(f.recorded, jobKey)
-	// A fresh claim is unapplied, so a redelivery of it lands again — which is
-	// what makes a crashed attempt retryable rather than mistaken for a
-	// finished one.
-	f.unapplied = true
-	return true, nil
-}
-
-type fakeEvents struct {
-	createErr  error
-	findErr    error
-	event      *models.Event
-	listErr    error
-	countErr   error
-	changedErr error
-	list       []models.Event
-	total      int64
-	owns       bool
-	ownsErr    error
-	keys       []string
-	keysErr    error
-	deleteErr  error
-
-	created     []*models.Event
-	ownerships  int
-	keyLookups  int
-	deletedIDs  []uuid.UUID
-	lastListLim int
-	lastListOff int
-}
-
-func (f *fakeEvents) Create(_ context.Context, event *models.Event) error {
-	f.created = append(f.created, event)
-	return f.createErr
-}
-
-func (f *fakeEvents) FindByID(_ context.Context, _ uuid.UUID) (*models.Event, error) {
-	if f.findErr != nil {
-		return nil, f.findErr
-	}
-	if f.event == nil {
-		return nil, interfaces.ErrEventNotFound
-	}
-	event := *f.event
-	return &event, nil
-}
-
-func (f *fakeEvents) List(_ context.Context, limit, offset int) ([]models.Event, error) {
-	f.lastListLim, f.lastListOff = limit, offset
-	if f.listErr != nil {
-		return nil, f.listErr
-	}
-	return f.list, nil
-}
-
-func (f *fakeEvents) Count(_ context.Context) (int64, error) {
-	// Its own error field, so a test can fail the count without failing the
-	// page — the listing reads one and then the other, and only a separate
-	// failure tells the two paths apart.
-	if f.countErr != nil {
-		return 0, f.countErr
-	}
-	if f.listErr != nil {
-		return 0, f.listErr
-	}
-	return f.total, nil
-}
-
-func (f *fakeEvents) Delete(_ context.Context, id uuid.UUID) error {
-	f.deletedIDs = append(f.deletedIDs, id)
-	return f.deleteErr
-}
-
-func (f *fakeEvents) OwnsEvent(_ context.Context, _, _ uuid.UUID) (bool, error) {
-	f.ownerships++
-	return f.owns, f.ownsErr
-}
-
-func (f *fakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {
-	if f.keysErr != nil {
-		return nil, f.keysErr
-	}
-
-	// Deliberately not the bucket `eventsSettings` configures. The delete must
-	// use the bucket each photo was stored against, and returning the configured
-	// one here would make that indistinguishable from reading configuration.
-	refs := make([]interfaces.ObjectRef, 0, len(f.keys))
-	for _, key := range f.keys {
-		refs = append(refs, interfaces.ObjectRef{Bucket: photoBucket, Key: key})
-	}
-	return refs, nil
-}
-
-type fakePhotos struct {
-	batchErr   error
-	findErr    error
-	photo      *models.Photo
-	listErr    error
-	changedErr error
-	list       []models.Photo
-	changed    []models.Photo
-	markErr    error
-	uploadErr  error
-
-	batches         [][]models.Photo
-	finds           []uuid.UUID
-	count           int64
-	countErr        error
-	countCalls      int
-	countEventID    uuid.UUID
-	countUserFilter *uuid.UUID
-	listCalls       int
-	userFilter      *uuid.UUID
-	lastListLim     int
-	lastListOff     int
-	changedSince    time.Time
-	changedAfter    uuid.UUID
-	changedLimit    int
-	uploaded        []uuid.UUID
-	failed          map[uuid.UUID]string
-	completed       []uuid.UUID
-	facesDetected   int
-	queued          []uuid.UUID
-	thumbnailErr    error
-	thumbnails      map[uuid.UUID]string
-
-	// the reconciler's work queue
-	stale            []models.Photo
-	staleErr         error
-	staleStatuses    []models.PhotoStatus
-	staleCutoff      time.Time
-	staleHadDeadline bool
-}
-
-func (f *fakePhotos) CountByEvent(_ context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error) {
-	if f.countErr != nil {
-		return 0, f.countErr
-	}
-	f.countCalls++
-	f.countEventID = eventID
-	f.countUserFilter = userID
-	return f.count, nil
-}
-
-func (f *fakePhotos) CreateBatch(_ context.Context, photos []models.Photo) error {
-	if f.batchErr != nil {
-		return f.batchErr
-	}
-	batch := make([]models.Photo, len(photos))
-	copy(batch, photos)
-	f.batches = append(f.batches, batch)
-	return nil
-}
-
-func (f *fakePhotos) FindByID(_ context.Context, id uuid.UUID) (*models.Photo, error) {
-	f.finds = append(f.finds, id)
-	if f.findErr != nil {
-		return nil, f.findErr
-	}
-	if f.photo == nil {
-		return nil, interfaces.ErrPhotoNotFound
-	}
-	photo := *f.photo
-	return &photo, nil
-}
-
-func (f *fakePhotos) FindByJobKey(_ context.Context, _ string) (*models.Photo, error) {
-	return f.photo, f.findErr
-}
-
-func (f *fakePhotos) ListByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UUID, limit, offset int) ([]models.Photo, error) {
-	f.listCalls++
-	f.lastListLim, f.lastListOff = limit, offset
-	f.userFilter = nil
-	if userID != nil {
-		filter := *userID
-		f.userFilter = &filter
-	}
-	if f.listErr != nil {
-		return nil, f.listErr
-	}
-	return f.list, nil
-}
-
-func (f *fakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time.Time, after uuid.UUID, limit int) ([]models.Photo, error) {
-	f.changedSince, f.changedAfter, f.changedLimit = since, after, limit
-	if f.changedErr != nil {
-		return nil, f.changedErr
-	}
-	if f.listErr != nil {
-		return nil, f.listErr
-	}
-	return f.changed, nil
-}
-
-// applyWrite is the stored write a mutator stands for.
-//
-// The service reads a row back after writing to it, so a double that only
-// recorded the call would answer with the state from before it — and an
-// assertion would then be checking a row that never moved. Every write touches
-// updated_at for the same reason the SQL does.
-func (f *fakePhotos) applyWrite(id uuid.UUID, change func(*models.Photo)) {
-	if f.photo == nil || f.photo.ID != id {
-		return
-	}
-	change(f.photo)
-	f.photo.UpdatedAt = time.Now()
-}
-
-func (f *fakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
-	if f.uploadErr != nil {
-		return f.uploadErr
-	}
-	f.uploaded = append(f.uploaded, id)
-	f.applyWrite(id, func(photo *models.Photo) { photo.Status = models.PhotoStatusUploaded })
-	return nil
-}
-
-func (f *fakePhotos) SetThumbnail(_ context.Context, id uuid.UUID, key string) error {
-	if f.thumbnailErr != nil {
-		return f.thumbnailErr
-	}
-	if f.thumbnails == nil {
-		f.thumbnails = map[uuid.UUID]string{}
-	}
-	f.thumbnails[id] = key
-	f.applyWrite(id, func(photo *models.Photo) { photo.ThumbnailKey = key })
-	return nil
-}
-
-func (f *fakePhotos) MarkQueued(_ context.Context, id uuid.UUID) error {
-	if f.markErr != nil {
-		return f.markErr
-	}
-	f.queued = append(f.queued, id)
-	f.applyWrite(id, func(photo *models.Photo) {
-		now := time.Now()
-		photo.Status = models.PhotoStatusQueued
-		photo.QueuedAt = &now
-		photo.FailureCode = ""
-	})
-	return nil
-}
-
-func (f *fakePhotos) ListStale(ctx context.Context, statuses []models.PhotoStatus, cutoff time.Time, _ int) ([]models.Photo, error) {
-	f.staleStatuses = statuses
-	f.staleCutoff = cutoff
-	// Recorded so a test can prove the sweeper bounded its own query: this one
-	// runs on the process context, which has no deadline of its own.
-	_, f.staleHadDeadline = ctx.Deadline()
-	if f.staleErr != nil {
-		return nil, f.staleErr
-	}
-	return f.stale, nil
-}
-
-func (f *fakePhotos) MarkCompleted(_ context.Context, id uuid.UUID, facesDetected int) error {
-	if f.markErr != nil {
-		return f.markErr
-	}
-	f.completed = append(f.completed, id)
-	f.facesDetected = facesDetected
-	f.applyWrite(id, func(photo *models.Photo) {
-		now := time.Now()
-		photo.Status = models.PhotoStatusCompleted
-		photo.FacesDetected = facesDetected
-		photo.CompletedAt = &now
-		photo.FailureCode = ""
-	})
-	return nil
-}
-
-func (f *fakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) error {
-	if f.failed == nil {
-		f.failed = map[uuid.UUID]string{}
-	}
-	f.failed[id] = code
-	f.applyWrite(id, func(photo *models.Photo) {
-		photo.Status = models.PhotoStatusFailed
-		photo.FailureCode = code
-	})
-	return f.markErr
-}
-
-type fakeBlobs struct {
-	statSize   int64
-	statErr    error
-	prefix     []byte
-	prefixErr  error
-	deleteErr  error
-	presignErr error
-	prefixN    int
-
-	statCalls       int
-	statHadDeadline bool
-	// statSizeOnCall overrides the size a chosen lookup reports, so a test can
-	// have a valid original and an oversized thumbnail beside it.
-	statSizeOnCall func(call int) (int64, bool)
-	// statErrOnCall fails a chosen lookup by its 1-based number, so a test can
-	// have the original resolve and the thumbnail beside it not exist.
-	statErrOnCall func(call int, key string) error
-
-	presignedSizes []int64
-	presignedKeys  []string
-	deleted        []string
-	deletedFrom    map[string][]string
-}
-
-func (f *fakeBlobs) PresignUpload(_ context.Context, _, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
-	if f.presignErr != nil {
-		return nil, f.presignErr
-	}
-	f.presignedKeys = append(f.presignedKeys, objectKey)
-	f.presignedSizes = append(f.presignedSizes, contentLength)
-	return &interfaces.PresignedUpload{
-		URL:     "https://storage.test/upload/" + objectKey,
-		Method:  http.MethodPut,
-		Headers: map[string]string{"Content-Length": fmt.Sprint(contentLength)},
-	}, nil
-}
-
-func (f *fakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []string) error {
-	f.deleted = append(f.deleted, objectKeys...)
-	if f.deletedFrom == nil {
-		f.deletedFrom = map[string][]string{}
-	}
-	f.deletedFrom[bucket] = append(f.deletedFrom[bucket], objectKeys...)
-	return f.deleteErr
-}
-
-func (f *fakeBlobs) PresignDownload(_ context.Context, _, objectKey string, _ time.Duration) (string, error) {
-	// It honours presignErr like PresignUpload does. A double that can only
-	// succeed cannot stand in for code whose whole job is to handle a failure.
-	if f.presignErr != nil {
-		return "", f.presignErr
-	}
-	return "https://storage.test/download/" + objectKey, nil
-}
-
-func (f *fakeBlobs) Stat(ctx context.Context, _, key string) (int64, error) {
-	// Recorded so a test can prove the caller bounded the call. The reconciler
-	// runs on the process context, which has no deadline of its own, so without
-	// an explicit bound one stall would end the sweeper for the process's life.
-	_, f.statHadDeadline = ctx.Deadline()
-	f.statCalls++
-	if f.statSizeOnCall != nil {
-		if size, ok := f.statSizeOnCall(f.statCalls); ok {
-			return size, nil
-		}
-	}
-	if f.statErrOnCall != nil {
-		if err := f.statErrOnCall(f.statCalls, key); err != nil {
-			return 0, err
-		}
-	}
-	return f.statSize, f.statErr
-}
-
-func (f *fakeBlobs) ReadPrefix(_ context.Context, _, _ string, n int) ([]byte, error) {
-	f.prefixN = n
-	return f.prefix, f.prefixErr
-}
-
-func (f *fakeBlobs) Delete(_ context.Context, _, objectKey string) error {
-	f.deleted = append(f.deleted, objectKey)
-	return f.deleteErr
-}
-
 // The caller every test authenticates as, and one who owns nothing.
 var (
 	callerID   = uuid.MustParse("6f1c9d2e-5a4b-4c3d-8e2f-1b0a9c8d7e6f")
 	strangerID = uuid.MustParse("9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d")
 )
 
-// eventsSettings is the configuration under test: small, explicit limits so a
-// boundary case can be written without arithmetic.
-// photoBucket is the bucket the fake stores photos against, and it differs from
-// the configured one on purpose — see ListObjectKeys.
-const photoBucket = "photo-bucket"
-
-func eventsSettings() service.ServiceSettings {
-	return service.ServiceSettings{
-		Bucket:         "test-bucket",
-		MaxUploadBytes: 1 << 20,
-		UploadURLTTL:   15 * time.Minute,
-		MaxBatchSize:   3,
-	}
-}
-
 // eventsFixture wires the handler under test to its fakes, over the routes the
 // service actually registers.
 type eventsFixture struct {
-	events  *fakeEvents
-	photos  *fakePhotos
-	faces   *fakeFaces
-	results *fakeResults
-	blobs   *fakeBlobs
-	jobs    *fakeJobs
+	events  *testutil.FakeEvents
+	photos  *testutil.FakePhotos
+	faces   *testutil.FakeFaces
+	results *testutil.FakeResults
+	blobs   *testutil.FakeBlobs
+	jobs    *testutil.FakeJobs
 	app     *fiber.App
 }
 
@@ -537,13 +49,13 @@ type eventsFixture struct {
 func newEventsFixture(t *testing.T, userID string) *eventsFixture {
 	t.Helper()
 
-	events := &fakeEvents{}
-	photos := &fakePhotos{}
-	faces := &fakeFaces{}
-	results := &fakeResults{}
-	blobs := &fakeBlobs{prefix: pngSignature}
-	jobs := &fakeJobs{}
-	eventService, err := service.NewEventService(events, photos, faces, results, blobs, jobs, eventsSettings())
+	events := &testutil.FakeEvents{}
+	photos := &testutil.FakePhotos{}
+	faces := &testutil.FakeFaces{}
+	results := &testutil.FakeResults{}
+	blobs := &testutil.FakeBlobs{Prefix: pngSignature}
+	jobs := &testutil.FakeJobs{}
+	eventService, err := service.NewEventService(events, photos, faces, results, blobs, jobs, testutil.EventsSettings())
 	if err != nil {
 		t.Fatalf("NewEventService: %v", err)
 	}
@@ -687,7 +199,7 @@ func TestCreateEvent(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, test.userID)
-			fixture.events.createErr = test.createErr
+			fixture.events.CreateErr = test.createErr
 
 			response := send(t, fixture.app, http.MethodPost, "/events/", test.body)
 
@@ -703,8 +215,8 @@ func TestCreateEvent(t *testing.T) {
 				// The conflict is the one refusal that gets as far as the
 				// database — that is the whole point of asking it rather than
 				// pre-checking — so it is not held to the same rule.
-				if len(fixture.events.created) != 0 && test.wantStatus != fiber.StatusConflict {
-					t.Fatalf("a refused request still created %d events", len(fixture.events.created))
+				if len(fixture.events.Created) != 0 && test.wantStatus != fiber.StatusConflict {
+					t.Fatalf("a refused request still created %d events", len(fixture.events.Created))
 				}
 				return
 			}
@@ -804,7 +316,7 @@ func TestRequestUploads(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, test.userID)
-			fixture.events.owns = test.owns
+			fixture.events.Owns = test.owns
 
 			response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads", test.body)
 
@@ -816,8 +328,8 @@ func TestRequestUploads(t *testing.T) {
 				if code := errorBody(t, response).Error; code != test.wantCode {
 					t.Fatalf("error code = %q, want %q", code, test.wantCode)
 				}
-				if len(fixture.photos.batches) != 0 {
-					t.Fatalf("a refused batch still created %d rows", len(fixture.photos.batches))
+				if len(fixture.photos.Batches) != 0 {
+					t.Fatalf("a refused batch still created %d rows", len(fixture.photos.Batches))
 				}
 				return
 			}
@@ -835,8 +347,8 @@ func TestRequestUploads(t *testing.T) {
 			// The size the client declared is the size signed into the URL: a
 			// presigned PUT accepts exactly that many bytes, so anything else
 			// makes every upload fail at the storage service.
-			if !reflect.DeepEqual(fixture.blobs.presignedSizes, test.wantSizes) {
-				t.Errorf("presigned sizes = %v, want %v", fixture.blobs.presignedSizes, test.wantSizes)
+			if !reflect.DeepEqual(fixture.blobs.PresignedSizes, test.wantSizes) {
+				t.Errorf("presigned sizes = %v, want %v", fixture.blobs.PresignedSizes, test.wantSizes)
 			}
 
 			seen := map[uuid.UUID]bool{}
@@ -857,10 +369,10 @@ func TestRequestUploads(t *testing.T) {
 				}
 			}
 
-			if len(fixture.photos.batches) != 1 {
-				t.Fatalf("batches = %d, want the whole batch in one statement", len(fixture.photos.batches))
+			if len(fixture.photos.Batches) != 1 {
+				t.Fatalf("batches = %d, want the whole batch in one statement", len(fixture.photos.Batches))
 			}
-			for _, photo := range fixture.photos.batches[0] {
+			for _, photo := range fixture.photos.Batches[0] {
 				if photo.Status != models.PhotoStatusPending {
 					t.Errorf("photo %s is %q, want pending", photo.ID, photo.Status)
 				}
@@ -883,9 +395,20 @@ func TestCompleteUpload(t *testing.T) {
 	owner := callerID.String()
 
 	tests := []struct {
-		name          string
-		userID        string
-		owns          bool
+		name   string
+		userID string
+		owns   bool
+		// photo is the row this service already holds for the id being
+		// confirmed, and every case names its status.
+		//
+		// The status is not optional. The column is `not null default 'pending'`
+		// behind a CHECK over the five lifecycle states, so a photo left without
+		// one is a row the database cannot store — and the writes on the
+		// confirmation path are guarded on the state they find, so a fixture
+		// that leaves it unset is asking the service to move a row that does not
+		// exist. Every case here starts from `pending`, which is what a client
+		// that has just been given upload URLs has, except the last, which is
+		// explicit about the state it is testing.
 		photo         *models.Photo
 		statSize      int64
 		statErr       error
@@ -913,7 +436,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a stranger cannot confirm an upload",
 			userID:     strangerID.String(),
 			owns:       false,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusNotFound,
@@ -923,7 +446,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a photo of another event is not found",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: otherEventID, Bucket: "test-bucket", ObjectKey: fmt.Sprintf("events/%s/%s.jpg", otherEventID, photoID)},
+			photo:      &models.Photo{ID: photoID, EventID: otherEventID, Bucket: "test-bucket", ObjectKey: fmt.Sprintf("events/%s/%s.jpg", otherEventID, photoID), Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusNotFound,
@@ -933,7 +456,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "an oversized object is rejected and deleted",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1<<20 + 1,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusUnprocessableEntity,
@@ -945,7 +468,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a zip wearing a .jpg name is rejected and deleted",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     zipSignature,
 			wantStatus: fiber.StatusUnprocessableEntity,
@@ -957,7 +480,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a png is accepted",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusOK,
@@ -971,7 +494,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:                 "an oversized thumbnail is dropped and the photo is still queued",
 			userID:               owner,
 			owns:                 true,
-			photo:                &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:                &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:             1024,
 			thumbnailSize:        1<<20 + 1,
 			prefix:               pngSignature,
@@ -987,7 +510,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a publish failure leaves the photo uploaded",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
 			publishErr: errors.New("the queue is unreachable"),
@@ -1003,7 +526,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a confirmation for an object that is not there",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statErr:    interfaces.ErrObjectNotFound,
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusUnprocessableEntity,
@@ -1018,7 +541,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "a rejection whose cleanup fails is still a rejection",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     zipSignature,
 			deleteErr:  errors.New("storage is unreachable"),
@@ -1034,7 +557,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "storage refuses the size lookup",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statErr:    errors.New("connection refused"),
 			prefix:     pngSignature,
 			wantStatus: fiber.StatusInternalServerError,
@@ -1044,7 +567,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:       "storage refuses the format read",
 			userID:     owner,
 			owns:       true,
-			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:      &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:   1024,
 			prefix:     pngSignature,
 			prefixErr:  errors.New("connection refused"),
@@ -1058,7 +581,7 @@ func TestCompleteUpload(t *testing.T) {
 			name:         "the thumbnail cannot be recorded",
 			userID:       owner,
 			owns:         true,
-			photo:        &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey},
+			photo:        &models.Photo{ID: photoID, EventID: eventID, Bucket: "test-bucket", ObjectKey: objectKey, Status: models.PhotoStatusPending},
 			statSize:     1024,
 			prefix:       pngSignature,
 			thumbnailErr: errors.New("connection refused"),
@@ -1084,24 +607,24 @@ func TestCompleteUpload(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, test.userID)
-			fixture.events.owns = test.owns
-			fixture.photos.photo = test.photo
-			fixture.blobs.statSize = test.statSize
-			fixture.blobs.statErr = test.statErr
-			fixture.blobs.prefix = test.prefix
-			fixture.blobs.prefixErr = test.prefixErr
-			fixture.blobs.deleteErr = test.deleteErr
-			fixture.photos.thumbnailErr = test.thumbnailErr
+			fixture.events.Owns = test.owns
+			fixture.photos.Photo = test.photo
+			fixture.blobs.StatSize = test.statSize
+			fixture.blobs.StatErr = test.statErr
+			fixture.blobs.Prefix = test.prefix
+			fixture.blobs.PrefixErr = test.prefixErr
+			fixture.blobs.DeleteErr = test.deleteErr
+			fixture.photos.ThumbnailErr = test.thumbnailErr
 			if test.thumbnailSize > 0 {
-				fixture.blobs.statSizeOnCall = func(call int) (int64, bool) {
+				fixture.blobs.StatSizeOnCall = func(call int) (int64, bool) {
 					if call == 1 {
 						return test.statSize, true
 					}
 					return test.thumbnailSize, true
 				}
 			}
-			fixture.photos.uploadErr = test.uploadErr
-			fixture.jobs.err = test.publishErr
+			fixture.photos.UploadErr = test.uploadErr
+			fixture.jobs.Err = test.publishErr
 
 			response := send(t, fixture.app, http.MethodPost,
 				fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
@@ -1134,10 +657,10 @@ func TestCompleteUpload(t *testing.T) {
 				}
 
 				if test.wantQueued {
-					if len(fixture.jobs.publish) != 1 {
-						t.Fatalf("published %d jobs, want 1", len(fixture.jobs.publish))
+					if len(fixture.jobs.Published) != 1 {
+						t.Fatalf("published %d jobs, want 1", len(fixture.jobs.Published))
 					}
-					job := fixture.jobs.publish[0]
+					job := fixture.jobs.Published[0]
 					// The message has to name the object that was confirmed, and
 					// its key has to be the one a result will be correlated by.
 					if job.PhotoID != photoID || job.EventID != eventID {
@@ -1167,11 +690,11 @@ func TestCompleteUpload(t *testing.T) {
 				} else {
 					// The attempt is what has to happen; the status above is what
 					// has to reflect that it failed.
-					if len(fixture.jobs.publish) == 0 {
+					if len(fixture.jobs.Published) == 0 {
 						t.Error("nothing was published, so this case proves nothing about a failed publish")
 					}
-					if len(fixture.photos.queued) != 0 {
-						t.Errorf("a failed publish still marked the photo queued: %v", fixture.photos.queued)
+					if len(fixture.photos.Queued) != 0 {
+						t.Errorf("a failed publish still marked the photo queued: %v", fixture.photos.Queued)
 					}
 				}
 			}
@@ -1187,10 +710,10 @@ func TestCompleteUpload(t *testing.T) {
 					test.photo.ObjectKey,
 					fmt.Sprintf("events/%s/thumbnails/%s.jpg", test.photo.EventID, test.photo.ID),
 				}
-				if !reflect.DeepEqual(fixture.blobs.deleted, want) {
-					t.Errorf("deleted = %v, want %v", fixture.blobs.deleted, want)
+				if !reflect.DeepEqual(fixture.blobs.Deleted, want) {
+					t.Errorf("deleted = %v, want %v", fixture.blobs.Deleted, want)
 				}
-				if reason := fixture.photos.failed[photoID]; reason != test.wantReason {
+				if reason := fixture.photos.Failed[photoID]; reason != test.wantReason {
 					t.Errorf("failure code = %q, want %q", reason, test.wantReason)
 				}
 				return
@@ -1200,10 +723,10 @@ func TestCompleteUpload(t *testing.T) {
 			// thumbnail went, and the row must not name it afterwards.
 			if test.wantThumbnailDropped {
 				want := []string{fmt.Sprintf("events/%s/thumbnails/%s.jpg", test.photo.EventID, test.photo.ID)}
-				if !reflect.DeepEqual(fixture.blobs.deleted, want) {
-					t.Errorf("deleted = %v, want %v", fixture.blobs.deleted, want)
+				if !reflect.DeepEqual(fixture.blobs.Deleted, want) {
+					t.Errorf("deleted = %v, want %v", fixture.blobs.Deleted, want)
 				}
-				if key := fixture.photos.photo.ThumbnailKey; key != "" {
+				if key := fixture.photos.Photo.ThumbnailKey; key != "" {
 					t.Errorf("an oversized thumbnail was recorded as %q", key)
 				}
 				return
@@ -1213,37 +736,116 @@ func TestCompleteUpload(t *testing.T) {
 			// thumbnail's included. That one used to inherit the request's own
 			// thirty seconds rather than this call's fifteen, so a stalled bucket
 			// cost the whole request.
-			if fixture.blobs.statCalls > 0 && !fixture.blobs.statHadDeadline {
+			if fixture.blobs.StatCalls > 0 && !fixture.blobs.StatHadDeadline {
 				t.Error("an object-store lookup from the request path carried no deadline of its own")
 			}
 
-			if len(fixture.blobs.deleted) != 0 {
-				t.Errorf("an accepted upload deleted %v", fixture.blobs.deleted)
+			if len(fixture.blobs.Deleted) != 0 {
+				t.Errorf("an accepted upload deleted %v", fixture.blobs.Deleted)
 			}
 
 			switch {
 			case !test.owns:
 				// The ownership check runs before the photo is read, so a
 				// stranger never learns whether the id exists at all.
-				if len(fixture.photos.finds) != 0 {
-					t.Errorf("a stranger's request read %d photos", len(fixture.photos.finds))
+				if len(fixture.photos.Finds) != 0 {
+					t.Errorf("a stranger's request read %d photos", len(fixture.photos.Finds))
 				}
 			case test.wantStatus == fiber.StatusOK:
-				if !reflect.DeepEqual(fixture.photos.uploaded, []uuid.UUID{photoID}) {
-					t.Errorf("uploaded = %v, want [%s]", fixture.photos.uploaded, photoID)
+				if !reflect.DeepEqual(fixture.photos.Uploaded, []uuid.UUID{photoID}) {
+					t.Errorf("uploaded = %v, want [%s]", fixture.photos.Uploaded, photoID)
 				}
 			}
 
-			if len(fixture.photos.failed) != 0 {
-				t.Errorf("a photo was marked failed %v without being rejected", fixture.photos.failed)
+			if len(fixture.photos.Failed) != 0 {
+				t.Errorf("a photo was marked failed %v without being rejected", fixture.photos.Failed)
 			}
 			// A *rejected* upload must not be recorded as uploaded. Keyed on
 			// wantDelete rather than on the status, because not every non-200 is
 			// a rejection: a failure after the bytes validated — the thumbnail
 			// could not be recorded, say — leaves a photo that really is
 			// uploaded, and marking it is correct.
-			if test.wantDelete && len(fixture.photos.uploaded) != 0 {
-				t.Errorf("a rejected upload marked %v uploaded", fixture.photos.uploaded)
+			if test.wantDelete && len(fixture.photos.Uploaded) != 0 {
+				t.Errorf("a rejected upload marked %v uploaded", fixture.photos.Uploaded)
+			}
+		})
+	}
+}
+
+// TestTheRetryPathSniffsAThumbnailBeforeRecordingIt covers the second of the two
+// places a confirmation writes a thumbnail key.
+//
+// The retry is reachable by anyone still holding a presigned PUT they have not
+// used: confirm with no thumbnail and let that succeed, then PUT whatever they
+// like at the derived key and send the same confirmation again. `MarkUploaded`
+// refuses the second attempt — the photo is already uploaded — and the retry
+// path then finishes the confirmation off by recording the thumbnail the first
+// attempt did not get to. Read without sniffing it, that is the one format check
+// in the pipeline a client skips by sending the same request twice, and bytes
+// the README says are decided by sniffing end up stored and served.
+//
+// The passing case is here so the first cannot be satisfied by refusing every
+// thumbnail the retry path is offered.
+func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
+	tests := []struct {
+		name         string
+		thumbnail    []byte
+		wantRecorded bool
+	}{
+		{name: "a zip at the thumbnail key is not recorded", thumbnail: zipSignature},
+		{name: "a png at the thumbnail key is recorded", thumbnail: pngSignature, wantRecorded: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			eventID, photoID := uuid.New(), uuid.New()
+			objectKey := fmt.Sprintf("events/%s/%s.jpg", eventID, photoID)
+			thumbnailKey := objectkey.Thumbnail(eventID, photoID)
+
+			fixture := newEventsFixture(t, callerID.String())
+			fixture.events.Owns = true
+			// Already uploaded with nothing recorded against the thumbnail: the
+			// state a client leaves behind when its first confirmation succeeded
+			// and the response never reached it.
+			fixture.photos.Photo = &models.Photo{
+				ID: photoID, EventID: eventID, Bucket: "test-bucket",
+				ObjectKey: objectKey, Status: models.PhotoStatusUploaded,
+			}
+			fixture.photos.UploadErr = interfaces.ErrIllegalTransition
+			fixture.blobs.StatSize = 1024
+			fixture.blobs.Prefix = pngSignature
+			// The original is an image; only the object at the thumbnail key is
+			// the case under test, and one Prefix value cannot express both.
+			fixture.blobs.PrefixOnCall = func(_ int, key string) ([]byte, bool) {
+				if key == thumbnailKey {
+					return test.thumbnail, true
+				}
+				return nil, false
+			}
+
+			response := send(t, fixture.app, http.MethodPost,
+				fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
+
+			if response.StatusCode != fiber.StatusOK {
+				t.Fatalf("status = %d, want %d — a lost response is not a failure the client can act on",
+					response.StatusCode, fiber.StatusOK)
+			}
+
+			recorded, ok := fixture.photos.Thumbnails[photoID]
+			if ok != test.wantRecorded {
+				t.Fatalf("thumbnail recorded = %q, want recorded = %v", recorded, test.wantRecorded)
+			}
+			if test.wantRecorded {
+				if recorded != thumbnailKey {
+					t.Errorf("recorded %q, want the derived %q", recorded, thumbnailKey)
+				}
+				return
+			}
+
+			// Rejected thumbnail is removed, not left in the bucket for the
+			// download path to find and serve.
+			if !reflect.DeepEqual(fixture.blobs.Deleted, []string{thumbnailKey}) {
+				t.Errorf("deleted = %v, want [%s]", fixture.blobs.Deleted, thumbnailKey)
 			}
 		})
 	}
@@ -1276,9 +878,9 @@ func TestListPhotos(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, callerID.String())
-			fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation", PhotoCount: 7}
-			fixture.photos.list = []models.Photo{photo}
-			fixture.photos.count = test.wantCount
+			fixture.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation", PhotoCount: 7}
+			fixture.photos.Listed = []models.Photo{photo}
+			fixture.photos.Count = test.wantCount
 
 			response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos"+test.target, "")
 
@@ -1287,29 +889,29 @@ func TestListPhotos(t *testing.T) {
 			}
 
 			if test.wantFilter {
-				if fixture.photos.userFilter == nil {
+				if fixture.photos.UserFilter == nil {
 					t.Fatal("mine=true passed no user filter, so the listing is not scoped to the caller")
 				}
-				if *fixture.photos.userFilter != callerID {
-					t.Errorf("user filter = %s, want %s", *fixture.photos.userFilter, callerID)
+				if *fixture.photos.UserFilter != callerID {
+					t.Errorf("user filter = %s, want %s", *fixture.photos.UserFilter, callerID)
 				}
-			} else if fixture.photos.userFilter != nil {
-				t.Errorf("the listing was filtered by %s, want every photo", *fixture.photos.userFilter)
+			} else if fixture.photos.UserFilter != nil {
+				t.Errorf("the listing was filtered by %s, want every photo", *fixture.photos.UserFilter)
 			}
 
 			// The total has to be counted over the same filter the page used.
 			// Reporting the event's photo count here would tell a client paging
 			// `mine` that there are more of its photos to fetch, and leave it
 			// walking pages that never fill.
-			if fixture.photos.countCalls == 0 {
+			if fixture.photos.CountCalls == 0 {
 				t.Fatal("the listing reported a total without counting anything")
 			}
 			if test.wantFilter {
-				if fixture.photos.countUserFilter == nil || *fixture.photos.countUserFilter != callerID {
+				if fixture.photos.CountUserFilter == nil || *fixture.photos.CountUserFilter != callerID {
 					t.Error("the total was not counted over the same user filter as the page")
 				}
-			} else if fixture.photos.countUserFilter != nil {
-				t.Errorf("the total was counted over user %s, want the whole event", *fixture.photos.countUserFilter)
+			} else if fixture.photos.CountUserFilter != nil {
+				t.Errorf("the total was counted over user %s, want the whole event", *fixture.photos.CountUserFilter)
 			}
 
 			var body struct {
@@ -1342,7 +944,7 @@ func TestStalePhotos(t *testing.T) {
 	// The route answers for an event, so it reads one first — a client polling a
 	// deleted event has to be told it is gone rather than left waiting forever.
 	existing := func(f *eventsFixture) {
-		f.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		f.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
 	}
 
 	t.Run("an absent since looks back a short window", func(t *testing.T) {
@@ -1357,12 +959,12 @@ func TestStalePhotos(t *testing.T) {
 		}
 		_ = response.Body.Close()
 
-		since := fixture.photos.changedSince
+		since := fixture.photos.ChangedSince
 		if since.After(before) || since.Before(before.Add(-6*time.Minute)) {
 			t.Errorf("since = %s, want a window of minutes before %s", since, before)
 		}
-		if fixture.photos.changedLimit != 50 {
-			t.Errorf("limit = %d, want the default page size 50", fixture.photos.changedLimit)
+		if fixture.photos.ChangedLimit != 50 {
+			t.Errorf("limit = %d, want the default page size 50", fixture.photos.ChangedLimit)
 		}
 	})
 
@@ -1372,7 +974,7 @@ func TestStalePhotos(t *testing.T) {
 		// on something that is gone. Every other route naming an event answers
 		// 404 for a missing one.
 		fixture := newEventsFixture(t, callerID.String())
-		fixture.events.event = nil
+		fixture.events.Event = nil
 
 		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos/stale", "")
 
@@ -1382,16 +984,16 @@ func TestStalePhotos(t *testing.T) {
 		if code := errorBody(t, response).Error; code != "event_not_found" {
 			t.Fatalf("error code = %q, want event_not_found", code)
 		}
-		if fixture.photos.changedLimit != 0 {
+		if fixture.photos.ChangedLimit != 0 {
 			t.Error("a missing event still queried its photos")
 		}
 	})
 
 	t.Run("a listing that fails is an internal error", func(t *testing.T) {
 		fixture := newEventsFixture(t, callerID.String())
-		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
-		fixture.photos.listErr = errors.New("connection refused")
-		fixture.photos.changedErr = errors.New("connection refused")
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		fixture.photos.ListErr = errors.New("connection refused")
+		fixture.photos.ChangedErr = errors.New("connection refused")
 
 		for _, target := range []string{
 			"/events/" + eventID.String() + "/photos",
@@ -1413,11 +1015,11 @@ func TestStalePhotos(t *testing.T) {
 		// credentials problem — and a client that receives photos it cannot
 		// display has been told something false.
 		fixture := newEventsFixture(t, callerID.String())
-		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
-		photo := models.Photo{ID: uuid.New(), EventID: eventID, ObjectKey: "events/x/a.jpg"}
-		fixture.photos.list = []models.Photo{photo}
-		fixture.photos.changed = []models.Photo{photo}
-		fixture.blobs.presignErr = errors.New("no credentials")
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		photo := models.Photo{ID: uuid.New(), EventID: eventID, ObjectKey: "events/x/a.jpg", Status: models.PhotoStatusCompleted}
+		fixture.photos.Listed = []models.Photo{photo}
+		fixture.photos.Changed = []models.Photo{photo}
+		fixture.blobs.PresignErr = errors.New("no credentials")
 
 		response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String()+"/photos", "")
 		if response.StatusCode != fiber.StatusInternalServerError {
@@ -1438,8 +1040,8 @@ func TestStalePhotos(t *testing.T) {
 		if code := errorBody(t, response).Error; code != "validation_error" {
 			t.Fatalf("error code = %q, want validation_error", code)
 		}
-		if !fixture.photos.changedSince.IsZero() {
-			t.Errorf("the listing was queried with %s, want no query at all", fixture.photos.changedSince)
+		if !fixture.photos.ChangedSince.IsZero() {
+			t.Errorf("the listing was queried with %s, want no query at all", fixture.photos.ChangedSince)
 		}
 	})
 }
@@ -1499,10 +1101,10 @@ func TestDeleteEvent(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, test.userID)
-			fixture.events.owns = test.owns
-			fixture.events.keys = keys
-			fixture.events.keysErr = test.keysErr
-			fixture.blobs.deleteErr = test.deleteErr
+			fixture.events.Owns = test.owns
+			fixture.events.Keys = keys
+			fixture.events.KeysErr = test.keysErr
+			fixture.blobs.DeleteErr = test.deleteErr
 
 			response := send(t, fixture.app, http.MethodDelete, "/events/"+eventID.String(), "")
 
@@ -1514,29 +1116,29 @@ func TestDeleteEvent(t *testing.T) {
 				if code := errorBody(t, response).Error; code != test.wantCode {
 					t.Fatalf("error code = %q, want %q", code, test.wantCode)
 				}
-				if len(fixture.events.deletedIDs) != 0 || len(fixture.blobs.deleted) != 0 {
-					t.Fatalf("a refused delete removed rows %v and objects %v", fixture.events.deletedIDs, fixture.blobs.deleted)
+				if len(fixture.events.DeletedIDs) != 0 || len(fixture.blobs.Deleted) != 0 {
+					t.Fatalf("a refused delete removed rows %v and objects %v", fixture.events.DeletedIDs, fixture.blobs.Deleted)
 				}
 				return
 			}
 			_ = response.Body.Close()
 
-			if !reflect.DeepEqual(fixture.events.deletedIDs, []uuid.UUID{eventID}) {
-				t.Errorf("deleted ids = %v, want [%s]", fixture.events.deletedIDs, eventID)
+			if !reflect.DeepEqual(fixture.events.DeletedIDs, []uuid.UUID{eventID}) {
+				t.Errorf("deleted ids = %v, want [%s]", fixture.events.DeletedIDs, eventID)
 			}
-			if !reflect.DeepEqual(fixture.blobs.deleted, keys) {
-				t.Errorf("deleted objects = %v, want %v", fixture.blobs.deleted, keys)
+			if !reflect.DeepEqual(fixture.blobs.Deleted, keys) {
+				t.Errorf("deleted objects = %v, want %v", fixture.blobs.Deleted, keys)
 			}
 
 			// From the bucket each photo was stored against, not the configured
 			// one. The two differ here on purpose: reading configuration would
 			// delete from wherever it points today, which is not where the peer
 			// was told to fetch the objects from.
-			if got := fixture.blobs.deletedFrom[photoBucket]; !reflect.DeepEqual(got, keys) {
-				t.Errorf("deleted from %q: %v, want %v", photoBucket, got, keys)
+			if got := fixture.blobs.DeletedFrom[testutil.PhotoBucket]; !reflect.DeepEqual(got, keys) {
+				t.Errorf("deleted from %q: %v, want %v", testutil.PhotoBucket, got, keys)
 			}
-			if got := fixture.blobs.deletedFrom[eventsSettings().Bucket]; len(got) != 0 {
-				t.Errorf("deleted from the configured bucket %q: %v — the objects live in the photo's own", eventsSettings().Bucket, got)
+			if got := fixture.blobs.DeletedFrom[testutil.EventsSettings().Bucket]; len(got) != 0 {
+				t.Errorf("deleted from the configured bucket %q: %v — the objects live in the photo's own", testutil.EventsSettings().Bucket, got)
 			}
 		})
 	}
@@ -1582,15 +1184,15 @@ func TestARetriedConfirmationIsNotAConflict(t *testing.T) {
 	photoID := uuid.New()
 
 	fixture := newEventsFixture(t, callerID.String())
-	fixture.events.owns = true
-	fixture.photos.photo = &models.Photo{
+	fixture.events.Owns = true
+	fixture.photos.Photo = &models.Photo{
 		ID: photoID, EventID: eventID, Bucket: "test-bucket",
 		ObjectKey: fmt.Sprintf("events/%s/%s.jpg", eventID, photoID),
 		Status:    models.PhotoStatusQueued,
 	}
-	fixture.blobs.statSize = 1024
-	fixture.blobs.prefix = pngSignature
-	fixture.photos.uploadErr = interfaces.ErrIllegalTransition
+	fixture.blobs.StatSize = 1024
+	fixture.blobs.Prefix = pngSignature
+	fixture.photos.UploadErr = interfaces.ErrIllegalTransition
 
 	response := send(t, fixture.app, http.MethodPost,
 		fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
@@ -1619,7 +1221,7 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 
 	t.Run("the cursor is passed through", func(t *testing.T) {
 		fixture := newEventsFixture(t, callerID.String())
-		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
 
 		response := send(t, fixture.app, http.MethodGet,
 			"/events/"+eventID.String()+"/photos/stale?after="+cursor.String(), "")
@@ -1629,16 +1231,17 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 		}
 		_ = response.Body.Close()
 
-		if fixture.photos.changedAfter != cursor {
-			t.Errorf("the repository was given cursor %s, want %s", fixture.photos.changedAfter, cursor)
+		if fixture.photos.ChangedAfter != cursor {
+			t.Errorf("the repository was given cursor %s, want %s", fixture.photos.ChangedAfter, cursor)
 		}
 	})
 
 	t.Run("the next cursor is the last photo of the page", func(t *testing.T) {
 		fixture := newEventsFixture(t, callerID.String())
-		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
-		fixture.photos.changed = []models.Photo{{
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		fixture.photos.Changed = []models.Photo{{
 			ID: last, EventID: eventID, ObjectKey: "events/x/a.jpg",
+			Status:    models.PhotoStatusQueued,
 			UpdatedAt: time.Now(),
 		}}
 
@@ -1670,7 +1273,7 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 		// client as the nil uuid and the beginning of time, and the next poll is
 		// then served the event's whole history from its first row — forever.
 		fixture := newEventsFixture(t, callerID.String())
-		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
 
 		since := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 		response := send(t, fixture.app, http.MethodGet,
@@ -1703,7 +1306,7 @@ func TestTheProgressCursorCarriesAnID(t *testing.T) {
 		// re-serve the window and leave a client paging a batch on the same rows
 		// forever.
 		fixture := newEventsFixture(t, callerID.String())
-		fixture.events.event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation"}
 
 		response := send(t, fixture.app, http.MethodGet,
 			"/events/"+eventID.String()+"/photos/stale?after=not-a-uuid", "")
@@ -1776,10 +1379,10 @@ func TestListEvents(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, callerID.String())
-			fixture.events.list = []models.Event{first, second}
-			fixture.events.total = 2
-			fixture.events.listErr = test.listErr
-			fixture.events.countErr = test.countErr
+			fixture.events.Listed = []models.Event{first, second}
+			fixture.events.Total = 2
+			fixture.events.ListErr = test.listErr
+			fixture.events.CountErr = test.countErr
 
 			response := send(t, fixture.app, http.MethodGet, test.target, "")
 
@@ -1808,9 +1411,9 @@ func TestListEvents(t *testing.T) {
 			if body.Total != 2 {
 				t.Errorf("total = %d, want 2", body.Total)
 			}
-			if fixture.events.lastListLim != test.wantLimit || fixture.events.lastListOff != test.wantOffset {
+			if fixture.events.LastListLim != test.wantLimit || fixture.events.LastListOff != test.wantOffset {
 				t.Errorf("the repository was asked for limit=%d offset=%d, want %d/%d",
-					fixture.events.lastListLim, fixture.events.lastListOff, test.wantLimit, test.wantOffset)
+					fixture.events.LastListLim, fixture.events.LastListOff, test.wantLimit, test.wantOffset)
 			}
 		})
 	}
@@ -1849,8 +1452,8 @@ func TestGetEvent(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newEventsFixture(t, callerID.String())
-			fixture.events.event = test.event
-			fixture.events.findErr = test.findErr
+			fixture.events.Event = test.event
+			fixture.events.FindErr = test.findErr
 
 			response := send(t, fixture.app, http.MethodGet, "/events/"+eventID.String(), "")
 

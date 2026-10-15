@@ -1,0 +1,629 @@
+// Package testutil holds the hand-written stand-ins the event service's tests
+// drive it through, and the rest of what more than one test package needs to
+// drive them.
+//
+// They live in a package of their own rather than beside whichever test happens
+// to declare them, because two packages need the same ones: the handler tests
+// and the service tests both build a service over these fakes, and a copy in
+// each would only ever have to agree with itself. Every fake implements a
+// contract from internal/interfaces, and the compile-time assertions carried
+// over with them are what keep a fake honest when one of those contracts grows
+// a method.
+//
+// The helpers with no interface behind them are here for the same reason: the
+// real router over these fakes (Router), the document a stub key endpoint
+// publishes (JWKS), a listener that hangs up (DeadAddr), and the environment
+// check a suite that needs the compose stack opens with (Missing).
+package testutil
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
+
+	"github.com/google/uuid"
+)
+
+// The fakes below are hand-written. They record the calls that matter to an
+// assertion and return whatever the test configured, which is all these routes
+// need — and the compile-time assertions keep a fake honest when an interface
+// grows a method.
+var (
+	_ interfaces.EventRepository           = (*FakeEvents)(nil)
+	_ interfaces.PhotoRepository           = (*FakePhotos)(nil)
+	_ interfaces.PhotoFaceRepository       = (*FakeFaces)(nil)
+	_ interfaces.ProcessedResultRepository = (*FakeResults)(nil)
+	_ interfaces.Blobs                     = (*FakeBlobs)(nil)
+	_ interfaces.JobPublisher              = (*FakeJobs)(nil)
+)
+
+// FakeJobs records what was published, so a test can assert the message rather
+// than only that something was sent.
+type FakeJobs struct {
+	Err error
+	// errOnCall fails a chosen attempt by its 1-based number, so a test can fail
+	// one photo in a sweep without failing the rest.
+	ErrOnCall func(attempt int) error
+	// onPublish runs on the goroutine that published, which is how a test
+	// observes a background sweeper without reading the slice it appends to.
+	OnPublish func()
+	Published []contract.Job
+}
+
+func (f *FakeJobs) PublishJob(_ context.Context, job contract.Job) error {
+	if f.OnPublish != nil {
+		f.OnPublish()
+	}
+	f.Published = append(f.Published, job)
+
+	if f.ErrOnCall != nil {
+		if err := f.ErrOnCall(len(f.Published)); err != nil {
+			return err
+		}
+	}
+	return f.Err
+}
+
+// FakeFaces records what a result asked to store, which is how a test asserts
+// that matches were replaced rather than appended.
+type FakeFaces struct {
+	ReplaceErr     error
+	ReplaceCalls   int
+	ReplacePhotoID uuid.UUID
+	ReplaceEventID uuid.UUID
+	Replaced       []models.Match
+}
+
+func (f *FakeFaces) ReplaceMatches(_ context.Context, photoID, eventID uuid.UUID, matches []models.Match) error {
+	f.ReplaceCalls++
+	f.ReplacePhotoID = photoID
+	f.ReplaceEventID = eventID
+	if f.ReplaceErr != nil {
+		return f.ReplaceErr
+	}
+	f.Replaced = matches
+	return nil
+}
+
+// FakeResults is the delivery ledger: it keeps one timestamp per job key, which
+// is exactly the rule the real one enforces in SQL.
+type FakeResults struct {
+	Latest    time.Time
+	Seen      bool
+	Unapplied bool
+	RecordErr error
+	MarkErr   error
+	Applied   []string
+	Recorded  []string
+}
+
+func (f *FakeResults) MarkApplied(_ context.Context, jobKey string) error {
+	if f.MarkErr != nil {
+		return f.MarkErr
+	}
+	f.Applied = append(f.Applied, jobKey)
+	// The marker clears with the write, exactly as the SQL does it: a claim that
+	// has been applied is not one a redelivery may take again. A double that left
+	// it set would admit a delivery the database refuses, and would prove a rule
+	// the real ledger does not have.
+	f.Unapplied = false
+	return nil
+}
+
+func (f *FakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, processedAt time.Time) (bool, error) {
+	if f.RecordErr != nil {
+		return false, f.RecordErr
+	}
+	// The rule the repository enforces in SQL, restated — and it has to stay
+	// restated correctly, because nothing else checks it: the repository's own
+	// guard runs in Postgres and these tests never reach a database.
+	//
+	// A write lands when the result is newer than the record, or when the record
+	// was claimed and never applied. That second branch is what makes a crashed
+	// attempt retryable, and it applies only to a result that is not *older* than
+	// the claim — otherwise a redelivered older result would take the unapplied
+	// claim and overwrite a newer one's work.
+	newer := processedAt.After(f.Latest)
+	retryOfClaim := f.Unapplied && !processedAt.Before(f.Latest)
+	if f.Seen && !newer && !retryOfClaim {
+		return false, nil
+	}
+	f.Seen = true
+	f.Latest = processedAt
+	f.Recorded = append(f.Recorded, jobKey)
+	// A fresh claim is unapplied, so a redelivery of it lands again — which is
+	// what makes a crashed attempt retryable rather than mistaken for a
+	// finished one.
+	f.Unapplied = true
+	return true, nil
+}
+
+type FakeEvents struct {
+	CreateErr  error
+	FindErr    error
+	Event      *models.Event
+	ListErr    error
+	CountErr   error
+	ChangedErr error
+	Listed     []models.Event
+	Total      int64
+	Owns       bool
+	OwnsErr    error
+	Keys       []string
+	KeysErr    error
+	DeleteErr  error
+
+	Created     []*models.Event
+	DeletedIDs  []uuid.UUID
+	LastListLim int
+	LastListOff int
+}
+
+func (f *FakeEvents) Create(_ context.Context, event *models.Event) error {
+	f.Created = append(f.Created, event)
+	return f.CreateErr
+}
+
+func (f *FakeEvents) FindByID(_ context.Context, _ uuid.UUID) (*models.Event, error) {
+	if f.FindErr != nil {
+		return nil, f.FindErr
+	}
+	if f.Event == nil {
+		return nil, interfaces.ErrEventNotFound
+	}
+	event := *f.Event
+	return &event, nil
+}
+
+func (f *FakeEvents) List(_ context.Context, limit, offset int) ([]models.Event, error) {
+	f.LastListLim, f.LastListOff = limit, offset
+	if f.ListErr != nil {
+		return nil, f.ListErr
+	}
+	return f.Listed, nil
+}
+
+// Count returns the total a test configured, unfiltered.
+//
+// The real one counts the rows the same filters as List would return, and this
+// does not: it holds a number rather than the rows, so there is nothing here to
+// narrow. A test that wants a filtered total states that total, and reads back
+// what it asked for through LastListLim/LastListOff — the listing tests do
+// exactly that to prove the page and the total were given the same window.
+func (f *FakeEvents) Count(_ context.Context) (int64, error) {
+	// Its own error field, so a test can fail the count without failing the
+	// page — the listing reads one and then the other, and only a separate
+	// failure tells the two paths apart.
+	if f.CountErr != nil {
+		return 0, f.CountErr
+	}
+	if f.ListErr != nil {
+		return 0, f.ListErr
+	}
+	return f.Total, nil
+}
+
+func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) error {
+	f.DeletedIDs = append(f.DeletedIDs, id)
+	return f.DeleteErr
+}
+
+func (f *FakeEvents) OwnsEvent(_ context.Context, _, _ uuid.UUID) (bool, error) {
+	return f.Owns, f.OwnsErr
+}
+
+func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {
+	if f.KeysErr != nil {
+		return nil, f.KeysErr
+	}
+
+	// Deliberately not the bucket `eventsSettings` configures. The delete must
+	// use the bucket each photo was stored against, and returning the configured
+	// one here would make that indistinguishable from reading configuration.
+	refs := make([]interfaces.ObjectRef, 0, len(f.Keys))
+	for _, key := range f.Keys {
+		refs = append(refs, interfaces.ObjectRef{Bucket: PhotoBucket, Key: key})
+	}
+	return refs, nil
+}
+
+type FakePhotos struct {
+	BatchErr   error
+	FindErr    error
+	Photo      *models.Photo
+	ListErr    error
+	ChangedErr error
+	Listed     []models.Photo
+	Changed    []models.Photo
+	MarkErr    error
+	UploadErr  error
+
+	Batches         [][]models.Photo
+	Finds           []uuid.UUID
+	Count           int64
+	CountErr        error
+	CountCalls      int
+	CountUserFilter *uuid.UUID
+	UserFilter      *uuid.UUID
+	LastListLim     int
+	LastListOff     int
+	ChangedSince    time.Time
+	ChangedAfter    uuid.UUID
+	ChangedLimit    int
+	Uploaded        []uuid.UUID
+	Failed          map[uuid.UUID]string
+	Completed       []uuid.UUID
+	FacesDetected   int
+	Queued          []uuid.UUID
+	ThumbnailErr    error
+	Thumbnails      map[uuid.UUID]string
+
+	// the reconciler's work queue
+	Stale            []models.Photo
+	StaleErr         error
+	StaleStatuses    []models.PhotoStatus
+	StaleCutoff      time.Time
+	StaleHadDeadline bool
+}
+
+// CountByEvent returns the total a test configured, without applying the filter
+// it was handed.
+//
+// The real query counts one event's rows and, when userID is set, only those the
+// user appears in — which needs the photo_faces join, and this fake models no
+// face rows. What it does instead is record what it was asked (CountCalls and
+// CountUserFilter), so a test can assert the filter reached the repository even
+// though the number did not depend on it.
+func (f *FakePhotos) CountByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UUID) (int64, error) {
+	if f.CountErr != nil {
+		return 0, f.CountErr
+	}
+	f.CountCalls++
+	f.CountUserFilter = userID
+	return f.Count, nil
+}
+
+func (f *FakePhotos) CreateBatch(_ context.Context, photos []models.Photo) error {
+	if f.BatchErr != nil {
+		return f.BatchErr
+	}
+	batch := make([]models.Photo, len(photos))
+	copy(batch, photos)
+	f.Batches = append(f.Batches, batch)
+	return nil
+}
+
+func (f *FakePhotos) FindByID(_ context.Context, id uuid.UUID) (*models.Photo, error) {
+	f.Finds = append(f.Finds, id)
+	if f.FindErr != nil {
+		return nil, f.FindErr
+	}
+	if f.Photo == nil {
+		return nil, interfaces.ErrPhotoNotFound
+	}
+	photo := *f.Photo
+	return &photo, nil
+}
+
+// FindByJobKey answers exactly what FindByID answers, and it has to: the real
+// lookup resolves a row or reports interfaces.ErrPhotoNotFound, so (nil, nil) is
+// a pair the repository cannot produce. Returning it made a fresh fake panic a
+// caller that checked only the error and then read the photo it never got.
+func (f *FakePhotos) FindByJobKey(_ context.Context, _ string) (*models.Photo, error) {
+	if f.FindErr != nil {
+		return nil, f.FindErr
+	}
+	if f.Photo == nil {
+		return nil, interfaces.ErrPhotoNotFound
+	}
+	photo := *f.Photo
+	return &photo, nil
+}
+
+// ListByEvent returns the rows a test configured, without applying the event
+// filter or the `mine` join it was handed.
+//
+// The real query narrows to one event and, when userID is set, to the photos
+// that user appears in — a join this fake has no face rows to perform. What it
+// records instead is what it was asked: LastListLim/LastListOff and UserFilter,
+// so a test can assert the repository was handed the filter the client asked
+// for, which is the half of that behaviour a fake without photo_faces can
+// honestly check.
+func (f *FakePhotos) ListByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UUID, limit, offset int) ([]models.Photo, error) {
+	f.LastListLim, f.LastListOff = limit, offset
+	f.UserFilter = nil
+	if userID != nil {
+		filter := *userID
+		f.UserFilter = &filter
+	}
+	if f.ListErr != nil {
+		return nil, f.ListErr
+	}
+	return f.Listed, nil
+}
+
+func (f *FakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time.Time, after uuid.UUID, limit int) ([]models.Photo, error) {
+	f.ChangedSince, f.ChangedAfter, f.ChangedLimit = since, after, limit
+	if f.ChangedErr != nil {
+		return nil, f.ChangedErr
+	}
+	if f.ListErr != nil {
+		return nil, f.ListErr
+	}
+	return f.Changed, nil
+}
+
+// transition is the stored write every status move stands for, guarded the way
+// the repository's UPDATE is guarded.
+//
+// The real guard is in the query rather than in a read-then-write —
+// `Where("status IN ?", allowedPredecessors(to))`, and ErrIllegalTransition when
+// the write matched nothing — so two writers that both read `queued` cannot
+// both move the row, and a row in a state the lifecycle is terminal in cannot
+// move at all. A double that applied the change regardless would let a test
+// assert a move Postgres refuses, which is the one thing a stand-in must not do:
+// the guard is the property under test, and a fake without it proves nothing
+// about the service being wired to one that has it.
+//
+// The guard needs a current state to judge, so it applies to the row this fake
+// holds — the row a test configured a lifecycle on. A write naming any other id
+// is recorded and left alone: the sweeper's tests drive their rows through
+// Stale, which is a work queue rather than a row store, and this fake holds no
+// current state for those to be judged against.
+//
+// The status is judged as the test wrote it, with nothing filled in. A Photo
+// configured without one is not pending-by-default: no row can hold the empty
+// string — the column is `not null default 'pending'` behind a CHECK — so a
+// fixture that leaves it unset names a row the database cannot store, and that
+// is a bug in the fixture rather than something to paper over here.
+//
+// The service reads a row back after writing to it, so the change lands on the
+// stored photo rather than only being recorded — an assertion would otherwise
+// be checking a row that never moved. updated_at moves with every write for the
+// same reason the SQL does.
+func (f *FakePhotos) transition(id uuid.UUID, to models.PhotoStatus, change func(*models.Photo)) error {
+	if f.Photo == nil || f.Photo.ID != id {
+		return nil
+	}
+	if !f.Photo.Status.CanTransitionTo(to) {
+		return fmt.Errorf("%w: to %s", interfaces.ErrIllegalTransition, to)
+	}
+	if change != nil {
+		change(f.Photo)
+	}
+	f.Photo.Status = to
+	f.Photo.UpdatedAt = time.Now()
+	return nil
+}
+
+func (f *FakePhotos) MarkUploaded(_ context.Context, id uuid.UUID) error {
+	if f.UploadErr != nil {
+		return f.UploadErr
+	}
+	f.Uploaded = append(f.Uploaded, id)
+	return f.transition(id, models.PhotoStatusUploaded, nil)
+}
+
+// SetThumbnail is not routed through transition, because the real one is not
+// guarded: it is a bare column update with no status clause, so a thumbnail can
+// arrive before the object is confirmed or long after the photo completed, and
+// neither outcome moves the photo. Giving it a guard here would refuse a write
+// the repository performs and would make the two orders something a test could
+// not set up.
+func (f *FakePhotos) SetThumbnail(_ context.Context, id uuid.UUID, key string) error {
+	if f.ThumbnailErr != nil {
+		return f.ThumbnailErr
+	}
+	if f.Thumbnails == nil {
+		f.Thumbnails = map[uuid.UUID]string{}
+	}
+	f.Thumbnails[id] = key
+	if f.Photo != nil && f.Photo.ID == id {
+		f.Photo.ThumbnailKey = key
+		f.Photo.UpdatedAt = time.Now()
+	}
+	return nil
+}
+
+func (f *FakePhotos) MarkQueued(_ context.Context, id uuid.UUID) error {
+	if f.MarkErr != nil {
+		return f.MarkErr
+	}
+	f.Queued = append(f.Queued, id)
+	return f.transition(id, models.PhotoStatusQueued, func(photo *models.Photo) {
+		now := time.Now()
+		photo.QueuedAt = &now
+		photo.FailureCode = ""
+	})
+}
+
+func (f *FakePhotos) ListStale(ctx context.Context, statuses []models.PhotoStatus, cutoff time.Time, limit int) ([]models.Photo, error) {
+	f.StaleStatuses = statuses
+	f.StaleCutoff = cutoff
+	// Recorded so a test can prove the sweeper bounded its own query: this one
+	// runs on the process context, which has no deadline of its own.
+	_, f.StaleHadDeadline = ctx.Deadline()
+	if f.StaleErr != nil {
+		return nil, f.StaleErr
+	}
+
+	// The real query's four clauses, restated: `status IN ?`, `updated_at < ?`,
+	// `ORDER BY updated_at` and LIMIT. A double that recorded them and then
+	// returned everything it was configured with would let a test assert a sweep
+	// the real one never performs — the limit is the whole reason a backlog is
+	// worked down over several passes rather than one, and a row whose status the
+	// caller did not ask for is one Postgres would not have returned.
+	//
+	// The order is not decoration: the limit takes the oldest rows, which is what
+	// makes a backlog drain in the order it accumulated rather than leaving one
+	// old photo permanently unswept behind a stream of newer ones.
+	stale := make([]models.Photo, 0, len(f.Stale))
+	for _, photo := range f.Stale {
+		if !slices.Contains(statuses, photo.Status) {
+			continue
+		}
+		if !photo.UpdatedAt.Before(cutoff) {
+			continue
+		}
+		stale = append(stale, photo)
+	}
+
+	slices.SortStableFunc(stale, func(a, b models.Photo) int {
+		return a.UpdatedAt.Compare(b.UpdatedAt)
+	})
+	if len(stale) > limit {
+		stale = stale[:limit]
+	}
+	return stale, nil
+}
+
+func (f *FakePhotos) MarkCompleted(_ context.Context, id uuid.UUID, facesDetected int) error {
+	if f.MarkErr != nil {
+		return f.MarkErr
+	}
+	f.Completed = append(f.Completed, id)
+	f.FacesDetected = facesDetected
+	return f.transition(id, models.PhotoStatusCompleted, func(photo *models.Photo) {
+		now := time.Now()
+		photo.FacesDetected = facesDetected
+		photo.CompletedAt = &now
+		photo.FailureCode = ""
+	})
+}
+
+// MarkFailed consults its own error before it writes anything, like every other
+// mutator here and like the guarded UPDATE, which leaves the row untouched when
+// it is refused. Applying the change first left a row moved that the real write
+// would have left alone.
+func (f *FakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) error {
+	if f.MarkErr != nil {
+		return f.MarkErr
+	}
+	if f.Failed == nil {
+		f.Failed = map[uuid.UUID]string{}
+	}
+	f.Failed[id] = code
+	return f.transition(id, models.PhotoStatusFailed, func(photo *models.Photo) {
+		now := time.Now()
+		// completed_at as well as the code: failure is terminal, and the real
+		// write stamps it so an operator can tell when a photo stopped being
+		// retried. A fake that left it nil would have a caller reading back a
+		// row the repository never produces.
+		photo.CompletedAt = &now
+		photo.FailureCode = code
+	})
+}
+
+type FakeBlobs struct {
+	StatSize   int64
+	StatErr    error
+	Prefix     []byte
+	PrefixErr  error
+	DeleteErr  error
+	PresignErr error
+
+	StatCalls       int
+	StatHadDeadline bool
+	// statSizeOnCall overrides the size a chosen lookup reports, so a test can
+	// have a valid original and an oversized thumbnail beside it.
+	StatSizeOnCall func(call int) (int64, bool)
+	// statErrOnCall fails a chosen lookup by its 1-based number, so a test can
+	// have the original resolve and the thumbnail beside it not exist.
+	StatErrOnCall func(call int, key string) error
+	// PrefixOnCall overrides what a chosen read reports, keyed by the 1-based
+	// call number and the object key. ReadPrefix returns one value for every
+	// key, which cannot express the case this exists for: an original that is
+	// an image with something else sitting at the thumbnail key beside it.
+	PrefixOnCall func(call int, key string) ([]byte, bool)
+	PrefixCalls  int
+
+	PresignedSizes []int64
+	Deleted        []string
+	DeletedFrom    map[string][]string
+}
+
+func (f *FakeBlobs) PresignUpload(_ context.Context, _, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+	if f.PresignErr != nil {
+		return nil, f.PresignErr
+	}
+	f.PresignedSizes = append(f.PresignedSizes, contentLength)
+	return &interfaces.PresignedUpload{
+		URL:     "https://storage.test/upload/" + objectKey,
+		Method:  http.MethodPut,
+		Headers: map[string]string{"Content-Length": fmt.Sprint(contentLength)},
+	}, nil
+}
+
+func (f *FakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []string) error {
+	f.Deleted = append(f.Deleted, objectKeys...)
+	if f.DeletedFrom == nil {
+		f.DeletedFrom = map[string][]string{}
+	}
+	f.DeletedFrom[bucket] = append(f.DeletedFrom[bucket], objectKeys...)
+	return f.DeleteErr
+}
+
+func (f *FakeBlobs) PresignDownload(_ context.Context, _, objectKey string, _ time.Duration) (string, error) {
+	// It honours presignErr like PresignUpload does. A double that can only
+	// succeed cannot stand in for code whose whole job is to handle a failure.
+	if f.PresignErr != nil {
+		return "", f.PresignErr
+	}
+	return "https://storage.test/download/" + objectKey, nil
+}
+
+func (f *FakeBlobs) Stat(ctx context.Context, _, key string) (int64, error) {
+	// Recorded so a test can prove the caller bounded the call. The reconciler
+	// runs on the process context, which has no deadline of its own, so without
+	// an explicit bound one stall would end the sweeper for the process's life.
+	_, f.StatHadDeadline = ctx.Deadline()
+	f.StatCalls++
+	if f.StatSizeOnCall != nil {
+		if size, ok := f.StatSizeOnCall(f.StatCalls); ok {
+			return size, nil
+		}
+	}
+	if f.StatErrOnCall != nil {
+		if err := f.StatErrOnCall(f.StatCalls, key); err != nil {
+			return 0, err
+		}
+	}
+	return f.StatSize, f.StatErr
+}
+
+func (f *FakeBlobs) ReadPrefix(_ context.Context, _, key string, _ int) ([]byte, error) {
+	f.PrefixCalls++
+	if f.PrefixOnCall != nil {
+		if prefix, ok := f.PrefixOnCall(f.PrefixCalls, key); ok {
+			return prefix, nil
+		}
+	}
+	return f.Prefix, f.PrefixErr
+}
+
+func (f *FakeBlobs) Delete(_ context.Context, _, objectKey string) error {
+	f.Deleted = append(f.Deleted, objectKey)
+	return f.DeleteErr
+}
+
+// PhotoBucket is the bucket the fakes store photos against, and it differs from
+// the configured one on purpose — see FakeEvents.ListObjectKeys.
+const PhotoBucket = "photo-bucket"
+
+// EventsSettings is the configuration under test: small, explicit limits so a
+// boundary case can be written without arithmetic.
+func EventsSettings() service.ServiceSettings {
+	return service.ServiceSettings{
+		Bucket:         "test-bucket",
+		MaxUploadBytes: 1 << 20,
+		UploadURLTTL:   15 * time.Minute,
+		MaxBatchSize:   3,
+	}
+}

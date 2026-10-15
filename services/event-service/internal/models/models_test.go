@@ -1,6 +1,7 @@
 package models
 
 import (
+	"slices"
 	"sync"
 	"testing"
 
@@ -16,31 +17,90 @@ import (
 // duplicate against the ledger, and republishing produces nothing because the
 // peer acknowledges a key it has already recorded. The photo would sit at
 // `queued` forever with its matches discarded.
-func TestAResultMayOvertakeTheQueuedStatus(t *testing.T) {
-	tests := []struct {
-		from   PhotoStatus
-		to     PhotoStatus
-		legal  bool
-		reason string
-	}{
-		{PhotoStatusUploaded, PhotoStatusCompleted, true, "a result can arrive before the queued status lands"},
-		{PhotoStatusUploaded, PhotoStatusQueued, true, "the ordinary path"},
-		{PhotoStatusQueued, PhotoStatusCompleted, true, "the ordinary path"},
-		// No job is ever published for a photo whose upload was never confirmed,
-		// so a result naming one is a message about something else.
-		{PhotoStatusPending, PhotoStatusCompleted, false, "nothing is published for an unconfirmed photo"},
-		// Completion is terminal.
-		{PhotoStatusCompleted, PhotoStatusQueued, false, "completion cannot be undone"},
-		{PhotoStatusCompleted, PhotoStatusFailed, false, "completion cannot be undone"},
-		{PhotoStatusFailed, PhotoStatusQueued, false, "nothing retries a failed photo"},
+func TestTheLifecycleMatrix(t *testing.T) {
+	// Every move the lifecycle allows, stated once as the destination list for
+	// each state. Anything not listed is refused, so this is the whole table and
+	// not a sample of it.
+	//
+	// Stated exhaustively rather than as a handful of interesting pairs because
+	// the failure that matters here is a rule that quietly widens: a pair added
+	// to CanTransitionTo — or a case that stops being reached because a guard
+	// above it changed — is invisible to a table that only names seven pairs.
+	// The repository enforces the same rule in SQL, and the two drifting apart is
+	// how a photo ends up in a state no code path can move it out of.
+	allowed := map[PhotoStatus][]PhotoStatus{
+		// A photo whose upload was never confirmed has nothing published for it,
+		// so `completed` here would be a result about something else.
+		PhotoStatusPending: {PhotoStatusPending, PhotoStatusUploaded, PhotoStatusFailed},
+		// `completed` as well as `queued`: the job is published before the status
+		// that records it, so a fast peer answers while the photo still reads
+		// `uploaded`. Refusing that discards the answer permanently — the job key
+		// is already on the row, so every redelivery is judged a duplicate.
+		PhotoStatusUploaded: {PhotoStatusUploaded, PhotoStatusQueued, PhotoStatusCompleted, PhotoStatusFailed},
+		PhotoStatusQueued:   {PhotoStatusQueued, PhotoStatusCompleted, PhotoStatusFailed},
+		// Terminal. Completion cannot be undone, and nothing retries a failure:
+		// the reconciler sweeps photos that were never queued, not ones that ran
+		// and failed.
+		PhotoStatusCompleted: {PhotoStatusCompleted},
+		PhotoStatusFailed:    {PhotoStatusFailed},
 	}
 
-	for _, test := range tests {
-		t.Run(string(test.from)+" to "+string(test.to), func(t *testing.T) {
-			if got := test.from.CanTransitionTo(test.to); got != test.legal {
-				t.Errorf("%s -> %s = %v, want %v: %s", test.from, test.to, got, test.legal, test.reason)
+	statuses := AllStatuses()
+	if len(statuses) != len(allowed) {
+		t.Fatalf("AllStatuses returns %d states but the matrix above describes %d: the two must agree or this test checks a subset", len(statuses), len(allowed))
+	}
+
+	// Every state against every state, so the refusal side is asserted as hard as
+	// the permission side. A test that only checked the allowed moves would pass
+	// against a CanTransitionTo that returned true for everything.
+	for _, from := range statuses {
+		for _, to := range statuses {
+			want := slices.Contains(allowed[from], to)
+			if got := from.CanTransitionTo(to); got != want {
+				t.Errorf("%s -> %s = %v, want %v", from, to, got, want)
 			}
-		})
+		}
+	}
+
+	// A state this package does not know about is refused in both directions.
+	// The status column is a string, so a row written by an older or newer
+	// revision reads back as one of these — and the safe answer is to leave it
+	// alone rather than to treat an unrecognised state as a movable one.
+	const unknown PhotoStatus = "bogus"
+	for _, known := range statuses {
+		if known.CanTransitionTo(unknown) {
+			t.Errorf("%s -> %q = true, want false: an unrecognised status is not a destination", known, unknown)
+		}
+		if unknown.CanTransitionTo(known) {
+			t.Errorf("%q -> %s = true, want false: an unrecognised status is not a source", unknown, known)
+		}
+	}
+}
+
+// TestAllStatusesIsTheWholeLifecycleInOrder pins the list itself.
+//
+// The repository derives the legal predecessors of a move by iterating this and
+// asking CanTransitionTo, so it is not a convenience listing — a status missing
+// from it is a status whose predecessors are computed as empty, which makes the
+// UPDATE's WHERE clause match nothing and the write silently do nothing.
+func TestAllStatusesIsTheWholeLifecycleInOrder(t *testing.T) {
+	want := []PhotoStatus{
+		PhotoStatusPending,
+		PhotoStatusUploaded,
+		PhotoStatusQueued,
+		PhotoStatusCompleted,
+		PhotoStatusFailed,
+	}
+
+	got := AllStatuses()
+	if !slices.Equal(got, want) {
+		t.Errorf("AllStatuses() = %v, want %v", got, want)
+	}
+
+	// The slice is handed out to callers that range over it; one that appended
+	// to it in place would edit the lifecycle for everyone after it.
+	if &got[0] == &AllStatuses()[0] {
+		t.Error("AllStatuses returns the same backing array every call, so a caller that appends to it rewrites the lifecycle")
 	}
 }
 

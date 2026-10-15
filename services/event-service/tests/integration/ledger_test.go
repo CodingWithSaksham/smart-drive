@@ -26,19 +26,79 @@ import (
 // They skip when DATABASE_URL is unset, which is how the compose test profile
 // runs them and how a developer's machine does not.
 
+// testPool is the package's one pool, opened once for the whole run.
+//
+// It used to be one pool per fixture, and every one of them re-ran AutoMigrate
+// over all four models — 21 open-and-migrate calls in a run, counting the health
+// test's own pool. Measured against an empty database, one run cost 1,959
+// transactions and 98,081 tuples fetched to insert the 337 rows the tests go on
+// to assert on: about 93 transactions and 4,700 catalog rows read per fixture,
+// for a schema cmd/api and tests/smoke have already migrated with the same call.
+// Nothing an individual fixture does needs its own schema history — they isolate
+// themselves with unique UUIDs and remove their own rows — so the work bought no
+// isolation at all. One pool and one migration puts the same run at 273
+// transactions and 9,547 tuples.
+//
+// One shared pool does not make the tests share state: every statement is
+// autocommit or a transaction of its own, and a test that fails part way leaves
+// the rows it created to its own cleanup, so a failure cannot leave the pool
+// broken for the tests after it. Nothing here holds a lock or a long-lived
+// transaction across tests.
+//
+// A plain variable, not a `var testPool = mustOpen()`, deliberately: a package
+// initialiser runs before TestMain, so a failure to connect would arrive as a
+// panic and a stack trace instead of the reason — and it would take the whole
+// run with it, including the tests that need only Redis.
+var (
+	testPool    *gorm.DB
+	testPoolErr error
+)
+
+// TestMain opens the pool and migrates the schema once, before any test runs.
+//
+// The migration still happens before anything executes; it is the same
+// NewPostgresDB call a service makes at startup, so a first run against an empty
+// database creates the four tables exactly as the first fixture used to.
+func TestMain(m *testing.M) {
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		testPool, testPoolErr = database.NewPostgresDB(context.Background(), dsn)
+	}
+
+	code := m.Run()
+
+	// The pool is closed when the package is done rather than left to the
+	// process exit: a pool that outlives its tests holds its connections open
+	// against a database this package was only borrowing, and a Go test binary
+	// can run several packages' worth of work before it returns.
+	if testPool != nil {
+		if sqlDB, err := testPool.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	}
+	os.Exit(code)
+}
+
+// testDB hands out that pool. It opens nothing and migrates nothing: both
+// happened once, in TestMain.
+//
+// The connect failure is kept rather than reported from TestMain, so it is
+// still reported per test the way it was when each test opened its own pool: a
+// run whose database is unreachable should still run the tests that need only
+// Redis, not end the binary at the front door.
+//
+// A run without DATABASE_URL leaves the pool nil and each test skips itself,
+// which is how a developer's machine runs this package and how the compose test
+// profile does not.
 func testDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
+	if testPool == nil {
+		if testPoolErr != nil {
+			t.Fatalf("open the test database: %v", testPoolErr)
+		}
 		t.Skip("DATABASE_URL is not set — these run under the compose test profile")
 	}
-
-	db, err := database.NewPostgresDB(context.Background(), dsn)
-	if err != nil {
-		t.Fatalf("open the test database: %v", err)
-	}
-	return db
+	return testPool
 }
 
 // newPhoto inserts a real event and photo, and returns the photo's id.

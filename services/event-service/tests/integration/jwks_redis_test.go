@@ -4,10 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"math/big"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/testutil"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -50,26 +50,34 @@ func jwksServer(t *testing.T) (*httptest.Server, string) {
 	if err != nil {
 		t.Fatalf("generate a key: %v", err)
 	}
-	document := map[string]any{
-		"keys": []map[string]string{{
-			"kty": "RSA",
-			"use": "sig",
-			"kid": "integration-kid",
-			"alg": "RS256",
-			"N":   base64.RawURLEncoding.EncodeToString(key.PublicKey.N.Bytes()),
-			"E":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.PublicKey.E)).Bytes()),
-		}},
-	}
+
+	kid := "integration-kid"
+	document := testutil.JWKS(kid, &key.PublicKey)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(document); err != nil {
-			t.Errorf("write the JWKS document: %v", err)
+			// Logged, and deliberately not reported through t.
+			//
+			// This runs on the server's own goroutine, which can be writing
+			// while no test is: the key set is fetched in the background, so a
+			// fetch the end of a test abandons — or one left over from a test
+			// that already failed — ends here on a connection that is gone. The
+			// testing package has no answer for a report from a goroutine that
+			// outlived its test: with the test still running it records the
+			// failure against THAT test, which fails a test whose own work is
+			// fine, and with the test finished it panics — "Fail in goroutine
+			// after %q has completed" — which net/http recovers inside the
+			// handler, so the symptom is a panic trace and a reset connection
+			// instead of a verdict. A line here names the write, and the verdict
+			// stays with what the write broke: the fetch, which the test that
+			// needed those keys reports as a key set that never arrived.
+			log.Printf("jwks stub: write the key set: %v", err)
 		}
 	}))
 	t.Cleanup(server.Close)
 
-	return server, "integration-kid"
+	return server, kid
 }
 
 func newRedis(t *testing.T) *redis.Client {
@@ -267,7 +275,11 @@ func (s *rotatingServer) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(document); err != nil {
-		panic(err)
+		// Logged rather than panicked, for the reason jwksServer gives at length
+		// above: a fetch the end of a test abandons ends here on a connection
+		// that is gone, which is an ordinary condition and not a failure this
+		// process should put a stack trace in the log for.
+		log.Printf("jwks stub: write the key set: %v", err)
 	}
 }
 
@@ -275,19 +287,6 @@ func (s *rotatingServer) serve(document map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.document = document
-}
-
-func jwksDocument(kid string, key *rsa.PrivateKey) map[string]any {
-	return map[string]any{
-		"keys": []map[string]string{{
-			"kty": "RSA",
-			"use": "sig",
-			"kid": kid,
-			"alg": "RS256",
-			"N":   base64.RawURLEncoding.EncodeToString(key.PublicKey.N.Bytes()),
-			"E":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.PublicKey.E)).Bytes()),
-		}},
-	}
 }
 
 // TestAKeyMissFetchesOnDemand covers the path a cold start takes.
@@ -304,7 +303,7 @@ func TestAKeyMissFetchesOnDemand(t *testing.T) {
 	}
 
 	server := &rotatingServer{}
-	server.serve(jwksDocument("on-demand-kid", key))
+	server.serve(testutil.JWKS("on-demand-kid", &key.PublicKey))
 	httpServer := httptest.NewServer(server)
 	t.Cleanup(httpServer.Close)
 
@@ -340,7 +339,7 @@ func TestTheCacheFollowsARotation(t *testing.T) {
 	}
 
 	server := &rotatingServer{}
-	server.serve(jwksDocument("before-rotation", first))
+	server.serve(testutil.JWKS("before-rotation", &first.PublicKey))
 	httpServer := httptest.NewServer(server)
 	t.Cleanup(httpServer.Close)
 
@@ -358,7 +357,7 @@ func TestTheCacheFollowsARotation(t *testing.T) {
 	waitForKey(t, ctx, store, "before-rotation")
 
 	// The endpoint rotates.
-	server.serve(jwksDocument("after-rotation", second))
+	server.serve(testutil.JWKS("after-rotation", &second.PublicKey))
 
 	// And the cache follows it, with no restart and no lookup to trigger it.
 	waitForKey(t, ctx, store, "after-rotation")

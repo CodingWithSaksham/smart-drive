@@ -77,6 +77,28 @@ func UnauthorizedError(c fiber.Ctx, message string) error {
 }
 
 /*
+ForbiddenError sends a forbidden error response
+
+It is the answer for a caller the service has identified and refuses: the token
+is valid and names a real user, and that user is not allowed to do this. That is
+what separates it from UnauthorizedError, and why the two are not
+interchangeable — a 401 tells a client to authenticate again, which cannot help
+somebody holding a perfectly good token.
+
+Args:
+
+	c (fiber.Ctx): Fiber context
+	message (string): Error message
+
+Returns:
+
+	error: Fiber error if response fails
+*/
+func ForbiddenError(c fiber.Ctx, message string) error {
+	return ErrorResponse(c, fiber.StatusForbidden, "forbidden", message)
+}
+
+/*
 NotFoundError sends a not-found error response
 
 Args:

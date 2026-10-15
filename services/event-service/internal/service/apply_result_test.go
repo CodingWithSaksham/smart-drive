@@ -1,8 +1,9 @@
-package unit_test
+package service_test
 
 import (
 	"context"
 	"errors"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/testutil"
 	"testing"
 	"time"
 
@@ -18,26 +19,26 @@ import (
 // rules a delivered result is held to, and none of them are about HTTP.
 type applyFixture struct {
 	svc     *service.EventService
-	photos  *fakePhotos
-	faces   *fakeFaces
-	results *fakeResults
-	jobs    *fakeJobs
-	blobs   *fakeBlobs
+	photos  *testutil.FakePhotos
+	faces   *testutil.FakeFaces
+	results *testutil.FakeResults
+	jobs    *testutil.FakeJobs
+	blobs   *testutil.FakeBlobs
 }
 
-func newApplyFixture() *applyFixture { return newApplyFixtureWith(eventsSettings()) }
+func newApplyFixture() *applyFixture { return newApplyFixtureWith(testutil.EventsSettings()) }
 
 // newApplyFixtureWith is the same fixture over different settings, for the one
 // test that has to change one — the sweeper's interval, which is otherwise the
 // only part of the sweeper nothing can observe.
 func newApplyFixtureWith(settings service.ServiceSettings) *applyFixture {
-	photos := &fakePhotos{}
-	faces := &fakeFaces{}
-	results := &fakeResults{}
-	jobs := &fakeJobs{}
-	blobs := &fakeBlobs{}
+	photos := &testutil.FakePhotos{}
+	faces := &testutil.FakeFaces{}
+	results := &testutil.FakeResults{}
+	jobs := &testutil.FakeJobs{}
+	blobs := &testutil.FakeBlobs{}
 
-	svc, err := service.NewEventService(&fakeEvents{}, photos, faces, results, blobs, jobs, settings)
+	svc, err := service.NewEventService(&testutil.FakeEvents{}, photos, faces, results, blobs, jobs, settings)
 	if err != nil {
 		panic(err)
 	}
@@ -61,7 +62,7 @@ func resultFixture(t *testing.T) (*applyFixture, uuid.UUID, uuid.UUID, contract.
 	jobKey := contract.JobKey(eventID, photoID)
 
 	fixture := newApplyFixture()
-	fixture.photos.photo = &models.Photo{
+	fixture.photos.Photo = &models.Photo{
 		ID:      photoID,
 		EventID: eventID,
 		JobKey:  jobKey,
@@ -92,30 +93,30 @@ func TestApplyResultStoresAMatch(t *testing.T) {
 		t.Fatalf("ApplyResult: %v", err)
 	}
 
-	if fixture.faces.replaceCalls != 1 {
-		t.Fatalf("ReplaceMatches called %d times, want 1", fixture.faces.replaceCalls)
+	if fixture.faces.ReplaceCalls != 1 {
+		t.Fatalf("ReplaceMatches called %d times, want 1", fixture.faces.ReplaceCalls)
 	}
-	if fixture.faces.replacePhotoID != photoID || fixture.faces.replaceEventID != eventID {
+	if fixture.faces.ReplacePhotoID != photoID || fixture.faces.ReplaceEventID != eventID {
 		t.Errorf("matches stored against photo %s of event %s, want %s of %s",
-			fixture.faces.replacePhotoID, fixture.faces.replaceEventID, photoID, eventID)
+			fixture.faces.ReplacePhotoID, fixture.faces.ReplaceEventID, photoID, eventID)
 	}
-	if len(fixture.faces.replaced) != 2 {
-		t.Fatalf("stored %d matches, want 2", len(fixture.faces.replaced))
+	if len(fixture.faces.Replaced) != 2 {
+		t.Fatalf("stored %d matches, want 2", len(fixture.faces.Replaced))
 	}
 	// The distance is carried through untouched: it is a cosine distance where
 	// lower is better, and any arithmetic here would invert the ranking.
-	if fixture.faces.replaced[0].Distance != 0.18 {
-		t.Errorf("first distance = %v, want 0.18", fixture.faces.replaced[0].Distance)
+	if fixture.faces.Replaced[0].Distance != 0.18 {
+		t.Errorf("first distance = %v, want 0.18", fixture.faces.Replaced[0].Distance)
 	}
 
-	if len(fixture.photos.completed) != 1 || fixture.photos.completed[0] != photoID {
-		t.Errorf("completed = %v, want [%s]", fixture.photos.completed, photoID)
+	if len(fixture.photos.Completed) != 1 || fixture.photos.Completed[0] != photoID {
+		t.Errorf("completed = %v, want [%s]", fixture.photos.Completed, photoID)
 	}
-	if fixture.photos.facesDetected != 2 {
-		t.Errorf("faces detected = %d, want 2", fixture.photos.facesDetected)
+	if fixture.photos.FacesDetected != 2 {
+		t.Errorf("faces detected = %d, want 2", fixture.photos.FacesDetected)
 	}
-	if len(fixture.results.recorded) != 1 {
-		t.Errorf("ledger recorded %v, want the job key once", fixture.results.recorded)
+	if len(fixture.results.Recorded) != 1 {
+		t.Errorf("ledger recorded %v, want the job key once", fixture.results.Recorded)
 	}
 }
 
@@ -131,14 +132,14 @@ func TestApplyResultTreatsAnEmptyMatchListAsSuccess(t *testing.T) {
 		t.Fatalf("ApplyResult: %v", err)
 	}
 
-	if fixture.faces.replaceCalls != 1 {
-		t.Errorf("ReplaceMatches called %d times, want 1 — an empty list still replaces", fixture.faces.replaceCalls)
+	if fixture.faces.ReplaceCalls != 1 {
+		t.Errorf("ReplaceMatches called %d times, want 1 — an empty list still replaces", fixture.faces.ReplaceCalls)
 	}
-	if len(fixture.faces.replaced) != 0 {
-		t.Errorf("stored %d matches, want none", len(fixture.faces.replaced))
+	if len(fixture.faces.Replaced) != 0 {
+		t.Errorf("stored %d matches, want none", len(fixture.faces.Replaced))
 	}
-	if len(fixture.photos.completed) != 1 || fixture.photos.completed[0] != photoID {
-		t.Errorf("completed = %v, want [%s]", fixture.photos.completed, photoID)
+	if len(fixture.photos.Completed) != 1 || fixture.photos.Completed[0] != photoID {
+		t.Errorf("completed = %v, want [%s]", fixture.photos.Completed, photoID)
 	}
 }
 
@@ -153,13 +154,13 @@ func TestApplyResultStoresAFailure(t *testing.T) {
 		t.Fatalf("ApplyResult: %v", err)
 	}
 
-	if len(fixture.photos.failed) != 1 || fixture.photos.failed[photoID] != code {
-		t.Errorf("failed = %v, want %s -> %q", fixture.photos.failed, photoID, code)
+	if len(fixture.photos.Failed) != 1 || fixture.photos.Failed[photoID] != code {
+		t.Errorf("failed = %v, want %s -> %q", fixture.photos.Failed, photoID, code)
 	}
-	if fixture.faces.replaceCalls != 0 {
+	if fixture.faces.ReplaceCalls != 0 {
 		t.Error("a failed result wrote matches")
 	}
-	if len(fixture.photos.completed) != 0 {
+	if len(fixture.photos.Completed) != 0 {
 		t.Error("a failed result marked the photo completed")
 	}
 }
@@ -175,7 +176,7 @@ func TestApplyResultRefusesWhatItCanNeverApply(t *testing.T) {
 		{
 			name: "a job key nothing knows",
 			mutate: func(f *applyFixture, _ *contract.Result) {
-				f.photos.findErr = interfaces.ErrPhotoNotFound
+				f.photos.FindErr = interfaces.ErrPhotoNotFound
 			},
 			wantCode: "unknown_job_key",
 		},
@@ -201,7 +202,7 @@ func TestApplyResultRefusesWhatItCanNeverApply(t *testing.T) {
 			// of, and no number of redeliveries changes what the row is.
 			name: "a lifecycle that refuses the move",
 			mutate: func(f *applyFixture, _ *contract.Result) {
-				f.photos.markErr = interfaces.ErrIllegalTransition
+				f.photos.MarkErr = interfaces.ErrIllegalTransition
 			},
 			wantCode: "illegal_transition",
 		},
@@ -238,7 +239,7 @@ func TestApplyResultRefusesWhatItCanNeverApply(t *testing.T) {
 			// before the outcome is applied, and that ordering is what makes a
 			// crashed attempt retryable. What must not happen is an *applied*
 			// marker, which would tell a redelivery there is nothing to do.
-			for _, jobKey := range fixture.results.applied {
+			for _, jobKey := range fixture.results.Applied {
 				t.Errorf("a refused result was marked applied: %q", jobKey)
 			}
 		})
@@ -260,21 +261,21 @@ func TestApplyResultSkipsADuplicateOrStaleDelivery(t *testing.T) {
 			// Something newer has already been applied for this job key. The
 			// fake's Record applies the ledger's own rule, so a result that is
 			// not newer is refused the claim.
-			fixture.results.seen = true
-			fixture.results.latest = time.Unix(result.ProcessedAt, 0).UTC()
+			fixture.results.Seen = true
+			fixture.results.Latest = time.Unix(result.ProcessedAt, 0).UTC()
 			result.ProcessedAt = test.processed(result.ProcessedAt)
 
 			if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
 				t.Fatalf("ApplyResult: %v — a duplicate is acknowledged, not refused", err)
 			}
 
-			if fixture.faces.replaceCalls != 0 {
+			if fixture.faces.ReplaceCalls != 0 {
 				t.Error("a duplicate delivery rewrote the matches")
 			}
-			if len(fixture.photos.completed) != 0 {
+			if len(fixture.photos.Completed) != 0 {
 				t.Error("a duplicate delivery moved the photo")
 			}
-			if len(fixture.results.recorded) != 0 {
+			if len(fixture.results.Recorded) != 0 {
 				t.Error("a duplicate delivery claimed a ledger entry")
 			}
 		})
@@ -288,9 +289,9 @@ func TestApplyResultRefusesAnOlderResultThatWouldTakeAnUnappliedClaim(t *testing
 	// so a guard of "admit anything while unapplied" lets the older result in —
 	// and it then overwrites the newer one's matches, rolling the photo back.
 	fixture, _, _, result := resultFixture(t)
-	fixture.results.seen = true
-	fixture.results.latest = time.Unix(result.ProcessedAt, 0).UTC()
-	fixture.results.unapplied = true
+	fixture.results.Seen = true
+	fixture.results.Latest = time.Unix(result.ProcessedAt, 0).UTC()
+	fixture.results.Unapplied = true
 	// A second earlier than the claim already sitting in the ledger.
 	result.ProcessedAt -= 60
 
@@ -298,13 +299,13 @@ func TestApplyResultRefusesAnOlderResultThatWouldTakeAnUnappliedClaim(t *testing
 		t.Fatalf("ApplyResult: %v", err)
 	}
 
-	if fixture.faces.replaceCalls != 0 {
+	if fixture.faces.ReplaceCalls != 0 {
 		t.Error("an older result overwrote a newer one's matches")
 	}
-	if len(fixture.photos.completed) != 0 {
+	if len(fixture.photos.Completed) != 0 {
 		t.Error("an older result moved the photo")
 	}
-	if len(fixture.results.applied) != 0 {
+	if len(fixture.results.Applied) != 0 {
 		t.Error("an older result marked the claim applied")
 	}
 }
@@ -313,16 +314,16 @@ func TestApplyResultRetriesItsOwnUnappliedClaim(t *testing.T) {
 	// The other half of the same rule: the *same* result redelivered after a
 	// failed attempt must land, or a crashed apply would strand the photo.
 	fixture, _, _, result := resultFixture(t)
-	fixture.results.seen = true
-	fixture.results.latest = time.Unix(result.ProcessedAt, 0).UTC()
-	fixture.results.unapplied = true
+	fixture.results.Seen = true
+	fixture.results.Latest = time.Unix(result.ProcessedAt, 0).UTC()
+	fixture.results.Unapplied = true
 
 	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
 		t.Fatalf("ApplyResult: %v", err)
 	}
 
-	if fixture.faces.replaceCalls != 1 {
-		t.Errorf("ReplaceMatches called %d times, want 1 — a retry of an unapplied claim must land", fixture.faces.replaceCalls)
+	if fixture.faces.ReplaceCalls != 1 {
+		t.Errorf("ReplaceMatches called %d times, want 1 — a retry of an unapplied claim must land", fixture.faces.ReplaceCalls)
 	}
 }
 
@@ -330,17 +331,17 @@ func TestApplyResultAppliesANewerReprocess(t *testing.T) {
 	// A reprocessed photo keeps the same job key by design, so a "have I seen
 	// this key" check would refuse exactly the result that should be applied.
 	fixture, _, _, result := resultFixture(t)
-	fixture.results.seen = true
-	fixture.results.latest = time.Unix(result.ProcessedAt-60, 0).UTC()
+	fixture.results.Seen = true
+	fixture.results.Latest = time.Unix(result.ProcessedAt-60, 0).UTC()
 
 	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
 		t.Fatalf("ApplyResult: %v", err)
 	}
 
-	if fixture.faces.replaceCalls != 1 {
-		t.Errorf("ReplaceMatches called %d times, want 1", fixture.faces.replaceCalls)
+	if fixture.faces.ReplaceCalls != 1 {
+		t.Errorf("ReplaceMatches called %d times, want 1", fixture.faces.ReplaceCalls)
 	}
-	if len(fixture.photos.completed) != 1 {
+	if len(fixture.photos.Completed) != 1 {
 		t.Error("a newer reprocess did not move the photo")
 	}
 }
@@ -352,20 +353,9 @@ func TestApplyResultLeavesTransientFailuresForRedelivery(t *testing.T) {
 		name   string
 		mutate func(*applyFixture)
 	}{
-		{name: "claiming the result in the ledger fails", mutate: func(f *applyFixture) { f.results.recordErr = errors.New("connection refused") }},
-		{name: "writing the matches fails", mutate: func(f *applyFixture) { f.faces.replaceErr = errors.New("connection refused") }},
-		{name: "moving the photo fails", mutate: func(f *applyFixture) { f.photos.markErr = errors.New("connection refused") }},
-		{
-			// The outcome failed *and* the claim could not be withdrawn. The
-			// original failure is still what the caller sees — the withdrawal is
-			// a repair, and a repair that failed is worth a log line rather than
-			// replacing the reason the work stopped.
-			name: "withdrawing the claim fails",
-			mutate: func(f *applyFixture) {
-				f.photos.markErr = errors.New("connection refused")
-				f.results.markErr = errors.New("connection refused")
-			},
-		},
+		{name: "claiming the result in the ledger fails", mutate: func(f *applyFixture) { f.results.RecordErr = errors.New("connection refused") }},
+		{name: "writing the matches fails", mutate: func(f *applyFixture) { f.faces.ReplaceErr = errors.New("connection refused") }},
+		{name: "moving the photo fails", mutate: func(f *applyFixture) { f.photos.MarkErr = errors.New("connection refused") }},
 	}
 
 	for _, test := range tests {
@@ -383,5 +373,42 @@ func TestApplyResultLeavesTransientFailuresForRedelivery(t *testing.T) {
 				t.Fatalf("error %v is marked permanent, so a retryable failure would be dropped", err)
 			}
 		})
+	}
+}
+
+// TestApplyResultSucceedsWhenOnlyTheLedgerMarkerFails covers the one write in
+// the sequence whose failure is not the caller's problem.
+//
+// By the time the marker is written the outcome is already durable and the
+// writes behind it are idempotent, so what a failure here leaves is work that
+// succeeded and a message that should be acknowledged. Returning the error
+// instead would have the queue redeliver a result that has been applied, and
+// the only thing that would come of it is a second application of writes that
+// were built to survive one.
+//
+// This is also the behaviour the doc comment used to describe as withdrawing
+// the claim, a step the code no longer performs: the claim stays, unapplied,
+// and that is what admits the retry.
+func TestApplyResultSucceedsWhenOnlyTheLedgerMarkerFails(t *testing.T) {
+	fixture, _, photoID, result := resultFixture(t)
+	fixture.results.MarkErr = errors.New("connection refused")
+
+	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
+		t.Fatalf("ApplyResult = %v, want nil: the outcome landed, so only its marker is missing", err)
+	}
+
+	// The outcome is the part that must have survived, because the
+	// acknowledgement this nil return becomes cannot be taken back.
+	if len(fixture.photos.Completed) != 1 || fixture.photos.Completed[0] != photoID {
+		t.Errorf("completed = %v, want [%s]", fixture.photos.Completed, photoID)
+	}
+	if len(fixture.faces.Replaced) != 2 {
+		t.Errorf("stored %d matches, want 2", len(fixture.faces.Replaced))
+	}
+	// And the ledger is left unmarked, which is the state a redelivery is
+	// admitted from. A marker written over a refused one would tell the next
+	// delivery the work was done when the write that says so never happened.
+	if len(fixture.results.Applied) != 0 {
+		t.Errorf("the ledger marked %v applied, but the marker write was refused", fixture.results.Applied)
 	}
 }

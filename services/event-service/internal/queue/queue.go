@@ -56,6 +56,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 )
 
 // The bound SQS itself puts on a long poll. A value outside it is refused here
@@ -156,7 +157,16 @@ var _ sqsAPI = (*sqs.Client)(nil)
 
 // Client is a connection to the two queues.
 type Client struct {
-	api             sqsAPI
+	api sqsAPI
+
+	// decode reads one message body as a result. It is contract.DecodeResult
+	// everywhere but in a test, which hands in a decoder that panics: no body in
+	// hand makes the real decoder panic — finding one is what internal/contract's
+	// fuzzer is for — and the guard readResult puts around this step is what
+	// stands between bytes this process did not write and a process that dies on
+	// them, so it is not left untested until such a body turns up.
+	decode func([]byte) (contract.Result, error)
+
 	jobQueueURL     string
 	resultsQueueURL string
 	waitTimeSeconds int32
@@ -224,6 +234,7 @@ func newWithAPI(settings Settings, api sqsAPI) (*Client, error) {
 	}
 	return &Client{
 		api:             api,
+		decode:          contract.DecodeResult,
 		jobQueueURL:     settings.JobQueueURL,
 		resultsQueueURL: settings.ResultsQueueURL,
 		waitTimeSeconds: int32(settings.WaitTimeSeconds),
@@ -373,12 +384,13 @@ func (c *Client) applyResult(ctx context.Context, message types.Message, handle 
 		ReceiveCount:  receiveCount(message.Attributes),
 	}
 
-	result, err := contract.DecodeResult([]byte(aws.ToString(message.Body)))
+	result, err := c.readResult(aws.ToString(message.Body))
 	if err != nil {
 		// A body that never parsed carries none of job_key, event_id or
 		// photo_id, so there is nothing to correlate a result with and nobody to
 		// tell. The refusal's own code is bounded by construction — a field name
-		// and a version echo — so this is the one failure whose shape may reach a
+		// and a version echo, or the fallback when a decoder panicked before it
+		// could name anything — so this is the one failure whose shape may reach a
 		// log, and the message is left where redrive can collect it.
 		code := refusalCode(err)
 		log.Printf("queue: a result was refused and left for redrive (code=%s, message_id=%s, receive_count=%d)",
@@ -387,7 +399,15 @@ func (c *Client) applyResult(ctx context.Context, message types.Message, handle 
 		return
 	}
 
-	handleErr := handle(ctx, result, delivery)
+	// Guarded per message rather than around the consuming goroutine. A handler
+	// that panics on one result must not end the consumer — a goroutine that
+	// exits leaves the service answering /healthz while processing nothing — and
+	// it must not take the process down either. The panic becomes an ordinary
+	// error here, so everything below treats it as one: not permanent, so the
+	// message is redelivered and eventually dead-lettered rather than lost.
+	handleErr := utils.Guard("queue: applying a result", func() error {
+		return handle(ctx, result, delivery)
+	})
 	outcome := outcomeOf(handleErr)
 
 	// A success is acknowledged whatever the delivery count.
@@ -428,6 +448,34 @@ func (c *Client) applyResult(ctx context.Context, message types.Message, handle 
 	// any shape — only its type and the job it belonged to.
 	log.Printf("queue: a result could not be applied and is left for redelivery (type=%s, job_key=%s, photo_id=%s, receive_count=%d)",
 		outcome, result.JobKey, result.PhotoID, delivery.ReceiveCount)
+}
+
+// readResult reads one message body as a result, with the decoder under the
+// guard the handler already sits behind. A body that was not read comes back
+// zeroed, and the error is the contract's refusal or the guard's panic.
+//
+// The body is bytes this process did not write and the decoder is the first
+// thing to touch them, so the guard has to start here rather than at the
+// handler: the consuming goroutine has no recover of its own, and a panic in
+// code that reads an outside body takes the whole process down — which an
+// orchestrator restarts into the same message and the same panic. Where the
+// handler's guard keeps one message from ending the consumer, this one keeps a
+// message from ending the service.
+//
+// A panic takes the refusal path rather than the handler's, because that is what
+// it is: nothing was applied, so nothing may be acknowledged and the message
+// belongs where redrive can collect it. It also arrives carrying no contract
+// code, which is what the refusal line logs — a panic value is whatever the
+// decoder happened to be holding when it broke, and the reason a message was
+// refused is a bounded code.
+func (c *Client) readResult(body string) (contract.Result, error) {
+	var result contract.Result
+	err := utils.Guard("queue: decoding a result", func() error {
+		decoded, err := c.decode([]byte(body))
+		result = decoded
+		return err
+	})
+	return result, err
 }
 
 // delete acknowledges one message, or reports that the queue would not take it.

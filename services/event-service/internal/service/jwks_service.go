@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -104,14 +105,37 @@ func NewJWKSService(redisClient *redis.Client, redisKey, endpoint string, interv
 	}
 }
 
-// Start refreshes once and then on every interval until ctx is cancelled.
+// Start refreshes once and then on every interval until ctx is cancelled, and
+// returns a join handle: a function that returns once the refresher has stopped.
 //
 // Nothing here is fatal. Until keys are cached the middleware rejects tokens,
 // and the first lookup that misses refreshes early rather than waiting out a
 // tick — so a cold start costs one request, not one interval.
-func (s *JWKSService) Start(ctx context.Context) {
+//
+// The handle is what lets the process that starts this loop release the Redis
+// client underneath it safely: the refresher writes the key set through that
+// client, and a refresh that lands after the client is closed is a key set that
+// silently stops being updated. It waits for the loop to have *returned*, so it
+// must be called after ctx is cancelled — waiting on a loop whose context is
+// still alive is waiting for a loop that has no reason to stop. Everything the
+// loop can be in the middle of is bounded (a fetch by the fetch timeout, a Redis
+// call by the client's own deadlines and the cancelled context), so the wait is
+// finite.
+func (s *JWKSService) Start(ctx context.Context) func() {
+	stopped := make(chan struct{})
 	go func() {
-		if err := s.Refresh(ctx); err != nil {
+		// Closed by a defer rather than before the return below, so that the one
+		// path out of this goroutine is the only place the handle has to be
+		// closed: a handle left unclosed is a caller waiting on a loop that has
+		// already ended.
+		defer close(stopped)
+
+		// Guarded per refresh: this is the one loop that parses a document fetched
+		// over the network, and it runs outside any recover. A panic here would
+		// kill the process rather than the refresh — and if it merely ended the
+		// goroutine instead, the key set would silently stop following a rotation
+		// and every token would start failing once the old keys expired.
+		if err := utils.Guard("jwks: initial sync", func() error { return s.Refresh(ctx) }); err != nil {
 			log.Printf("jwks: initial sync failed, serving unauthenticated until it succeeds: %v", err)
 		}
 		ticker := time.NewTicker(s.interval)
@@ -121,12 +145,14 @@ func (s *JWKSService) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := s.Refresh(ctx); err != nil {
+				if err := utils.Guard("jwks: refresh", func() error { return s.Refresh(ctx) }); err != nil {
 					log.Printf("jwks: refresh failed, keeping the previous key set: %v", err)
 				}
 			}
 		}
 	}()
+
+	return func() { <-stopped }
 }
 
 // Refresh fetches the key set and swaps it into Redis.

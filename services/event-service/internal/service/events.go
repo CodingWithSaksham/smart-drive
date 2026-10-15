@@ -224,6 +224,28 @@ type EventService struct {
 // job refused by the contract for carrying an empty location, and nothing
 // failing until the first upload — while the unit tests, which supply their own
 // bucket, stayed green.
+//
+// The three checks below are the settings that have no usable zero. MaxBatchSize
+// and ReconcileInterval are absent from this list on purpose: a zero there means
+// "unset", withDefaults fills it in, and both are bounds the service can pick
+// for itself. These three cannot, because each one is a limit the service
+// compares against rather than a preference — a zero admits nothing, so the
+// service it builds is one that refuses every request it exists to serve.
+//
+//   - nothing is stored without a bucket, and the row would not record where it
+//     went;
+//   - MaxUploadBytes of zero fails `size > 0` for every upload, so the presign
+//     endpoint answers 400 to each one and the client is told its file is too
+//     large, whatever its size;
+//   - UploadURLTTL of zero leaves the service with no stated lifetime for the
+//     URLs it hands out, and the value quietly falls back to whatever the store
+//     was built with instead of the one the caller set.
+//
+// All three are reachable from configuration alone — the config loader rejects
+// each of them — but this constructor is public and takes a struct, so a caller
+// that builds settings itself never passes through that loader. Refusing here is
+// what keeps a misconfiguration at construction rather than at the first upload,
+// where it reads as a client error.
 func NewEventService(
 	events interfaces.EventRepository,
 	photos interfaces.PhotoRepository,
@@ -233,8 +255,13 @@ func NewEventService(
 	jobs interfaces.JobPublisher,
 	settings ServiceSettings,
 ) (*EventService, error) {
-	if settings.Bucket == "" {
+	switch {
+	case settings.Bucket == "":
 		return nil, errors.New("event-service: a bucket is required")
+	case settings.MaxUploadBytes <= 0:
+		return nil, errors.New("event-service: a positive MaxUploadBytes is required, since a limit of zero admits no upload")
+	case settings.UploadURLTTL <= 0:
+		return nil, errors.New("event-service: a positive UploadURLTTL is required, since a lifetime of zero is not one the service can hand out")
 	}
 
 	return &EventService{
@@ -516,37 +543,22 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 		return nil, err
 	}
 
-	if err := s.photos.MarkUploaded(ctx, photo.ID); err != nil {
-		if !errors.Is(err, interfaces.ErrIllegalTransition) {
-			return nil, err
-		}
-
-		// The row has already moved past what this transition requires, which
-		// for a confirmation means it already succeeded — the client is retrying
-		// a request whose response it lost, and that retry is the one it is most
-		// likely to make. Answering a conflict would report a failure for work
-		// that is done, and no later call could re-confirm it.
-		current, readErr := s.photos.FindByID(ctx, photo.ID)
-		if readErr != nil {
-			return nil, err
-		}
-		if current.Status == models.PhotoStatusFailed {
-			// A rejected upload is not a success to report, so the refusal
-			// stands.
-			return nil, err
-		}
-
-		// Finish what the first attempt did not get to before its response was
-		// lost, which is only ever the thumbnail.
-		if present && current.ThumbnailKey == "" {
-			if setErr := s.photos.SetThumbnail(ctx, photo.ID, thumbnailKey); setErr != nil {
-				return nil, setErr
-			}
-			current.ThumbnailKey = thumbnailKey
-		}
-		return current, nil
-	}
-
+	// Sniffed here, before the status moves, because there are two places below
+	// that record this key and this is the only check either of them makes.
+	//
+	// Doing it on one path only — which is what this did — left the other free
+	// to record whatever bytes happened to be at the key when it ran. The retry
+	// below is reachable by anyone holding a presigned PUT they have not used
+	// yet: confirm with no thumbnail present, let that succeed, then PUT
+	// whatever they like at the derived key and send the same confirmation
+	// again. `MarkUploaded` refuses the second attempt, the retry path finds an
+	// unrecorded thumbnail, and the bytes are stored unexamined.
+	//
+	// The object is not re-read between this and either write, so the two paths
+	// cannot disagree about what was checked. The window between them is the one
+	// the ordinary path has always had — a client that overwrites the object in
+	// the moment between the read and the row update — and closing that needs
+	// object versioning rather than a second read.
 	if present {
 		// The thumbnail is an object in the same bucket and passes the same gate.
 		// Without this the one format check in the pipeline is the one a client
@@ -569,6 +581,39 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID, cal
 			cancelDrop()
 			present = false
 		}
+	}
+
+	if err := s.photos.MarkUploaded(ctx, photo.ID); err != nil {
+		if !errors.Is(err, interfaces.ErrIllegalTransition) {
+			return nil, err
+		}
+
+		// The row has already moved past what this transition requires, which
+		// for a confirmation means it already succeeded — the client is retrying
+		// a request whose response it lost, and that retry is the one it is most
+		// likely to make. Answering a conflict would report a failure for work
+		// that is done, and no later call could re-confirm it.
+		current, readErr := s.photos.FindByID(ctx, photo.ID)
+		if readErr != nil {
+			return nil, err
+		}
+		if current.Status == models.PhotoStatusFailed {
+			// A rejected upload is not a success to report, so the refusal
+			// stands.
+			return nil, err
+		}
+
+		// Finish what the first attempt did not get to before its response was
+		// lost, which is only ever the thumbnail. `present` carries the result
+		// of the sniff above rather than a fresh lookup, so this records exactly
+		// what the ordinary path below would have.
+		if present && current.ThumbnailKey == "" {
+			if setErr := s.photos.SetThumbnail(ctx, photo.ID, thumbnailKey); setErr != nil {
+				return nil, setErr
+			}
+			current.ThumbnailKey = thumbnailKey
+		}
+		return current, nil
 	}
 
 	if present {

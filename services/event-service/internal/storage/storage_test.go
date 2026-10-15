@@ -31,6 +31,7 @@ type fakeS3 struct {
 	ranges   []string
 	deleted  []string
 	headKeys []string
+	batches  []int // keys per DeleteObjects request, to see how DeleteMany splits
 }
 
 func newFakeS3(objects map[string][]byte) *fakeS3 {
@@ -131,6 +132,7 @@ func (f *fakeS3) serveBatchDelete(w http.ResponseWriter, r *http.Request) {
 		XMLName xml.Name  `xml:"DeleteResult"`
 		Deleted []deleted `xml:"Deleted"`
 	}{}
+	f.batches = append(f.batches, len(request.Objects))
 	for _, object := range request.Objects {
 		f.deleted = append(f.deleted, object.Key)
 		// A key that is not there is still a success: that is what makes a
@@ -157,6 +159,12 @@ func (f *fakeS3) deletedKeys() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.deleted...)
+}
+
+func (f *fakeS3) batchSizes() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int(nil), f.batches...)
 }
 
 func parseRange(header string) (int, int, error) {

@@ -155,12 +155,44 @@ need.
 cd services/event-service && go test ./... -race -count=1 -p 1
 ```
 
-`-p 1` runs one package at a time, and with `DATABASE_URL` set it is not optional: `cmd/api` and
-`tests/integration` both open that database and both `AutoMigrate` it, so two packages starting
-together race on the same `CREATE` and the loser dies on `pg_type_typname_nsp_index` — intermittently,
-which is worse than slow. Without `DATABASE_URL` the integration tests skip and the flag only costs
-time. The compose test profile passes it; `make test-go SERVICE=event-service` runs on the host and
-does not, so add it there too when `DATABASE_URL` points at the compose database.
+`-p 1` runs one package at a time, and with `DATABASE_URL` set it is not optional: `cmd/api`,
+`tests/integration` and `tests/smoke` all open that database and all `AutoMigrate` it, so two packages
+starting together race on the same `CREATE` and the loser dies on `pg_type_typname_nsp_index` —
+intermittently, which is worse than slow. Without `DATABASE_URL` the integration and smoke tests skip
+and the flag only costs time.
+
+The compose test profile carries the flag itself. `make test-go SERVICE=event-service` runs the same
+suite on the host without it and offers no way to add one, so with `DATABASE_URL` set use the command
+above. Leaving `-p 1` out of the target is deliberate: it would serialise the packages of every service
+`make test-go` covers, and this is the only service whose suite opens one database from more than one
+package.
+
+### Where the tests live
+
+Each package's tests sit beside it, in the folder of the thing they test. `internal/app` is where the
+wiring lives, because a `main` package cannot be imported and so nothing outside `cmd/api` could
+assert which routes exist or in what order the middleware runs.
+
+`internal/testutil` holds the hand-written fakes — one copy, shared, because the handler tests and the
+service tests both build a service over them and a copy in each would only ever have to agree with
+itself. Every fake implements a contract from `internal/interfaces`, and the compile-time assertions
+beside them are what keep a fake honest when one of those contracts grows a method.
+
+`tests/smoke` runs the service as a service, in three tiers by what they need behind them. Each tier
+skips when its dependencies are absent, so a bare `go test ./...` runs the first and the compose test
+profile runs all three:
+
+| Tier | Needs | What it proves |
+|---|---|---|
+| wiring | nothing | the route table is the one in [Routes](#routes), `/v1` is behind the verifier, and a preflight is answered before it |
+| probes | Postgres, Redis, and the boot's five variables | readiness is reached, and the key set loads from a real endpoint |
+| golden | + a running LocalStack | an upload is signed, lands, is confirmed, and lists — through real storage and a real queue |
+
+The probes tier needs the same five variables the service refuses to start without — see
+[Local development](#local-development) — but not the services behind them. `B2_BUCKET` and the two
+queue URLs are names, not dependencies: nothing under `/healthz` or `/health` reads a bucket or
+publishes a job, so the probes tier runs against a real Postgres and Redis with no LocalStack
+anywhere. The golden tier is the one that needs somewhere for those names to point.
 
 Stdlib `testing` only — table-driven, with hand-written fakes that implement the `internal/interfaces`
 contracts. There is no mocking framework, and new tests should not add one.

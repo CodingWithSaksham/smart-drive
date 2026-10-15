@@ -21,10 +21,31 @@ import (
 // duplicated name, so Subject is empty after every parse. A handler wired to
 // Subject would compile and silently see no user.
 type Claims struct {
-	UserID    string `json:"sub"`
+	UserID string `json:"sub"`
+	// Role is the account's role, copied from the row when auth-service signed
+	// the token. It is present on access tokens only — a refresh token carries
+	// no role at all, because a refresh token is not used for authorization and
+	// a claim nobody reads is a claim that will one day be read by mistake.
+	//
+	// Omitempty is on the struct tag for the same reason auth-service writes it:
+	// an ordinary user's token is the one that may simply not carry the claim.
+	Role      string `json:"role,omitempty"`
 	TokenType string `json:"type,omitempty"`
 	jwt.RegisteredClaims
 }
+
+// roleAdmin is the one role value that grants administrative access.
+//
+// The two services that share this claim are separate Go modules with no common
+// package, so the pair is restated rather than imported; auth-service's
+// models.RoleAdmin is the other copy, and its README names the strings as the
+// contract between them.
+//
+// There is deliberately no roleUser beside it. Every question this service asks
+// is "is this caller an administrator?", and the only value that answers yes is
+// this one — so the ordinary-user case is the absence of a match rather than a
+// second constant that a comparison could be written against backwards.
+const roleAdmin = "admin"
 
 const (
 	// clockLeeway tolerates a small clock difference between this service and
@@ -104,6 +125,20 @@ func JWT(keys interfaces.KeyStore) fiber.Handler {
 		}
 
 		c.Locals("user_id", claims.UserID)
+
+		// The decision, not the claim. Every layer downstream asks whether this
+		// caller is an administrator, and recording the answer here is what
+		// makes that one comparison rather than one per package — a second
+		// comparison somewhere else could be written backwards, or against the
+		// ordinary-user string, without this one noticing.
+		//
+		// The comparison is the fail-closed form on purpose: a token with no
+		// role, a refresh token, a role this build has never heard of, and a
+		// token minted before the claim existed all land on false. Failing
+		// closed costs an administrator one refusal; failing open costs the
+		// platform its only authorization boundary.
+		c.Locals("is_admin", claims.Role == roleAdmin)
+
 		return c.Next()
 	}
 }

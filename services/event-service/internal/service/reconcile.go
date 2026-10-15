@@ -10,6 +10,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 )
 
 // The reconciler's bounds. They are constants rather than configuration because
@@ -37,14 +38,32 @@ const (
 	reconcilePassTimeout = 2 * time.Minute
 )
 
-// StartReconciler sweeps until ctx is cancelled.
+// StartReconciler sweeps until ctx is cancelled, and returns a join handle: a
+// function that returns once the sweeper has stopped.
 //
 // It runs on its own goroutine and never returns an error to a request: a sweep
 // that fails is a log line and the next tick, because the alternative — stopping
 // the sweeper for the life of the process over one bad pass — is how a temporary
 // failure becomes a permanent one.
-func (s *EventService) StartReconciler(ctx context.Context) {
+//
+// The handle is what lets the process that starts this loop close the database
+// pool underneath it safely. A sweep reads the photos table and writes to it,
+// and a pass that is still running when the pool is closed fails its queries
+// against a database that no longer exists — in the one place whose whole job is
+// to recover work that would otherwise be lost. It waits for the loop to have
+// *returned*, so it must be called after ctx is cancelled: waiting on a sweeper
+// whose context is still alive is waiting for a loop that has no reason to stop.
+// A pass is bounded (reconcilePassTimeout, and the per-call storage timeouts
+// inside it), so the wait is finite.
+func (s *EventService) StartReconciler(ctx context.Context) func() {
+	stopped := make(chan struct{})
 	go func() {
+		// Closed by a defer rather than before the return below, so that the one
+		// path out of this goroutine is the only place the handle has to be
+		// closed: a handle left unclosed is a caller waiting on a loop that has
+		// already ended.
+		defer close(stopped)
+
 		ticker := time.NewTicker(s.settings.ReconcileInterval)
 		defer ticker.Stop()
 
@@ -53,7 +72,18 @@ func (s *EventService) StartReconciler(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				recovered, err := s.ReconcileOnce(ctx)
+				// Guarded per pass: this goroutine parses what is in the photos
+				// table, and a panic in one sweep would otherwise end the sweeper
+				// for the life of the process — silently, since nothing else
+				// notices a sweeper that has stopped sweeping. recovered keeps its
+				// zero value if the pass panics partway, which reads correctly as
+				// "this pass recovered nothing".
+				var recovered int
+				err := utils.Guard("reconcile: a sweep", func() error {
+					var passErr error
+					recovered, passErr = s.ReconcileOnce(ctx)
+					return passErr
+				})
 				switch {
 				case err != nil:
 					log.Printf("reconcile: pass failed: %v", err)
@@ -63,6 +93,8 @@ func (s *EventService) StartReconciler(ctx context.Context) {
 			}
 		}
 	}()
+
+	return func() { <-stopped }
 }
 
 // ReconcileOnce republishes the jobs of photos that were never queued, and

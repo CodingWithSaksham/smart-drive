@@ -11,16 +11,10 @@ import (
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/database"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/testutil"
 
 	"github.com/gofiber/fiber/v3"
 )
-
-// keyCounter stands in for the key store: how many keys are cached is the one
-// dependency readiness reports that is not a ping, and it has no business
-// reaching auth-service in a test.
-type keyCounter struct{ cached int }
-
-func (k keyCounter) KeysCached(context.Context) (int, error) { return k.cached, nil }
 
 // TestReadinessChecksTheRealDependencies runs the probes the handler tests
 // replace with fakes.
@@ -51,7 +45,10 @@ func TestReadinessChecksTheRealDependencies(t *testing.T) {
 	handler := handlers.NewHealthHandler("event-service", handlers.HealthProbes{
 		Database: handlers.PostgresProbe(db),
 		Redis:    handlers.RedisProbe(client),
-		Keys:     keyCounter{cached: 1},
+		// The one probe that stays a fake: how many keys are cached is the key
+		// store's own state, and this test has no business reaching auth-service
+		// for it.
+		Keys: testutil.FakeKeyCounter{Cached: 1},
 	})
 	app.Get("/healthz", handler.Live)
 	app.Get("/health", handler.Check)

@@ -44,7 +44,19 @@ func NewPostgresDB(ctx context.Context, databaseURL string) (*gorm.DB, error) {
 	}
 	sqlDB.SetMaxOpenConns(25)
 	sqlDB.SetMaxIdleConns(5)
+
+	// Every failure past this point closes the pool before returning.
+	//
+	// gorm.Open has already dialled by now, and sql.DB is a pool with a
+	// background connection opener that holds its own reference. Returning an
+	// error without closing leaves the caller holding nothing it can use to
+	// close: the handle goes out of scope with the pool still live, its
+	// connections stay open until the process exits, and a caller that retries
+	// the connection — a supervisor loop, an orchestrator restarting in place —
+	// leaks another pool each time. The error path is the one that repeats, so
+	// it is the one that must not leak.
 	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 	if err := db.WithContext(ctx).AutoMigrate(
@@ -53,6 +65,7 @@ func NewPostgresDB(ctx context.Context, databaseURL string) (*gorm.DB, error) {
 		&models.PhotoFace{},
 		&models.ProcessedResult{},
 	); err != nil {
+		_ = sqlDB.Close()
 		return nil, fmt.Errorf("failed to migrate tables: %w", err)
 	}
 	return db, nil

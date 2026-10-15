@@ -1,4 +1,4 @@
-package unit_test
+package handlers_test
 
 import (
 	"context"
@@ -11,18 +11,10 @@ import (
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/handlers"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/testutil"
 
 	"github.com/gofiber/fiber/v3"
 )
-
-// fakeKeyCounter stands in for the JWKS store, which is the one dependency whose
-// state is not a plain ping.
-type fakeKeyCounter struct {
-	cached int
-	err    error
-}
-
-func (f *fakeKeyCounter) KeysCached(_ context.Context) (int, error) { return f.cached, f.err }
 
 func healthApp(probes handlers.HealthProbes) *fiber.App {
 	app := fiber.New()
@@ -36,7 +28,7 @@ func healthyProbes() handlers.HealthProbes {
 	return handlers.HealthProbes{
 		Database: func(context.Context) error { return nil },
 		Redis:    func(context.Context) error { return nil },
-		Keys:     &fakeKeyCounter{cached: 1},
+		Keys:     testutil.FakeKeyCounter{Cached: 1},
 	}
 }
 
@@ -70,7 +62,7 @@ func TestHealthLive(t *testing.T) {
 			probes: handlers.HealthProbes{
 				Database: func(context.Context) error { return errors.New("dial tcp: connection refused") },
 				Redis:    func(context.Context) error { return errors.New("dial tcp: connection refused") },
-				Keys:     &fakeKeyCounter{err: errors.New("dial tcp: connection refused")},
+				Keys:     testutil.FakeKeyCounter{Err: errors.New("dial tcp: connection refused")},
 			},
 		},
 	}
@@ -126,7 +118,7 @@ func TestHealthCheckFailsClosed(t *testing.T) {
 			probes: handlers.HealthProbes{
 				Database: func(context.Context) error { return errors.New("dial tcp 10.0.0.5:5432: connection refused") },
 				Redis:    func(context.Context) error { return nil },
-				Keys:     &fakeKeyCounter{cached: 1},
+				Keys:     testutil.FakeKeyCounter{Cached: 1},
 			},
 			wantField: "database",
 			wantValue: "disconnected",
@@ -136,7 +128,7 @@ func TestHealthCheckFailsClosed(t *testing.T) {
 			probes: handlers.HealthProbes{
 				Database: func(context.Context) error { return nil },
 				Redis:    func(context.Context) error { return errors.New("dial tcp 10.0.0.6:6379: connection refused") },
-				Keys:     &fakeKeyCounter{cached: 1},
+				Keys:     testutil.FakeKeyCounter{Cached: 1},
 			},
 			wantField: "redis",
 			wantValue: "disconnected",
@@ -146,7 +138,7 @@ func TestHealthCheckFailsClosed(t *testing.T) {
 			probes: handlers.HealthProbes{
 				Database: func(context.Context) error { return nil },
 				Redis:    func(context.Context) error { return nil },
-				Keys:     &fakeKeyCounter{err: errors.New("read cached JWKS: connection refused")},
+				Keys:     testutil.FakeKeyCounter{Err: errors.New("read cached JWKS: connection refused")},
 			},
 			wantField: "keys",
 			wantValue: "unreadable",
@@ -160,7 +152,7 @@ func TestHealthCheckFailsClosed(t *testing.T) {
 			probes: handlers.HealthProbes{
 				Database: func(context.Context) error { return nil },
 				Redis:    func(context.Context) error { return nil },
-				Keys:     &fakeKeyCounter{cached: 0},
+				Keys:     testutil.FakeKeyCounter{Cached: 0},
 			},
 			wantField: "keys",
 			wantValue: "none cached",

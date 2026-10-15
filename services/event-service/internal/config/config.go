@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -20,6 +21,26 @@ const (
 	// maxWaitTimeSeconds is SQS's ceiling on a long poll.
 	maxWaitTimeSeconds = 20
 )
+
+// maxImageSizeMB is the largest MAX_IMAGE_SIZE_MB that still converts to the
+// byte count it names.
+//
+// The setting is megabytes and everything built from it is bytes: the wiring
+// reaches both the store and the service with int64(megabytes) << 20, and the
+// loader accepts any positive int. Past this ceiling that shift wraps into a
+// value that is not the one that was asked for: 2^44 MB arrives as 0 bytes, and
+// one more than that arrives as 1 MB. Nothing downstream can tell. At zero the
+// two layers also disagree about what that means — the service refuses every
+// upload as too large, since a limit of zero admits none, while the store reads
+// a zero as no limit at all and signs a URL with no length condition in it —
+// and neither says the number was wrong. This bound is arithmetic rather than a
+// ceiling any store enforces (a photo is a few megabytes); it is here so an
+// absurd value is named at startup instead of quietly becoming a different one.
+// Typed, and compared against an int64: the value is larger than an int on a
+// 32-bit target, where the untyped constant is refused at compile time rather
+// than rounded. The setting itself is an int — strconv.Atoi reads it — so the
+// comparison widens the field rather than narrowing the bound.
+const maxImageSizeMB int64 = math.MaxInt64 >> 20
 
 type Config struct {
 	Port                string
@@ -171,6 +192,11 @@ func (c *Config) validate() error {
 	}
 	if c.MaxImageSizeMB <= 0 {
 		return fmt.Errorf("invalid MAX_IMAGE_SIZE_MB: must be positive")
+	}
+	// The ceiling above, for the reason it gives: past it the byte count is not
+	// the one that was configured, and nothing downstream can tell.
+	if int64(c.MaxImageSizeMB) > maxImageSizeMB {
+		return fmt.Errorf("invalid MAX_IMAGE_SIZE_MB: must be at most %d, the largest value whose byte count still fits in an int64", maxImageSizeMB)
 	}
 	if c.MaxUploadBatch <= 0 {
 		return fmt.Errorf("invalid MAX_UPLOAD_BATCH: must be positive")

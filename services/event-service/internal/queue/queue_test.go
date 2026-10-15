@@ -3,6 +3,8 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,10 +48,12 @@ type fakeSQS struct {
 	messages     []types.Message // handed out one per poll, in order
 	polls        int             // ReceiveMessage calls
 	deletes      []string        // receipt handle of every acknowledged message
+	deleteTries  int             // DeleteMessage calls, acknowledged or refused
 	sends        []string        // body of every SendMessage
 	attributes   map[string]string
 	receiveErr   error
 	sendErr      error
+	deleteErr    error
 	attributeErr error
 }
 
@@ -94,6 +98,10 @@ func (f *fakeSQS) DeleteMessage(_ context.Context, params *sqs.DeleteMessageInpu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.deleteTries++
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
 	f.deletes = append(f.deletes, aws.ToString(params.ReceiptHandle))
 	return &sqs.DeleteMessageOutput{}, nil
 }
@@ -126,6 +134,88 @@ func (f *fakeSQS) sent() []string {
 	return append([]string(nil), f.sends...)
 }
 
+// deleteAttempts counts the deletes the loop asked for, which is what a queue
+// that refused one leaves visible: an acknowledgement the queue never took
+// records nothing, and the attempt is the whole of the exchange.
+func (f *fakeSQS) deleteAttempts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteTries
+}
+
+// stallingSQS holds its receive until the loop's context is cancelled. A real
+// long poll is exactly this — a receive that is still in flight when the caller
+// stops — so it is the only shape that reaches the branch where the loop learns
+// about the cancellation from the failed receive rather than from its own check
+// at the top.
+type stallingSQS struct {
+	*fakeSQS
+
+	entered     chan struct{}
+	enteredOnce sync.Once
+}
+
+func (f *stallingSQS) ReceiveMessage(ctx context.Context, _ *sqs.ReceiveMessageInput, _ ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	f.enteredOnce.Do(func() { close(f.entered) })
+
+	<-ctx.Done()
+	// Wrapped, as the SDK wraps it: the loop has to return the poll's own
+	// cancellation rather than the transport's rendering of it.
+	return nil, fmt.Errorf("receive: %w", ctx.Err())
+}
+
+// cancelOnDeliverSQS cancels the loop's context in the same breath as handing a
+// message over, which is the shutdown race a real service hits: a long poll
+// returns just as the caller stops, and the message it brought must not be
+// handled after that. Cancelling from the test's goroutine instead would race
+// its way into either branch and prove neither.
+type cancelOnDeliverSQS struct {
+	*fakeSQS
+
+	cancel context.CancelFunc
+}
+
+func (f *cancelOnDeliverSQS) ReceiveMessage(ctx context.Context, params *sqs.ReceiveMessageInput, opts ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	out, err := f.fakeSQS.ReceiveMessage(ctx, params, opts...)
+	f.cancel()
+	return out, err
+}
+
+// syncWriter is the standard logger's output during a test that reads it back.
+// The lines are written from the consumer's goroutine and read from the test's,
+// so the accessor takes the same lock the writer does.
+type syncWriter struct {
+	mu      sync.Mutex
+	written strings.Builder
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written.Write(p)
+}
+
+func (w *syncWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written.String()
+}
+
+// captureLog redirects the standard logger for the rest of the test and gives
+// back what was written. One delivery's outcome is only observable in a line —
+// a panic that was recovered, say — and nothing else in the process can be
+// asked what it logged.
+func captureLog(t *testing.T) *syncWriter {
+	t.Helper()
+
+	capture := &syncWriter{}
+	previous := log.Writer()
+	log.SetOutput(capture)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	return capture
+}
+
 // ── fixtures and helpers ──────────────────────────────────────────────────────
 
 func fixture(t *testing.T, name string) string {
@@ -150,10 +240,10 @@ func settings() Settings {
 	}
 }
 
-func clientFor(t *testing.T, fake *fakeSQS) *Client {
+func clientFor(t *testing.T, api sqsAPI) *Client {
 	t.Helper()
 
-	client, err := newWithAPI(settings(), fake)
+	client, err := newWithAPI(settings(), api)
 	if err != nil {
 		t.Fatalf("newWithAPI: %v", err)
 	}
@@ -367,6 +457,68 @@ func TestNewRejectsUnusableSettings(t *testing.T) {
 	}
 }
 
+// TestAClientCarriesItsSettingsAndTreatsAnUnreadPolicyAsUnknown covers the two
+// things New settles before it returns: the settings it copies onto the client,
+// and what an unreadable redrive policy leaves behind.
+//
+// The transport is a double rather than an endpoint that answers nothing.
+// Pointing New at a closed port is the obvious way to make the policy read fail
+// and it costs about 0.8s: the SDK treats a refused connection as retryable and
+// backs off between attempts — measured, over three runs, at 0.72s, 0.73s and
+// 0.92s for a call that has nothing to wait for. On a host whose firewall drops
+// packets rather than refusing them, every attempt instead waits out the connect
+// timeout. Nothing below is about the SDK's retry behaviour, and newWithAPI is
+// what New delegates to for every field asserted here.
+func TestAClientCarriesItsSettingsAndTreatsAnUnreadPolicyAsUnknown(t *testing.T) {
+	// A policy read that fails is not a failure to start: the queue may not be up
+	// yet, the policy is advisory, and the consumer tries it again.
+	want := settings()
+	refusing := &fakeSQS{attributeErr: errors.New("connection refused")}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	client, err := newWithAPI(want, refusing)
+	if err != nil {
+		t.Fatalf("newWithAPI: %v", err)
+	}
+	// What New does after building the client, against a transport that refuses
+	// the one call it makes.
+	client.resolveRedrive(ctx)
+
+	if client.jobQueueURL != want.JobQueueURL || client.resultsQueueURL != want.ResultsQueueURL {
+		t.Fatalf("client is pointed at %q and %q, want %q and %q",
+			client.jobQueueURL, client.resultsQueueURL, want.JobQueueURL, want.ResultsQueueURL)
+	}
+	if client.waitTimeSeconds != 20 || client.visibility != 60 {
+		t.Fatalf("client carries wait=%d visibility=%d, want 20/60", client.waitTimeSeconds, client.visibility)
+	}
+	// The policy was never read, so no delivery is known to be the last one and
+	// nothing is given up on until the consumer gets an answer.
+	if client.isLastDelivery(Delivery{ReceiveCount: 1_000_000}) {
+		t.Fatal("a client whose policy read failed treats a delivery as the last one")
+	}
+}
+
+func TestNewWithAPIRejectsUnusableSettings(t *testing.T) {
+	// The transport-first constructor is two doors from the same room: it applies
+	// the rules New applies, so a caller that reached it with a typo gets a named
+	// startup failure rather than a client pointed at nothing.
+	bad := settings()
+	bad.VisibilityTimeout = 0
+
+	client, err := newWithAPI(bad, &fakeSQS{})
+	if err == nil {
+		t.Fatal("newWithAPI accepted settings with no visibility timeout")
+	}
+	if client != nil {
+		t.Fatalf("newWithAPI returned %+v alongside its error", client)
+	}
+	if !strings.Contains(err.Error(), "visibility timeout") {
+		t.Fatalf("newWithAPI error %q does not name the visibility timeout", err)
+	}
+}
+
 // ── consuming: the acknowledgement rule ───────────────────────────────────────
 
 func TestConsumeResults(t *testing.T) {
@@ -420,10 +572,12 @@ func TestConsumeResults(t *testing.T) {
 		// database and never a message state, so the contract refuses it. The
 		// body carries none of job_key, event_id or photo_id in a form this
 		// service may trust, so there is nothing to correlate and nobody to tell.
+		body := fixture(t, "result_processing_status.json")
 		fake := &fakeSQS{
-			messages:   []types.Message{message("m1", "rh1", fixture(t, "result_processing_status.json"), 1)},
+			messages:   []types.Message{message("m1", "rh1", body, 1)},
 			attributes: redrivePolicy("5"),
 		}
+		logged := captureLog(t)
 		var calls atomic.Int32
 		running := start(t, clientFor(t, fake), handleReturning(nil, &calls))
 
@@ -435,6 +589,12 @@ func TestConsumeResults(t *testing.T) {
 		}
 		if got := fake.deleted(); len(got) != 0 {
 			t.Fatalf("deleted %v for a body that does not parse, want nothing", got)
+		}
+		// Nothing of the body: it is a result the peer wrote, carrying user ids,
+		// and the refusal is reported by the bounded code the contract named
+		// instead. A log is not where a body belongs, however little of it there is.
+		if lines := logged.String(); strings.Contains(lines, body) {
+			t.Fatalf("the message body reached the log; log was:\n%s", lines)
 		}
 	})
 
@@ -460,6 +620,7 @@ func TestConsumeResults(t *testing.T) {
 			messages:   []types.Message{message("m1", "rh1", valid, 1)},
 			attributes: redrivePolicy("5"),
 		}
+		logged := captureLog(t)
 		var calls atomic.Int32
 		running := start(t, clientFor(t, fake), handleReturning(errors.New("database is down"), &calls))
 
@@ -472,6 +633,12 @@ func TestConsumeResults(t *testing.T) {
 		if got := fake.deleted(); len(got) != 0 {
 			t.Fatalf("deleted %v after a transient failure, want nothing", got)
 		}
+		// The failure is named by its type and never by its text: it was raised
+		// underneath this service, so its text can carry a signed URL or a user id
+		// of any shape, and the line an operator reads is not the place for one.
+		if lines := logged.String(); strings.Contains(lines, "database is down") {
+			t.Fatalf("the failure's own text reached the log; log was:\n%s", lines)
+		}
 	})
 
 	t.Run("a permanent failure on the last delivery is left for the dead-letter queue", func(t *testing.T) {
@@ -479,6 +646,7 @@ func TestConsumeResults(t *testing.T) {
 			messages:   []types.Message{message("m1", "rh1", valid, 5)},
 			attributes: redrivePolicy("5"),
 		}
+		logged := captureLog(t)
 		var calls atomic.Int32
 		permanent := &contract.Error{Code: "unreadable_image", Permanent: true}
 		running := start(t, clientFor(t, fake), handleReturning(permanent, &calls))
@@ -492,6 +660,14 @@ func TestConsumeResults(t *testing.T) {
 		if got := fake.deleted(); len(got) != 0 {
 			t.Fatalf("deleted %v on the last delivery, want nothing: redrive will not repeat it", got)
 		}
+		// The event, which is the only thing that reports this outcome: the
+		// failure's own code, the job and photo it belonged to, the count that
+		// made this delivery the last one, and the message id. Without it the
+		// message is given up on in silence, which is indistinguishable from a
+		// delivery this service simply never finished with.
+		if lines := logged.String(); !strings.Contains(lines, "going to the dead-letter queue (code=unreadable_image, job_key="+validJobKey+", photo_id=b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d, receive_count=5, message_id=m1)") {
+			t.Fatalf("no dead-letter event was logged for the permanent failure at the redrive limit; log was:\n%s", lines)
+		}
 	})
 
 	t.Run("a transient failure on the last delivery is left for the dead-letter queue", func(t *testing.T) {
@@ -499,6 +675,7 @@ func TestConsumeResults(t *testing.T) {
 			messages:   []types.Message{message("m1", "rh1", valid, 5)},
 			attributes: redrivePolicy("5"),
 		}
+		logged := captureLog(t)
 		var calls atomic.Int32
 		running := start(t, clientFor(t, fake), handleReturning(errors.New("database is down"), &calls))
 
@@ -508,38 +685,54 @@ func TestConsumeResults(t *testing.T) {
 		if got := fake.deleted(); len(got) != 0 {
 			t.Fatalf("deleted %v on the last delivery, want nothing: redrive will not repeat it", got)
 		}
+		// The event, and the same rule the redelivery line follows: the failure is
+		// named by its type, never by the text underneath it, which was raised
+		// outside this service and can carry caller data of any shape. A message
+		// given up on after repeated transient failures is the ordinary way one
+		// reaches the dead-letter queue, so this is the line an alarm fires on.
+		if lines := logged.String(); !strings.Contains(lines, "going to the dead-letter queue (code=*errors.errorString, job_key="+validJobKey+", photo_id=b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d, receive_count=5, message_id=m1)") {
+			t.Fatalf("no dead-letter event was logged for the transient failure at the redrive limit; log was:\n%s", lines)
+		}
 	})
 
 	t.Run("one delivery short of the maximum is still acknowledged", func(t *testing.T) {
+		// A permanent failure, for the reason this test's sibling gives at length:
+		// a success is acknowledged whatever the count, so a success here would
+		// pass even if the fourth delivery were read as the last one — which is
+		// the one thing the subtest exists to catch.
 		fake := &fakeSQS{
 			messages:   []types.Message{message("m1", "rh1", valid, 4)},
 			attributes: redrivePolicy("5"),
 		}
 		var calls atomic.Int32
-		running := start(t, clientFor(t, fake), handleReturning(nil, &calls))
+		permanent := &contract.Error{Code: "unreadable_image", Permanent: true}
+		running := start(t, clientFor(t, fake), handleReturning(permanent, &calls))
 
 		waitFor(t, "the message to be acknowledged", func() bool { return len(fake.deleted()) == 1 })
 		running.stop(t)
 
 		if got := fake.deleted(); len(got) != 1 || got[0] != "rh1" {
-			t.Fatalf("deleted %v, want exactly [rh1]", got)
+			t.Fatalf("deleted %v, want exactly [rh1]: the fourth of five deliveries is not the last one", got)
 		}
 	})
 
 	t.Run("a queue with no redrive policy is unbounded", func(t *testing.T) {
 		// No policy means no last delivery, whatever the count says: redrive is
-		// not waiting to collect this message, so the normal rule applies.
+		// not waiting to collect this message, so the normal rule applies — and a
+		// permanent failure is what makes that observable, a success being
+		// acknowledged whatever the count.
 		fake := &fakeSQS{
 			messages: []types.Message{message("m1", "rh1", valid, 1_000_000)},
 		}
 		var calls atomic.Int32
-		running := start(t, clientFor(t, fake), handleReturning(nil, &calls))
+		permanent := &contract.Error{Code: "unreadable_image", Permanent: true}
+		running := start(t, clientFor(t, fake), handleReturning(permanent, &calls))
 
 		waitFor(t, "the message to be acknowledged", func() bool { return len(fake.deleted()) == 1 })
 		running.stop(t)
 
 		if got := fake.deleted(); len(got) != 1 || got[0] != "rh1" {
-			t.Fatalf("deleted %v, want exactly [rh1]", got)
+			t.Fatalf("deleted %v, want exactly [rh1]: a queue with no policy has no last delivery, whatever the count says", got)
 		}
 	})
 
@@ -588,6 +781,253 @@ func TestConsumeResults(t *testing.T) {
 		}
 		if got := fake.deleted(); len(got) != 0 {
 			t.Fatalf("deleted %v while the queue was unreachable, want nothing", got)
+		}
+	})
+
+	t.Run("a receive failure that outlives its backoff is retried", func(t *testing.T) {
+		// The backoff is a wait, and the wait that completes is what makes the
+		// next attempt happen. The test above cancels during that wait and takes
+		// the branch that returns, so only a failure older than the backoff
+		// reaches the retry.
+		fake := &fakeSQS{receiveErr: errors.New("queue is unreachable")}
+		running := start(t, clientFor(t, fake), handleReturning(nil, new(atomic.Int32)))
+
+		waitFor(t, "the retry after the backoff", func() bool { return fake.pollCount() >= 2 })
+		err := running.stop(t)
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ConsumeResults returned %v, want context.Canceled", err)
+		}
+		if got := fake.deleted(); len(got) != 0 {
+			t.Fatalf("deleted %v after a retried receive, want nothing", got)
+		}
+	})
+
+	t.Run("a context cancelled while a receive is in flight stops the loop", func(t *testing.T) {
+		// The ordinary shutdown happens inside a long poll: the receive fails
+		// with the cancellation, and the loop has to return it rather than log an
+		// unreachable queue and back off for another attempt at a service that is
+		// stopping.
+		fake := &stallingSQS{fakeSQS: &fakeSQS{}, entered: make(chan struct{})}
+		running := start(t, clientFor(t, fake), handleReturning(nil, new(atomic.Int32)))
+
+		<-fake.entered
+		err := running.stop(t)
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ConsumeResults returned %v, want context.Canceled from the cancelled receive", err)
+		}
+		if got := fake.deleted(); len(got) != 0 {
+			t.Fatalf("deleted %v while the loop was stopping, want nothing", got)
+		}
+	})
+
+	t.Run("a message that arrives as the poll is stopping is not handled", func(t *testing.T) {
+		// Shutdown racing a delivery: the poll came back with a message and the
+		// caller stopped in the same instant. Handling it would be work done after
+		// the service said it was stopping, so the loop returns before starting.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		fake := &cancelOnDeliverSQS{
+			fakeSQS: &fakeSQS{
+				messages:   []types.Message{message("m1", "rh1", valid, 1)},
+				attributes: redrivePolicy("5"),
+			},
+			cancel: cancel,
+		}
+		var calls atomic.Int32
+
+		err := clientFor(t, fake).ConsumeResults(ctx, handleReturning(nil, &calls))
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ConsumeResults returned %v, want context.Canceled", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("handler called %d times for a message that arrived as the loop stopped, want 0", calls.Load())
+		}
+		if got := fake.deleted(); len(got) != 0 {
+			t.Fatalf("deleted %v for a message that was never handled, want nothing", got)
+		}
+	})
+
+	t.Run("a nil handler is refused before the queue is polled", func(t *testing.T) {
+		fake := &fakeSQS{}
+
+		err := clientFor(t, fake).ConsumeResults(context.Background(), nil)
+		if err == nil {
+			t.Fatal("ConsumeResults accepted a nil handler")
+		}
+		if !strings.Contains(err.Error(), "handler") {
+			t.Fatalf("ConsumeResults error %q does not name the handler", err)
+		}
+		if polls := fake.pollCount(); polls != 0 {
+			t.Fatalf("polled %d times for a call that cannot consume anything, want 0", polls)
+		}
+	})
+
+	t.Run("a delete the queue refuses leaves the message for redelivery", func(t *testing.T) {
+		// The handler's work is durable either way, so a refused acknowledgement
+		// costs one redelivery and nothing else — but it does cost it. What can be
+		// held against the client here is the attempt and its report: the fake
+		// records a receipt handle only for a delete it accepted, so a count of
+		// attempts is the whole of what this delivery was told, and the queue
+		// keeping the message is exactly what has to be visible as a redelivery
+		// rather than passed over as a finished message.
+		fake := &fakeSQS{
+			messages:   []types.Message{message("m1", "rh1", valid, 1)},
+			attributes: redrivePolicy("5"),
+			deleteErr:  errors.New("the receipt handle is no longer valid"),
+		}
+		logged := captureLog(t)
+		running := start(t, clientFor(t, fake), handleReturning(nil, new(atomic.Int32)))
+
+		waitFor(t, "the delete the queue refused", func() bool { return fake.deleteAttempts() >= 1 })
+		waitFor(t, "the loop to move on to the next receive", draining(fake))
+		running.stop(t)
+
+		// Exactly one attempt for one message: a loop that never asked would be
+		// moving on from a message it never acknowledged, and a loop that asked
+		// again would be retrying an acknowledgement the queue has already
+		// refused.
+		if tries := fake.deleteAttempts(); tries != 1 {
+			t.Fatalf("asked the queue to acknowledge the message %d times, want exactly 1", tries)
+		}
+		if got := fake.deleted(); len(got) != 0 {
+			t.Fatalf("recorded %v as acknowledged, want nothing: the queue refused the delete", got)
+		}
+		// The refusal has to reach an operator as a redelivery. A client that let
+		// it pass without a word would have the message coming back with nothing
+		// to say why, which is the shape of an acknowledgement it never got.
+		if lines := logged.String(); !strings.Contains(lines, "acknowledging a result failed, so it will be redelivered (message_id=m1)") {
+			t.Fatalf("the refused acknowledgement was not reported as a redelivery; log was:\n%s", lines)
+		}
+	})
+
+	t.Run("a body that does not parse on the last delivery is a dead-letter event", func(t *testing.T) {
+		// A refused body carries no job_key to correlate and no caller to tell, so
+		// the line logged as the message goes to the dead-letter queue is the only
+		// thing that says it was given up on. Nothing is acknowledged: that is
+		// what hands the payload to the dead-letter queue rather than dropping it.
+		fake := &fakeSQS{
+			messages:   []types.Message{message("m1", "rh1", fixture(t, "result_processing_status.json"), 5)},
+			attributes: redrivePolicy("5"),
+		}
+		logged := captureLog(t)
+		var calls atomic.Int32
+		running := start(t, clientFor(t, fake), handleReturning(nil, &calls))
+
+		waitFor(t, "the refused last delivery to be left behind", draining(fake))
+		running.stop(t)
+
+		if calls.Load() != 0 {
+			t.Fatalf("handler called %d times for a body that does not parse, want 0", calls.Load())
+		}
+		if got := fake.deleted(); len(got) != 0 {
+			t.Fatalf("deleted %v on the last delivery, want nothing: redrive will not repeat it", got)
+		}
+		// The event itself, which is the report this test is named for and the one
+		// an alarm reads: the refusal's own code, the count that made this delivery
+		// the last one, and the message id. The job and photo are empty because a
+		// body that never parsed names neither — inventing them would be worse
+		// than the blank.
+		if lines := logged.String(); !strings.Contains(lines, "the dead-letter queue (code=invalid_message, job_key=, photo_id=, receive_count=5, message_id=m1)") {
+			t.Fatalf("no dead-letter event was logged for the refused last delivery; log was:\n%s", lines)
+		}
+	})
+
+	t.Run("a handler that panics is left for redrive and the loop survives", func(t *testing.T) {
+		// Without the guard this case takes the whole process down, and an
+		// orchestrator restarts it into the same message and the same panic. The
+		// panic becomes an ordinary transient failure instead: the message is not
+		// acknowledged, so redrive still has it, and the loop carries on.
+		fake := &fakeSQS{
+			messages: []types.Message{
+				message("m1", "rh1", valid, 1),
+				message("m2", "rh2", valid, 1),
+			},
+			attributes: redrivePolicy("5"),
+		}
+		logged := captureLog(t)
+		var calls atomic.Int32
+		running := start(t, clientFor(t, fake), func(context.Context, contract.Result, Delivery) error {
+			if calls.Add(1) == 1 {
+				panic("the handler could not read the result")
+			}
+			return nil
+		})
+
+		// Acknowledging the second message is what says the first did not end the
+		// consumer: had it done so, nothing would have come back for m2.
+		waitFor(t, "the loop to carry on past the panic", func() bool { return len(fake.deleted()) == 1 })
+		running.stop(t)
+
+		if got := fake.deleted(); len(got) != 1 || got[0] != "rh2" {
+			t.Fatalf("deleted %v, want exactly [rh2]: a panicking delivery is left for redrive, never acknowledged", got)
+		}
+		if lines := logged.String(); !strings.Contains(lines, "panic: the handler could not read the result") {
+			t.Fatalf("the panic was not logged, so nothing tells an operator what the attempt died of; log was:\n%s", lines)
+		}
+	})
+
+	t.Run("a decoder that panics is a refusal, and the loop survives", func(t *testing.T) {
+		// The decoder is the first code to touch bytes this process did not write,
+		// and the consuming goroutine has no recover above it: a panic here ends
+		// the process, which a supervisor restarts into the same message and the
+		// same panic. So it lands on the guard the handler's panic does — but on
+		// the refusal path rather than the handler's, because nothing was applied,
+		// nothing may be acknowledged, and a body that broke the decoder names no
+		// job to correlate.
+		fake := &fakeSQS{
+			messages: []types.Message{
+				message("m1", "rh1", fixture(t, "result_processing_status.json"), 1),
+				message("m2", "rh2", valid, 1),
+			},
+			attributes: redrivePolicy("5"),
+		}
+		logged := captureLog(t)
+		client := clientFor(t, fake)
+		// A decoder that panics where the real one refuses, which is the shape a
+		// decoder bug takes: a panic inside the reader rather than a body the
+		// contract knows how to reject.
+		client.decode = func(body []byte) (contract.Result, error) {
+			result, err := contract.DecodeResult(body)
+			if err != nil {
+				panic("the decoder could not read the body")
+			}
+			return result, nil
+		}
+		var calls atomic.Int32
+		var applied atomic.Value
+		running := start(t, client, func(_ context.Context, result contract.Result, _ Delivery) error {
+			calls.Add(1)
+			applied.Store(result.JobKey)
+			return nil
+		})
+
+		// Acknowledging the second message is what says the panicking body did not
+		// end the consumer: had it done so, nothing would have come back for m2.
+		waitFor(t, "the loop to carry on past the decoder's panic", func() bool { return len(fake.deleted()) == 1 })
+		running.stop(t)
+
+		if got := fake.deleted(); len(got) != 1 || got[0] != "rh2" {
+			t.Fatalf("deleted %v, want exactly [rh2]: a body the decoder could not read is left for redrive, never acknowledged", got)
+		}
+		if calls.Load() != 1 || applied.Load() != validJobKey {
+			t.Fatalf("handler called %d times, last handed %v, want one call for %s: a body the decoder panicked on is not a result to apply",
+				calls.Load(), applied.Load(), validJobKey)
+		}
+		// The refusal line, not the transient-failure one: a body that was never
+		// read holds nothing to correlate, so what is logged is a bounded code and
+		// the delivery's own identity — never the panic's text, which is whatever
+		// the decoder happened to be holding when it broke.
+		if lines := logged.String(); !strings.Contains(lines, "refused and left for redrive (code="+fallbackCode+", message_id=m1") {
+			t.Fatalf("a body the decoder panicked on was not logged as a refusal under a bounded code; log was:\n%s", lines)
+		}
+		// Which step broke is the one thing the log can say about a panic, and one
+		// guard around both steps could not say it.
+		if lines := logged.String(); !strings.Contains(lines, "queue: decoding a result: panic:") {
+			t.Fatalf("the decoder's panic was not logged against the decode step; log was:\n%s", lines)
 		}
 	})
 }
@@ -734,6 +1174,38 @@ func TestRedrivePolicyIsReadFromTheQueue(t *testing.T) {
 	})
 }
 
+func TestResolveRedriveReadsThePolicyOnce(t *testing.T) {
+	// The policy changes when someone reconfigures the queue, not between
+	// messages, so the answer is kept rather than asked for again: a second read
+	// would be a round trip on the hot path for an answer that has not changed.
+	// The queue here answers differently the second time, which a client that
+	// asked it again would take.
+	fake := &fakeSQS{attributes: redrivePolicy("5")}
+	client := clientFor(t, fake)
+
+	client.resolveRedrive(context.Background())
+	if !client.isLastDelivery(Delivery{ReceiveCount: 5}) {
+		t.Fatal("the fifth delivery is not the last one after reading a maximum of five")
+	}
+
+	// The queue now answers with a lower maximum: a client that asked it again
+	// would give up on the third delivery, and one that kept its first answer
+	// still holds all five. The write takes the fake's lock like every other
+	// access to it, so the double keeps one locking rule rather than two.
+	fake.mu.Lock()
+	fake.attributes = redrivePolicy("3")
+	fake.mu.Unlock()
+
+	client.resolveRedrive(context.Background())
+
+	if !client.isLastDelivery(Delivery{ReceiveCount: 5}) {
+		t.Fatal("the fifth delivery is no longer the last one, want the first answer to stand")
+	}
+	if client.isLastDelivery(Delivery{ReceiveCount: 3}) {
+		t.Fatal("the policy was read a second time, want the first answer to stand")
+	}
+}
+
 // ── the receive request ───────────────────────────────────────────────────────
 
 func TestReceiveAsksForTheReceiveCount(t *testing.T) {
@@ -813,6 +1285,78 @@ func (f *recordingSQS) DeleteMessage(context.Context, *sqs.DeleteMessageInput, .
 
 func (f *recordingSQS) GetQueueAttributes(context.Context, *sqs.GetQueueAttributesInput, ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error) {
 	return &sqs.GetQueueAttributesOutput{}, nil
+}
+
+// ── naming a failure ──────────────────────────────────────────────────────────
+
+func TestOutcomeOf(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "no failure at all", want: "applied"},
+		{
+			// The code is one of the contract's two fixed strings, so it is
+			// bounded by construction and is what an operator greps for.
+			name: "a permanent refusal names its own code",
+			err:  &contract.Error{Code: "unreadable_image", Permanent: true},
+			want: "unreadable_image",
+		},
+		{
+			// A permanent failure that is not a refusal has no code, and the line
+			// still has to say the message was given up on rather than retried.
+			name: "a permanent failure with no code",
+			err:  &contract.Error{Permanent: true},
+			want: "permanent_error",
+		},
+		{
+			// The type, and never the text: the error underneath this service can
+			// carry a signed URL or a user id, and a log is not where either
+			// belongs. The deepest cause is the one that names the dependency —
+			// every error this service builds is a *fmt.wrapError, which names
+			// nothing.
+			name: "a transient failure is named by its deepest type",
+			err:  fmt.Errorf("queue: apply: %w", errors.New("dial tcp: connection refused")),
+			want: "*errors.errorString",
+		},
+		{
+			// A refusal that is not permanent is transient by the contract's own
+			// rule, so its code would be misleading on a redelivery line.
+			name: "a transient refusal is named by its type, not its code",
+			err:  &contract.Error{Code: "invalid_message"},
+			want: "*contract.Error",
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := outcomeOf(testCase.err); got != testCase.want {
+				t.Fatalf("outcomeOf(%v) = %q, want %q", testCase.err, got, testCase.want)
+			}
+		})
+	}
+}
+
+// ── waiting ───────────────────────────────────────────────────────────────────
+
+func TestSleep(t *testing.T) {
+	t.Run("it waits out the duration", func(t *testing.T) {
+		if err := sleep(context.Background(), time.Millisecond); err != nil {
+			t.Fatalf("sleep returned %v once its timer fired, want nil", err)
+		}
+	})
+
+	t.Run("a cancelled context ends the wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		// An hour, because the wait is what this test refuses to pay: a sleep that
+		// only answered its timer would hang here rather than return.
+		if err := sleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+			t.Fatalf("sleep returned %v, want context.Canceled", err)
+		}
+	})
 }
 
 // ── small helpers ─────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-package unit_test
+package config_test
 
 import (
 	"strings"
@@ -40,7 +40,7 @@ var envVars = []string{
 // requiredEnv are the variables Load fails closed without.
 var requiredEnv = map[string]string{
 	"DATABASE_URL":          "postgres://smartdrive:smartdrive@postgres:5432/smartdrive?sslmode=disable",
-	"JWKS_URL":              "http://auth-service:8081/jwks",
+	"JWKS_URL":              "http://auth-service:8081/.well-known/jwks.json",
 	"B2_BUCKET":             "smartdrive-event-photos",
 	"SQS_JOB_QUEUE_URL":     "http://localstack:4566/000000000000/job-queue",
 	"SQS_RESULTS_QUEUE_URL": "http://localstack:4566/000000000000/results-queue",
@@ -192,7 +192,7 @@ func TestLoadErrors(t *testing.T) {
 		},
 		{
 			name:      "JWKS_URL without scheme",
-			overrides: map[string]string{"JWKS_URL": "auth-service:8081/jwks"},
+			overrides: map[string]string{"JWKS_URL": "auth-service:8081/.well-known/jwks.json"},
 			wantErr:   "JWKS_URL",
 		},
 		{
@@ -228,6 +228,15 @@ func TestLoadErrors(t *testing.T) {
 		{
 			name:      "MAX_IMAGE_SIZE_MB is zero",
 			overrides: map[string]string{"MAX_IMAGE_SIZE_MB": "0"},
+			wantErr:   "MAX_IMAGE_SIZE_MB",
+		},
+		{
+			// 2^44 MB is a number, so nothing but this ceiling refuses it — and
+			// without the ceiling the byte count the wiring computes from it
+			// wraps to zero, which the service reads as "nothing is small
+			// enough to upload" and the store as "no limit at all".
+			name:      "MAX_IMAGE_SIZE_MB past the value that still converts to bytes",
+			overrides: map[string]string{"MAX_IMAGE_SIZE_MB": "17592186044416"},
 			wantErr:   "MAX_IMAGE_SIZE_MB",
 		},
 		{

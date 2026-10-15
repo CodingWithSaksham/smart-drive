@@ -7,7 +7,7 @@
 x-go-env: &go-env
   ENVIRONMENT: dev
   LOG_LEVEL: debug
-  JWKS_URL: http://auth-service:8081/jwks
+  JWKS_URL: http://auth-service:8081/.well-known/jwks.json
   OTEL_ENDPOINT: "" # set to otel-collector:4317 to enable tracing
 
 services:
@@ -69,11 +69,12 @@ services:
   # Full suite: unit plus anything that can reach the stack below. `make test`
   # runs the same thing without a container.
   #
-  # `-p 1` runs one package at a time on purpose: `cmd/api` and `tests/integration`
-  # both open the database below and both AutoMigrate it, and two packages starting
-  # together race on the same CREATE — the loser dies with a duplicate key on
-  # `pg_type_typname_nsp_index`, intermittently, which is worse than slow. A host
-  # run with DATABASE_URL set needs the same flag for the same reason.
+  # `-p 1` runs one package at a time on purpose: `cmd/api`, `tests/integration`
+  # and `tests/smoke` all open the database below and all AutoMigrate it, so two
+  # packages starting together race on the same CREATE — the loser dies with a
+  # duplicate key on `pg_type_typname_nsp_index`, intermittently, which is worse
+  # than slow. A host run with DATABASE_URL set has to pass the same flag, and
+  # README.md has that command: `make test-go` does not carry it.
   event-test:
     build:
       context: .
@@ -83,6 +84,11 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+      # The smoke tier uploads real bytes and publishes real jobs, and the
+      # environment below already points it here — so it has to be up before the
+      # suite starts, or those tests fail on a connection refused that says
+      # nothing about what they were checking.
+      event-service-localstack: { condition: service_healthy }
     environment:
       # The stack's own database rather than a second one beside it: this
       # Postgres is disposable local infrastructure, so the suite runs against
@@ -90,10 +96,26 @@ services:
       # DSN is configuration.
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
       REDIS_URL: redis://redis:6379/1
-      JWKS_URL: http://auth-service:8081/jwks
+      JWKS_URL: http://auth-service:8081/.well-known/jwks.json
       B2_BUCKET: smartdrive-event-photos
       SQS_JOB_QUEUE_URL: http://event-service-localstack:4566/000000000000/job-queue
       SQS_RESULTS_QUEUE_URL: http://event-service-localstack:4566/000000000000/results-queue
+      # Where the object store and the queues actually are. Without these the
+      # SDK falls through to the real AWS endpoints and tries to fetch an
+      # instance role off IMDS, which fails after a timeout with an error that
+      # names credentials rather than the missing endpoint — and the smoke
+      # tier's upload, which is the point of running it here, cannot land.
+      #
+      # Nothing caught this before because the integration tests reach only
+      # Postgres and Redis: a suite that never touches storage or a queue never
+      # notices that they were never pointed anywhere. Same values as the dev
+      # service above, and the same reasoning about the AWS_* pair.
+      B2_ENDPOINT_URL: http://event-service-localstack:4566
+      B2_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ENDPOINT_URL: http://event-service-localstack:4566
+      SQS_REGION: us-east-1
     command: go test ./... -race -count=1 -p 1
 
   # ---- object storage and queue emulator for local development ----
@@ -128,10 +150,56 @@ services:
     volumes:
       - ./localstack:/etc/localstack/init/ready.d:ro
       - localstack-data:/var/lib/localstack
+    # Healthy means the resources exist, not just that the gateway answers.
+    #
+    # /_localstack/health reports that the emulator is up, and the ready.d script
+    # that creates the bucket and the queues runs *after* that — so a container
+    # waiting on the health endpoint alone can start against a stack whose bucket
+    # does not exist yet, and fail on its first upload with a NoSuchBucket that
+    # points at the object store rather than at the race. Both the dev service
+    # and the test profile depend on this, so the check is the one place to fix
+    # it.
+    #
+    # Each resource is asked for over HTTP instead of through `awslocal`: that CLI
+    # is a Python program, and one call costs 2.4s before it has done anything at
+    # all. Three of them made this probe 7.1s, and Docker only restarts its
+    # interval timer once a probe returns, so the cycle was 22.1s — 163 probes an
+    # hour, 489 interpreter starts and 178 CPU-seconds, with a Python process
+    # alive for a third of the time, inside the container that also emulates S3
+    # and SQS for every dev session and every test run, to re-derive a fact
+    # `init-aws.sh` settled once at startup. The same three questions — HEAD on
+    # the bucket, and GetQueueUrl, which is the call awslocal was making — take
+    # about 0.1s, and 16 CPU-seconds over the same hour.
+    #
+    # The bucket name is the variable `localstack/init-aws.sh` reads rather than a
+    # second copy of the literal, and it is escaped so compose hands the `${...}`
+    # to the shell inside the container, which is where that variable lives: the
+    # script and the probe resolve one name from one place and cannot disagree
+    # about which bucket was created. The queue names are literals in the script
+    # too, and the two lists agree.
+    #
+    # The interval is back to 5s, matching postgres and redis, and the timeout is
+    # 10s. Both were sized for the probe this one replaced: at ~7s per probe the
+    # interval had to be long enough that probes did not overlap, and the timeout
+    # long enough to cover one. At ~0.1s the probe leaves the interval almost
+    # entirely free, and shortening it is what lets the containers that wait on
+    # `service_healthy` — the dev service and every test run — start instead of
+    # waiting out an interval sized for a probe that no longer exists.
+    #
+    # The timeout keeps two orders of magnitude of headroom, because the failure
+    # this check was fixed for was reporting a healthy stack sick: a probe that
+    # times out under load reads as an outage.
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/health || exit 1"]
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS -o /dev/null http://localhost:4566/_localstack/health
+          && curl -fsS -o /dev/null -I "http://localhost:4566/$${B2_BUCKET:-smartdrive-event-photos}"
+          && curl -fsS -o /dev/null "http://localhost:4566/?Action=GetQueueUrl&QueueName=job-queue&Version=2012-11-05"
+          && curl -fsS -o /dev/null "http://localhost:4566/?Action=GetQueueUrl&QueueName=results-queue&Version=2012-11-05"
+          || exit 1
       interval: 5s
-      timeout: 3s
+      timeout: 10s
       retries: 20
 
   # ---- shared dependency: postgres (identical copy in auth/payment compose files) ----

@@ -1,4 +1,4 @@
-package unit_test
+package middleware_test
 
 import (
 	"context"
@@ -205,7 +205,10 @@ func newTestApp(store interfaces.KeyStore) *fiber.App {
 	api.Use(middleware.JWT(store))
 	api.Get("/", func(c fiber.Ctx) error {
 		userID, _ := c.Locals("user_id").(string)
-		return c.JSON(fiber.Map{"user_id": userID})
+		// is_admin is echoed as well as recorded: the decision is a bool the
+		// middleware makes, and a handler never sees the claim that produced it.
+		admin, _ := c.Locals("is_admin").(bool)
+		return c.JSON(fiber.Map{"user_id": userID, "is_admin": admin})
 	})
 
 	return app
@@ -453,12 +456,56 @@ func TestJWTMiddlewareAcceptsValidTokens(t *testing.T) {
 			if status != http.StatusOK {
 				t.Fatalf("status = %d, want %d (body %v)", status, http.StatusOK, body)
 			}
-			// The subject has to reach the handler: every ownership check the
-			// pipeline adds keys off it. Reading claims.Subject instead of
-			// claims.UserID yields an empty string here, because the embedded
-			// RegisteredClaims field is shadowed by the UserID field.
+			// The subject has to reach the handler: every decision the pipeline
+			// makes about who is calling keys off it. Reading claims.Subject
+			// instead of claims.UserID yields an empty string here, because the
+			// embedded RegisteredClaims field is shadowed by the UserID field.
 			if got := body["user_id"]; got != testUser {
 				t.Errorf("handler saw user_id = %v, want %q", got, testUser)
+			}
+		})
+	}
+}
+
+// TestJWTMiddlewareRecordsTheRole holds the reader side of the RBAC contract:
+// what reaches a handler is a decision, not the claim that produced it, and the
+// only value that makes it true is auth-service's administrator string.
+func TestJWTMiddlewareRecordsTheRole(t *testing.T) {
+	tests := []struct {
+		name string
+		// role is written into a raw payload rather than the Claims struct, so a
+		// token carrying a shape auth-service would never mint is exercised too.
+		// A nil leaves the claim out entirely, which is what a token issued
+		// before the claim existed, or a refresh token, actually looks like.
+		role any
+		want bool
+	}{
+		{name: "an administrator", role: "admin", want: true},
+		{name: "an ordinary user", role: "user", want: false},
+		{name: "no role claim at all", role: nil, want: false},
+		{name: "a value that is not exactly admin", role: "Admin", want: false},
+		{name: "a role that does not exist", role: "superuser", want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			claims := mapClaims(nil)
+			if test.role != nil {
+				claims["role"] = test.role
+			}
+
+			status, body := get(t, newTestApp(trustedStore()), "Bearer "+mint(t, trustedKey, testKeyID, claims))
+
+			if status != http.StatusOK {
+				t.Fatalf("status = %d, want %d (body %v)", status, http.StatusOK, body)
+			}
+			// The three non-admin cases are the point. Failing closed costs an
+			// administrator one refusal; failing open costs the platform its
+			// only authorization boundary, so anything that is not exactly the
+			// administrator string has to land on false rather than on an error
+			// a caller could turn into a different outcome.
+			if got := body["is_admin"]; got != test.want {
+				t.Errorf("handler saw is_admin = %v, want %v (role %v)", got, test.want, test.role)
 			}
 		})
 	}
