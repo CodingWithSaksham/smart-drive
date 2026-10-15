@@ -90,12 +90,3 @@ Stricter limits for authentication endpoints
 func (r *RateLimiter) AuthLimit() fiber.Handler {
 	return r.Limit(10, time.Minute)
 }
-
-/*
-General API rate limiter
-
-Standard limits for general endpoints
-*/
-func (r *RateLimiter) APILimit() fiber.Handler {
-	return r.Limit(100, time.Minute)
-}

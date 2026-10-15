@@ -319,13 +319,12 @@ would never know the OAuth path was broken.
   event-service reads its own copy of that anchor — so here it is a line nobody consults. `JWT_SECRET`
   is the one worth naming: a secret-shaped setting nothing reads is worse than no setting, because it
   looks like something that is protecting the tokens.
-- **Dead code.** `AuthMiddleware.OptionalAuth` (`internal/middleware/auth.go:98-135`),
-  `TokenRepository.RevokeAllForUser` and `DeleteExpired`
-  (`internal/repository/token_repository.go:101-125`), `RateLimiter.APILimit`
-  (`internal/middleware/rate_limit.go:99-101`), and a `JWKSProvider` interface re-declared inside
-  `internal/handlers/jwks_handler.go:10-13` that shadows the one in `internal/interfaces`. None has a
-  caller. They are not tested either, which is why the coverage figure this branch aimed at has to
-  measure rather than assume.
+- **Dead code.** `TokenRepository.RevokeAllForUser` and `DeleteExpired`
+  (`internal/repository/token_repository.go:101-125`) have no caller. They stay: they are the API
+  issues #56 and #63 need, and deleting them would only mean writing them again. Everything else this
+  entry used to name has been deleted — `AuthMiddleware.OptionalAuth`, `RateLimiter.APILimit`, the
+  `JWKSProvider` re-declared inside `internal/handlers/jwks_handler.go`, and the `Locals("user_id")`
+  the middleware wrote that no handler read.
 - **`make test` and bare `make test-go` are broken.** They iterate directories that do not exist in this
   tree — the Makefile names `payment-service`, `anti-virus-service` and `services/model`, and root
   `internal/` and `tools/`. Only `make test-go SERVICE=auth-service` works, which is why `README.md`

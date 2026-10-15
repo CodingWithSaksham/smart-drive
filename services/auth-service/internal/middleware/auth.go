@@ -84,51 +84,6 @@ func (m *AuthMiddleware) RequireAuth() fiber.Handler {
 
 		// Store user in context
 		c.Locals("user", user)
-		c.Locals("user_id", user.ID)
-
-		return c.Next()
-	}
-}
-
-/*
-Optional auth middleware
-
-Loads user if valid token present, but doesn't require it
-*/
-func (m *AuthMiddleware) OptionalAuth() fiber.Handler {
-	return func(c fiber.Ctx) error {
-		authHeader := c.Get("Authorization")
-		if authHeader == "" {
-			return c.Next()
-		}
-
-		parts := strings.Split(authHeader, " ")
-		if len(parts) != 2 || parts[0] != "Bearer" {
-			return c.Next()
-		}
-
-		tokenString := parts[1]
-		claims, err := m.jwtService.ValidateToken(tokenString)
-		if err != nil {
-			return c.Next()
-		}
-
-		if claims.TokenType == "refresh" {
-			return c.Next()
-		}
-
-		userID, err := uuid.Parse(claims.UserID)
-		if err != nil {
-			return c.Next()
-		}
-
-		user, err := m.userRepo.FindByID(userID)
-		if err != nil {
-			return c.Next()
-		}
-
-		c.Locals("user", user)
-		c.Locals("user_id", user.ID)
 
 		return c.Next()
 	}
