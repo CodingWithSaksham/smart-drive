@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -22,6 +24,14 @@ type Config struct {
 type ServerConfig struct {
 	Port string
 	Env  string
+	// TrustedProxies are the addresses whose X-Forwarded-For this service
+	// believes when it works out which client a request came from: the proxy
+	// or proxies in front of it, named individually rather than by the network
+	// they sit on. Empty — the default — believes nobody, which leaves every
+	// caller sharing the one bucket the proxy's own address gives them. That is
+	// degraded rather than unsafe, and it is what an environment gets if it
+	// upgrades without setting the variable.
+	TrustedProxies []string
 }
 
 type DatabaseConfig struct {
@@ -91,8 +101,9 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		Server: ServerConfig{
-			Port: getEnv("PORT", "3000"),
-			Env:  getEnv("ENV", "development"),
+			Port:           getEnv("PORT", "3000"),
+			Env:            getEnv("ENV", "development"),
+			TrustedProxies: splitList(getEnv("TRUSTED_PROXIES", "")),
 		},
 		Database: DatabaseConfig{
 			URL: getEnv("DATABASE_URL", ""),
@@ -152,6 +163,22 @@ func (c *Config) validate() error {
 	if c.OAuth.GoogleClientSecret == "" {
 		return fmt.Errorf("GOOGLE_CLIENT_SECRET is required")
 	}
+
+	// A trust list is the one setting here whose mistakes are silent: an entry
+	// that is not an address is dropped by the server's own parser with no more
+	// than a log line, and the deployment then runs with a trust list shorter
+	// than the operator wrote — believing its limiter keys per client while it
+	// keys on the proxy. Refusing to start is the only version of this that
+	// cannot be misread.
+	for _, proxy := range c.Server.TrustedProxies {
+		if net.ParseIP(proxy) != nil {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(proxy); err != nil {
+			return fmt.Errorf("invalid TRUSTED_PROXIES entry %q: not an IP address or CIDR range", proxy)
+		}
+	}
+
 	return nil
 }
 
@@ -160,4 +187,16 @@ func getEnv(key, defaultValue string) string {
 		return value
 	}
 	return defaultValue
+}
+
+// splitList reads a comma-separated setting into its entries, dropping the
+// blanks so a trailing comma or the space after one is not an entry of its own.
+func splitList(raw string) []string {
+	var entries []string
+	for _, entry := range strings.Split(raw, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
 }

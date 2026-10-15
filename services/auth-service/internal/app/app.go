@@ -9,6 +9,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
@@ -32,13 +33,6 @@ type Deps struct {
 	DB      *gorm.DB
 	Redis   *redis.Client
 	Emailer service.EmailSender
-	// Limit is the limiter both /v1 groups run. Nil means the production one,
-	// ten requests a minute per client address, which is what a deployment
-	// gets. A test replaces it — keeping the same middleware, at a ceiling its
-	// own request volume fits under — because app.Test presents every request
-	// from the same placeholder address, so a suite would otherwise be
-	// answering to the limiter rather than to the handler it came to exercise.
-	Limit fiber.Handler
 }
 
 // New builds the app the process serves: the middleware chain, the probes, the
@@ -49,6 +43,19 @@ type Deps struct {
 // prefix or a middleware order that changes here changes what every test in
 // this repository drives.
 func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
+	// The three collaborators every deployment has. A nil one is a mistake at
+	// the call site, and the failure it causes otherwise surfaces far from the
+	// mistake: a nil emailer serves every route normally until the first
+	// /v1/register panics into the recover middleware.
+	switch {
+	case deps.DB == nil:
+		return nil, errors.New("init app: Deps.DB is nil")
+	case deps.Redis == nil:
+		return nil, errors.New("init app: Deps.Redis is nil")
+	case deps.Emailer == nil:
+		return nil, errors.New("init app: Deps.Emailer is nil")
+	}
+
 	userRepo := repository.NewUserRepository(deps.DB)
 	tokenRepo := repository.NewTokenRepository(deps.DB)
 
@@ -70,15 +77,41 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 
 	authMiddleware := middleware.NewAuthMiddleware(jwtService, userRepo)
 
-	limit := deps.Limit
-	if limit == nil {
-		limit = middleware.NewRateLimiter(deps.Redis).AuthLimit()
-	}
+	// The limiter every /v1 route runs, unsubstituted. Ten requests a minute per
+	// client address is the ceiling a deployment gets, and a test that needs to
+	// make more than that has to say so by clearing the counters — not by being
+	// handed a copy of the chain with the guard taken out of it.
+	limit := middleware.NewRateLimiter(deps.Redis).AuthLimit()
 
-	app := fiber.New(fiber.Config{
+	fiberConfig := fiber.Config{
 		AppName:      "Auth Microservice",
 		ErrorHandler: errorHandler,
-	})
+	}
+
+	// Who the limiter counts. c.IP() is the connection's peer unless the proxy
+	// in front is believed, and behind the edge that peer is the Caddy
+	// container — the same address for every caller, which is one bucket for
+	// the whole internet. Only the addresses named in TRUSTED_PROXIES may set
+	// X-Forwarded-For; the default is none, so an environment that upgrades
+	// without naming its proxy keeps the shared bucket rather than gaining a
+	// trust it never asked for.
+	//
+	// The entries are the proxy's own addresses, never the range it sits in:
+	// the Docker bridge gateway is inside that range too, and a request
+	// published-port-direct from the host arrives from the gateway. Trusting
+	// the range would trust exactly the caller that bypasses the proxy.
+	if len(cfg.Server.TrustedProxies) > 0 {
+		fiberConfig.TrustProxy = true
+		fiberConfig.ProxyHeader = fiber.HeaderXForwardedFor
+		fiberConfig.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: cfg.Server.TrustedProxies}
+		// Without this the trusted branch returns the header's value verbatim
+		// instead of walking the chain it carries, and the caller writes the
+		// front of that chain — so rotating it would buy a fresh bucket per
+		// request. With it, the address the proxy observed is the one used.
+		fiberConfig.EnableIPValidation = true
+	}
+
+	app := fiber.New(fiberConfig)
 
 	app.Use(recover.New())
 	app.Use(logger.New(logger.Config{

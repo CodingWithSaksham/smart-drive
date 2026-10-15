@@ -139,3 +139,67 @@ func TestJWTSettingsAreRead(t *testing.T) {
 		t.Errorf("JWT.Audience = %q, want somewhere-else", cfg.JWT.Audience)
 	}
 }
+
+// TestTrustedProxies covers the setting the limiter's per-client keying rests
+// on. It is a comma-separated list of the addresses whose X-Forwarded-For the
+// service believes.
+//
+// The empty case is the one that matters most: an environment that upgrades
+// without setting the variable must keep the old behaviour — every caller
+// behind the proxy sharing one bucket — rather than gaining a trust list it
+// never asked for. The last case refuses a malformed entry at startup, because
+// a trust list that silently ignores what it cannot parse is a list an
+// operator believes is doing something it is not.
+func TestTrustedProxies(t *testing.T) {
+	validEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("TRUSTED_PROXIES", "")
+		t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
+		t.Setenv("SMTP_HOST", "smtp.test.com")
+		t.Setenv("SMTP_USER", "test@test.com")
+		t.Setenv("SMTP_PASSWORD", "testpass")
+		t.Setenv("GOOGLE_CLIENT_ID", "test-id")
+		t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
+	}
+
+	t.Run("unset trusts nothing", func(t *testing.T) {
+		validEnv(t)
+
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if len(cfg.Server.TrustedProxies) != 0 {
+			t.Errorf("Server.TrustedProxies = %v, want empty", cfg.Server.TrustedProxies)
+		}
+	})
+
+	t.Run("a malformed entry is refused", func(t *testing.T) {
+		validEnv(t)
+		t.Setenv("TRUSTED_PROXIES", "172.20.0.2,not-an-address")
+
+		if _, err := config.Load(); err == nil {
+			t.Fatal("Load() accepted a TRUSTED_PROXIES entry that is not an IP or CIDR")
+		}
+	})
+
+	t.Run("a list is split and trimmed", func(t *testing.T) {
+		validEnv(t)
+		t.Setenv("TRUSTED_PROXIES", " 172.20.0.2 , 10.1.2.0/24 ,")
+
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+
+		want := []string{"172.20.0.2", "10.1.2.0/24"}
+		if len(cfg.Server.TrustedProxies) != len(want) {
+			t.Fatalf("Server.TrustedProxies = %v, want %v", cfg.Server.TrustedProxies, want)
+		}
+		for i, entry := range want {
+			if cfg.Server.TrustedProxies[i] != entry {
+				t.Errorf("Server.TrustedProxies[%d] = %q, want %q", i, cfg.Server.TrustedProxies[i], entry)
+			}
+		}
+	})
+}

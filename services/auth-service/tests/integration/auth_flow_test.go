@@ -19,7 +19,6 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/app"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/database"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/middleware"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
@@ -148,8 +147,17 @@ func startRedis() (*redis.Client, error) {
 
 // newTestEnv connects to the compose-managed Postgres and Redis, resets both to
 // a known-empty state, and returns a fully wired Fiber app backed by real
-// infrastructure.
+// infrastructure. It trusts no proxy, which is the deployment default.
 func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+
+	return newTestEnvTrusting(t, nil)
+}
+
+// newTestEnvTrusting is newTestEnv with the server's TRUSTED_PROXIES set, so
+// the limiter's proxy handling can be driven through the app a deployment
+// serves rather than through a second app assembled beside it.
+func newTestEnvTrusting(t *testing.T, trustedProxies []string) *testEnv {
 	t.Helper()
 
 	if testing.Short() {
@@ -188,7 +196,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	// JWT service, backed by the committed test keypair. Issuer and audience are
 	// the configured pair a token must carry to be accepted at all.
 	cfg := &config.Config{
-		Server: config.ServerConfig{Env: "test"},
+		Server: config.ServerConfig{Env: "test", TrustedProxies: trustedProxies},
 		App:    config.AppConfig{FrontendURL: "http://localhost:5173"},
 		OAuth: config.OAuthConfig{
 			GoogleRedirectURL: "http://localhost:8081/v1/oauth/google/callback",
@@ -221,15 +229,14 @@ func newTestEnv(t *testing.T) *testEnv {
 	// cmd/api calls — not a second one built here. The routes, the prefixes and
 	// the middleware are therefore the ones a deployment serves, and the /me
 	// route answers through the real RequireAuth rather than a copy of it.
+	// The production limiter, unsubstituted: ten requests a minute per client
+	// address. Every request here arrives from app.Test's one placeholder
+	// address, so the helpers clear the counters instead of the ceiling being
+	// raised — see clearRateLimits.
 	fiberApp, err := app.New(cfg, app.Deps{
 		DB:      db,
 		Redis:   redisClient,
 		Emailer: emailer,
-		// The real limiter at a ceiling this suite's request volume fits under.
-		// app.Test presents every request from one placeholder address, so the
-		// production ten a minute would throttle the suite rather than the
-		// thing it came to test. The middleware itself is unchanged.
-		Limit: middleware.NewRateLimiter(redisClient).Limit(1_000_000, time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("assemble the app: %v", err)
@@ -251,6 +258,10 @@ const requestTimeout = 120 * time.Second
 // runs runtime.Goexit, which would kill the worker before it sent its result
 // and leave the collector waiting forever.
 func postRaw(env *testEnv, path string, body any) (*http.Response, error) {
+	if err := clearRateLimits(env.redis); err != nil {
+		return nil, fmt.Errorf("clear rate limits: %w", err)
+	}
+
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
@@ -268,6 +279,11 @@ func post(t *testing.T, env *testEnv, path string, body any) *http.Response {
 
 func get(t *testing.T, env *testEnv, path, bearerToken string) *http.Response {
 	t.Helper()
+
+	if err := clearRateLimits(env.redis); err != nil {
+		t.Fatalf("clear rate limits: %v", err)
+	}
+
 	req := httptest.NewRequest("GET", path, nil)
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)

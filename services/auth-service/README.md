@@ -71,8 +71,9 @@ inside the service. The root routes sit outside the versioned group and are publ
 `/api/auth/healthz`, `/api/auth/ready`, `/api/auth/health`, `/api/auth/jwks` and
 `/api/auth/.well-known/jwks.json`.
 
-Both `/v1` groups sit behind the same rate limiter — 10 requests a minute — and the limit is deliberately
-the same for signing in and for refreshing a token.
+Both `/v1` groups sit behind the same rate limiter — 10 requests a minute per client, and the limit is
+deliberately the same for signing in and for refreshing a token. "Per client" is the whole of what
+`TRUSTED_PROXIES` decides behind the edge; see [the configuration section](#trusted_proxies-what-the-rate-limiter-counts).
 
 | Method | Path | Who | What |
 |---|---|---|---|
@@ -157,8 +158,10 @@ docker compose -p smartdrive -f services/auth-service/docker-compose.yml up -d
 ```
 
 The service answers on `http://localhost:8081`, and the two quick checks are
-`curl localhost:8081/healthz` and `curl localhost:8081/ready`. `make up` chains every compose file in the
-repository instead, for when you want the whole stack rather than this one.
+`curl localhost:8081/healthz` and `curl localhost:8081/ready`. The published port is bound to
+`127.0.0.1`, so the service is reachable from this host and from nowhere else — the deployed shape goes
+through Caddy over the compose network and needs no published port at all. `make up` chains every compose
+file in the repository instead, for when you want the whole stack rather than this one.
 
 **The Google flow is not exercised locally by default**, because it needs a real client pair and a
 callback registered in the Google console that matches `GOOGLE_REDIRECT_URL` character for character.
@@ -288,6 +291,36 @@ would be wrong about what their own service enforces, which is a bad thing to be
 **Compose's own `environment:` block outranks `.env`** for the settings it names — `PORT`,
 `DATABASE_URL`, `REDIS_URL` — and it also sets a `JWT_SECRET` that nothing in this service reads. Those
 values live in `docker-compose.yml`; editing them in `.env` changes nothing.
+
+### TRUSTED_PROXIES: what the rate limiter counts
+
+Every `/v1` route is limited to ten requests a minute per client. Which client is a request from is not
+self-evident behind the edge: the connection arrives from the Caddy container, so unless the service is
+told who it may believe, that container's address *is* the client and all ten requests a minute are
+shared by everyone.
+
+`TRUSTED_PROXIES` is that instruction — a comma-separated list of the addresses whose `X-Forwarded-For`
+the service accepts, and it **must be set to the reverse proxy's own address** in any deployment behind
+one. Read the address off the running container:
+
+```bash
+docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' smartdrive-caddy-1
+```
+
+**Empty means trust nobody, and that is the default.** Nothing fails open: an environment that upgrades
+without setting it keeps the behaviour it already had — every caller sharing one bucket — and none of
+them can talk their way out of it, because a header from an untrusted address is discarded rather than
+read. The failure is a limiter that is far tighter than intended, which shows up as a `429` under load
+and not as a missing control. The service also refuses to start on an entry that is neither an IP
+address nor a CIDR range, so a typo is a refusal to boot rather than a trust list that quietly came out
+shorter than it was written.
+
+**Name the proxy's address, never the network it sits on.** `172.x.0.0/16` — the compose subnet — looks
+like the convenient form and is the wrong one. The Docker bridge *gateway* sits inside that range, and a
+caller on the host reaches this container from the gateway, so trusting the range trusts the one caller
+that got to the service without passing the proxy at all — and that caller writes its own
+`X-Forwarded-For`. For the same reason `docker-compose.yml` publishes the service's port on loopback
+only, which closes the direct path from off-host callers.
 
 ## Tests
 

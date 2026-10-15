@@ -20,7 +20,19 @@ services:
       redis: { condition: service_healthy }
     env_file: .env
     ports:
-      - "8081:8081"
+      # Loopback only. The deployed shape reaches this service through Caddy
+      # over the compose network, so nothing outside the host needs the
+      # published port — and everything that arrives on it bypasses Caddy,
+      # which is what makes it worth closing rather than leaving open. A caller
+      # from the host reaches the container from the Docker bridge gateway, so
+      # an open port hands anyone on the host's network a way to the routes the
+      # edge was supposed to guard.
+      #
+      # Loopback rather than no port at all because this file is also the dev
+      # stack: GOOGLE_REDIRECT_URL sends the browser to localhost:8081 for the
+      # OAuth callback, and the README's health checks curl it. Binding it here
+      # keeps that working while dropping the off-host path.
+      - "127.0.0.1:8081:8081"
     volumes:
       - ./keys:/keys:ro
     environment:
