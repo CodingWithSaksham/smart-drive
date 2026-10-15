@@ -102,8 +102,16 @@ creates accounts, and it creates ordinary users:
 2. An operator runs the statement below, naming that account by email — the identifier an operator
    has, and the one the account is addressed by everywhere else in this service.
 3. The operator confirms the result. `UPDATE 1` is the success case; `UPDATE 0` means no account
-   matches that email, so check the spelling rather than assuming the promotion happened. The `SELECT`
-   that follows is the same statement a later audit will run.
+   matches that email, so check the spelling rather than assuming the promotion happened; and a value
+   outside the two roles is **refused by the database** rather than quietly stored — the column carries
+   a `CHECK (role IN ('user','admin'))` constraint (`internal/models/user.go`), so `'Admin'`, or any
+   other typo, fails the statement instead of writing a third role that every service would then have
+   to interpret. The statement cannot half-work: it moves exactly the rows it named, or it moves none
+   of them. That the guard belongs to the schema and not to the service is what makes it hold for this
+   step in particular — a hand-run `UPDATE` is the one write that bypasses the application entirely,
+   which is precisely the path no code of ours could check. `role` is `NOT NULL DEFAULT 'user'`, so a
+   table that predates the column comes back from `AutoMigrate` with every existing row reading `user`
+   and none of them empty. The `SELECT` that follows is the same statement a later audit will run.
 4. The promoted person signs in again — or waits out the access token they already hold — before the
    new role appears in the token they present.
 
@@ -229,3 +237,125 @@ carrying a role, an OAuth login, a refresh — must leave the row and the issued
 hand-edited `role` claim must fail signature verification, an account that predates the column must
 read `user`, and a seeded administrator's token must carry `role: "admin"`. The seeding procedure here
 is what those tests do to their own database, so a change to the procedure is a change to a test.
+
+## Status
+
+Where this service stands against its tracker issues, #49–#71. Legend: **done** = implemented and
+covered by a test that fails if the behaviour is removed · **partial** = some of the acceptance
+criteria met · **todo** = not started.
+
+| # | Title | Status | Where it stands |
+|---|---|---|---|
+| 49 | Document auth and identity boundaries | **done** | `README.md` states the scope and the boundary, the token contract a consumer codes against, the probe semantics and the OAuth flow; this document states the roles. Contract facts that lived only in code — the `Claims` shape, the JWKS, the probe bodies — are written down for the first time. |
+| 50 | Secure user registration | **partial** | Validation before the hash, bcrypt at cost 12, a unique index on `email`, the hash never serialized, and the one-account-under-a-race case covered by a test. Still open: a malformed field reaches the client as **500** rather than 400 — the handler maps only `"email already registered"` (`internal/handlers/auth_handler.go:95-98`) — a lost race surfaces the raw unique violation the same way, and the email is never normalized. |
+| 51 | Login and credential verification | **done** | One message, `"invalid email or password"`, for an unknown account, a wrong password and an OAuth-only account alike (`internal/service/auth_service.go:290-303`); an unverified account is a 403; the negative cases are covered in `tests/unit/handler_test.go`. |
+| 52 | Signed access tokens with stable `user_id` | **done** | Closed on this branch. `sub` plus an explicit `user_id`, `iss`, `aud`, `iat`, `exp`, `jti`, a `kid` in the header matching the published JWKS, and a validator that pins RS256 and requires `exp` and `sub` (`internal/service/jwt_service.go`). `README.md` states the contract; its upgrade note covers the forced re-authentication this costs. |
+| 53 | Shared token-validation contract | **partial** | The key set is served at both discovery paths, every token names the key that signed it, so a verifier selects by `kid` instead of guessing, and the rules a consumer must hold are written down in `README.md`. Still open: no clock-skew policy anywhere in the platform. |
+| 54 | Refresh-token lifecycle and revocation | **partial** | Rotation on use, the hash and nothing else stored, revocation checked on the read, expiry enforced, replay and logout covered by tests — and now documented for the first time. Still open: the rotation is not atomic (below), and there is no reuse detection or family revocation. |
+| 55 | Logout and active-session invalidation | **done** | Revokes the refresh token, maps a repeat to 401, with refresh-after-logout and double-logout covered. Its cache-eviction branch is dead code — recorded below rather than fixed here. |
+| 56 | Password reset with single-use tokens | **todo** | Not built, deliberately: the plan of record is that password sign-in is removed rather than extended, so a reset flow for a credential being retired is work that may be deleted. The pieces a reset would reuse — the secure-token helper, the OTP TTL/attempt pattern — exist and are unused. |
+| 57 | Password and credential security policy | **partial** | bcrypt at cost 12, an 8-character minimum, and tests asserting no plaintext is stored or returned. Still open: the cost is a hardcoded constant rather than configuration, there is no rehash-on-login path, and there is no maximum length — bcrypt refuses anything over 72 bytes, which reaches the client as a 500. |
+| 58 | Unique identities and DB integrity | **partial** | The unique index on `email` is what makes an account unique, and it is covered under a race. Still open: no normalization, so `Foo@x.com` and `foo@x.com` are two accounts; a unique violation is not mapped to a controlled 409; and the provider/id pair the OAuth lookup reads has no constraint behind it. |
+| 59 | Authorization checks for user-owned resources | **partial** | The caller is identified only from a verified token, and `/me` takes no id from the request, so there is no cross-user surface to attack. That is all of it, because this service holds no user-owned resource besides the account itself: there is no profile-update route to authorize, and the service-call story is #70. |
+| 60 | Role and permission management | **done** | Closed on this branch. The semantics above were written before the code; the column is `NOT NULL DEFAULT 'user'` with a `CHECK` constraint, the claim rides in access tokens only, and every escalation attempt — a registration body, an OAuth login, a refresh, a hand-edited claim — is pinned by a test. |
+| 61 | Rate limiting and abuse protection | **partial** | A fixed-window Redis limiter on both groups with `Retry-After` and the counters exposed, plus the OTP's own 3-attempt/15-minute lockout. Still open: the limits are constants rather than configuration, no test touches the limiter, it fails open when Redis is unreachable, and behind the edge its per-IP key collapses to one shared bucket (below). |
+| 62 | Account verification flow | **done** | The flow is complete and covered — a crypto/rand 6-digit code, 5-minute TTL, single use, 3 attempts, a resend that resets the counter, and a login that refuses an unverified account — and it is now documented, which was the criterion outstanding. Worth knowing: the code is stored in Redis in clear rather than hashed. |
+| 63 | Account deletion and personal-data lifecycle | **todo** | Not built: no route, no soft-delete column and no downstream notification. `RevokeAllForUser` and `DeleteExpired` exist with no callers, which is as far as it got. |
+| 64 | Structured audit events | **todo** | Not built — the request logger and the boot lines are all there is. The leak runs the other way today: internal error text is echoed to clients (below). |
+| 65 | Health, readiness, dependency checks | **done** | Closed on this branch. Liveness touches nothing and always answers 200; readiness probes both stores with a 2-second bound each and answers 503 without naming them; `/health` is the same handler. Covered by unit tests that fail each dependency in turn and an integration test that closes the real pool. |
+| 66 | Auth API schema and error contract | **partial** | The route table and the error shape are documented in `README.md` for the first time, and the routes are versioned. Still open: no machine-readable schema (no OpenAPI), and the envelope has two vocabularies — a handler error names its code, a framework-raised one carries the status number. |
+| 67 | Unit + integration tests for register/login | **done** | Unit tests over the handlers with mocks, integration tests against a real Postgres and Redis covering duplicate registration, malformed bodies, lockout and the concurrent case, run by CI in the compose test profile with no secrets. Two caveats worth knowing: the integration `/me` re-implements the middleware rather than using it, and the suite owns a separate `smartdrive_test` database. |
+| 68 | Token validation and session lifecycle tests | **done** | Closed on this branch. Every rejection path has its own test — expired, malformed, wrong signature, wrong issuer, wrong audience, wrong algorithm, missing subject — plus the header/published-JWKS match, `jti` uniqueness, rotation, replay and logout. |
+| 69 | Local dev, secrets, deployment docs | **done** | Closed by this branch: `.env.example` covers every setting the config reads with the reasoning for each, `README.md` carries the routes, the probes, the token contract, the key pair and the two test invocations, and `.dockerignore` keeps the environment file out of the build context. |
+| 70 | Service-to-service authentication | **todo** | Not built: no client credentials, no service claim, no mTLS — only user tokens are issued. The mechanism a service identity would build on is already here (a signed token and a published key set), which is why this reads as a design question rather than a hole in the contract. |
+| 71 | Concurrent account and credential updates | **partial** | Two paths are guarded atomically: revocation is a conditional `UPDATE … WHERE revoked = false` with a rows-affected check (`internal/repository/token_repository.go:76-88`), and the duplicate-registration race is covered by a test. Still open: nothing else opens a transaction, and refresh is find-then-revoke (below). |
+
+## Deliberate deviations
+
+Everything here is either a choice this branch made and did not undo, or a defect it found and reported
+instead of fixing. Each is stated with where it lives, so the next person does not have to find it
+again.
+
+### A fixed defect, recorded because the fix has no other trace
+
+**Google sign-in was 500ing on any real database, and this branch fixed it.** `FindByOAuth` queried
+`oauth_provider`/`oauth_id` while `AutoMigrate` derives `o_auth_provider`/`o_auth_id` from the model's
+field names, so the first call `GoogleOAuthLogin` makes raised `SQLSTATE 42703 column
+"oauth_provider" does not exist` (`internal/repository/user_repository.go:108`). The query is what
+changed, not the schema: adding `column:` tags would have made `AutoMigrate` add a second pair of
+columns beside the existing ones and orphan every Google identity already stored. It is written down
+here because the defect predates this branch and nothing else records it — a reader of `main` would
+never know the OAuth path was broken.
+
+### The deviations
+
+- **Logout's cache eviction can never fire.** `internal/handlers/auth_handler.go:264` reads
+  `c.Locals("userID")`; the middleware writes `"user_id"` (`internal/middleware/auth.go:87`), and
+  `/logout` is not behind `RequireAuth` at all (`cmd/api/main.go:102`), so nothing is ever put there on
+  that route. The branch is unreachable, and the test that appears to cover it injects the wrong key
+  itself. Harmless today — the profile cache expires on its own within an access-token lifetime — but it
+  is a line of code that has never run.
+- **The rate limiter is one global bucket, not a per-client one.** It keys on `c.Request().IP()` with
+  neither `TrustProxy` nor `ProxyHeader` set in the Fiber config (`cmd/api/main.go:71-74`), and behind
+  Caddy every request therefore carries the proxy's address: all clients share 10 requests a minute.
+  Verified against the installed fiber v3.5.0 — `req.go:649-659` consults the proxy header only when
+  `IsProxyTrusted()`, which `req.go:1410-1414` returns false unless `Config.TrustProxy` is set.
+- **Refresh rotation is find-then-revoke.** `internal/service/auth_service.go:477-504` reads the stored
+  token, then revokes it. Two concurrent refreshes of one token can each pass the read and each mint a
+  pair, and the revoke's error is discarded. The window is small and the consequence is a second live
+  pair rather than a broken session, which is why it is reported rather than papered over here.
+- **No clock-skew leeway in `ValidateToken`.** `exp` is compared with no allowance for a verifier whose
+  clock runs behind the issuer's. Both siblings allow one (30 seconds and 0 respectively); this service
+  allows none, so a token is refused the instant it expires.
+- **Compose sets five variables nothing reads.** `JWT_SECRET`, `ENVIRONMENT`, `LOG_LEVEL`,
+  `OTEL_ENDPOINT` and `SERVICE_NAME` are in the service's `environment:` block
+  (`services/auth-service/docker-compose.yml`), and `config.Load()` reads none of them — `ENVIRONMENT`
+  is a sibling of the real `ENV`, which is the one that reaches the code. `JWT_SECRET` is the one worth
+  naming: a secret-shaped setting nothing consults is worse than no setting, because it reads like
+  something that is protecting the tokens.
+- **Dead code.** `AuthMiddleware.OptionalAuth` (`internal/middleware/auth.go:98-135`),
+  `TokenRepository.RevokeAllForUser` and `DeleteExpired`
+  (`internal/repository/token_repository.go:101-125`), `RateLimiter.APILimit`
+  (`internal/middleware/rate_limit.go:99-101`), and a `JWKSProvider` interface re-declared inside
+  `internal/handlers/jwks_handler.go:10-13` that shadows the one in `internal/interfaces`. None has a
+  caller. They are not tested either, which is why the coverage figure this branch aimed at has to
+  measure rather than assume.
+- **`make test` and bare `make test-go` are broken.** They iterate directories that do not exist in this
+  tree — the Makefile names `payment-service`, `anti-virus-service` and `services/model`, and root
+  `internal/` and `tools/`. Only `make test-go SERVICE=auth-service` works, which is why `README.md`
+  documents that form and nothing else.
+- **Internal error text is returned to clients on 500s.** `internal/handlers/auth_handler.go:98,169,206,272`
+  pass `err.Error()` into the body, and a repository or driver error carries the connection config — the
+  same reasoning that keeps the readiness body to one word applies here and has not been applied. The
+  readiness handler is the one place this branch fixed it.
+
+## Outside this service
+
+Findings that belong to another file, another service or a console, verified here and left alone.
+
+- **The Google console registration must move with `GOOGLE_REDIRECT_URL`.** The callback is now
+  `/v1/oauth/google/callback` on the service and `/api/auth/v1/oauth/google/callback` publicly, so the
+  console entry registered against the old path no longer matches. Until it is updated, Google bounces
+  the browser to a path this service does not serve — and nothing in this repository can detect that,
+  because the failure is on the provider's side of the redirect. The environment value and the console
+  entry have to change together.
+- **The edge cannot reach any service on a fresh `up`.** Root `docker-compose.yml` never attaches the
+  `caddy` service to the `smartdrive` network, so the edge lands on `smartdrive_default` while the
+  services sit on `smartdrive_smartdrive` and every proxied request answers 502 with `no such host`. One
+  line in that file fixes it, and it is outside this branch's scope. The consequence for this branch is
+  that the route rename was verified at the service level only: the end-to-end check through a running
+  Caddy is blocked, not skipped.
+- **event-service's README contradicts itself about who may create an event.** Its route table
+  (`README.md:55`) says any authenticated user, while its ownership rule (`:65`) and
+  `internal/handlers/events.go:103-105` say an administrator. That was a service with no way to answer the
+  question; now that the `role` claim exists it is that service's decision to settle, and what it needs
+  from here is only that the claim exists and is trustworthy.
+- **Duplicate work in flight.** This branch ports the `kid` header and the `/jwks` alias that also exist
+  on `pr-23-events` (commit `5ed46dd`). The content is identical, so a merge resolves trivially, but the
+  same change is being made in two places and one of them will collapse if that branch lands first.
+- **Cross-service coordination, already done.** The edge-prefix pattern was agreed with the peer session
+  working on event-service, so both services now follow *whatever `handle_path` strips must not reappear
+  inside the service*; and the `aud` claim this branch added broke the Python consumer until
+  `services/face-recognition/auth/jwks.py:349` was given the same `smartdrive` audience to require. The
+  second is the shape of every contract change here: a claim nobody reads is free, and a claim a
+  verifier is handed becomes required.

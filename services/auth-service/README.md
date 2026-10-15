@@ -1,0 +1,314 @@
+# auth-service
+
+Owns accounts, and the tokens that say who someone is. It is the only service that signs those tokens;
+every other service verifies them against the public key this one publishes, and none of them read this
+database.
+
+**The boundary.** This service owns the account row and the refresh-token row, and nothing else. An
+account is an email, an optional password hash, a verified flag, a role, and the Google identity it was
+created from; those rows are the source of truth for all of it. Events, photos, face matches and every
+other product object belong to the service that serves them, which keeps its own rows and keeps them
+private. What crosses between the two is the token — see [the token contract](#the-token-contract) —
+and never a shared table.
+
+**Password sign-in is the legacy path here, not the forward one.** The direction of travel is Google
+OAuth as the only way in, so the password flow (register → verify → sign in) is documented because it is
+what the service does today, not because it is where the product is going. Anything built on top of
+this service should assume the OAuth flow: that is the one whose shape survives.
+
+## How a sign-in becomes a token
+
+```
+browser                     auth-service                     Google
+   │                             │                              │
+   ├─ GET …/v1/oauth/google ────►│  set the oauth_state cookie  │
+   │◄──── 303 to Google ─────────┤  (CSRF, 5 minutes)           │
+   │                                                            │
+   ├────────────────────── consent ────────────────────────────►│
+   │◄─ 303 …/v1/oauth/google/callback?code=… ───────────────────┤
+   │                             │                              │
+   ├─ GET …/callback?code=… ────►│  exchange the code ─────────►│
+   │                             │◄─ profile {id,email,…} ──────┤
+   │                             │  sign the pair, hold it in   │
+   │                             │  Redis behind a single-use   │
+   │                             │  code bound to a cookie      │
+   │◄─ 303 frontend/auth/callback?code=… + binding cookie ──────┤
+   │                             │                              │
+   ├─ POST …/oauth/exchange ────►│  the code is read-and-deleted│
+   │  {code} + binding cookie    │  in one round trip, then the │
+   │◄─ {access_token, refresh_token, user} ─────────────────────┤
+   │                             │  binding is compared         │
+```
+
+**Tokens never ride in a URL.** A redirect that carried them would put them in browser history, in
+`Referer` headers and in every access log along the way, so the callback carries a single-use code
+instead and the frontend trades it for the pair. The code is worthless without the binding cookie it
+was issued with: that cookie is HttpOnly, so a page script cannot read it and a URL cannot leak it, and
+the exchange request must send credentials (`fetch(..., {credentials: "include"})`) or the cookie will
+not be there at all.
+
+**What happens next is a signature check, not a call back here.** A sibling service receives the access
+token, fetches the public key from `/.well-known/jwks.json` (or the `/jwks` alias), and verifies the
+signature itself. This service is not in the request path of any other service's requests, which is the
+entire point of issuing a token rather than running a session.
+
+**The password flow, for as long as it lasts.** `register` writes the account unverified and emails a
+6-digit code; `verify-otp` activates the account and returns the first token pair; `login` checks the
+hash and refuses an account that has not verified. A code lives 5 minutes, works once, and is refused
+after 3 wrong attempts — `resend-otp` issues a fresh one and resets that counter.
+
+**Still outstanding:** nothing runs the real binary end to end. The integration suite builds its own
+Fiber app and hand-rolls the `/me` check, so `main.go`'s wiring and the real `RequireAuth` are exercised
+nowhere; a smoke group that boots the compiled server, walks the flows over a real socket and verifies a
+token against the key the running service publishes does not exist yet.
+
+## Routes
+
+Paths are relative to the public prefix `/api/auth/v1`. The service serves this API under `/v1`, and
+Caddy publishes it under `/api/auth` with `handle_path`, which strips that prefix on the way through —
+so the same routes answer at `/v1/...` on the port itself, and whatever the edge strips never reappears
+inside the service. The root routes sit outside the versioned group and are published at
+`/api/auth/healthz`, `/api/auth/ready`, `/api/auth/health`, `/api/auth/jwks` and
+`/api/auth/.well-known/jwks.json`.
+
+Both `/v1` groups sit behind the same rate limiter — 10 requests a minute — and the limit is deliberately
+the same for signing in and for refreshing a token.
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| POST | `/register` | none | create a password account and email a 6-digit verification code |
+| POST | `/verify-otp` | none | activate the account and return the first token pair |
+| POST | `/resend-otp` | none | email a fresh code to an account that has not verified |
+| POST | `/login` | none | password sign-in for a verified account |
+| POST | `/refresh` | a refresh token in the body | mint a new pair and revoke the one presented |
+| POST | `/logout` | a refresh token in the body | revoke that refresh token |
+| GET | `/me` | a bearer access token | the caller's own profile, and nobody else's |
+| GET | `/oauth/google` | none | start Google sign-in: set the CSRF state cookie, redirect |
+| GET | `/oauth/google/callback` | none — Google redirects here | trade Google's code for a single-use code |
+| POST | `/oauth/exchange` | the binding cookie | trade that code for the token pair |
+| GET | `/healthz` | none | liveness: is the process serving at all (root route) |
+| GET | `/ready` | none | readiness: can this instance serve a request (root route) |
+| GET | `/health` | none | the readiness verdict, under the name existing clients poll (root route) |
+| GET | `/jwks` | none | the public signing key, which is what event-service fetches (root route) |
+| GET | `/.well-known/jwks.json` | none | the same document on the standard discovery path (root route) |
+
+### Errors
+
+Every handler-produced error is one shape: `{"error": "<code>", "message": "<sentence>"}`, where `error`
+is a stable name and `message` is for a human. The names in the table above's flows include
+`validation_error`, `invalid_otp`, `email_exists`, `invalid_code`, `unauthorized` and
+`rate_limit_exceeded`; a 429 also carries `Retry-After`, and both rate-limit headers are exposed to the
+browser.
+
+**One exception, and it is worth knowing about:** a failure with no handler behind it — an unmatched
+path, or anything the framework raises itself — is rendered by the app-level error handler as
+`{"error": "404", "message": "..."}`, with the status number in the code field instead of a name.
+Two vocabularies for one field is a wart; unifying them is outstanding.
+
+## Health and readiness
+
+Three routes, two verdicts, and one rule about what a body may say.
+
+| Route | Answers | Checks |
+|---|---|---|
+| `/healthz` | `200`, always | nothing |
+| `/ready` | `200`, or `503` when a dependency cannot be used | Postgres and Redis, 2 seconds each |
+| `/health` | the readiness verdict, from the same handler | the readiness checks, again |
+
+**Liveness checks nothing, on purpose.** A liveness probe that fails when a dependency is briefly
+unreachable restarts every replica of a service that was working — it turns one dependency's bad minute
+into an outage of this one. Whether this instance can serve a request is a different question, and it is
+`/ready`'s.
+
+**The readiness body names no dependency.** `{"status":"ok"}` or `{"status":"unavailable"}`, and nothing
+else. These routes are unauthenticated, so a body listing Postgres and Redis would tell an anonymous
+caller which stores this service keeps and where they are. The failure is logged for the operator
+instead — by dependency name and by error *type*, never the error's text, because a driver's message is
+built from the connection config and carries hosts, users and sometimes the password.
+
+**`/health` is an alias of readiness, not a third verdict.** It is wired to the same handler as `/ready`,
+so the two can never disagree; it exists because clients already poll that name. Both set
+`Cache-Control: no-store`, so a proxy cannot cache a `200` that stopped being true a second later.
+
+## Local development
+
+```bash
+# from services/auth-service — this first step is not optional
+cp .env.example .env
+```
+
+**That copy is required, not a convenience.** The compose file declares `env_file: .env`
+unconditionally, so without the file `docker compose` refuses to do anything at all — it fails before it
+builds anything, with `env file … not found`, rather than with a message about a missing setting.
+
+Signing keys are the next step, because the service exits at startup without them:
+
+```bash
+# from services/auth-service — a PKCS#8 private key and its SPKI public half
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out keys/private.pem
+openssl rsa -in keys/private.pem -pubout -out keys/public.pem
+```
+
+Then bring the stack up:
+
+```bash
+# from the repository root — postgres, redis and this service
+docker compose -p smartdrive -f services/auth-service/docker-compose.yml up -d
+```
+
+The service answers on `http://localhost:8081`, and the two quick checks are
+`curl localhost:8081/healthz` and `curl localhost:8081/ready`. `make up` chains every compose file in the
+repository instead, for when you want the whole stack rather than this one.
+
+**The Google flow is not exercised locally by default**, because it needs a real client pair and a
+callback registered in the Google console that matches `GOOGLE_REDIRECT_URL` character for character.
+The password flow needs no Google account, but the code normally arrives by email — with the placeholder
+SMTP settings from `.env.example` it does not arrive at all, while the code the email would have carried
+sits in Redis:
+
+```bash
+# from the repository root — the address is the key's suffix
+docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
+  exec redis redis-cli GET otp:you@example.com
+```
+
+**Still outstanding: the edge cannot be exercised end to end.** Caddy's `/api/auth/*` route strips the
+prefix and the service serves exactly what remains, but on a fresh `up` the edge reaches no service at
+all — the root `docker-compose.yml` never attaches `caddy` to the `smartdrive` network, so every proxied
+request is a 502 with `no such host`. The rename is verified at the service level; the edge check is
+blocked, and `ROADMAP.md` records it under what is outside this service.
+
+## Signing keys
+
+**Two files, two formats, and the parsers are the reason.** The private key is read with
+`x509.ParsePKCS8PrivateKey` and the public one with `x509.ParsePKIXPublicKey`, so the private file must
+be PKCS#8 (`-----BEGIN PRIVATE KEY-----`) and the public one SPKI (`-----BEGIN PUBLIC KEY-----`). The two
+openssl commands above produce exactly that pair. `openssl genrsa` produces the older PKCS#1 header
+instead, which the private-key parser will not read — the service fails at startup rather than at the
+first sign-in, but the message is about a parse.
+
+**Where the paths point is a container fact, not a host one.** `JWT_PRIVATE_KEY_PATH` defaults to
+`./keys/private.pem` and the final image's `WORKDIR` is `/`, so inside the container that resolves to
+`/keys/private.pem` — which is what the compose mount `./keys:/keys:ro` is for. The mount is read-only
+because nothing in the service writes a key; it reads both at startup and never again.
+
+**The key is published, and every token names the key that signed it.** The JWKS carries the public half
+and the header of every issued token carries `kid`, the first 8 bytes of SHA-256 over the DER SPKI key,
+base64url-encoded. Both values are computed from the same key, so they match by construction, and a
+verifier selects the key by id rather than by trying every key in the document. There is no algorithm
+confusion to have: verification pins `alg` to RS256.
+
+**Rotation is a replacement, and it signs everyone out.** The JWKS document carries exactly one key —
+there is no older key published beside a new one, and therefore no overlap window — so replacing the
+pair and restarting invalidates every token in circulation at once, refresh tokens included, and every
+user signs in again. The new `kid` follows from the new key with no configuration at all: change the
+files, not a setting.
+
+The key pair under `tests/fixtures/rsa/` is committed on purpose and belongs to the tests. A running
+service must never be pointed at it.
+
+## The token contract
+
+Both token types are RS256 JWTs. An access token is what a sibling service authorizes with; a refresh
+token is only ever presented back to this service's `/refresh` and `/logout`.
+
+| Claim | Access token | Refresh token | Notes |
+|---|---|---|---|
+| `sub` | the account UUID | the account UUID | the id event-service reads as the user id — it stays, because tokens already in the wild carry it |
+| `user_id` | the same UUID | the same UUID | the same value under the name a consumer that does not want to know about `sub` reads instead |
+| `iss` | configured issuer | configured issuer | `JWT_ISSUER`, `auth-service` unless configured |
+| `aud` | configured audience | configured audience | `JWT_AUDIENCE`, `smartdrive` unless configured |
+| `iat`, `exp` | issuance and expiry | issuance and expiry | 15 minutes and 168 hours by default |
+| `jti` | a fresh UUID | a fresh UUID | unique per token; this is not a revocation list |
+| `role` | `user` or `admin` | **absent** | authorization only — [`ROADMAP.md`](ROADMAP.md) specifies the semantics |
+| `email`, `email_verified` | the account's | empty | the refresh generator fills neither, so a verifier must not read them there |
+| `type` | **absent** | `refresh` | load-bearing: this service refuses a refresh token where an access token is expected |
+
+The header of both carries `alg: RS256` and the `kid` described above. `role` is absent from refresh
+tokens deliberately — a refresh token is not used for authorization, and a claim nobody reads is a claim
+that will one day be read by mistake.
+
+**What a verifier must require.** These are the rules this service holds itself to, and a consumer that
+wants the same guarantee has to state them too:
+
+- **Pin the algorithm to RS256.** A verifier that accepts whatever `alg` the token names has handed the
+  decision to the token.
+- **Require `exp`, and require `sub`.** `exp` is checked by this service's parser and present on every
+  token; the library has no "subject must be present" option, so this service checks `sub` by hand and so
+  must a consumer.
+- **Check `iss` and `aud` against the values the deployment configured.** They are what makes a token
+  minted in another environment — a staging issuer, a sibling product's audience — unusable here, and
+  they are only checked when the verifier is given something to check them against.
+- **Select the signing key by `kid`.** Fetch the JWKS, find the key whose `kid` equals the token header's,
+  verify with that one. Falling back to "the only cached key" works exactly until the first rotation.
+- **Treat anything that is not exactly `"admin"` as an ordinary user.** A missing claim, an unknown value,
+  a token issued before the claim existed: failing closed costs an administrator one refusal, and failing
+  open costs the platform its only authorization boundary.
+
+**Still outstanding:** there is no clock-skew leeway. A token is refused the instant its `exp` passes, so
+a verifier whose clock is a couple of seconds behind the issuer refuses tokens the issuer still considers
+live. The siblings allow 30 seconds; this service allows none.
+
+### Upgrade note: tokens issued before this deploy are refused
+
+**The validator was tightened to require `iss` and `aud`, and neither token type carried them before.**
+Both are rejected on deploy, and the two consequences are different sizes:
+
+- **Access tokens** issued before the deploy stop working immediately. This one is self-healing: the
+  window is bounded by `ACCESS_TOKEN_EXPIRY` — 15 minutes by default — because the client refreshes and
+  gets a token that satisfies the new rules.
+- **Refresh tokens** issued before the deploy are refused as well, and this is the one that matters
+  operationally: `POST /v1/refresh` answers **401** for them, so **every signed-in user is forced to
+  authenticate again**. Someone holding only an old refresh token cannot recover by any means short of
+  signing in, and the window is bounded by `REFRESH_TOKEN_EXPIRY` — 168 hours by default.
+
+**It was accepted because the alternative is a validator that pins nothing.** Not requiring the issuer
+and the audience is exactly the state issue #52 asked this service to leave; a token that does not say
+who minted it and who it is for is a token any other party's key can satisfy. The cost is one forced
+sign-in per user, once.
+
+## Configuration
+
+Every setting is in `.env.example`, with the reasoning for the non-obvious ones and the six that
+`validate()` requires — `DATABASE_URL`, `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`, `GOOGLE_CLIENT_ID`
+and `GOOGLE_CLIENT_SECRET`. The service refuses to start without those, and names the missing one.
+Placeholders are enough for it to boot and serve; a real OAuth round trip needs real Google credentials,
+and registration needs a relay that will actually deliver.
+
+**An empty value means the default, not "no check".** `getEnv()` treats a set-but-empty variable as
+unset and substitutes the default, so `JWT_AUDIENCE=` does not disable the audience check — it sets the
+audience to `smartdrive` and enforces it. An operator who writes that line believing the check is off
+would be wrong about what their own service enforces, which is a bad thing to be wrong about.
+
+**Compose's own `environment:` block outranks `.env`** for the settings it names — `PORT`,
+`DATABASE_URL`, `REDIS_URL` — and it also sets a `JWT_SECRET` that nothing in this service reads. Those
+values live in `docker-compose.yml`; editing them in `.env` changes nothing.
+
+## Tests
+
+```bash
+# from the repository root — postgres, redis and the whole suite, as CI runs it
+docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
+  --profile test run --rm --build auth-test
+```
+
+That is the invocation in `.github/workflows/ci.yml`, and it is the one to copy: the compose service
+passes `DATABASE_URL` and `REDIS_URL` to the container itself, so nothing has to be set up on the host.
+The integration half needs both — it talks to a real Postgres and a real Redis, resets them between
+tests, and owns a separate `smartdrive_test` database so a run cannot write the development one. Redis
+goes to logical database 1 for the same reason: `FLUSHDB` must not reach the development keys in db 0.
+
+```bash
+# from the repository root — the same command on the host
+make test-go SERVICE=auth-service
+```
+
+Without a `SERVICE` the target walks every service and two directories that no longer exist, so pass
+one. On the host nothing supplies the two variables the integration package needs, and it **fails rather
+than skips** when they are unset — export a pair that can reach a Postgres and a Redis, or add `-short`
+to run the unit half alone.
+
+Stdlib `testing` for the assertions, with `testify` mocks of the `internal/interfaces` contracts for the
+unit half; the handlers are driven through `httptest` on a Fiber app. The integration half wires the
+same layers against the real stores, which is what proves the repository queries rather than the mocks
+that stand in for them.
