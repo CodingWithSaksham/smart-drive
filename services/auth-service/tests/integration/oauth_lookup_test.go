@@ -2,11 +2,12 @@
 //
 // FindByOAuth is the first call GoogleOAuthLogin makes and the only place in the
 // repository layer that names a column by hand. The names it used were
-// oauth_provider and oauth_id; the schema AutoMigrate builds derives
+// oauth_provider and oauth_id; the schema AutoMigrate built back then derived
 // o_auth_provider and o_auth_id from User.OAuthProvider and User.OAuthID, so the
 // lookup failed with SQLSTATE 42703 on any database this service migrates for
 // itself — new Google accounts were never created and existing ones could not
-// sign in.
+// sign in. models.User pins both names with `column:` tags now, so the schema
+// and the lookup agree by construction, and this test is what holds them there.
 //
 // It is asserted against the schema rather than against the string: the test
 // creates the row through GORM, reads it back through the repository, and so
