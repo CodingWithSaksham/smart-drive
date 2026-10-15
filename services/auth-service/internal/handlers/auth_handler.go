@@ -82,7 +82,7 @@ Body: {"email":"user@example.com","password":"password123"}
 Returns:
 
 	200: {"message":"OTP sent to email. Please verify within 5 minutes."}
-	400: Invalid/malformed request body.
+	400: Invalid/malformed request body, or an email/password the service refuses.
 	409: Email already registered.
 	500: Unexpected server error.
 */
@@ -93,6 +93,12 @@ func (h *AuthHandler) Register(c fiber.Ctx) error {
 	}
 
 	if err := h.authService.Register(c.Context(), req.Email, req.Password); err != nil {
+		// The service refuses a malformed email, or a password outside the
+		// length bcrypt will accept. That is the caller's mistake, not this
+		// service failing, so it is the one error that answers 400 here.
+		if utils.IsInvalidInput(err) {
+			return utils.ValidationError(c, err.Error())
+		}
 		if err.Error() == "email already registered" {
 			return utils.ErrorResponse(c, fiber.StatusConflict, "email_exists", err.Error())
 		}
@@ -185,7 +191,7 @@ Body: {"email":"user@example.com","password":"password123"}
 Returns:
 
 	200: AuthResponse with access + refresh tokens.
-	400: Malformed request body.
+	400: Malformed request body, or an email/password the service refuses.
 	401: Wrong credentials.
 	403: Account exists but email is not yet verified.
 	500: Unexpected server error.
@@ -198,6 +204,11 @@ func (h *AuthHandler) Login(c fiber.Ctx) error {
 
 	authResp, err := h.authService.Login(c.Context(), req.Email, req.Password)
 	if err != nil {
+		// Malformed input is refused before the lookup, so this cannot be a
+		// hint about which accounts exist — only that the request was wrong.
+		if utils.IsInvalidInput(err) {
+			return utils.ValidationError(c, err.Error())
+		}
 		switch err.Error() {
 		case "invalid email or password":
 			return utils.UnauthorizedError(c, "Invalid email or password")

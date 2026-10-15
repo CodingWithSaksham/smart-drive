@@ -17,6 +17,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/google/uuid"
@@ -243,6 +244,23 @@ func TestRegisterHandler(t *testing.T) {
 		svc.On("Register", mock.Anything, mock.Anything).Return(errors.New("db timeout"))
 		resp := do(t, mk(svc), postJSON(t, "/register", validBody))
 		assertStatus(t, http.StatusInternalServerError, resp.StatusCode)
+	})
+
+	t.Run("service refuses the input — 400 validation_error", func(t *testing.T) {
+		t.Parallel()
+		svc := new(MockAuthService)
+		svc.On("Register", mock.Anything, mock.Anything).
+			Return(utils.InvalidInputError("password must be at most 72 bytes long"))
+		resp := do(t, mk(svc), postJSON(t, "/register", validBody))
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
+		var body map[string]string
+		readBody(t, resp, &body)
+		if body["error"] != "validation_error" {
+			t.Errorf("want validation_error, got %q", body["error"])
+		}
+		if body["message"] != "password must be at most 72 bytes long" {
+			t.Errorf("message = %q, want the validator's own text", body["message"])
+		}
 	})
 
 	t.Run("malformed JSON — 400", func(t *testing.T) {
@@ -607,6 +625,23 @@ func TestLoginHandler(t *testing.T) {
 		b := rawBody(t, resp)
 		if strings.Contains(strings.ToLower(string(b)), "not found") {
 			t.Errorf("must not leak user existence: %s", b)
+		}
+	})
+
+	t.Run("service refuses the input — 400 validation_error", func(t *testing.T) {
+		t.Parallel()
+		svc := new(MockAuthService)
+		svc.On("Login", mock.Anything, mock.Anything).
+			Return((*models.AuthResponse)(nil), utils.InvalidInputError("password must be at most 72 bytes long"))
+		cache := new(MockUserCache)
+		cache.Test(t)
+
+		resp := do(t, mk(svc, cache), postJSON(t, "/login", validBody))
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
+		var body map[string]string
+		readBody(t, resp, &body)
+		if body["error"] != "validation_error" {
+			t.Errorf("want validation_error, got %q", body["error"])
 		}
 	})
 

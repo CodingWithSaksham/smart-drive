@@ -1,6 +1,7 @@
 package unit_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
@@ -121,6 +122,30 @@ func TestValidatePassword(t *testing.T) {
 			password: "",
 			wantErr:  true,
 		},
+		// bcrypt hashes at most 72 bytes, and errors rather than truncating
+		// above that. The limit is 72 bytes, not 72 characters, so these three
+		// rows pin both the boundary and the unit: a rune count accepts the
+		// 75-byte row and rejects the 72-byte one, which is backwards.
+		{
+			name:     "valid password - exactly 72 bytes",
+			password: strings.Repeat("a", 72),
+			wantErr:  false,
+		},
+		{
+			name:     "invalid password - 73 bytes",
+			password: strings.Repeat("a", 73),
+			wantErr:  true,
+		},
+		{
+			name:     "valid password - 24 three-byte characters (72 bytes)",
+			password: strings.Repeat("€", 24),
+			wantErr:  false,
+		},
+		{
+			name:     "invalid password - 25 three-byte characters (75 bytes)",
+			password: strings.Repeat("€", 25),
+			wantErr:  true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -225,6 +250,13 @@ func TestValidationErrorMessages(t *testing.T) {
 			name:            "short password",
 			validationFunc:  func() error { return utils.ValidatePassword("short") },
 			expectedMessage: "password must be at least 8 characters long",
+		},
+		{
+			// The message says bytes because that is what the limit is: a
+			// 25-character password of three-byte runes is over it.
+			name:            "oversized password",
+			validationFunc:  func() error { return utils.ValidatePassword(strings.Repeat("a", 73)) },
+			expectedMessage: "password must be at most 72 bytes long",
 		},
 		{
 			name:            "empty OTP",

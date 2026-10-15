@@ -393,7 +393,7 @@ func TestRegister(t *testing.T) {
 		resp := post(t, env, "/v1/register", map[string]string{
 			"email": "not-an-email", "password": "securepass1",
 		})
-		mustBe(t, http.StatusInternalServerError, resp.StatusCode) // service returns err, handler → 500
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
 	})
 
 	t.Run("password too short — 400 from real validator", func(t *testing.T) {
@@ -401,7 +401,40 @@ func TestRegister(t *testing.T) {
 		resp := post(t, env, "/v1/register", map[string]string{
 			"email": "short@example.com", "password": "abc",
 		})
-		mustBe(t, http.StatusInternalServerError, resp.StatusCode)
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
+	})
+
+	// bcrypt refuses anything over 72 bytes, so before the validator capped it
+	// the only thing standing between this request and a 500 was the hash
+	// function's own error. The row asserts the refusal happens before the
+	// write, which a 500 from the hasher would also have produced — the tell is
+	// that nothing is left in Postgres.
+	t.Run("password over bcrypt's 72-byte limit — 400 and no user written", func(t *testing.T) {
+		t.Parallel()
+		const email = "toolong@example.com"
+		resp := post(t, env, "/v1/register", map[string]string{
+			"email": email, "password": strings.Repeat("a", 73),
+		})
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
+
+		var count int64
+		if err := env.db.Model(&models.User{}).Where("email = ?", email).Count(&count).Error; err != nil {
+			t.Fatalf("count user: %v", err)
+		}
+		if count != 0 {
+			t.Errorf("a refused registration left %d user row(s) behind", count)
+		}
+	})
+
+	// The limit is 72 bytes, not 72 characters: 25 three-byte runes are 75
+	// bytes. A rune-counting cap passes this request through to bcrypt, which
+	// counts bytes and answers 500.
+	t.Run("password of 25 three-byte characters (75 bytes) — 400", func(t *testing.T) {
+		t.Parallel()
+		resp := post(t, env, "/v1/register", map[string]string{
+			"email": "multibyte@example.com", "password": strings.Repeat("€", 25),
+		})
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
 	})
 
 	t.Run("user record written to real Postgres", func(t *testing.T) {
@@ -671,6 +704,25 @@ func TestLogin(t *testing.T) {
 			"email": "noone@example.com", "password": password,
 		})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
+	// The account exists and is verified, so the refusal cannot be the
+	// credentials: the password is malformed, and the answer has to say so
+	// rather than dress it up as a wrong password (401) or a service fault
+	// (500). bcrypt only refuses the length when hashing, so before the
+	// validator carried the cap this request reached the comparison path.
+	t.Run("password over bcrypt's 72-byte limit — 400 validation_error", func(t *testing.T) {
+		t.Parallel()
+		resp := post(t, env, "/v1/login", map[string]string{
+			"email": email, "password": strings.Repeat("a", 73),
+		})
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
+
+		var body map[string]string
+		decodeJSON(t, resp, &body)
+		if body["error"] != "validation_error" {
+			t.Errorf("want validation_error, got %q (message %q)", body["error"], body["message"])
+		}
 	})
 
 	t.Run("login before email verification — 403", func(t *testing.T) {
