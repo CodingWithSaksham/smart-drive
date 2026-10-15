@@ -307,6 +307,17 @@ one. Read the address off the running container:
 docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' smartdrive-caddy-1
 ```
 
+**That address is read once, at startup, and has to survive a restart of Caddy.** Compose hands out an
+address from the network's subnet when it creates a container, so a `docker compose up` that recreates
+the proxy can hand it a different one — and the entry then matches nothing. Give the proxy a pinned
+address on the shared network, or re-read the address and restart this service after any recreation;
+what must not happen is the entry being set once from the running container and treated as settled.
+
+The failure is the safe one, and it is worth knowing which: a stale entry is an empty trust list, so
+callers go back to sharing the proxy's bucket. It never starts believing an address that is not in the
+list, so a pin that drifts into another container's address is the one case worth avoiding — which is
+another reason not to write a range.
+
 **Empty means trust nobody, and that is the default.** Nothing fails open: an environment that upgrades
 without setting it keeps the behaviour it already had — every caller sharing one bucket — and none of
 them can talk their way out of it, because a header from an untrusted address is discarded rather than
