@@ -98,14 +98,22 @@ var publishedMethods = map[string]bool{
 	fiber.MethodOptions: true,
 }
 
-// readmeRoutes reads the published route table out of README.md.
+// readmeRow is one row of the published route table: the method, the path, and
+// the column naming who may call it.
+type readmeRow struct {
+	method string
+	path   string
+	who    string
+}
+
+// readmeRows reads the published route table out of README.md.
 //
 // A row is recognised by its shape — a backticked path in the second column —
 // which is what takes the header, the separator and the document's other table
 // past without matching. The rest is left to the comparison: a row whose path
 // stops being backticked is not silently ignored but counted wrong, which is the
 // loud failure.
-func readmeRoutes(t *testing.T) []string {
+func readmeRows(t *testing.T) []readmeRow {
 	t.Helper()
 
 	// The test's working directory is the package's, so this is the service's
@@ -115,7 +123,7 @@ func readmeRoutes(t *testing.T) []string {
 		t.Fatalf("read the route table out of README.md: %v", err)
 	}
 
-	var routes []string
+	var rows []readmeRow
 	for number, line := range strings.Split(string(document), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "|") {
@@ -136,11 +144,51 @@ func readmeRoutes(t *testing.T) []string {
 			t.Fatalf("README.md line %d: %q is not a method this table publishes: %s", number+1, method, line)
 		}
 
-		routes = append(routes, method+" "+routePath(strings.Trim(path, "`")))
+		who := ""
+		if len(cells) > 2 {
+			who = strings.TrimSpace(cells[2])
+		}
+		rows = append(rows, readmeRow{
+			method: method,
+			path:   routePath(strings.Trim(path, "`")),
+			who:    who,
+		})
 	}
 
-	if len(routes) == 0 {
+	if len(rows) == 0 {
 		t.Fatal("README.md documents no routes at all — the table this test reads has changed shape")
+	}
+	return rows
+}
+
+// readmeRoutes is every published route, as "METHOD path".
+func readmeRoutes(t *testing.T) []string {
+	t.Helper()
+
+	rows := readmeRows(t)
+	routes := make([]string, 0, len(rows))
+	for _, row := range rows {
+		routes = append(routes, row.method+" "+row.path)
+	}
+	return routes
+}
+
+// readmeAdminRoutes is the published routes whose Who column names an
+// administrator, as "METHOD path".
+//
+// The Who column is prose for a reader, and this reads the one word in it that
+// carries a rule. A row that describes its caller some other way — "the owner",
+// say — matches nothing and is silently not asserted, so a route added to the
+// table in words this does not recognise is a route the guard test below does
+// not cover. That is the failure mode to keep in mind when the wording changes.
+func readmeAdminRoutes(t *testing.T) []string {
+	t.Helper()
+
+	var routes []string
+	for _, row := range readmeRows(t) {
+		if strings.Contains(row.who, "admin") {
+			routes = append(routes, row.method+" "+row.path)
+		}
 	}
 	return routes
 }
@@ -203,20 +251,6 @@ func sendAs(t *testing.T, router *fiber.App, method, path, token string) *http.R
 	return resp
 }
 
-// TestTheAdminRoutesAdmitOnlyAdministrators pins which routes are administrators'
-// alone, by asking them rather than by reading the route table back.
-//
-// A list of the routes that ought to carry the gate, compared against a list of
-// the routes that do, can only ever agree with itself — and the mistake worth
-// catching is a route added to that list in one place and not the other. So this
-// sends the request a real ordinary user's token authorizes: the token
-// testutil.AccessToken mints carries no role, which is exactly what auth-service
-// issues for every account that is not an administrator, and the gate has to
-// refuse it.
-//
-// The reads are the other half. Gating one by accident would look like
-// tightening, and would instead lock every ordinary user out of the product —
-// their whole part in it is reading.
 // anyEvent is any well-formed event id.
 //
 // The gate runs before the path is read, so the value only has to be shaped like
@@ -224,40 +258,68 @@ func sendAs(t *testing.T, router *fiber.App, method, path, token string) *http.R
 // behind them.
 const anyEvent = "8b1d0f3a-2c4e-4a6b-9d7f-1e2a3b4c5d6e"
 
+// openReads are the routes that must NOT be gated.
+//
+// Listed here rather than derived, because that direction has no table to derive
+// from: a route being open is the absence of a mark, and absence is exactly what
+// a stale table also looks like. Gating one of these by accident would look like
+// tightening and would instead lock every ordinary user out of the product,
+// whose whole part in it is reading.
+var openReads = []string{
+	http.MethodGet + " /v1/",
+	http.MethodGet + " /v1/" + anyEvent,
+	http.MethodGet + " /v1/" + anyEvent + "/photos",
+}
+
+// TestTheAdminRoutesAdmitOnlyAdministrators pins which routes are administrators'
+// alone, by asking them rather than by reading the route table back.
+//
+// The set comes from README.md's Who column, not from a list here, and that is
+// the whole design. A list of the routes that ought to carry the gate, compared
+// against a list of the routes that do, can only ever agree with itself; what it
+// cannot catch is a route added to neither. Deriving it from the published table
+// means a route cannot be documented as an administrator's and left open —
+// writing the README row is what makes this fail.
+//
+// It matters more here than it would in most services. This change removed the
+// ownership checks the service used to hold, so the route table is now the only
+// thing enforcing anything: a write route registered without RequireAdmin is a
+// total bypass, not a defence-in-depth miss.
+//
+// The request carries a real ordinary user's token — the one testutil.AccessToken
+// mints has no role, which is exactly what auth-service issues for every account
+// that is not an administrator — and the gate has to refuse it.
 func TestTheAdminRoutesAdmitOnlyAdministrators(t *testing.T) {
 	router := testutil.Router(t)
 	ordinary := testutil.AccessToken(t, smokeUser.String())
 
-	tests := []struct {
-		method string
-		path   string
-		// admin is whether the route is meant to be administrators' alone.
-		admin bool
-	}{
-		{http.MethodPost, "/v1/", true},
-		{http.MethodDelete, "/v1/" + anyEvent, true},
-		{http.MethodPost, "/v1/" + anyEvent + "/uploads", true},
-		// A GET that is nonetheless an administrator's: it reports what changed
-		// during an upload, and only an administrator uploads.
-		{http.MethodGet, "/v1/" + anyEvent + "/photos/stale", true},
-		{http.MethodPost, "/v1/" + anyEvent + "/photos/" + anyEvent + "/complete", true},
-
-		{http.MethodGet, "/v1/", false},
-		{http.MethodGet, "/v1/" + anyEvent, false},
-		{http.MethodGet, "/v1/" + anyEvent + "/photos", false},
+	admin := readmeAdminRoutes(t)
+	// A parse that found nothing would make every assertion below vacuous, which
+	// is the one way this test can pass while checking nothing.
+	if len(admin) == 0 {
+		t.Fatal("README.md marks no route as an administrator's — the Who column has changed shape, and this test is now checking nothing")
 	}
 
-	for _, test := range tests {
-		t.Run(test.method+" "+test.path, func(t *testing.T) {
-			resp := sendAs(t, router, test.method, test.path, ordinary)
+	for _, route := range admin {
+		t.Run(route, func(t *testing.T) {
+			method, path, _ := strings.Cut(route, " ")
 
-			if test.admin && resp.StatusCode != fiber.StatusForbidden {
-				t.Errorf("%s %s as an ordinary user = %d, want %d: the route is not behind RequireAdmin",
-					test.method, test.path, resp.StatusCode, fiber.StatusForbidden)
+			resp := sendAs(t, router, method, path, ordinary)
+			if resp.StatusCode != fiber.StatusForbidden {
+				t.Errorf("%s as an ordinary user = %d, want %d: README.md documents it as an administrator's and the router does not require one",
+					route, resp.StatusCode, fiber.StatusForbidden)
 			}
-			if !test.admin && resp.StatusCode == fiber.StatusForbidden {
-				t.Errorf("%s %s as an ordinary user = %d: a read is behind RequireAdmin, so no ordinary user can reach it",
-					test.method, test.path, resp.StatusCode)
+		})
+	}
+
+	for _, route := range openReads {
+		t.Run(route, func(t *testing.T) {
+			method, path, _ := strings.Cut(route, " ")
+
+			resp := sendAs(t, router, method, path, ordinary)
+			if resp.StatusCode == fiber.StatusForbidden {
+				t.Errorf("%s as an ordinary user = %d: a read is behind RequireAdmin, so no ordinary user can reach it",
+					route, resp.StatusCode)
 			}
 		})
 	}

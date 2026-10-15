@@ -37,8 +37,11 @@ var (
 // EventHandler is the HTTP surface of the event service.
 //
 // It holds no rules of its own: it binds a request, calls the service, and turns
-// the service's sentinel errors into responses. Everything a caller can learn
-// about ownership, formats and limits is decided in the service.
+// the service's sentinel errors into responses. What a response may contain —
+// formats, limits, and how much of an event a caller is shown — is decided in
+// the service, and who may reach the route at all is decided in the route table.
+// Nothing here repeats either, and a handler that grew a rule would be a second
+// place for it to be wrong.
 type EventHandler struct{ events *service.EventService }
 
 func NewEventHandler(events *service.EventService) *EventHandler {
@@ -71,8 +74,13 @@ type requestedUpload struct {
 // eventListResponse is the body of GET /.
 type eventListResponse struct {
 	Events []models.Event `json:"events"`
-	// Total is how many events exist, not how many this page carries, so a
-	// client can tell whether there is another page without over-fetching one.
+	// Total is how many events this caller may see. Not how many this page
+	// carries — so a client can tell whether another page exists without
+	// over-fetching one — and deliberately not the size of the catalogue either,
+	// because for an ordinary user that number counts events they cannot open.
+	// It is the total of the same listing the page came from, narrowed by the
+	// same rule: the catalogue for an administrator, the events they appear in
+	// for anyone else.
 	Total int64 `json:"total"`
 }
 
@@ -348,16 +356,6 @@ func afterQuery(c fiber.Ctx) (uuid.UUID, error) {
 	return id, nil
 }
 
-// callerID reads the user the JWT middleware identified.
-//
-// A missing or unparseable id is an error, never a zero UUID: a zero owner id
-// would create an event nobody owns, which nobody — including the admin who
-// asked for it — could then add to or delete.
-//
-// Every route calls this, including the ones that only read. "Any authenticated
-// user may view an event" is a requirement, and this is where it is enforced —
-// a read route that skipped the check would answer 200 to a request whose
-// middleware never ran, which is the difference between signed-in and public.
 // callerFrom reads everything the reads are scoped by: the user the JWT
 // middleware identified, and the role it decided.
 //
@@ -384,6 +382,17 @@ func callerFrom(c fiber.Ctx) (service.Caller, error) {
 	return service.Caller{ID: id, Admin: admin}, nil
 }
 
+// callerID reads the user the JWT middleware identified.
+//
+// A missing or unparseable id is an error, never a zero UUID: a zero owner id
+// would create an event nobody owns, which nobody — including the admin who
+// asked for it — could then add to or delete.
+//
+// It decides nothing on its own. Which routes are reachable by whom is settled
+// in the route table, and the reads are scoped by callerFrom above; a handler
+// reaching for this expecting a rule would find none. That is also why the
+// writes that no longer need a caller do not call it — Delete, the upload
+// requests and the confirmation take only the ids they act on.
 func callerID(c fiber.Ctx) (uuid.UUID, error) {
 	value, ok := c.Locals("user_id").(string)
 	if !ok || value == "" {

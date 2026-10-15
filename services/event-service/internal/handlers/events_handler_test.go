@@ -904,9 +904,9 @@ func TestListPhotos(t *testing.T) {
 		// rows the same filter would page through.
 		wantCount int64
 	}{
-		{name: "mine=true narrows the listing to the caller", target: "?mine=true", wantFilter: true, wantCount: 2},
-		{name: "an absent mine lists the whole event", target: "", wantFilter: false, wantCount: 7},
-		{name: "mine=false lists the whole event", target: "?mine=false", wantFilter: false, wantCount: 7},
+		{name: "mine=true narrows an administrator to their own", target: "?mine=true", wantFilter: true, wantCount: 2},
+		{name: "an administrator's absent mine lists the whole event", target: "", wantFilter: false, wantCount: 7},
+		{name: "an administrator's mine=false lists the whole event", target: "?mine=false", wantFilter: false, wantCount: 7},
 	}
 
 	for _, test := range tests {
@@ -1470,13 +1470,21 @@ func TestGetEvent(t *testing.T) {
 		wantCode   string
 	}{
 		{
-			name:       "an event any authenticated caller may read",
+			// The owner is not the caller and it is still readable, because this
+			// is the administrator's app — the fixture's default — for whom
+			// nothing is narrowed. It is not a statement that any signed-in
+			// caller sees any event: an ordinary user sees only the ones holding
+			// a photo their face was matched in, and those cases use
+			// newUserEventsFixture.
+			name:       "an administrator reads an event they do not own",
 			event:      &models.Event{ID: eventID, OwnerID: strangerID, Name: "Convocation", PhotoCount: 7},
 			wantStatus: fiber.StatusOK,
 		},
 		{
-			// The owner is not the caller, and it is still readable: an event is
-			// viewable by anyone signed in, and only its owner may change it.
+			// The same answer the repository gives an event the caller may not
+			// see, because the visibility filter is part of the lookup rather
+			// than a check after it: "no such row" and "not one you appear in"
+			// are one result, and a client cannot tell them apart.
 			name:       "a missing event",
 			wantStatus: fiber.StatusNotFound,
 			wantCode:   "event_not_found",

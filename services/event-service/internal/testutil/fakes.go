@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
@@ -178,6 +179,12 @@ type FakeEvents struct {
 	LastFindVisibleTo  *uuid.UUID
 	LastListVisibleTo  *uuid.UUID
 	LastCountVisibleTo *uuid.UUID
+
+	// ExistsCalls counts the cheap existence probes, so a test can pin that a
+	// path asking only "is this event there?" asked that rather than reading the
+	// row — which, against the real repository, aggregates every photo the event
+	// holds before answering.
+	ExistsCalls int
 }
 
 func (f *FakeEvents) Create(_ context.Context, event *models.Event) error {
@@ -195,6 +202,17 @@ func (f *FakeEvents) FindByID(_ context.Context, _ uuid.UUID, visibleTo *uuid.UU
 	}
 	event := *f.Event
 	return &event, nil
+}
+
+// Exists answers the same question FindByID answers by succeeding: this fake
+// holds one event, so "is it there" and "does FindByID return it" are the same
+// fact, and a test that sets Event has set both.
+func (f *FakeEvents) Exists(_ context.Context, _ uuid.UUID) (bool, error) {
+	f.ExistsCalls++
+	if f.FindErr != nil {
+		return false, f.FindErr
+	}
+	return f.Event != nil, nil
 }
 
 func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
@@ -284,6 +302,17 @@ type FakePhotos struct {
 	StaleStatuses    []models.PhotoStatus
 	StaleCutoff      time.Time
 	StaleHadDeadline bool
+	// StaleCalls counts the sweeps that asked, which is the only trace a pass
+	// that starts on a cancelled context leaves. It lists, fails its own
+	// per-photo ctx check before the first photo, and queues nothing — so what a
+	// test can observe about a pass it should not have started is that this
+	// query ran at all.
+	//
+	// Atomic because the sweeper writes it on its own goroutine and the test that
+	// reads it is on another. The join between them is what makes a plain int
+	// correct today, and a counter that is only safe while every reader remembers
+	// to join is a race waiting for the next test to be written beside this one.
+	StaleCalls atomic.Int32
 }
 
 // CountByEvent returns the total a test configured, without applying the filter
@@ -346,9 +375,15 @@ func (f *FakePhotos) FindByJobKey(_ context.Context, _ string) (*models.Photo, e
 // The real query narrows to one event and, when userID is set, to the photos
 // that user appears in — a join this fake has no face rows to perform. What it
 // records instead is what it was asked: LastListLim/LastListOff and UserFilter,
-// so a test can assert the repository was handed the filter the client asked
-// for, which is the half of that behaviour a fake without photo_faces can
+// so a test can assert the repository was handed the filter the service decided
+// on, which is the half of that behaviour a fake without photo_faces can
 // honestly check.
+//
+// "the service decided on" rather than "the client asked for", because those
+// stopped being the same thing: an ordinary user is scoped to their own photos
+// whether or not they asked, and the client-supplied `mine` can only narrow an
+// administrator. A test reading this as a client preference would be testing the
+// rule backwards.
 func (f *FakePhotos) ListByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UUID, limit, offset int) ([]models.Photo, error) {
 	f.LastListLim, f.LastListOff = limit, offset
 	f.UserFilter = nil
@@ -458,6 +493,10 @@ func (f *FakePhotos) MarkQueued(_ context.Context, id uuid.UUID) error {
 }
 
 func (f *FakePhotos) ListStale(ctx context.Context, statuses []models.PhotoStatus, cutoff time.Time, limit int) ([]models.Photo, error) {
+	// Counted before the error is considered, so a sweep that failed still
+	// happened: a pass the sweeper was cancelled before is a pass that never
+	// ran, whatever it went on to do.
+	f.StaleCalls.Add(1)
 	f.StaleStatuses = statuses
 	f.StaleCutoff = cutoff
 	// Recorded so a test can prove the sweeper bounded its own query: this one

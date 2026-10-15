@@ -186,7 +186,37 @@ func TestAPhotoTravelsTheWholeWay(t *testing.T) {
 		t.Error("the listed photo carries no download URL")
 	}
 
-	// 6. And the event goes away, cascading to the photo and its object. Two
+	// 6. Now the same rows, read as somebody else.
+	//
+	// This is the only place the privacy rule meets real data. Everything above
+	// asserts it against fakes that record the filter they were handed rather
+	// than applying it — which is honest, because a fake with no face rows cannot
+	// apply it — so a service that scoped the page and not the total, or scoped
+	// the wrong query, would satisfy every one of those and still hand an
+	// ordinary user this photo. Here the photo exists, the caller does not appear
+	// in it, and the answer has to be nothing.
+	//
+	// Both routes answer the same way, and the sameness is the property rather
+	// than a coincidence of how they are written.
+	//
+	// An empty 200 from the listing would read as the gentler answer — the caller
+	// asked for photos and there are none they may see — and it would be a way to
+	// ask a question about somebody else's work: 200-beside-empty against 404
+	// tells a client which event ids are real. The 404 is what makes "an event
+	// you do not appear in" and "an event that does not exist" one answer, so
+	// there is nothing to learn from which one you got.
+	for _, path := range []string{
+		fmt.Sprintf("/v1/%s/photos", event.ID),
+		fmt.Sprintf("/v1/%s", event.ID),
+	} {
+		resp := s.do(t, s.as(t, http.MethodGet, path, strangerUser, ""))
+		if resp.StatusCode != fiber.StatusNotFound {
+			t.Errorf("GET %s as an ordinary user who does not appear in the event = %d, want %d",
+				path, resp.StatusCode, fiber.StatusNotFound)
+		}
+	}
+
+	// 7. And the event goes away, cascading to the photo and its object. Two
 	// reasons: this suite runs against the stack's own database rather than one
 	// of its own, so it removes what it created rather than leaving it to
 	// accumulate across runs; and the delete is the last write in the README's

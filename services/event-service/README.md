@@ -65,8 +65,15 @@ published at `/api/events/healthz` and `/api/events/health`.
 
 ### Who may do what
 
-Both kinds of caller below are authenticated. The difference is the `role` claim auth-service puts in
-the access token it issues, which is either `admin` or `user`, and it is the whole of the difference.
+Both kinds of caller below are authenticated. The difference is the `role` claim in the access token,
+which is either `admin` or `user`, and it is the whole of the difference.
+
+**That claim is not issued yet.** It and this enforcement are one contract shipping from two services,
+and the half that writes it belongs to auth-service's RBAC work, which is on an unmerged branch. Until
+it lands, no token carries a role, every caller reads as an ordinary user, and the four writes below
+answer **403** — correctly, because nothing has said anyone is an administrator, and uselessly, until
+the other half arrives. Nothing here is relaxed to cover the gap: reading a missing role as
+administrative would hand this service's only authorization boundary to every signed-in account.
 
 An **admin** creates events and manages every one of them — adding photos, confirming uploads,
 deleting — whether or not they created it. An ordinary **user** is read-only.

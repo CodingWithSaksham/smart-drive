@@ -37,9 +37,20 @@ type Claims struct {
 // roleAdmin is the one role value that grants administrative access.
 //
 // The two services that share this claim are separate Go modules with no common
-// package, so the pair is restated rather than imported; auth-service's
-// models.RoleAdmin is the other copy, and its README names the strings as the
-// contract between them.
+// package, so the value is restated rather than imported.
+//
+// WHERE IT COMES FROM, because nothing in this repository writes it yet. The
+// role is emitted by auth-service's RBAC work, which lives on the branch
+// worktree-feat+auth-missing-features as models.RoleAdmin and is not on this
+// branch or on main. Until it lands, no access token carries a role, so every
+// caller reads as an ordinary user and every write route below answers 403 --
+// correctly, and uselessly. This is not a bug to work around here: the two
+// changes are one contract and have to ship together.
+//
+// Nothing in this service could have made the claim appear, and nothing here
+// should be relaxed to cover for its absence. Reading a missing role as
+// administrative would hand the platform's only authorization boundary to every
+// signed-in account the moment the token shape changed.
 //
 // There is deliberately no roleUser beside it. Every question this service asks
 // is "is this caller an administrator?", and the only value that answers yes is

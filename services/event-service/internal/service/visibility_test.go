@@ -116,8 +116,9 @@ func TestReadsAreScopedByRole(t *testing.T) {
 	})
 
 	t.Run("an ordinary user's photo listing is narrowed whatever they ask for", func(t *testing.T) {
+		events := &testutil.FakeEvents{Event: event}
 		photos := &testutil.FakePhotos{}
-		svc := newVisibilityService(t, &testutil.FakeEvents{Event: event}, photos)
+		svc := newVisibilityService(t, events, photos)
 
 		// mine=false is the request that used to widen: the query parameter is
 		// client-supplied and defaults false, so a user who simply omits it was
@@ -126,6 +127,12 @@ func TestReadsAreScopedByRole(t *testing.T) {
 			t.Fatalf("ListPhotos: %v", err)
 		}
 		wantFilter(t, "ListPhotos", photos.UserFilter, &ordinaryID)
+		// And the event it lists is scoped by the same caller. That lookup is a
+		// second place the rule is applied to this route, and it is the one that
+		// decides whether the route answers a list at all: unfiltered, an event
+		// this user does not appear in stops being a 404 and becomes a 200 that
+		// confirms the id is real and the event empty.
+		wantFilter(t, "ListPhotos event", events.LastFindVisibleTo, &ordinaryID)
 	})
 
 	t.Run("an administrator's photo listing is unscoped", func(t *testing.T) {
@@ -170,11 +177,31 @@ func TestReadsAreScopedByRole(t *testing.T) {
 // makes it neither — so if the constraint is ever dropped, the thing to keep is
 // the check, not the silence.
 func TestUploadsForAMissingEventIsANotFound(t *testing.T) {
-	// No Event on the fake, so FindByID answers the repository's not-found.
+	// No Event on the fake, so the repository answers "not there".
 	svc := newVisibilityService(t, &testutil.FakeEvents{}, &testutil.FakePhotos{})
 
 	_, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024}})
 	if !errors.Is(err, service.ErrEventNotFound) {
 		t.Errorf("err = %v, want ErrEventNotFound", err)
+	}
+}
+
+// TestUploadsAskWhetherTheEventExistsRatherThanReadingIt pins which question the
+// upload path asks.
+//
+// Both answers would be right, and only one is cheap. Reading an event computes
+// its photo_count in the same statement — a count over every photo it holds —
+// and this path throws all of that away to learn that the row is there, on the
+// request that runs once per upload batch. An event of fifty thousand photos
+// would aggregate all of them before signing a single URL.
+func TestUploadsAskWhetherTheEventExistsRatherThanReadingIt(t *testing.T) {
+	events := &testutil.FakeEvents{Event: &models.Event{ID: uuid.New(), Name: "Convocation"}}
+	svc := newVisibilityService(t, events, &testutil.FakePhotos{})
+
+	if _, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024}}); err != nil {
+		t.Fatalf("RequestUploads: %v", err)
+	}
+	if events.ExistsCalls == 0 {
+		t.Error("the upload path read the whole event instead of asking whether it exists")
 	}
 }

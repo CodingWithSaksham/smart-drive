@@ -292,6 +292,13 @@ func (s *stack) do(t *testing.T, req *http.Request) *http.Response {
 // created rather than accumulating events in the shared database.
 var smokeUser = uuid.MustParse("3f2b1a09-8c7d-4e6f-9a1b-2c3d4e5f6a7b")
 
+// strangerUser is a second subject, and being a different one is the whole of
+// its purpose: what an ordinary user may read is defined by not appearing in the
+// photos, so the golden tier needs a caller who uploaded them and a caller who
+// is in none of them. Same person for both, and every read assertion there
+// proves nothing.
+var strangerUser = uuid.MustParse("7c4e2b81-3d5a-4f6c-8b9e-0a1b2c3d4e5f")
+
 // roleAdmin is the claim value auth-service mints for an administrator.
 //
 // The value is spelled out here while the payload's SHAPE is taken from

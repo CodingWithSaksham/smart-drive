@@ -71,6 +71,28 @@ func (r *EventRepository) FindByID(ctx context.Context, id uuid.UUID, visibleTo 
 	return &event, nil
 }
 
+// Exists answers whether the event is there, and nothing else.
+//
+// Selects the primary key and stops at the first row, so this is one index probe
+// rather than the aggregate photoCountSelect would run — which is the whole
+// point of it existing beside FindByID.
+func (r *EventRepository) Exists(ctx context.Context, id uuid.UUID) (bool, error) {
+	var event models.Event
+	err := r.db.WithContext(ctx).
+		Model(&models.Event{}).
+		Select("id").
+		Where("id = ?", id).
+		Limit(1).
+		Find(&event).Error
+	if err != nil {
+		return false, err
+	}
+	// No rows leaves the zero struct rather than raising: Find does not report a
+	// missing row the way First does, which is what keeps "absent" out of the
+	// error channel and away from everything that treats an error as a fault.
+	return event.ID != uuid.Nil, nil
+}
+
 // List returns events newest first. The limit is required rather than optional
 // so an unbounded table scan cannot be requested by leaving a parameter out.
 func (r *EventRepository) List(ctx context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {

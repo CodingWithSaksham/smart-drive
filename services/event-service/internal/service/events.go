@@ -228,9 +228,13 @@ func (s ServiceSettings) withDefaults() ServiceSettings {
 //
 // Every dependency is one of the interfaces package's contracts, never a
 // concrete store, so the rules can be exercised without a database or an object
-// store. Authorization lives here rather than in the handlers: the rule "only
-// the owner may change an event" is a fact about the product, and a handler that
-// forgot it would be a second place the rule could be wrong.
+// store.
+//
+// Authorization is deliberately not among the rules here, and saying so is worth
+// a paragraph because it used to be. Who may reach a route at all is settled by
+// the route table — the writes are administrators' alone, by middleware — and
+// what a read hands back is narrowed by the Caller the handler passes down. What
+// lives here is the shape of an answer, not who is entitled to ask for it.
 type EventService struct {
 	events   interfaces.EventRepository
 	photos   interfaces.PhotoRepository
@@ -298,6 +302,25 @@ func NewEventService(
 		jobs:     jobs,
 		settings: settings.withDefaults(),
 	}, nil
+}
+
+// requireEvent reports ErrEventNotFound unless the event is there.
+//
+// It asks whether the row exists rather than reading it, and that distinction is
+// worth more than it looks. Reading an event computes its photo_count in the
+// same statement — a count over every photo it holds — and the callers below
+// discard everything except the answer to "is it there?". On an event of tens of
+// thousands of photos, that aggregate ran before a single upload URL had been
+// signed.
+func (s *EventService) requireEvent(ctx context.Context, eventID uuid.UUID) error {
+	exists, err := s.events.Exists(ctx, eventID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrEventNotFound
+	}
+	return nil
 }
 
 // Create adds an event, owned by ownerID.
@@ -412,11 +435,11 @@ type UploadTarget struct {
 // therefore checked here and checked again against the stored object by
 // CompleteUpload, which is what sees what actually landed.
 //
-// The event is read first because nothing below proves it exists: the photos are
-// inserted against its id, so an id naming no event reaches the database as a
-// foreign-key violation and comes back a 500 for what is really a 404.
+// The event is checked first because nothing below proves it exists: the photos
+// are inserted against its id, so an id naming no event reaches the database as
+// a foreign-key violation and comes back a 500 for what is really a 404.
 func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, sizes []UploadRequest) (*UploadBatch, error) {
-	if _, err := s.events.FindByID(ctx, eventID, nil); err != nil {
+	if err := s.requireEvent(ctx, eventID); err != nil {
 		return nil, err
 	}
 
@@ -887,14 +910,17 @@ func (s *EventService) ListPhotos(ctx context.Context, eventID uuid.UUID, caller
 // stream ordered by the change itself, and a row that changes between two polls
 // would otherwise be skipped or serve twice.
 func (s *EventService) StalePhotos(ctx context.Context, eventID uuid.UUID, since time.Time, after uuid.UUID, page Page) ([]PhotoView, error) {
-	// The event is read first for the same reason the listing reads it: without
-	// this, polling a deleted event answers 200 with an empty list forever and a
-	// client waits for progress on something that no longer exists. Every other
-	// route that names an event answers 404 for a missing one.
+	// The event is checked first for the same reason the listing reads it:
+	// without this, polling a deleted event answers 200 with an empty list
+	// forever and a client waits for progress on something that no longer
+	// exists. Every other route that names an event answers 404 for a missing
+	// one.
 	//
-	// Unfiltered, because this route is an administrator's throughout: it reports
-	// what changed during an upload, and only an administrator uploads.
-	if _, err := s.events.FindByID(ctx, eventID, nil); err != nil {
+	// Nothing about the event is read, and deliberately: this route is an
+	// administrator's throughout — it reports what changed during an upload, and
+	// only an administrator uploads — so there is no filter to apply and no
+	// field to hand back.
+	if err := s.requireEvent(ctx, eventID); err != nil {
 		return nil, err
 	}
 

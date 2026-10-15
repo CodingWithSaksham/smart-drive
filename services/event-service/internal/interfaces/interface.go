@@ -69,6 +69,15 @@ type EventRepository interface {
 	// disagree about what is being counted.
 	Count(ctx context.Context, visibleTo *uuid.UUID) (int64, error)
 
+	// Exists reports whether an event with this id is there, reading nothing
+	// else about it.
+	//
+	// It is deliberately not FindByID with the result thrown away. That one
+	// computes photo_count in the same statement — a count over every photo the
+	// event holds — so asking it "does this exist?" costs one aggregate per
+	// photo, on the paths that only need to know the row is there.
+	Exists(ctx context.Context, id uuid.UUID) (bool, error)
+
 	Delete(ctx context.Context, id uuid.UUID) error
 
 	// ListObjectKeys returns every object an event owns, so storage can be
@@ -90,8 +99,14 @@ type PhotoRepository interface {
 	// ListStale is the reconciler's work queue.
 	ListStale(ctx context.Context, statuses []models.PhotoStatus, cutoff time.Time, limit int) ([]models.Photo, error)
 	// CountByEvent counts an event's photos, narrowed to one user's when userID
-	// is set — so a client paging `mine` gets a total for what it is paging
-	// rather than for the whole event.
+	// is set — so the total describes what is being paged rather than the whole
+	// event. It takes the same filter as the listing that called it, and the two
+	// have to agree: a total over the whole event beside a page of one leaves a
+	// client walking pages that never fill.
+	//
+	// The filter is not always the client's idea of one. An ordinary user is
+	// scoped to their own photos whether or not they asked, so a narrow total is
+	// the correct answer for them and not a response to `mine`.
 	CountByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID) (int64, error)
 
 	MarkUploaded(ctx context.Context, id uuid.UUID) error
