@@ -291,7 +291,14 @@ func loadPrivateKey(path string) (*rsa.PrivateKey, error) {
 		return nil, fmt.Errorf("failed to parse private key: %w", err)
 	}
 
-	key := privateKey.(*rsa.PrivateKey)
+	// ParsePKCS8PrivateKey returns whatever the file holds — ECDSA and Ed25519
+	// keys parse just as happily — so the assertion is checked rather than
+	// assumed. Left unchecked it panicked, which main.go cannot report as a
+	// misconfiguration the way it reports this error.
+	key, ok := privateKey.(*rsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("private key is not RSA (got %T)", privateKey)
+	}
 	return key, nil
 }
 

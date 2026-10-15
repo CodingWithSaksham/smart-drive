@@ -144,6 +144,15 @@ func TestNewJWTServiceRejectsMalformedKeys(t *testing.T) {
 	}
 	ecPublic := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecDER}))
 
+	// The same wrong-algorithm key, this time as a PKCS#8 private key file. The
+	// parser returns it happily; only the RSA type assertion can refuse it, and
+	// the row below is the one that caught the unchecked assertion panicking.
+	ecPrivateDER, err := x509.MarshalPKCS8PrivateKey(ecKey)
+	if err != nil {
+		t.Fatalf("marshal EC private key: %v", err)
+	}
+	ecPrivate := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecPrivateDER}))
+
 	for _, tc := range []struct {
 		name            string
 		privateKey      string
@@ -152,6 +161,9 @@ func TestNewJWTServiceRejectsMalformedKeys(t *testing.T) {
 	}{
 		{"private key that is not PEM", notPEM, string(validPublic), "failed to decode PEM block"},
 		{"private key whose PEM body is not a key", badDER, string(validPublic), "failed to parse private key"},
+		// The message must name the type that was found: "not RSA" alone leaves
+		// the operator to guess which of their key files is the wrong one.
+		{"private key that is not RSA", ecPrivate, string(validPublic), "private key is not RSA (got *ecdsa.PrivateKey)"},
 		{"public key that is not PEM", string(validPrivate), notPEM, "failed to decode PEM block"},
 		{"public key whose PEM body is not a key", string(validPrivate), badDER, "failed to parse public key"},
 		{"public key that is not RSA", string(validPrivate), ecPublic, "not an RSA public key"},
