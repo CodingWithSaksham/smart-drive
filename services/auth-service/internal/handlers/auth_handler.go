@@ -132,6 +132,12 @@ func (h *AuthHandler) VerifyOTP(c fiber.Ctx) error {
 
 	authResp, err := h.authService.VerifyOTP(c.Context(), req.Email, req.OTP)
 	if err != nil {
+		// A malformed address or a code that is not six digits is refused
+		// before the lookup, so it is the caller's mistake and nothing about
+		// this service failed. Same contract as Register and Login.
+		if utils.IsInvalidInput(err) {
+			return utils.ValidationError(c, err.Error())
+		}
 		switch err.Error() {
 		case "invalid OTP", "OTP expired or not found":
 			return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_otp", err.Error())
@@ -167,6 +173,12 @@ func (h *AuthHandler) ResendOTP(c fiber.Ctx) error {
 	}
 
 	if err := h.authService.ResendOTP(c.Context(), req.Email); err != nil {
+		// A malformed address is refused before the lookup, so this is the
+		// caller's mistake rather than a service fault. Same contract as
+		// Register, Login and VerifyOTP.
+		if utils.IsInvalidInput(err) {
+			return utils.ValidationError(c, err.Error())
+		}
 		switch err.Error() {
 		case "user not found":
 			return utils.ErrorResponse(c, fiber.StatusNotFound, "user_not_found", err.Error())
