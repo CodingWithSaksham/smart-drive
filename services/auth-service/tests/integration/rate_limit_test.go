@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
@@ -47,6 +48,45 @@ func clearRateLimits(client *redis.Client) error {
 		return nil
 	}
 	return client.Del(ctx, keys...).Err()
+}
+
+// assertTrustsOnly holds the assembled fiber config to the list that was asked
+// for — one entry, and no widening beside it.
+//
+// The buckets cannot see the difference. app.Test's peer is 0.0.0.0, which is
+// neither private nor loopback and is not inside 172.20.0.0/16, so an app
+// configured with TrustProxyConfig{Private: true}, or with the compose subnet
+// where the proxy's own address belongs, satisfies every assertion in this
+// file while handing a bypass to exactly the caller the fix exists to stop.
+// Those two are the misconfigurations the setting is for, and the config is the
+// only place they are visible.
+func assertTrustsOnly(t *testing.T, env *testEnv, want []string) {
+	t.Helper()
+
+	fiberConfig := env.app.Config()
+	if !fiberConfig.TrustProxy {
+		t.Fatal("the app trusts no proxy, so nothing in this test is being exercised")
+	}
+	if fiberConfig.ProxyHeader != fiber.HeaderXForwardedFor {
+		t.Errorf("ProxyHeader = %q, want %s", fiberConfig.ProxyHeader, fiber.HeaderXForwardedFor)
+	}
+
+	trust := fiberConfig.TrustProxyConfig
+	if trust.Private {
+		t.Error("TrustProxyConfig.Private trusts all of RFC1918, which includes the Docker bridge gateway that a direct caller arrives from")
+	}
+	if trust.Loopback {
+		t.Error("TrustProxyConfig.Loopback trusts every address on the host")
+	}
+	if trust.LinkLocal {
+		t.Error("TrustProxyConfig.LinkLocal trusts every link-local address")
+	}
+	if trust.UnixSocket {
+		t.Error("TrustProxyConfig.UnixSocket trusts every caller over a unix socket")
+	}
+	if !slices.Equal(trust.Proxies, want) {
+		t.Errorf("TrustProxyConfig.Proxies = %v, want exactly %v", trust.Proxies, want)
+	}
 }
 
 // bucketOf returns the counters the limiter is holding, keyed by the address
@@ -110,8 +150,14 @@ func login(t *testing.T, env *testEnv, forwardedFor string) *http.Response {
 func TestRateLimitTrustsNothingByDefault(t *testing.T) {
 	env := newTestEnv(t)
 
-	if env.app.Config().TrustProxy {
-		t.Fatal("the app trusts proxies with no TRUSTED_PROXIES set")
+	trust := env.app.Config().TrustProxyConfig
+	switch {
+	case env.app.Config().TrustProxy:
+		t.Error("the app trusts proxies with no TRUSTED_PROXIES set")
+	case trust.Private || trust.Loopback || trust.LinkLocal || trust.UnixSocket:
+		t.Errorf("no list was configured, but trust was widened anyway: %+v", trust)
+	case len(trust.Proxies) != 0:
+		t.Errorf("TrustProxyConfig.Proxies = %v, want empty", trust.Proxies)
 	}
 
 	// Two requests, two different claimed addresses, one shared bucket.
@@ -132,6 +178,7 @@ func TestRateLimitTrustsNothingByDefault(t *testing.T) {
 // on, and two callers through that proxy stop sharing a bucket.
 func TestRateLimitSeparatesClientsBehindATrustedProxy(t *testing.T) {
 	env := newTestEnvTrusting(t, []string{testPeerAddress})
+	assertTrustsOnly(t, env, []string{testPeerAddress})
 
 	login(t, env, "198.51.100.9")
 	login(t, env, "198.51.100.10")
@@ -163,6 +210,7 @@ func TestRateLimitSeparatesClientsBehindATrustedProxy(t *testing.T) {
 // unlimited requests against ten a minute.
 func TestRateLimitIgnoresAForgeFromAnUntrustedPeer(t *testing.T) {
 	env := newTestEnvTrusting(t, []string{testProxyAddress})
+	assertTrustsOnly(t, env, []string{testProxyAddress})
 
 	for _, claimed := range []string{"198.51.100.9", "198.51.100.10", "198.51.100.11"} {
 		login(t, env, claimed)
@@ -188,6 +236,7 @@ func TestRateLimitIgnoresAForgeFromAnUntrustedPeer(t *testing.T) {
 // half of its own header, rotating that half is a fresh bucket per request.
 func TestRateLimitReadsTheChainNotTheRawHeader(t *testing.T) {
 	env := newTestEnvTrusting(t, []string{testPeerAddress})
+	assertTrustsOnly(t, env, []string{testPeerAddress})
 
 	const real = "198.51.100.9"
 	login(t, env, "203.0.113.7, "+real)

@@ -322,9 +322,14 @@ another reason not to write a range.
 without setting it keeps the behaviour it already had — every caller sharing one bucket — and none of
 them can talk their way out of it, because a header from an untrusted address is discarded rather than
 read. The failure is a limiter that is far tighter than intended, which shows up as a `429` under load
-and not as a missing control. The service also refuses to start on an entry that is neither an IP
-address nor a CIDR range, so a typo is a refusal to boot rather than a trust list that quietly came out
-shorter than it was written.
+and not as a missing control.
+
+Two kinds of entry stop the service rather than being dropped quietly, and the reason is the same one:
+what they cost is silence. One that is neither an IP address nor a CIDR range is a typo, and a typo the
+server skips is a trust list shorter than the one that was written. An address not in its reduced form
+— `2001:DB8::1` for `2001:db8::1` — is worse: the server files each entry under the string it was
+written as and looks it up canonically, so the entry is matched by nothing, ever. Both are refusals to
+boot instead.
 
 **Name the proxy's address, never the network it sits on.** `172.x.0.0/16` — the compose subnet — looks
 like the convenient form and is the wrong one. The Docker bridge *gateway* sits inside that range, and a
@@ -332,6 +337,10 @@ caller on the host reaches this container from the gateway, so trusting the rang
 that got to the service without passing the proxy at all — and that caller writes its own
 `X-Forwarded-For`. For the same reason `docker-compose.yml` publishes the service's port on loopback
 only, which closes the direct path from off-host callers.
+
+A range is still accepted, and startup says so in the log rather than refusing: a single address written
+in CIDR form (`172.20.0.2/32`) is legitimate and means nothing of the kind, so the warning fires only
+when the range covers more than the address it was written from.
 
 ## Tests
 

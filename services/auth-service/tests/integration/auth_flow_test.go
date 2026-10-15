@@ -257,6 +257,9 @@ const requestTimeout = 120 * time.Second
 // error through its own channel instead: t.Fatalf from a non-test goroutine
 // runs runtime.Goexit, which would kill the worker before it sent its result
 // and leave the collector waiting forever.
+//
+// The counters are cleared first, and for the same reason get does it: this
+// suite is not about the limiter, but the limiter is on these routes.
 func postRaw(env *testEnv, path string, body any) (*http.Response, error) {
 	if err := clearRateLimits(env.redis); err != nil {
 		return nil, fmt.Errorf("clear rate limits: %w", err)
@@ -277,6 +280,10 @@ func post(t *testing.T, env *testEnv, path string, body any) *http.Response {
 	return resp
 }
 
+// get clears the limiter's counters before the request, as postRaw does: the
+// limiter is live on these routes and every request carries the same placeholder
+// peer, so a suite that did not clear would answer to it instead of to the
+// handler it came to exercise.
 func get(t *testing.T, env *testEnv, path, bearerToken string) *http.Response {
 	t.Helper()
 

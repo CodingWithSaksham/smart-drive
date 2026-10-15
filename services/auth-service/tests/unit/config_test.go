@@ -1,6 +1,10 @@
 package unit_test
 
 import (
+	"bytes"
+	"log"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,6 +184,59 @@ func TestTrustedProxies(t *testing.T) {
 
 		if _, err := config.Load(); err == nil {
 			t.Fatal("Load() accepted a TRUSTED_PROXIES entry that is not an IP or CIDR")
+		}
+	})
+
+	// An address written in any but its reduced form is a trust list that is
+	// silently empty: the server stores the entry as written and looks it up
+	// canonically, so the two never meet and the proxy is never trusted. It is
+	// a refusal rather than a warning precisely because the symptom is silence.
+	t.Run("an address that can never match is refused", func(t *testing.T) {
+		validEnv(t)
+		t.Setenv("TRUSTED_PROXIES", "2001:DB8::1")
+
+		_, err := config.Load()
+		if err == nil {
+			t.Fatal("Load() accepted an IPv6 address in a form the server's lookup can never produce")
+		}
+		if !strings.Contains(err.Error(), "2001:db8::1") {
+			t.Errorf("Load() error = %q, want it to name the form that matches", err)
+		}
+	})
+
+	// A range is legal, and it is the shape that goes wrong: the Docker bridge
+	// gateway sits inside the compose subnet and reaches this service without
+	// passing the proxy. It is announced rather than refused, so a deployment
+	// that writes one has said so out loud.
+	t.Run("a range is warned about", func(t *testing.T) {
+		validEnv(t)
+		t.Setenv("TRUSTED_PROXIES", "172.20.0.0/16")
+
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+		if _, err := config.Load(); err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !strings.Contains(logged.String(), "172.20.0.0/16") {
+			t.Errorf("startup said nothing about the range, logged %q", logged.String())
+		}
+	})
+
+	t.Run("a single address in CIDR form is not warned about", func(t *testing.T) {
+		validEnv(t)
+		t.Setenv("TRUSTED_PROXIES", "172.20.0.2/32")
+
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+		if _, err := config.Load(); err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if logged.Len() != 0 {
+			t.Errorf("a /32 is one address, but startup warned about it: %q", logged.String())
 		}
 	})
 

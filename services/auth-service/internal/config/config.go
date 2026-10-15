@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"strconv"
@@ -164,18 +165,39 @@ func (c *Config) validate() error {
 		return fmt.Errorf("GOOGLE_CLIENT_SECRET is required")
 	}
 
-	// A trust list is the one setting here whose mistakes are silent: an entry
+	// A trust list is the one setting here whose mistakes are silent. An entry
 	// that is not an address is dropped by the server's own parser with no more
 	// than a log line, and the deployment then runs with a trust list shorter
 	// than the operator wrote — believing its limiter keys per client while it
-	// keys on the proxy. Refusing to start is the only version of this that
-	// cannot be misread.
+	// keys on the proxy.
 	for _, proxy := range c.Server.TrustedProxies {
-		if net.ParseIP(proxy) != nil {
+		if ip := net.ParseIP(proxy); ip != nil {
+			// The server keys its lookup on the canonical string but stores the
+			// entry as written, so an unreduced address is filed under a key
+			// its own lookup cannot produce: 2001:DB8::1 is never matched by
+			// the 2001:db8::1 it is looked up as. That is a trust list which is
+			// silently empty — the failure this whole setting exists to make
+			// loud — so it is refused rather than logged.
+			if canonical := ip.String(); canonical != proxy {
+				return fmt.Errorf("invalid TRUSTED_PROXIES entry %q: write it as %q, which is the form the address is matched in", proxy, canonical)
+			}
 			continue
 		}
-		if _, _, err := net.ParseCIDR(proxy); err != nil {
+
+		_, network, err := net.ParseCIDR(proxy)
+		if err != nil {
 			return fmt.Errorf("invalid TRUSTED_PROXIES entry %q: not an IP address or CIDR range", proxy)
+		}
+
+		// A range is legal and is the shape that goes wrong, so it is allowed
+		// and announced. The compose subnet contains the Docker bridge gateway,
+		// and a caller on the host reaches this service from that gateway —
+		// meaning a range wide enough to cover the proxy's neighbours covers
+		// the one caller that went around the proxy, and that caller writes its
+		// own X-Forwarded-For. A single address in CIDR form says no such
+		// thing, so it is not worth a line.
+		if ones, bits := network.Mask.Size(); ones != bits {
+			log.Printf("TRUSTED_PROXIES: %q is a range. Every address in it is trusted to set X-Forwarded-For, including any — the Docker bridge gateway, for one — that reaches this service without passing the proxy; name the proxy's own address instead.", proxy)
 		}
 	}
 
