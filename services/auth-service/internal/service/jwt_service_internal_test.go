@@ -54,23 +54,37 @@ func internalJWTService(t *testing.T) *JWTService {
 // a single empty audience as a missing one, and /v1/me and /v1/refresh then
 // answer 401 to tokens this very process signed — while login answers 200, so
 // nothing looks broken until a request is made.
+//
+// The last row is the control: a valid pair must still be accepted, so the two
+// refusals cannot pass by the constructor refusing every config.
 func TestNewJWTServiceRefusesAnEmptyIssuerOrAudience(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name  string
-		empty func(*config.Config)
+		name    string
+		apply   func(*config.Config)
+		wantErr bool
 	}{
-		{"JWT_ISSUER", func(c *config.Config) { c.JWT.Issuer = "" }},
-		{"JWT_AUDIENCE", func(c *config.Config) { c.JWT.Audience = "" }},
+		{"JWT_ISSUER", func(c *config.Config) { c.JWT.Issuer = "" }, true},
+		{"JWT_AUDIENCE", func(c *config.Config) { c.JWT.Audience = "" }, true},
+		{"valid issuer and audience", func(*config.Config) {}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			cfg := internalJWTConfig()
-			tc.empty(cfg)
+			tc.apply(cfg)
 
 			svc, err := NewJWTService(cfg)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("NewJWTService() error = %v with an issuer and audience set, want the service", err)
+				}
+				if svc == nil {
+					t.Fatal("NewJWTService() returned no service and no error")
+				}
+				return
+			}
 			if err == nil {
 				t.Fatalf("NewJWTService() accepted an empty %s and returned a service that mints tokens its own validator refuses", tc.name)
 			}
