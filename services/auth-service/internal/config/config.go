@@ -30,8 +30,8 @@ type ServerConfig struct {
 	// or proxies in front of it, named individually rather than by the network
 	// they sit on. Empty — the default — believes nobody, which leaves every
 	// caller sharing the one bucket the proxy's own address gives them. That is
-	// degraded rather than unsafe, and it is what an environment gets if it
-	// upgrades without setting the variable.
+	// degraded rather than unsafe, and it is the default an environment that
+	// never sets the variable gets.
 	TrustedProxies []string
 }
 

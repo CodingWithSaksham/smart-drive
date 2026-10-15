@@ -138,14 +138,13 @@ func login(t *testing.T, env *testEnv, forwardedFor string) *http.Response {
 	return resp
 }
 
-// TestRateLimitTrustsNothingByDefault is the upgrade contract: an environment
-// that sets no TRUSTED_PROXIES keeps the behaviour it had before the setting
-// existed. A caller's X-Forwarded-For is not believed, and every caller shares
-// the one bucket the peer address gives them.
+// TestRateLimitTrustsNothingByDefault is the fail-closed default: with no
+// TRUSTED_PROXIES set, a caller's X-Forwarded-For is not believed, and every
+// caller shares the one bucket the peer address gives them.
 //
 // That is degraded, not unsafe, and it is the half that has to stay true — a
-// default that trusted something would hand a bypass to every deployment that
-// upgraded without reading the release note.
+// default that trusted something would hand a bypass to a caller reaching the
+// service without passing the proxy.
 func TestRateLimitTrustsNothingByDefault(t *testing.T) {
 	env := newTestEnv(t)
 

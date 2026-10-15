@@ -225,9 +225,9 @@ shared validator must therefore not require it, or every refresh token would fai
 - **Treat anything that is not exactly `"admin"` as an ordinary user** — a missing claim, an unknown
   value, a token issued before the claim existed. Failing closed costs an administrator one refusal;
   failing open costs the platform its only authorization boundary.
-- **An unknown claim is ignored, not refused.** Servers that predate the claim keep working, which is
-  why adding it needed no coordinated release; a verifier that rejected unknown claims would have made
-  it a breaking change.
+- **An unknown claim is ignored, not refused.** A verifier that knows nothing of a claim keeps working,
+  so adding one never has to be coordinated across every consumer; a verifier that rejected unknown
+  claims would make each addition a breaking change.
 - **The generator writes only the two values.** A row holding anything else — an operator typo, a
   hand-edited database — is emitted as `user`, so no service ever has to decide what an unrecognized
   value means.
@@ -254,8 +254,8 @@ criteria met · **todo** = not started.
 | 49 | Document auth and identity boundaries | **done** | `README.md` states the scope and the boundary, the token contract a consumer codes against, the probe semantics and the OAuth flow; this document states the roles. Contract facts that lived only in code — the `Claims` shape, the JWKS, the probe bodies — are written down for the first time. |
 | 50 | Secure user registration | **partial** | Validation before the hash, bcrypt at cost 12, a unique index on `email`, the hash never serialized, and the one-account-under-a-race case covered by a test. Still open: a lost registration race surfaces the unique violation as a **500** rather than the 409 it is, and the email is never normalized. (A malformed field used to answer 500 too; that is a **400** as of this branch, for the email, the password and the OTP alike — `utils.IsInvalidInput`, `internal/utils/validation.go`.) |
 | 51 | Login and credential verification | **done** | One message, `"invalid email or password"`, for an unknown account, a wrong password and an OAuth-only account alike (`internal/service/auth_service.go:290-303`); an unverified account is a 403; the negative cases are covered in `tests/unit/handler_test.go`. |
-| 52 | Signed access tokens with stable `user_id` | **done** | Closed on this branch. `sub` plus an explicit `user_id`, `iss`, `aud`, `iat`, `exp`, `jti`, a `kid` in the header matching the published JWKS, and a validator that pins RS256 and requires `exp` and `sub` (`internal/service/jwt_service.go`). `README.md` states the contract and the validator's strictness, with the cost that strictness *would* have carried over tokens already in circulation — this service has never been deployed, so there are none. |
-| 53 | Shared token-validation contract | **partial** | The key set is served at both discovery paths, every token names the key that signed it, so a verifier selects by `kid` instead of guessing, and the rules a consumer must hold are written down in `README.md`. Still open: no **shared** clock-skew policy — event-service allows 30 seconds, this service and the Python verifier allow none, so the same token can be live for one consumer and expired for another. |
+| 52 | Signed access tokens with stable `user_id` | **done** | Closed on this branch. `sub` plus an explicit `user_id`, `iss`, `aud`, `iat`, `exp`, `jti`, a `kid` in the header matching the published JWKS, and a validator that pins RS256 and requires `exp` and `sub` (`internal/service/jwt_service.go`). `README.md` states the contract and the validator's strictness. |
+| 53 | Shared token-validation contract | **partial** | The key set is served at the standard discovery path, every token names the key that signed it, so a verifier selects by `kid` instead of guessing, and the rules a consumer must hold are written down in `README.md`. Still open: no **shared** clock-skew policy — event-service allows 30 seconds, this service and the Python verifier allow none, so the same token can be live for one consumer and expired for another. |
 | 54 | Refresh-token lifecycle and revocation | **partial** | Rotation on use, the hash and nothing else stored, revocation checked on the read, expiry enforced, replay and logout covered by tests — and now documented for the first time. Still open: the rotation is not atomic (below), and there is no reuse detection or family revocation. |
 | 55 | Logout and active-session invalidation | **done** | Revokes the refresh token, maps a repeat to 401, with refresh-after-logout and double-logout covered — and the cached profile is evicted for every revoked token, from the owner the revoke reads back out of the row it updated (`internal/repository/token_repository.go`). That eviction used to be dead code; it is covered now, including for a token the validator refuses. |
 | 56 | Password reset with single-use tokens | **todo** | Not built, deliberately: the plan of record is that password sign-in is removed rather than extended, so a reset flow for a credential being retired is work that may be deleted. The pieces a reset would reuse — the secure-token helper, the OTP TTL/attempt pattern — exist and are unused. |
@@ -290,8 +290,8 @@ field names, so the first call `GoogleOAuthLogin` makes raised `SQLSTATE 42703 c
 "oauth_provider" does not exist`. Both ends name those columns explicitly now: `models.User` pins them
 with `column:` tags (`internal/models/user.go:33-34`), so `AutoMigrate` creates `oauth_provider` and
 `oauth_id`, and the lookup queries them (`internal/repository/user_repository.go:107`). The first fix
-corrected only the query, to avoid orphaning the identities in an already-migrated table; the service
-has never been deployed, so there was no such table, and the schema was corrected too. It is written
+corrected only the query, holding the schema change back for a table that might already have migrated;
+nothing has ever been deployed, so there was none, and the schema was corrected too. It is written
 down here because the defect predates this branch and nothing else records it — a reader of `main`
 would never know the OAuth path was broken.
 
@@ -375,9 +375,11 @@ Findings that belong to another file, another service or a console, verified her
   (`internal/handlers/events.go`, at the `Create` handler). That was a service with no way to answer the
   question; now that the `role` claim exists it is that service's decision to settle, and what it needs
   from here is only that the claim exists and is trustworthy.
-- **Duplicate work in flight.** This branch ports the `kid` header and the `/jwks` alias that also exist
-  on `pr-23-events` (commit `5ed46dd`). The content is identical, so a merge resolves trivially, but the
-  same change is being made in two places and one of them will collapse if that branch lands first.
+- **Duplicate work in flight.** This branch ports the `kid` header that also exists on `pr-23-events`
+  (commit `5ed46dd`). The content is identical, so a merge resolves trivially, but the same change is
+  being made in two places and one of them will collapse if that branch lands first. That branch also
+  carries a `/jwks` alias beside the discovery path; this one had it too and has now deleted it, so
+  the merge is a route table that differs by that line.
 - **Cross-service coordination, already done.** The edge-prefix pattern was agreed with the peer session
   working on event-service, so both services now follow *whatever `handle_path` strips must not reappear
   inside the service*; and the `aud` claim this branch added broke the Python consumer until

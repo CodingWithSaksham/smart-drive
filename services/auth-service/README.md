@@ -48,9 +48,9 @@ the exchange request must send credentials (`fetch(..., {credentials: "include"}
 not be there at all.
 
 **What happens next is a signature check, not a call back here.** A sibling service receives the access
-token, fetches the public key from `/.well-known/jwks.json` (or the `/jwks` alias), and verifies the
-signature itself. This service is not in the request path of any other service's requests, which is the
-entire point of issuing a token rather than running a session.
+token, fetches the public key from `/.well-known/jwks.json`, and verifies the signature itself. This
+service is not in the request path of any other service's requests, which is the entire point of issuing
+a token rather than running a session.
 
 **The password flow, for as long as it lasts.** `register` writes the account unverified and emails a
 6-digit code; `verify-otp` activates the account and returns the first token pair; `login` checks the
@@ -71,7 +71,7 @@ Paths are relative to the public prefix `/api/auth/v1`. The service serves this 
 Caddy publishes it under `/api/auth` with `handle_path`, which strips that prefix on the way through —
 so the same routes answer at `/v1/...` on the port itself, and whatever the edge strips never reappears
 inside the service. The root routes sit outside the versioned group and are published at
-`/api/auth/healthz`, `/api/auth/ready`, `/api/auth/health`, `/api/auth/jwks` and
+`/api/auth/healthz`, `/api/auth/ready`, `/api/auth/health` and
 `/api/auth/.well-known/jwks.json`.
 
 Both `/v1` groups sit behind the same rate limiter — 10 requests a minute per client, and the limit is
@@ -92,9 +92,8 @@ deliberately the same for signing in and for refreshing a token. "Per client" is
 | POST | `/oauth/exchange` | the binding cookie | trade that code for the token pair |
 | GET | `/healthz` | none | liveness: is the process serving at all (root route) |
 | GET | `/ready` | none | readiness: can this instance serve a request (root route) |
-| GET | `/health` | none | the readiness verdict, under the name existing clients poll (root route) |
-| GET | `/jwks` | none | the public signing key, which is what event-service fetches (root route) |
-| GET | `/.well-known/jwks.json` | none | the same document on the standard discovery path (root route) |
+| GET | `/health` | none | the readiness verdict, under the second name it answers to (root route) |
+| GET | `/.well-known/jwks.json` | none | the public signing key, on the standard discovery path (root route) |
 
 ### Errors
 
@@ -140,18 +139,13 @@ instead — by dependency name and by error *type*, never the error's text, beca
 built from the connection config and carries hosts, users and sometimes the password.
 
 **`/health` is an alias of readiness, not a third verdict.** It is wired to the same handler as `/ready`,
-so the two can never disagree; it exists because clients already poll that name. Both set
+so the two can never disagree; it exists as the conventional probe name beside `/ready`. Both set
 `Cache-Control: no-store`, so a proxy cannot cache a `200` that stopped being true a second later.
 
-**The path is preserved and the body is not — a breaking change, and a deliberate one.** `/health` used
-to answer `{"status":"healthy","database":"connected","redis":"connected","timestamp":"…"}`, or on
-failure the same map with `unhealthy`/`disconnected` and an `error` field carrying the driver's own
-text. It now answers `{"status":"ok"}` or `{"status":"unavailable"}` and nothing else: the dependency
-names, the timestamp and the error text are all gone, because this route is unauthenticated and those
-fields tell an anonymous caller which stores this service keeps, where they are, and what a driver said
-about them. A client that reads `status == "healthy"`, or reads any dependency field, has to be updated
-— the alias keeps the route answering, not the document it returns. The failure goes to the log instead,
-by dependency name and by error *type*.
+**The body is the verdict and nothing else: `{"status":"ok"}` or `{"status":"unavailable"}`.** No
+dependency names, no timestamp and no error text, because this route is unauthenticated and those
+fields would tell an anonymous caller which stores this service keeps, where they are, and what a driver
+said about them. The failure goes to the log instead, by dependency name and by error *type*.
 
 ## Local development
 
@@ -239,7 +233,7 @@ token is only ever presented back to this service's `/refresh` and `/logout`.
 
 | Claim | Access token | Refresh token | Notes |
 |---|---|---|---|
-| `sub` | the account UUID | the account UUID | the id event-service reads as the user id — it stays, because tokens already in the wild carry it |
+| `sub` | the account UUID | the account UUID | the id event-service reads as the user id |
 | `user_id` | the same UUID | the same UUID | the same value under the name a consumer that does not want to know about `sub` reads instead |
 | `iss` | configured issuer | configured issuer | `JWT_ISSUER`, `auth-service` unless configured |
 | `aud` | configured audience | configured audience | `JWT_AUDIENCE`, `smartdrive` unless configured |
@@ -280,28 +274,18 @@ called without a `leeway` (`services/face-recognition/auth/jwks.py`). A token th
 therefore accepted by one consumer and refused by the other, and this service refuses it too — anyone
 planning around a 30-second grace period is planning around one verifier's behaviour, not the platform's.
 
-### What the validator requires, and what that would cost a live deployment
+### What the validator requires, and why
 
-**The validator requires `iss` and `aud` on both token types, and this service has never been
-deployed** — so there is no token population for the stricter rules to refuse, nothing to migrate, and
-nobody who has to sign in again. The note is here because the consequence is worth having written down
-before the first deploy rather than discovered at one: a deployment that tightened the same validator
-over tokens already in circulation would refuse both of them, and the two consequences are different
-sizes.
+**The validator requires `iss` and `aud` on both token types**, alongside `exp` and `sub`: four claims
+a token carries before this service will act on it. The two values it holds tokens to are
+`JWT_ISSUER` (`auth-service` by default) and `JWT_AUDIENCE` (`smartdrive`), and both are checked on
+access and refresh tokens alike — a token that names another issuer, or another audience, is refused
+wherever it is presented.
 
-- **Access tokens** signed under the old rules stop working immediately. This one is self-healing: the
-  window is bounded by `ACCESS_TOKEN_EXPIRY` — 15 minutes by default — because the client refreshes and
-  gets a token that satisfies the new rules.
-- **Refresh tokens** signed under the old rules are refused as well, and this is the one that matters
-  operationally: `POST /v1/refresh` answers **401** for them, so every signed-in user is forced to
-  authenticate again. Someone holding only an old refresh token cannot recover by any means short of
-  signing in, and the window is bounded by `REFRESH_TOKEN_EXPIRY` — 168 hours by default.
-
-**The strictness itself is not negotiable, which is why the price is worth naming.** Not requiring the
-issuer and the audience is exactly the state issue #52 asked this service to leave; a token that does
-not say who minted it and who it is for is a token any other party's key can satisfy. The rules a
-consumer has to state are in [the token contract](#the-token-contract) — and no deployment has ever
-minted a token, so the bill above is one a live migration would pay and this one does not.
+**The strictness is not negotiable.** Not requiring the issuer and the audience is exactly the state
+issue #52 asked this service to leave; a token that does not say who minted it and who it is for is a
+token any other party's key can satisfy. The rules a consumer has to state are in
+[the token contract](#the-token-contract).
 
 ## Configuration
 
@@ -362,10 +346,10 @@ callers go back to sharing the proxy's bucket. It never starts believing an addr
 list, so a pin that drifts into another container's address is the one case worth avoiding — which is
 another reason not to write a range.
 
-**Empty means trust nobody, and that is the default.** Nothing fails open: an environment that upgrades
-without setting it keeps the behaviour it already had — every caller sharing one bucket — and none of
-them can talk their way out of it, because a header from an untrusted address is discarded rather than
-read. The failure is a limiter that is far tighter than intended, which shows up as a `429` under load
+**Empty means trust nobody, and that is the default.** Nothing fails open: an environment that never
+sets it keeps every caller sharing one bucket — and none of them can talk their way out of it, because
+a header from an untrusted address is discarded rather than read. The failure is a limiter that is far
+tighter than intended, which shows up as a `429` under load
 and not as a missing control.
 
 Two kinds of entry stop the service rather than being dropped quietly, and the reason is the same one:

@@ -259,14 +259,11 @@ func TestSmoke(t *testing.T) {
 			t.Fatalf("the service published an empty key set: %s", body)
 		}
 
-		// The alias event-service fetches. It is the same document, or that
-		// service verifies nothing — the reason it stopped 503ing.
-		status, aliasBody := do(t, http.MethodGet, "/jwks", "", nil)
-		if status != http.StatusOK {
-			t.Fatalf("jwks alias: status %d, want 200 (%s)", status, aliasBody)
-		}
-		if string(aliasBody) != string(body) {
-			t.Errorf("/jwks and /.well-known/jwks.json must serve the same document:\n  /jwks: %s\n  well-known: %s", aliasBody, body)
+		// One document, one path. The convenience alias was removed, so a 200
+		// here is the assembled route table registering it again.
+		status, goneBody := do(t, http.MethodGet, "/jwks", "", nil)
+		if status != http.StatusNotFound {
+			t.Errorf("/jwks: status %d, want 404 — the service serves the document on one path only (%s)", status, goneBody)
 		}
 
 		header, claims := splitToken(t, refreshedAccess)

@@ -101,9 +101,9 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 	// in front is believed, and behind the edge that peer is the Caddy
 	// container — the same address for every caller, which is one bucket for
 	// the whole internet. Only the addresses named in TRUSTED_PROXIES may set
-	// X-Forwarded-For; the default is none, so an environment that upgrades
-	// without naming its proxy keeps the shared bucket rather than gaining a
-	// trust it never asked for.
+	// X-Forwarded-For; the default is none, so an environment that never names
+	// its proxy keeps the shared bucket rather than gaining a trust it never
+	// asked for.
 	//
 	// The entries are the proxy's own addresses, never the range it sits in:
 	// the Docker bridge gateway is inside that range too, and a request
@@ -147,13 +147,12 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 	app.Use(middleware.ConfigureCORS(cfg))
 
 	// The probes sit at the service root, unauthenticated, and the edge's
-	// /api/auth/* route reaches them (/api/auth/healthz). /health is the alias
-	// existing clients poll: same handler, same verdict.
+	// /api/auth/* route reaches them (/api/auth/healthz). /health is a second
+	// name for the same verdict: same handler, same probe.
 	app.Get("/healthz", healthHandler.Live)
 	app.Get("/ready", healthHandler.Check)
 	app.Get("/health", healthHandler.Check)
 	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
-	app.Get("/jwks", jwksHandler.GetJWKS)
 
 	// The edge's /api/auth/* route strips /api/auth before the request reaches
 	// the service, so the service serves what remains: /v1/*, published as

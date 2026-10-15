@@ -264,10 +264,10 @@ func TestReadinessIs503WhenAProbeIsMissing(t *testing.T) {
 
 			app := healthApp(handlers.NewHealthHandler(serviceName, tc.probes))
 
-			// Both paths, because /health is the alias existing clients poll and
-			// it is the same handler: a verdict that differed here would be the
-			// drift TestHealthRepeatsTheReadinessVerdict exists to catch, on the
-			// one input that has no responses to compare against.
+			// Both paths, because /health is an alias of /ready through the same
+			// handler: a verdict that differed here would be the drift
+			// TestHealthRepeatsTheReadinessVerdict exists to catch, on the one
+			// input that has no responses to compare against.
 			assertProbe(t, "/ready", callProbe(t, app, "/ready"), http.StatusServiceUnavailable, "unavailable")
 			assertProbe(t, "/health", callProbe(t, app, "/health"), http.StatusServiceUnavailable, "unavailable")
 		})
@@ -304,8 +304,8 @@ func TestReadinessProbesAgainOnEveryRequest(t *testing.T) {
 
 // TestHealthRepeatsTheReadinessVerdict holds the alias to being one: /health is
 // routed to the readiness handler, not to a second implementation that could
-// answer differently — and it is a path clients already poll, so its verdict
-// must not drift from /ready's in either direction.
+// answer differently — so its verdict must not drift from /ready's in either
+// direction.
 func TestHealthRepeatsTheReadinessVerdict(t *testing.T) {
 	t.Parallel()
 

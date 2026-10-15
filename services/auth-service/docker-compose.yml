@@ -5,7 +5,7 @@
 x-go-env: &go-env
   ENVIRONMENT: dev
   LOG_LEVEL: debug
-  JWKS_URL: http://auth-service:8081/jwks
+  JWKS_URL: http://auth-service:8081/.well-known/jwks.json
   OTEL_ENDPOINT: "" # set to otel-collector:4317 to enable tracing
 
 services:

@@ -1098,8 +1098,8 @@ func TestGetJWKSHandler(t *testing.T) {
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(sampleJWKS, nil)
 		h := handlers.NewJWKSHandler(p)
-		app := newApp(http.MethodGet, "/jwks", h.GetJWKS)
-		resp := do(t, app, getReq("/jwks"))
+		app := newApp(http.MethodGet, "/.well-known/jwks.json", h.GetJWKS)
+		resp := do(t, app, getReq("/.well-known/jwks.json"))
 		assertStatus(t, http.StatusOK, resp.StatusCode)
 		var body service.JWKS
 		readBody(t, resp, &body)
@@ -1119,7 +1119,7 @@ func TestGetJWKSHandler(t *testing.T) {
 		t.Parallel()
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(&service.JWKS{Keys: []service.JWKSKey{}}, nil)
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		var body map[string]interface{}
 		readBody(t, resp, &body)
 		if _, ok := body["keys"]; !ok {
@@ -1131,7 +1131,7 @@ func TestGetJWKSHandler(t *testing.T) {
 		t.Parallel()
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(sampleJWKS, nil)
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		b := rawBody(t, resp)
 		if !strings.Contains(string(b), `"n"`) || !strings.Contains(string(b), `"e"`) {
 			t.Error("JWKS must contain n and e fields")
@@ -1142,7 +1142,7 @@ func TestGetJWKSHandler(t *testing.T) {
 		t.Parallel()
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return((*service.JWKS)(nil), errors.New("key marshal failed"))
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		assertStatus(t, http.StatusInternalServerError, resp.StatusCode)
 	})
 
@@ -1154,52 +1154,13 @@ func TestGetJWKSHandler(t *testing.T) {
 		}}
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(multi, nil)
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		var body service.JWKS
 		readBody(t, resp, &body)
 		if len(body.Keys) != 2 {
 			t.Errorf("want 2 keys, got %d", len(body.Keys))
 		}
 	})
-}
-
-// TestJWKSIsServedOnBothPaths pins the alias. event-service is configured with
-// JWKS_URL=http://auth-service:8081/jwks and its fetcher refuses redirects, so a
-// path that 404s or answers with one caches no key and turns every request it
-// fronts into a 503. Both paths therefore have to answer the same document in a
-// single 200: the alias is a second route to the same handler, not a link to
-// the discovery path.
-//
-// Unlike the tests above, this one runs the real JWT service rather than the
-// stub, so what is compared is the document the service actually publishes.
-func TestJWKSIsServedOnBothPaths(t *testing.T) {
-	t.Parallel()
-
-	jwksHandler := handlers.NewJWKSHandler(setupJWTService(t))
-
-	// Routed as cmd/api/main.go routes them.
-	discovery := newApp(http.MethodGet, "/.well-known/jwks.json", jwksHandler.GetJWKS)
-	alias := newApp(http.MethodGet, "/jwks", jwksHandler.GetJWKS)
-
-	serve := func(app *fiber.App, path string) []byte {
-		t.Helper()
-		resp := do(t, app, getReq(path))
-		assertStatus(t, http.StatusOK, resp.StatusCode)
-		return rawBody(t, resp)
-	}
-
-	body := serve(discovery, "/.well-known/jwks.json")
-	if got := serve(alias, "/jwks"); !bytes.Equal(got, body) {
-		t.Errorf("/jwks served %s, /.well-known/jwks.json served %s — one handler, one document", got, body)
-	}
-
-	var jwks service.JWKS
-	if err := json.Unmarshal(body, &jwks); err != nil {
-		t.Fatalf("unmarshal %q: %v", body, err)
-	}
-	if len(jwks.Keys) != 1 || jwks.Keys[0].Kid == "" {
-		t.Errorf("the published document is not the single signed key: %s", body)
-	}
 }
 
 // ─── Error response shape contract ───────────────────────────────────────────

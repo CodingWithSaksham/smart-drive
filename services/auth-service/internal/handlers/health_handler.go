@@ -133,8 +133,8 @@ of sending it to a replica that will fail it. A dependency with no check at all
 counts as one that cannot be used: HealthProbes is a plain struct, so describing
 one dependency and forgetting the other compiles, and the question this route
 answers is whether every dependency is usable — not whether anyone remembered to
-configure it. /health is routed to this same handler as an alias for clients that
-already poll it.
+configure it. /health is routed to this same handler as an alias for it, so the
+two names cannot disagree.
 
 The body names no dependency and carries no error: this route is unauthenticated,
 so it would tell an anonymous caller which stores this service keeps and where

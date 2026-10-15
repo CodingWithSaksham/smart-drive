@@ -132,6 +132,57 @@ func TestUnroutedRequestRendersTheServiceErrorShape(t *testing.T) {
 	}
 }
 
+// TestJWKSServesTheDiscoveryPathOnly pins the route table's half of key
+// distribution: the document answers at the standard discovery path, and at no
+// other. The convenience alias that used to answer beside it is gone — one
+// document, one path — and a 200 on /jwks would be that alias coming back.
+//
+// Breaks if: the /.well-known/jwks.json route is dropped from app.New, or a
+// second path to the same handler is registered again.
+func TestJWKSServesTheDiscoveryPathOnly(t *testing.T) {
+	redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+	t.Cleanup(func() { _ = redisClient.Close() })
+
+	fiberApp, err := app.New(workingConfig(), app.Deps{
+		DB:      &gorm.DB{},
+		Redis:   redisClient,
+		Emailer: stubEmailer{},
+	})
+	if err != nil {
+		t.Fatalf("assemble the app: %v", err)
+	}
+
+	get := func(path string) *http.Response {
+		t.Helper()
+		resp, err := fiberApp.Test(
+			httptest.NewRequest(http.MethodGet, path, nil),
+			fiber.TestConfig{Timeout: 5 * time.Second},
+		)
+		if err != nil {
+			t.Fatalf("app.Test %s: %v", path, err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	// The document, not merely a 200: what a verifier selects a key from.
+	resp := get("/.well-known/jwks.json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /.well-known/jwks.json: status %d, want 200", resp.StatusCode)
+	}
+	var doc service.JWKS
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("decode the published document: %v", err)
+	}
+	if len(doc.Keys) != 1 || doc.Keys[0].Kid == "" {
+		t.Errorf("the published document is not the single signed key: %+v", doc.Keys)
+	}
+
+	if resp := get("/jwks"); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /jwks: status %d, want 404 — the service serves the document on one path", resp.StatusCode)
+	}
+}
+
 // TestNewReportsUnusableSigningKeys covers the other half of assembly: the
 // collaborators are all present and the keys they sign with are not. keys/ is
 // gitignored and absent in a fresh clone, so this is the failure a new
