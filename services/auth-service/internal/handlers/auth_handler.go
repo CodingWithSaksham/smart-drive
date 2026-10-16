@@ -64,14 +64,6 @@ func (h *AuthHandler) getCachedUser(ctx context.Context, userID string) *models.
 	return &user
 }
 
-// evictUser removes the cached profile for userID. Silently ignores errors.
-func (h *AuthHandler) evictUser(ctx context.Context, userID string) {
-	if h.cache == nil {
-		return
-	}
-	h.cache.Del(ctx, userCachePrefix+userID)
-}
-
 /*
 Register handles new user sign-up (email + password). Sends an OTP for verification.
 
@@ -241,7 +233,7 @@ func (h *AuthHandler) RefreshToken(c fiber.Ctx) error {
 }
 
 /*
-Logout revokes the supplied refresh token and evicts the user's cached profile.
+Logout revokes the supplied refresh token.
 
 POST /api/v1/auth/logout
 Body: {"refresh_token":"..."}
@@ -257,12 +249,6 @@ func (h *AuthHandler) Logout(c fiber.Ctx) error {
 	var req models.RefreshTokenRequest
 	if err := c.Bind().JSON(&req); err != nil {
 		return utils.ValidationError(c, "Invalid request body")
-	}
-
-	// Grab the userID from Locals before revoking — middleware may have set it.
-	// If not present we skip eviction (the token is being revoked anyway).
-	if userID, ok := c.Locals("userID").(string); ok && userID != "" {
-		h.evictUser(c.Context(), userID)
 	}
 
 	if err := h.authService.Logout(c.Context(), req.RefreshToken); err != nil {

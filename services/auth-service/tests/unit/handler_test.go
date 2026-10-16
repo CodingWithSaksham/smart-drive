@@ -90,10 +90,6 @@ func (m *MockUserCache) Get(_ context.Context, key string) ([]byte, error) {
 	return b, args.Error(1)
 }
 
-func (m *MockUserCache) Del(_ context.Context, key string) error {
-	return m.Called(key).Error(0)
-}
-
 var _ interfaces.UserCache = (*MockUserCache)(nil)
 
 type MockJWKSProvider struct {
@@ -184,7 +180,7 @@ func sampleAuthResp() *models.AuthResponse {
 	}
 }
 
-// noopCache returns a MockUserCache that silently accepts any Set/Get/Del call.
+// noopCache returns a MockUserCache that silently accepts any Set/Get call.
 // Use it for tests whose subject is not the cache layer.
 func noopCache(t *testing.T) *MockUserCache {
 	t.Helper()
@@ -192,7 +188,6 @@ func noopCache(t *testing.T) *MockUserCache {
 	c.Test(t)
 	c.On("Set", mock.Anything, mock.Anything, mock.Anything).Maybe().Return(nil)
 	c.On("Get", mock.Anything).Maybe().Return(nil, errors.New("not found"))
-	c.On("Del", mock.Anything).Maybe().Return(nil)
 	return c
 }
 
@@ -760,42 +755,6 @@ func TestLogoutHandler(t *testing.T) {
 		app := newApp(http.MethodPost, "/logout", h.Logout)
 		resp := do(t, app, postJSON(t, "/logout", validBody))
 		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
-	})
-
-	t.Run("logout evicts user cache when userID is in Locals", func(t *testing.T) {
-		t.Parallel()
-		userID := uuid.New()
-		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(nil)
-		cache := new(MockUserCache)
-		cache.Test(t)
-		cache.On("Del", "user_profile:"+userID.String()).Return(nil).Once()
-
-		h := handlers.NewAuthHandler(svc, cache, 15*time.Minute)
-		app := fiber.New()
-		app.Use(recover.New())
-		app.Post("/logout", func(c fiber.Ctx) error {
-			c.Locals("userID", userID.String())
-			return c.Next()
-		}, h.Logout)
-
-		do(t, app, postJSON(t, "/logout", validBody))
-
-		cache.AssertExpectations(t)
-	})
-
-	t.Run("logout without userID in Locals — cache untouched, still 200", func(t *testing.T) {
-		t.Parallel()
-		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(nil)
-		cache := new(MockUserCache)
-		cache.Test(t)
-
-		h := handlers.NewAuthHandler(svc, cache, 15*time.Minute)
-		app := newApp(http.MethodPost, "/logout", h.Logout)
-		resp := do(t, app, postJSON(t, "/logout", validBody))
-		assertStatus(t, http.StatusOK, resp.StatusCode)
-		cache.AssertNumberOfCalls(t, "Del", 0)
 	})
 
 	t.Run("service error — 500", func(t *testing.T) {
