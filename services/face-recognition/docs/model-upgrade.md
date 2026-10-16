@@ -61,11 +61,12 @@ in the schema: `migrations/versions/001_initial.py` builds
 `user_face_embeddings.embedding` with `ck_embedding_dim`, and
 `migrations/versions/002_event_faces.py` builds `event_faces.embedding` with
 `ck_event_faces_embedding_dim`. A width change is a code change plus a revision
-per column, never an environment variable.
+that moves both columns, never an environment variable.
 
 ## 3. What the service already does for you
 
-* The column and its CHECK constraint refuse any vector that is not 128 wide.
+* Both vector columns and their CHECK constraints refuse any vector that is not
+  128 wide.
 * Both write paths validate the vector against that same width before it is
   compared or stored, and refuse it under the code `invalid_embedding`: the
   registration flow before it writes, the event pipeline before it matches. A
@@ -173,8 +174,8 @@ is wrong matches.
 
 ## 7. Procedure B — a change of the embedding width
 
-The width is written in two code files and one revision per vector column, and a
-width change is the upgrade that most easily half-lands:
+The width is written in two code files and in both vector columns of the schema,
+and a width change is the upgrade that most easily half-lands:
 
 1. `indexer/inference.py: EMBEDDING_DIM` and `database/models.py: EMBEDDING_DIM`
    change together. They are the width the engine produces and the width both
@@ -260,18 +261,26 @@ window short: one deploy, then re-register users promptly.
 Through `psql`, before and after the rollout:
 
 ```sql
--- Which identities does the index actually hold, and at what width?
--- Expect one row: the deployed triple — the preprocessing version as the
--- derived string, e.g. 1.0+det=hog+jit=1 — and 128 (or the new width).
+-- Which identities do the two tables hold, and at which width? Expect one row
+-- per table: the deployed triple — the preprocessing version as the derived
+-- string, e.g. 1.0+det=hog+jit=1 — and the *same* width in both, 128 or the new
+-- one. A table still reporting the old width is the half-landed migration §7
+-- warns about, and it is invisible in the other table's answer.
 SELECT model_name, model_version, preprocessing_version,
        vector_dims(embedding) AS width, count(*)
 FROM user_face_embeddings
 GROUP BY 1, 2, 3, 4;
+
+SELECT model_name, model_version, preprocessing_version,
+       vector_dims(embedding) AS width, count(*)
+FROM event_faces
+GROUP BY 1, 2, 3, 4;
 ```
 
 ```sql
--- The column and its constraint, as the database has them.
+-- Both columns and their constraints, as the database has them.
 \d user_face_embeddings
+\d event_faces
 ```
 
 Then, end to end: register a test user through `POST /faces/register` and check

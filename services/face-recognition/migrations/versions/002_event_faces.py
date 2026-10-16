@@ -16,6 +16,13 @@ belonged to the abandoned first sketch, whose ``event_faces`` held a face index
 against a persisted ``event_photos`` row. This is the table the shipped design
 keeps, and ``001`` — a frozen revision — is deliberately not edited to say so.
 
+``001`` is frozen for the two claims of its own that this revision supersedes,
+as well: it calls itself "The whole schema", which stops being true here, and it
+says that "no event photo, crop or embedding is stored" — still true of the
+photo and the crop, and false of the embedding, one of which per detected face
+now outlives the job that produced it. Read that docstring as what the schema
+was at ``001``, not as what ``upgrade head`` leaves.
+
 Nothing here reads the application: the dimension, the constraint name and
 every index name are written out, so this revision means what it meant when it
 ran rather than what the models mean the next time they change.
