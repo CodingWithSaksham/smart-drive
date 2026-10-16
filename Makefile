@@ -135,19 +135,3 @@ install-hooks:
 	pre-commit install
 	pre-commit install --hook-type pre-push
 	@echo "Git hooks installed"
-
-# New service scaffold
-# Usage: make new-service NAME=media-service
-
-new-service:
-ifndef NAME
-	$(error NAME is required: make new-service NAME=media-service)
-endif
-	@mkdir -p services/$(NAME)/{cmd,internal/{config,handler,service}}
-	@echo 'module github.com/smartdrive/$(NAME)\n\ngo 1.23\n\nrequire github.com/smartdrive/internal v0.0.0' \
-	    > services/$(NAME)/go.mod
-	@echo "package main\n\nfunc main() {}" > services/$(NAME)/cmd/main.go
-	@echo "FROM golang:1.23-alpine AS builder\nWORKDIR /app\nCOPY . .\nRUN go build -o /$(NAME) ./cmd\n\nFROM alpine:3.20\nCOPY --from=builder /$(NAME) /$(NAME)\nENTRYPOINT [\"/$(NAME)\"]" \
-	    > services/$(NAME)/Dockerfile
-	@echo "  ./services/$(NAME)" >> go.work
-	@echo "Scaffolded services/$(NAME). Add to SERVICES in this Makefile."
