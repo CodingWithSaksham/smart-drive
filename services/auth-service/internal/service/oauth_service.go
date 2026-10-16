@@ -2,22 +2,37 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"strings"
+	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
-	googleoauth2 "google.golang.org/api/oauth2/v2"
-	"google.golang.org/api/option"
+)
+
+const (
+	// googleUserInfoPath is the userinfo endpoint, relative to the API base URL.
+	// It answers with exactly the fields GoogleUserInfo declares.
+	googleUserInfoPath = "/userinfo/v2/me"
+	// googleUserInfoBaseURL is the base URL of Google's userinfo API in production.
+	googleUserInfoBaseURL = "https://www.googleapis.com"
+	// oauthHTTPTimeout bounds the userinfo call so a stalled Google cannot pin
+	// the request goroutine indefinitely.
+	oauthHTTPTimeout = 10 * time.Second
 )
 
 type OAuthService struct {
 	googleConfig *oauth2.Config
 
 	// userInfoBasePath overrides the base URL of the Google userinfo API.
-	// Empty means the library default (https://www.googleapis.com/).
+	// Empty means the production default (https://www.googleapis.com).
 	userInfoBasePath string
+
+	httpClient *http.Client
 }
 
 // OAuthOption customizes an OAuthService at construction time.
@@ -80,6 +95,7 @@ func NewOAuthService(cfg *config.Config, opts ...OAuthOption) *OAuthService {
 
 	s := &OAuthService{
 		googleConfig: googleConfig,
+		httpClient:   &http.Client{Timeout: oauthHTTPTimeout},
 	}
 
 	for _, opt := range opts {
@@ -123,26 +139,31 @@ func (s *OAuthService) ExchangeGoogleCode(ctx context.Context, code string) (*Go
 		return nil, fmt.Errorf("failed to exchange code: %w", err)
 	}
 
-	opts := []option.ClientOption{option.WithHTTPClient(s.googleConfig.Client(ctx, token))}
-	if s.userInfoBasePath != "" {
-		opts = append(opts, option.WithEndpoint(s.userInfoBasePath))
+	basePath := s.userInfoBasePath
+	if basePath == "" {
+		basePath = googleUserInfoBaseURL
 	}
 
-	service, err := googleoauth2.NewService(ctx, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create oauth2 service: %w", err)
-	}
-
-	userInfo, err := service.Userinfo.V2.Me.Get().Do()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(basePath, "/")+googleUserInfoPath, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get user info: %w", err)
 	}
+	req.Header.Set("Authorization", token.Type()+" "+token.AccessToken)
 
-	return &GoogleUserInfo{
-		ID:            userInfo.Id,
-		Email:         userInfo.Email,
-		VerifiedEmail: userInfo.VerifiedEmail != nil && *userInfo.VerifiedEmail,
-		Name:          userInfo.Name,
-		Picture:       userInfo.Picture,
-	}, nil
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user info: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to get user info: unexpected status %d", resp.StatusCode)
+	}
+
+	var userInfo GoogleUserInfo
+	if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
+		return nil, fmt.Errorf("failed to get user info: %w", err)
+	}
+
+	return &userInfo, nil
 }
