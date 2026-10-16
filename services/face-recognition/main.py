@@ -92,12 +92,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     **The queue client is the exception to that reading, and it is built here
     because a request needs it.** It is send-only (``SqsScanRequester``) and it
     signs nothing until a registration asks for a scan, so building it opens no
-    connection — but aiobotocore resolves the credential chain while constructing
-    it, so a deployment with none fails at startup rather than at the first
-    registration. That is the same choice the worker makes about its own client
-    and for the same reason: a process that cannot reach the queue is not
-    serving, and one that started anyway would answer 201 to every registration
-    while losing every scan silently.
+    connection — but aiobotocore resolves the credential chain *while*
+    constructing it, and what that costs depends on how the chain fails. A chain
+    that raises — a broken ``credential_process``, a profile that is not there, a
+    login provider whose dependency is missing — aborts this function before the
+    yield, so the process never starts. A chain that merely finds nothing does
+    not raise at all: the client is built, the process serves, and the failure
+    arrives at signing time as ``NoCredentialsError`` — inside the send
+    ``api.signup`` logs and swallows by design, so every registration is answered
+    201 while every scan is lost, with one WARNING to say so.
+
+    **That second case is why this process needs credentials of its own.** A
+    deployment supplies them the way the worker's are supplied — a task role, or
+    the ``AWS_*`` pair the local compose file gives the worker — because "the
+    chain found nothing" is not a startup failure here: it is a feature that is
+    inert with nothing failing. The worker's own client has the same property,
+    which is what the comment on the ``api`` service in ``docker-compose.yml``
+    has to be read against.
 
     Object storage is not built here at all. The API never fetches an object:
     the upload arrives on the request, and the bucket is read by the worker
