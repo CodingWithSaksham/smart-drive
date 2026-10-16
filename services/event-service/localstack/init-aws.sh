@@ -1,9 +1,9 @@
 #!/bin/sh
 # LocalStack init hook — runs once the emulator is ready.
 #
-# Creates the bucket and the two queues a fresh stack needs, so `make up` leaves
-# somewhere to put an object and somewhere to publish a job, instead of a
-# service that starts cleanly and then fails on its first upload.
+# Creates the bucket and the two queues a fresh stack needs, so bringing the
+# stack up leaves somewhere to put an object and somewhere to publish a job,
+# instead of a service that starts cleanly and then fails on its first upload.
 #
 # The queues are created with a redrive policy: a message that fails five
 # deliveries moves to the dead-letter queue rather than cycling forever, which

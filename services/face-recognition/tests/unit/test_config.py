@@ -94,7 +94,7 @@ def _env_example() -> str:
     return (_SERVICE_ROOT / ".env.example").read_text(encoding="utf-8")
 
 
-# The files `make up` starts, by the rule the Makefile states: the root compose
+# The files the dev chain starts, by the rule CLAUDE.md states: the root compose
 # file plus each service's own, chained one at a time under the project
 # `smartdrive`. A service's test stack (`docker-compose.test.yml`) is
 # deliberately not in that set — it runs from its own directory — and is read

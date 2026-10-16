@@ -4,30 +4,57 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-All from repo root unless noted. Root Makefile drives everything.
+All from repo root unless noted. There is no Makefile — the commands below are what it ran.
 
 ```bash
-make up / down / logs        # dev infra — chains root + per-service docker-compose.yml files
-make build [SERVICE=auth-service]   # build images
-make test                    # all Go (race, count=1) + Python unit tests
-make test-go [SERVICE=auth-service] # Go only, optionally one service
-make test-python             # Python unit only (-m "not integration")
-make test-python-all         # Python incl. integration (needs Redis/Kafka)
-make lint / fmt / vet / tidy # go vet + ruff check; gofmt + ruff format; go mod tidy + work sync
-make proto                   # buf generate api/proto (Go) + scripts/compile_proto.sh (Python)
-make install-tools           # buf, goimports, pre-commit, ruff, pytest
+# dev infra — the root compose file and each service's, chained one file at a
+# time under the shared project name `smartdrive`
+for f in docker-compose.yml services/*/docker-compose.yml; do
+  docker compose -p smartdrive -f "$f" up -d || break
+done
+
+# logs / validate / stop / wipe — one merged run over the same file list
+chain=(-p smartdrive -f docker-compose.yml -f services/auth-service/docker-compose.yml
+       -f services/event-service/docker-compose.yml -f services/face-recognition/docker-compose.yml)
+docker compose "${chain[@]}" logs -f --tail=50
+docker compose "${chain[@]}" config
+docker compose "${chain[@]}" down
+docker compose "${chain[@]}" down -v --remove-orphans   # stop and delete volumes
+
+# build images — the same chain, or one service out of its own file
+for f in docker-compose.yml services/*/docker-compose.yml; do
+  docker compose -p smartdrive -f "$f" build || break
+done
+docker compose -p smartdrive -f services/auth-service/docker-compose.yml build auth-service
+
+# tests — every Go service (race, count=1), then the Python suite by marker
+for svc in services/auth-service services/event-service; do
+  (cd "$svc" && go test ./... -race -count=1 -timeout=120s) || break
+done
+cd services/face-recognition && uv run pytest tests/ -m unit
+
+# lint / fmt / vet / tidy
+for svc in services/auth-service services/event-service; do (cd "$svc" && go vet ./...) || break; done
+gofmt -w -l services/
+for svc in services/auth-service services/event-service; do (cd "$svc" && go mod tidy) || break; done
+cd services/face-recognition && uv run ruff check . && uv run ruff format --check .
+
+# tools and git hooks
+go install golang.org/x/tools/cmd/goimports@latest
+pip install pre-commit ruff pytest pytest-xdist pytest-timeout
+pre-commit install && pre-commit install --hook-type pre-push
 ```
 
 Single tests:
 
 ```bash
 cd services/auth-service && go test ./tests/unit -run TestLogin -race -count=1
-cd services/model && uv run pytest tests/test_config.py::TestConfigDefaults::test_default_kafka_brokers
+cd services/face-recognition && uv run pytest tests/unit/test_config.py::test_the_shipped_tolerance_is_a_cosine_figure_for_the_metric_the_index_uses -v
 ```
 
-Python in the model service always runs through `uv` (`uv run ...`, deps in `services/model/pyproject.toml` + `uv.lock`; there is a `.venv` at `services/model/.venv`). Go builds per module (`cd services/<service> && go test ./...`; each service owns its `go.mod`, and there is no `go.work` — it is gitignored).
+Python in face-recognition always runs through `uv` (`uv run ...`, deps in `services/face-recognition/pyproject.toml` + `uv.lock`; there is a `.venv` at `services/face-recognition/.venv`), and its suites are selected by marker: `-m unit` needs nothing, `-m integration` needs the containers `docker-compose.test.yml` defines, `-m smoke` loads the real dlib model. Go builds per module (`cd services/<service> && go test ./...`; each service owns its `go.mod`, and there is no `go.work` — it is gitignored, so `go work sync` has nothing to sync on a clean checkout).
 
-Compose extras: `docker compose --profile tools up -d` adds pgadmin (:5050). Each service owns a self-contained `docker-compose.yml` with its deps inline — the Makefile chains them one at a time under the shared project name `smartdrive`; a single merged `-f` run breaks build contexts.
+Compose extras: `docker compose --profile tools up -d` adds pgadmin (:5050). Each service owns a self-contained `docker-compose.yml` with its deps inline — `up` and `build` run them one at a time under the shared project name `smartdrive` because a single merged `-f` run resolves every build context to the repo root instead of each service dir; `down`, `logs` and `config` take the merged list above.
 
 Pre-commit runs ruff (lint+fix+format), commitizen, pytest unit-only (`-n 2`), and `docker compose config` lint.
 

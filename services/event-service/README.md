@@ -182,7 +182,8 @@ frontend has to do.
 ## Local development
 
 ```bash
-make up                       # postgres, redis, event-service-localstack, and this service
+docker compose -p smartdrive -f services/event-service/docker-compose.yml up -d
+# postgres, redis, event-service-localstack, and this service
 ```
 
 Add `127.0.0.1 event-service-localstack` to `/etc/hosts`. Presigned URLs are handed to the **browser**,
@@ -223,11 +224,9 @@ starting together race on the same `CREATE` and the loser dies on `pg_type_typna
 intermittently, which is worse than slow. Without `DATABASE_URL` the integration and smoke tests skip
 and the flag only costs time.
 
-The compose test profile carries the flag itself. `make test-go SERVICE=event-service` runs the same
-suite on the host without it and offers no way to add one, so with `DATABASE_URL` set use the command
-above. Leaving `-p 1` out of the target is deliberate: it would serialise the packages of every service
-`make test-go` covers, and this is the only service whose suite opens one database from more than one
-package.
+The compose test profile carries the flag itself. A host run has to pass it too, which is why the
+command above carries it: this is the only service whose suite opens one database from more than one
+package, so the flag belongs here rather than in every service's command.
 
 ### Where the tests live
 

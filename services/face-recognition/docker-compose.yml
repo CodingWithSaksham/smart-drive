@@ -10,10 +10,10 @@
 #   docker compose -f services/face-recognition/docker-compose.test.yml \
 #                  -f services/face-recognition/docker-compose.yml up -d
 #
-# This file used to carry those three services inline, because `make up` started
-# `docker-compose.yml` and `services/*/docker-compose.yml` and nothing else, so a
+# This file used to carry those three services inline, because the dev stack was
+# only ever `docker-compose.yml` plus `services/*/docker-compose.yml`, so a
 # dependency no file in that set provided was a dependency the stack did not
-# have. That constraint is gone with the Makefile, and it was the wrong shape for
+# have. Nothing keeps that set closed any more, and it was the wrong shape for
 # where this is going anyway: an orchestrator supplies the database and the queue
 # from outside, and a compose file that also defines them describes a deployment
 # nobody is going to run.
