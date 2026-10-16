@@ -16,7 +16,9 @@
 // body names its own type in message_type, which each decoder reads after the
 // version and before any field of the message, and a body declaring anything but
 // the message that decoder owns is refused by name. A body is answered as the
-// type it declares, never as whichever decoder saw it first.
+// type it declares, never as whichever decoder saw it first. The results queue
+// carries two types this service consumes, so it is read through DecodeMessage,
+// which reads the type and hands the body to the decoder that owns it.
 //
 // Everything arriving from a queue is hostile until it is not: a producer
 // running a contract this deployment does not implement, a body that carries
@@ -111,10 +113,10 @@ const (
 // check passes it straight through; this is the separate guard that refuses it.
 const urlScheme = "://"
 
-// The bounds on the numeric fields a result carries.
+// The bounds on the numeric fields the messages carry.
 //
 // They are checked here rather than at the write because a value that is wrong
-// is wrong the moment it is read, and neither column can correct it afterwards:
+// is wrong the moment it is read, and no column can correct it afterwards:
 // faces_detected has no check constraint, and processed_at is the value every
 // later delivery of the same job key is compared against.
 //
@@ -126,17 +128,17 @@ const urlScheme = "://"
 // re-queue it. A count that is merely large is an odd number in a listing;
 // refusing a count the producer considers valid loses the result for good.
 const (
-	// minPlausibleUnix is 2020-01-01T00:00:00Z, before which no result this
+	// minPlausibleUnix is 2020-01-01T00:00:00Z, before which no message this
 	// contract describes can have been produced. A value below it is the wrong
 	// unit: milliseconds and nanoseconds both land far outside the range a Unix
 	// timestamp in seconds occupies.
 	minPlausibleUnix = 1577836800
 
 	// maxClockSkew is how far ahead of this service's own clock a peer's
-	// processed_at may be. A peer's clock is not this one's, so demanding "not
-	// after now" would refuse honest results — but a timestamp beyond the skew is
-	// one that outranks every later result for its job key, which is a claim
-	// nothing downstream can supersede.
+	// timestamp may be. A peer's clock is not this one's, so demanding "not
+	// after now" would refuse honest messages — but past a day the value is not
+	// a clock slightly out of step with this one; it is a moment no reader can
+	// place, and nothing downstream can correct for another machine's clock.
 	maxClockSkew = 24 * time.Hour
 )
 
@@ -148,10 +150,10 @@ const jobKeyReason = "must be evt:<event_id>/photo:<photo_id>"
 // and nothing else: no name, no image, no vector.
 var matchFields = []string{"user_id", "distance"}
 
-// jobFields and resultFields are every member the contract gives each message.
-// A member that is not one of these is refused rather than ignored: this is the
-// guard against a producer that helpfully embeds the photo, the vector or a
-// renamed score in the message.
+// jobFields, resultFields and presenceFields are every member the contract gives
+// each message. A member that is not one of these is refused rather than
+// ignored: this is the guard against a producer that helpfully embeds the photo,
+// the vector or a renamed score in the message.
 var (
 	jobFields = []string{
 		"message_type", "schema_version", "job_key", "event_id", "photo_id",
@@ -160,6 +162,13 @@ var (
 	resultFields = []string{
 		"message_type", "schema_version", "job_key", "event_id", "photo_id",
 		"status", "faces_detected", "matches", "error", "processed_at",
+	}
+	// A presence has no job_key and no status: it answers no job, and it is not
+	// a report about a photo's processing but one match added to a photo that
+	// was finished before the user it names existed.
+	presenceFields = []string{
+		"schema_version", "message_type", "event_id", "photo_id", "user_id",
+		"distance", "matched_at",
 	}
 )
 
@@ -274,6 +283,92 @@ type Result struct {
 	Matches       []Match   `json:"matches"`
 	Error         *string   `json:"error"`
 	ProcessedAt   int64     `json:"processed_at"`
+}
+
+// Presence is one stored event face a retroactive scan found a newly registered
+// user in, as the peer publishes it.
+//
+// It is the answer to a scan request and not to a job: the user registered after
+// the photo was processed, so there is no job for this message to answer and no
+// job_key to key it by. What it names is the photo the stored face belongs to —
+// the id itself, not a key a consumer has to look the photo up by — and one
+// match for that user is what a consumer adds to it.
+//
+// It is a type of its own rather than a second result because a result's JobKey
+// is the one this service mints and a presence has no job to key: read as a
+// result it would be a result missing its key, reported as a broken body rather
+// than as the finding it is. MessageType is always MessageTypePresence, so a
+// consumer is told which of the results queue's two messages it holds.
+//
+// Distance is the same index comparison a Match carries, under the same name and
+// held to the same rule — lower is better, 0.0 is identical, never renamed into
+// a confidence — because it is the same comparison for a face the scan probed
+// rather than one the forward pipeline matched.
+type Presence struct {
+	SchemaVersion string    `json:"schema_version"`
+	MessageType   string    `json:"message_type"`
+	EventID       uuid.UUID `json:"event_id"`
+	PhotoID       uuid.UUID `json:"photo_id"`
+	UserID        uuid.UUID `json:"user_id"`
+	Distance      float64   `json:"distance"`
+	MatchedAt     int64     `json:"matched_at"`
+}
+
+// Message is one body off the results queue, as whichever type it declared.
+// Exactly one of the two pointers is set: DecodeMessage reads message_type
+// before anything else and validates the body against that type alone.
+type Message struct {
+	Result   *Result
+	Presence *Presence
+}
+
+// Kind is the type the body declared: MessageTypeResult or MessageTypePresence.
+//
+// The queue's log lines carry it, because "a presence arrived" and "a result
+// arrived" are different things for an operator to be reading about, and a line
+// that did not say which would leave the reader to infer it from whichever id
+// happened to be printed beside it. A zero Message declared nothing, so it
+// reports no kind rather than guessing one; no decoder returns one.
+func (m Message) Kind() string {
+	switch {
+	case m.Presence != nil:
+		return MessageTypePresence
+	case m.Result != nil:
+		return MessageTypeResult
+	default:
+		return ""
+	}
+}
+
+// JobKey is the idempotency key of the job this message answers, and "" for a
+// presence.
+//
+// A presence answers no job — nothing correlated with one, and it must not go
+// through the ledger, which is keyed by exactly this string — so an empty key is
+// the truthful answer rather than a missing value. It is also the safe one: a
+// presence recorded under some other key would suppress the result that key
+// belongs to, and a photo would be left in a state no message explains.
+func (m Message) JobKey() string {
+	if m.Result != nil {
+		return m.Result.JobKey
+	}
+	return ""
+}
+
+// PhotoID is the photo this message is about: the one a result was produced for,
+// or the one a presence found the user in.
+//
+// It is what every log line along the path to the photo correlates by, so it is
+// answered for whichever type the message is — a presence names its photo
+// directly and has no key to be printed in its place.
+func (m Message) PhotoID() uuid.UUID {
+	if m.Presence != nil {
+		return m.Presence.PhotoID
+	}
+	if m.Result != nil {
+		return m.Result.PhotoID
+	}
+	return uuid.Nil
 }
 
 // DecodeJob reads one queue body as a job message.
@@ -397,20 +492,144 @@ func DecodeResult(body []byte) (Result, error) {
 	return result, nil
 }
 
-// checkProcessedAt refuses a timestamp no result could honestly carry.
+// DecodePresence reads one queue body as a presence message.
 //
-// The ledger keeps the newest processed_at it has seen for a job key and admits
-// only something newer, so a timestamp far in the future is not a wrong number
-// in a field — it is a claim that can never be superseded. Every later result for
-// that job key would be dropped as stale, without an error and without a log,
-// and the photo would never leave the state it is in. The floor catches the same
-// field sent in milliseconds or nanoseconds, which lands in the same place.
-func checkProcessedAt(processedAt int64) *Error {
-	if processedAt < minPlausibleUnix || processedAt > time.Now().Add(maxClockSkew).Unix() {
-		return refuse("processed_at",
-			"must be a Unix timestamp in seconds, not before 2020 and not in the future")
+// The version and the declared type are read first, exactly as they are in the
+// other two: a body that declares anything but a presence is refused by name
+// rather than read as a presence missing the fields a result has.
+//
+// job_key is not read and not checked. The key exists so a consumer can resolve
+// the photo behind a message by looking it up, and a presence already carries
+// the photo's id — a key on it would be a second, redundant spelling of the same
+// photo, and one that a caller could compare where it should be comparing ids.
+func DecodePresence(body []byte) (Presence, error) {
+	obj, err := object(body)
+	if err != nil {
+		return Presence{}, err
+	}
+	if err = checkVersion(obj); err != nil {
+		return Presence{}, err
+	}
+	if err = checkMessageType(obj, MessageTypePresence); err != nil {
+		return Presence{}, err
+	}
+	if err = only(obj, presenceFields...); err != nil {
+		return Presence{}, err
+	}
+
+	var presence Presence
+	presence.MessageType = MessageTypePresence
+	presence.SchemaVersion = SchemaVersion
+	if presence.EventID, err = id(obj, "event_id"); err != nil {
+		return Presence{}, err
+	}
+	if presence.PhotoID, err = id(obj, "photo_id"); err != nil {
+		return Presence{}, err
+	}
+	if presence.UserID, err = id(obj, "user_id"); err != nil {
+		return Presence{}, err
+	}
+	if presence.Distance, err = finiteNumber(obj, "distance"); err != nil {
+		return Presence{}, err
+	}
+	if presence.MatchedAt, err = field[int64](obj, "matched_at"); err != nil {
+		return Presence{}, err
+	}
+	if err = checkMatchedAt(presence.MatchedAt); err != nil {
+		return Presence{}, err
+	}
+	return presence, nil
+}
+
+// DecodeMessage reads one body off the results queue as the type it declares.
+//
+// This is the decoder a consumer holds a body up to when it does not already
+// know which of the queue's two messages it is reading, and the body's own
+// message_type is what picks between them. It is read after the version and
+// before anything else, and the whole body then goes to the decoder that owns
+// that type — never to both, never to the caller to decide, and never read with
+// one decoder's rules when it declared the other's.
+//
+// A body declaring a type this queue does not carry is refused by name, exactly
+// as one declaring the other direction's type is refused by a single-type
+// decoder. The pair here is the queue's rather than the service's: the other two
+// names in the vocabulary belong to the job queue and are not read here.
+//
+// The arm reads the version and the type again for itself, and that is
+// deliberate: those two rules have to hold for a message read directly as well
+// as through this dispatcher, and one place stating them is what keeps the two
+// paths from drifting into different answers for the same body.
+func DecodeMessage(body []byte) (Message, error) {
+	obj, err := object(body)
+	if err != nil {
+		return Message{}, err
+	}
+	if err = checkVersion(obj); err != nil {
+		return Message{}, err
+	}
+
+	declared, err := field[string](obj, "message_type")
+	if err != nil {
+		return Message{}, err
+	}
+	switch declared {
+	case MessageTypeResult:
+		result, err := DecodeResult(body)
+		if err != nil {
+			return Message{}, err
+		}
+		return Message{Result: &result}, nil
+	case MessageTypePresence:
+		presence, err := DecodePresence(body)
+		if err != nil {
+			return Message{}, err
+		}
+		return Message{Presence: &presence}, nil
+	default:
+		// The value is named and never shown. Four names are the whole
+		// vocabulary, so what sits in the field when it is not one of them is as
+		// likely to be a URL as a type.
+		return Message{}, refuse("message_type", `must be "`+MessageTypeResult+`" or "`+MessageTypePresence+`" and nothing else`)
+	}
+}
+
+// checkPlausibleUnix refuses a timestamp no message of this contract could
+// honestly carry: before 2020, or far enough ahead of this service's own clock
+// that no peer of it could have recorded the moment yet.
+//
+// Two ways of getting a Unix timestamp wrong land in the same place here: the
+// wrong unit, since milliseconds and nanoseconds both sit outside the range a
+// timestamp in seconds occupies, and a clock far enough out of step with this one
+// that the moment has not happened yet.
+func checkPlausibleUnix(name string, at int64) *Error {
+	if at < minPlausibleUnix || at > time.Now().Add(maxClockSkew).Unix() {
+		return refuse(name, "must be a Unix timestamp in seconds, not before 2020 and not in the future")
 	}
 	return nil
+}
+
+// checkProcessedAt holds a result's processed_at to that bound.
+//
+// The reason is not tidiness: the ledger keeps the newest processed_at it has
+// seen for a job key and admits only something newer, so a timestamp far in the
+// future is not a wrong number in a field — it is a claim that can never be
+// superseded. Every later result for that job key would be dropped as stale,
+// without an error and without a log, and the photo would never leave the state
+// it is in.
+func checkProcessedAt(processedAt int64) *Error {
+	return checkPlausibleUnix("processed_at", processedAt)
+}
+
+// checkMatchedAt holds a presence's matched_at to the same bound.
+//
+// Nothing compares a presence's timestamp against anything — the match is
+// upserted once and the row it writes is the whole of what it does — so the
+// stakes are smaller than processed_at's. The bound is here because the two ways
+// of getting a Unix timestamp wrong are the same two ways, and this decoder is
+// the only place the value is ever read: a moment in the wrong unit, or one no
+// clock has reached, is refused rather than recorded as when the match was made.
+func checkMatchedAt(matchedAt int64) *Error {
+	return checkPlausibleUnix("matched_at", matchedAt)
 }
 
 // EncodeJob serialises a job for the queue, and reads its own output back
@@ -715,22 +934,41 @@ func match(raw json.RawMessage, index int) (Match, *Error) {
 		return Match{}, at(path, err)
 	}
 
-	// A distance is a JSON number and a finite one. It is read here rather than
-	// through field, because every way of not being a finite number — null, an
-	// oversized literal, a string that looks like one — is the same failure with
-	// the same reason. JSON cannot spell NaN or either infinity: they serialise
-	// to null, and a hand-written NaN or Infinity literal is not JSON at all.
-	rawDistance, ok := obj["distance"]
-	if !ok {
-		return Match{}, refuse(path+".distance", "is required")
-	}
-	var distance float64
-	if isNull(rawDistance) || json.Unmarshal(rawDistance, &distance) != nil ||
-		math.IsNaN(distance) || math.IsInf(distance, 0) {
-		return Match{}, refuse(path+".distance", "must be a finite number")
+	// A match's distance is read by the same rule a presence's is: one
+	// comparison from one index, so the two fields fail alike and report the
+	// same failure. The refusal is re-pointed at matches.N.distance, where a
+	// reader finds it.
+	distance, err := finiteNumber(obj, "distance")
+	if err != nil {
+		return Match{}, at(path, err)
 	}
 
 	return Match{UserID: userID, Distance: distance}, nil
+}
+
+// finiteNumber reads a distance: a JSON number, and a finite one.
+//
+// It is read here rather than through field[T] because every way of being a
+// number that cannot be used is the same failure with the same reason — null,
+// which is what NaN and both infinities serialise to, an oversized literal that
+// overflows the float64, a bool, and a string that reads like a number. JSON
+// cannot spell NaN or either infinity at all, so a body hand-written to carry
+// one is not JSON and is refused before any field is read.
+//
+// The value is the score a consumer ranks a face by, so a distance it could not
+// read back off the queue is refused here — by the time the body arrives the
+// peer has already recorded its job as finished, and nothing asks it again.
+func finiteNumber(obj map[string]json.RawMessage, name string) (float64, *Error) {
+	raw, ok := obj[name]
+	if !ok {
+		return 0, refuse(name, "is required")
+	}
+
+	var value float64
+	if isNull(raw) || json.Unmarshal(raw, &value) != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, refuse(name, "must be a finite number")
+	}
+	return value, nil
 }
 
 // failureCode reads `error`, the one nullable field: null is a value here and

@@ -46,8 +46,8 @@ type fixtureCase struct {
 	part string
 }
 
-// fixtureCases is every fixture in the directory: the five the contract accepts
-// and the sixteen it refuses. One case per file, named for what it shows, with
+// fixtureCases is every fixture in the directory: the six the contract accepts
+// and the fifteen it refuses. One case per file, named for what it shows, with
 // the reason docs/contracts.md gives for it.
 var fixtureCases = []fixtureCase{
 	// The happy paths.
@@ -60,6 +60,12 @@ var fixtureCases = []fixtureCase{
 	// here all the same — the contract is one document with two implementations,
 	// and a fixture no case reads is a claim nothing checks.
 	{"scan_request_valid.json", decodeScanRequest, "", "", ""},
+	// A presence is the results queue's other type, and the one this service is
+	// learning to consume: the peer publishes one for each stored event face a
+	// retroactive scan finds a newly registered user in. It is read here through
+	// the decoder that owns it, which is what makes this the pair of the two
+	// types the results queue carries.
+	{"presence_valid.json", decodePresence, "", "", ""},
 
 	// A required field is missing. Every field is required, so a consumer reads
 	// one without first asking whether the producer sent it.
@@ -83,12 +89,6 @@ var fixtureCases = []fixtureCase{
 	// and the field is named while the value is not.
 	{"job_missing_message_type.json", decodeJob, "invalid_message", "message_type", "is required"},
 	{"job_unknown_message_type.json", decodeJob, "invalid_message", "message_type", `must be "job"`},
-
-	// A presence is the results queue's other type, and one this service does not
-	// consume yet. Read here it must draw the refusal that names the type the
-	// body declared rather than the first field of a result it does not carry,
-	// which is what a decoder without that guard reports.
-	{"presence_valid.json", decodeResult, "invalid_message", "message_type", `must be "result"`},
 
 	// A URL inside a field that must hold a bare value. The unknown-field check
 	// cannot catch this one — the field is a real field — so it is a check of
@@ -146,8 +146,9 @@ func readFixture(t *testing.T, name string) []byte {
 	return body
 }
 
-// decodeJob and decodeResult adapt the decoders to the shape the tables want:
-// accepted or refused, with the message itself dropped.
+// decodeJob, decodeResult, decodePresence and decodeMessage adapt the decoders
+// to the shape the tables want: accepted or refused, with the message itself
+// dropped.
 func decodeJob(body []byte) error {
 	_, err := DecodeJob(body)
 	return err
@@ -155,6 +156,19 @@ func decodeJob(body []byte) error {
 
 func decodeResult(body []byte) error {
 	_, err := DecodeResult(body)
+	return err
+}
+
+func decodePresence(body []byte) error {
+	_, err := DecodePresence(body)
+	return err
+}
+
+// decodeMessage is the results queue's dispatcher: the decoder a consumer
+// actually holds a body up to, so the table covers it wherever it covers the
+// arms it chooses between.
+func decodeMessage(body []byte) error {
+	_, err := DecodeMessage(body)
 	return err
 }
 
@@ -340,6 +354,57 @@ func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
 		}
 	})
 
+	t.Run("presence_valid.json", func(t *testing.T) {
+		presence, err := DecodePresence(readFixture(t, "presence_valid.json"))
+		if err != nil {
+			t.Fatalf("DecodePresence: %v", err)
+		}
+
+		if presence.MessageType != MessageTypePresence {
+			t.Errorf("MessageType = %q, want %q", presence.MessageType, MessageTypePresence)
+		}
+		if presence.SchemaVersion != SchemaVersion {
+			t.Errorf("SchemaVersion = %q, want %q", presence.SchemaVersion, SchemaVersion)
+		}
+		// The two ids are the stored face's: the event and the photo it was
+		// indexed under. There is no third id and no key — the photo is named
+		// directly, which is the lookup a consumer makes.
+		if presence.EventID != eventID || presence.PhotoID != photoID {
+			t.Errorf("ids = %s/%s, want %s/%s", presence.EventID, presence.PhotoID, eventID, photoID)
+		}
+		userID := uuid.MustParse("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
+		if presence.UserID != userID {
+			t.Errorf("UserID = %s, want %s", presence.UserID, userID)
+		}
+		// The same comparison a match carries, under the same name and with the
+		// same meaning: lower is better, and it is never renamed into a
+		// confidence.
+		if presence.Distance != 0.24 {
+			t.Errorf("Distance = %v, want 0.24", presence.Distance)
+		}
+		if presence.MatchedAt != 1730000020 {
+			t.Errorf("MatchedAt = %d, want 1730000020", presence.MatchedAt)
+		}
+
+		// The fixture carries exactly the seven members the contract gives a
+		// presence, so presenceFields and the peer's file are held to each other
+		// rather than to this decoder's idea of them.
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(readFixture(t, "presence_valid.json"), &members); err != nil {
+			t.Fatalf("decode the fixture: %v", err)
+		}
+		carried := make([]string, 0, len(members))
+		for name := range members {
+			carried = append(carried, name)
+		}
+		sort.Strings(carried)
+		want := append([]string(nil), presenceFields...)
+		sort.Strings(want)
+		if !reflect.DeepEqual(carried, want) {
+			t.Errorf("fixture members = %v, want %v", carried, want)
+		}
+	})
+
 	// Both of these are completed results with an empty matches list: a photo
 	// with no faces and a photo whose faces matched nobody. This service tells
 	// them apart from "still pending" by the result existing at all.
@@ -373,6 +438,112 @@ func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ── the two types the results queue carries ───────────────────────────────────
+
+// TestDecodeMessageAnswersABodyAsTheTypeItDeclares covers the results queue's
+// dispatcher.
+//
+// The queue carries two types and a consumer holds a body up to it without
+// knowing which one arrived, so the body's own message_type is what picks the
+// decoder. Both arms are read back whole rather than merely non-nil: a
+// dispatcher that chose correctly and then decoded with the other type's rules
+// would answer a presence as a result with a field or two missing.
+func TestDecodeMessageAnswersABodyAsTheTypeItDeclares(t *testing.T) {
+	eventID := uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f")
+	photoID := uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d")
+
+	t.Run("a body declaring a presence comes back as the presence arm", func(t *testing.T) {
+		message, err := DecodeMessage(readFixture(t, "presence_valid.json"))
+		if err != nil {
+			t.Fatalf("DecodeMessage: %v", err)
+		}
+
+		if message.Presence == nil {
+			t.Fatal("the presence arm is nil")
+		}
+		if message.Result != nil {
+			t.Error("a result came back for a body that declared a presence")
+		}
+		if message.Kind() != MessageTypePresence {
+			t.Errorf("Kind() = %q, want %q", message.Kind(), MessageTypePresence)
+		}
+		// A presence answers no job, and it says so. An empty key is the truthful
+		// answer, and it is also what keeps a presence out of the ledger, which
+		// is keyed by exactly the string a result's key is.
+		if message.JobKey() != "" {
+			t.Errorf("JobKey() = %q, want an empty key — a presence answers no job", message.JobKey())
+		}
+		// The photo is what every line on the path to it correlates by, whichever
+		// type the message was, so it is read whichever arm is set.
+		if message.PhotoID() != photoID {
+			t.Errorf("PhotoID() = %s, want %s", message.PhotoID(), photoID)
+		}
+		if message.Presence.EventID != eventID {
+			t.Errorf("EventID = %s, want %s", message.Presence.EventID, eventID)
+		}
+
+		// The values are the ones DecodePresence reads, not a second opinion
+		// about them.
+		want, err := DecodePresence(readFixture(t, "presence_valid.json"))
+		if err != nil {
+			t.Fatalf("DecodePresence: %v", err)
+		}
+		if *message.Presence != want {
+			t.Errorf("Presence = %+v, want %+v", *message.Presence, want)
+		}
+	})
+
+	t.Run("a body declaring a result comes back as the result arm", func(t *testing.T) {
+		message, err := DecodeMessage(readFixture(t, "result_valid.json"))
+		if err != nil {
+			t.Fatalf("DecodeMessage: %v", err)
+		}
+
+		if message.Result == nil {
+			t.Fatal("the result arm is nil")
+		}
+		if message.Presence != nil {
+			t.Error("a presence came back for a body that declared a result")
+		}
+		if message.Kind() != MessageTypeResult {
+			t.Errorf("Kind() = %q, want %q", message.Kind(), MessageTypeResult)
+		}
+		// The key is the one this service mints from the two ids, which is what a
+		// consumer looks the photo's ledger row up by.
+		if want := JobKey(eventID, photoID); message.JobKey() != want {
+			t.Errorf("JobKey() = %q, want %q", message.JobKey(), want)
+		}
+		if message.PhotoID() != photoID {
+			t.Errorf("PhotoID() = %s, want %s", message.PhotoID(), photoID)
+		}
+
+		want, err := DecodeResult(readFixture(t, "result_valid.json"))
+		if err != nil {
+			t.Fatalf("DecodeResult: %v", err)
+		}
+		if !reflect.DeepEqual(*message.Result, want) {
+			t.Errorf("Result = %+v, want %+v", *message.Result, want)
+		}
+	})
+
+	t.Run("a zero message declares nothing", func(t *testing.T) {
+		// No decoder returns one. A caller that builds a Message by hand and
+		// leaves both arms nil gets no kind and no photo rather than a guess at
+		// which type it was meant to be.
+		var message Message
+
+		if message.Kind() != "" {
+			t.Errorf("Kind() = %q, want none", message.Kind())
+		}
+		if message.JobKey() != "" {
+			t.Errorf("JobKey() = %q, want none", message.JobKey())
+		}
+		if message.PhotoID() != uuid.Nil {
+			t.Errorf("PhotoID() = %s, want none", message.PhotoID())
+		}
+	})
 }
 
 // ── the bodies no fixture can hold ────────────────────────────────────────────
@@ -416,6 +587,40 @@ func TestUnfixturedBodiesAreRefused(t *testing.T) {
 		{"a result declaring a presence", mutate(t, "result_valid.json", func(m map[string]any) {
 			m["message_type"] = MessageTypePresence
 		}), decodeResult, "invalid_message", "message_type"},
+		{"a presence read as a result", readFixture(t, "presence_valid.json"), decodeResult, "invalid_message", "message_type"},
+		{"a result read as a presence", readFixture(t, "result_valid.json"), decodePresence, "invalid_message", "message_type"},
+		{"a presence with no message_type", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "message_type")
+		}), decodePresence, "invalid_message", "message_type"},
+
+		// The dispatcher owns two of the four names rather than one, and the two
+		// it does not own are refused by name exactly as a single-type decoder
+		// refuses the other direction's message. A scan request never rides this
+		// queue at all; a job rides the other one.
+		{"a job on the results queue", readFixture(t, "job_valid.json"), decodeMessage, "invalid_message", "message_type"},
+		{"a scan request on the results queue", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["message_type"] = MessageTypeScanRequest
+		}), decodeMessage, "invalid_message", "message_type"},
+		{"a results body naming a type no message has", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["message_type"] = "photo"
+		}), decodeMessage, "invalid_message", "message_type"},
+		// The two members the dispatcher reads for itself before it can choose:
+		// without a version there is no contract to read the body against, and
+		// without a type there is nothing to dispatch on.
+		{"a results body with no schema_version", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "schema_version")
+		}), decodeMessage, "unknown_schema_version", "schema_version"},
+		{"a results body with no message_type", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "message_type")
+		}), decodeMessage, "invalid_message", "message_type"},
+
+		// The dispatcher picks a decoder and hands it the whole body, so the
+		// decoder's own rules are the only rules — a presence wearing a result's
+		// declaration is read as a result, and fails on the fields it carries
+		// that a result has no place for.
+		{"a presence body claiming to be a result", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["message_type"] = MessageTypeResult
+		}), decodeMessage, "invalid_message", "distance"},
 
 		// Every field is required, and the ones no fixture drops.
 		{"a job with no enqueued_at", mutate(t, "job_valid.json", func(m map[string]any) {
@@ -501,6 +706,68 @@ func TestUnfixturedBodiesAreRefused(t *testing.T) {
 		{"a processed_at in the future", mutate(t, "result_valid.json", func(m map[string]any) {
 			m["processed_at"] = time.Now().Add(48 * time.Hour).Unix()
 		}), decodeResult, "invalid_message", "processed_at"},
+
+		// A presence is the results queue's other message: the peer publishes one
+		// for each stored event face a retroactive scan finds a newly registered
+		// user in. Every member it carries is required, exactly as a result's are.
+		{"a presence with no event_id", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "event_id")
+		}), decodePresence, "invalid_message", "event_id"},
+		{"a presence with no photo_id", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "photo_id")
+		}), decodePresence, "invalid_message", "photo_id"},
+		{"a presence with no user_id", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "user_id")
+		}), decodePresence, "invalid_message", "user_id"},
+		{"a presence with no distance", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "distance")
+		}), decodePresence, "invalid_message", "distance"},
+		{"a presence with no matched_at", mutate(t, "presence_valid.json", func(m map[string]any) {
+			delete(m, "matched_at")
+		}), decodePresence, "invalid_message", "matched_at"},
+		{"a presence whose user_id is not a UUID", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["user_id"] = "user-1"
+		}), decodePresence, "invalid_message", "user_id"},
+
+		// A presence has no job_key to be keyed by and no confidence to be ranked
+		// by. The key exists so a consumer resolves the photo behind a message by
+		// looking it up, and a presence already carries the photo's id; distance
+		// and confidence rank in opposite directions, so a body carrying the
+		// second would be read backwards.
+		{"a presence carrying a job_key", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["job_key"] = JobKey(eventID, uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d"))
+		}), decodePresence, "invalid_message", "job_key"},
+		{"a presence carrying a confidence", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["confidence"] = 0.9
+		}), decodePresence, "invalid_message", "confidence"},
+
+		// The two numbers a presence carries are the same two kinds a result's
+		// are: a distance that is a finite number, and a timestamp in Unix
+		// seconds. All three floats that are not numbers serialise to null, a
+		// body this parser refuses, so a presence carrying one could not be read
+		// back off the queue.
+		{"a presence whose distance is null", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["distance"] = nil
+		}), decodePresence, "invalid_message", "distance"},
+		{"a presence whose distance overflows to +Inf", withLiteral(t, "presence_valid.json", "0.24", "1e999"), decodePresence, "invalid_message", "distance"},
+		{"a presence whose distance is a string that reads like a number", withLiteral(t, "presence_valid.json", "0.24", `"0.24"`), decodePresence, "invalid_message", "distance"},
+		{"a presence whose distance is a boolean", withLiteral(t, "presence_valid.json", "0.24", "true"), decodePresence, "invalid_message", "distance"},
+
+		// matched_at is held to the bound processed_at is: a value in
+		// milliseconds or nanoseconds is the wrong unit, and one past the clock
+		// skew is the wrong moment.
+		{"a matched_at in milliseconds", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["matched_at"] = 1750000000000
+		}), decodePresence, "invalid_message", "matched_at"},
+		{"a matched_at in nanoseconds", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["matched_at"] = 1750000000000000000
+		}), decodePresence, "invalid_message", "matched_at"},
+		{"a matched_at before this contract existed", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["matched_at"] = 0
+		}), decodePresence, "invalid_message", "matched_at"},
+		{"a matched_at in the future", mutate(t, "presence_valid.json", func(m map[string]any) {
+			m["matched_at"] = time.Now().Add(48 * time.Hour).Unix()
+		}), decodePresence, "invalid_message", "matched_at"},
 	}
 
 	for _, tt := range cases {
@@ -723,6 +990,26 @@ func TestARefusalIsBoundedAndNeverCarriesTheBody(t *testing.T) {
 		// nothing of it comes back.
 		refusal := mustRefusal(t, decodeJob(readFixture(t, "job_unknown_message_type.json")))
 
+		for _, secret := range []string{"https://", "X-Amz-Signature", "X-Amz-Credential", "AKIAIOSFODNN7EXAMPLE"} {
+			if strings.Contains(refusal.Error(), secret) {
+				t.Errorf("the refusal carries %q out of the body", secret)
+			}
+		}
+	})
+
+	t.Run("a URL under message_type is not repeated by the dispatcher", func(t *testing.T) {
+		// The dispatcher is the one reader that holds a type it does not own up
+		// to the two it does — it has to read the field to choose between them —
+		// so it is the one that could report the value it read. It names the pair
+		// instead, and nothing of the URL comes back.
+		refusal := mustRefusal(t, decodeMessage(readFixture(t, "job_unknown_message_type.json")))
+
+		if refusal.Code != "invalid_message" || refusal.Field != "message_type" {
+			t.Errorf("refusal = %v, want invalid_message on message_type", refusal)
+		}
+		if !strings.Contains(refusal.Error(), `must be "result" or "presence"`) {
+			t.Errorf("%v does not name the two types this queue carries", refusal)
+		}
 		for _, secret := range []string{"https://", "X-Amz-Signature", "X-Amz-Credential", "AKIAIOSFODNN7EXAMPLE"} {
 			if strings.Contains(refusal.Error(), secret) {
 				t.Errorf("the refusal carries %q out of the body", secret)
