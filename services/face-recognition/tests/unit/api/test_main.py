@@ -964,10 +964,12 @@ async def test_the_lifespan_builds_the_queue_client_for_the_configured_queue_and
         await app.state.scan_requester(uuid.UUID(_SUB))
 
     assert sqs_session.service == "sqs"
-    assert sqs_session.arguments == {
-        "region_name": config.sqs_region,
-        "endpoint_url": str(config.sqs_endpoint_url),
-    }
+    # The third argument is the bound every send runs under; what it holds is
+    # pinned by `tests/unit/test_sqs_client.py`, which owns the client's own
+    # decisions, so what is asserted here is that nothing else was passed.
+    assert set(sqs_session.arguments) == {"region_name", "endpoint_url", "config"}
+    assert sqs_session.arguments["region_name"] == config.sqs_region
+    assert sqs_session.arguments["endpoint_url"] == str(config.sqs_endpoint_url)
     assert client.opened is True
     assert [sent["QueueUrl"] for sent in client.sent] == [str(config.sqs_job_queue_url)]
     assert client.closed is True

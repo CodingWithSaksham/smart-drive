@@ -17,6 +17,7 @@ import builtins
 import io
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -229,6 +230,29 @@ class StubScanRequester:
         await asyncio.sleep(0)
         if self.failure is not None:
             raise self.failure
+
+
+@dataclass
+class StallingScanRequester:
+    """A queue that takes the call and then never answers — the stall a bound is for.
+
+    The shape is a blackholed route or a stalled proxy rather than a refusal: the
+    connection is accepted, so nothing raises, and the caller waits on an answer
+    that is not coming. ``cancelled`` records whether the flow gave up on the
+    call, which is the difference between a bound and a wait that happened to end.
+    """
+
+    stall_seconds: float
+    user_ids: list[uuid.UUID] = field(default_factory=list)
+    cancelled: bool = False
+
+    async def __call__(self, user_id: uuid.UUID) -> None:
+        self.user_ids.append(user_id)
+        try:
+            await asyncio.sleep(self.stall_seconds)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
 
 
 # A scenario builder: it arranges the doubles for one failure path and hands
@@ -1059,6 +1083,57 @@ async def test_a_refused_registration_asks_for_no_scan(
 
     assert requester.user_ids == []
     assert repository.completed is False
+
+
+async def test_a_scan_request_that_never_answers_cannot_hold_the_registration(
+    caplog: pytest.LogCaptureFixture,
+    engine: StubEngine,
+    repository: StubRepository,
+    session: AsyncMock,
+) -> None:
+    """The send is awaited before the 201, so an unbounded one is an unbounded answer.
+
+    A queue endpoint that accepts the connection and then says nothing is the
+    state a client with botocore's own defaults treats as ordinary: a minute to
+    connect, a minute to read, and retries on top, so the user's registration
+    would stand behind the client's whole budget before the flow got to answer.
+    Swallowing the failure is not enough on its own — what reaches the user is
+    the *latency* — so the flow bounds the await itself, and what it must leave
+    behind is the shape the swallow already gives: the vector stays, the answer
+    stands, and the record names the failure's type.
+
+    The stall is longer than the flow's own bound (5 seconds), so a flow without
+    one waits it out in full and the elapsed assertion is what says so; the
+    second of slack over the bound is the scheduler's, which is what makes this a
+    reading of the bound rather than a flake. What was given up on is asserted
+    too, so a stall that merely ended is not read as a bound.
+    """
+    engine.faces = [_face(seed=3)]
+    requester = StallingScanRequester(stall_seconds=7.0)
+    started = time.monotonic()
+
+    with caplog.at_level(logging.WARNING):
+        result = await _register(
+            _upload(_png_bytes(_rgb())),
+            engine=engine,
+            session=session,
+            scan_requester=requester,
+        )
+
+    elapsed = time.monotonic() - started
+    assert result.user_id == _USER_ID
+    assert repository.completed is True  # the registration stands
+    assert requester.user_ids == [_USER_ID]  # and the scan was actually asked for
+    assert elapsed < 6.0, f"the registration waited {elapsed:.1f}s on a stalled queue"
+    assert requester.cancelled is True, "the send was waited out rather than given up on"
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "api.signup" and record.levelno == logging.WARNING
+    ]
+    assert warnings, "the send timed out and nothing said so"
+    assert any("TimeoutError" in record.getMessage() for record in warnings)
 
 
 # ── Privacy ───────────────────────────────────────────────────────────────────

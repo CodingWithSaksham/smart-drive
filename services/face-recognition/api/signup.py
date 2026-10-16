@@ -26,9 +26,10 @@ reaches the repository, and the vector is not the image.
 one thing this flow does about photographs that were taken before it ran: once
 the vector is committed, :class:`ScanRequester` is asked for the user, and the
 worker that reads the request matches it against the event faces already stored.
-The request is not part of the registration's answer — a send that fails is
-logged and swallowed, because the user is registered either way and a queue
-outage is not a reason to tell them their photo was refused.
+The request is not part of the registration's answer — a send that fails, or one
+that is never answered at all, is logged and swallowed, because the user is
+registered either way and a queue outage is neither a reason to tell them their
+photo was refused nor a reason to keep them waiting for the answer.
 
 The upload is closed here, whatever happened: this module is the only thing that
 reads it, so it is the thing that releases it.
@@ -77,6 +78,11 @@ if TYPE_CHECKING:
     from indexer.inference import DetectedFace, InferenceEngine
 
 logger = logging.getLogger(__name__)
+
+# What one registration may spend asking for its scan, whatever the requester
+# does with the call. See :func:`_request_scan` for why it exists and why it is
+# this number rather than a setting.
+_SCAN_REQUEST_TIMEOUT_SECONDS = 5.0
 
 
 class ScanRequester(Protocol):
@@ -190,6 +196,23 @@ async def _request_scan(scan_requester: ScanRequester, user_id: UUID) -> None:
     stored — a second attempt that has no better chance against the same outage.
     So the failure is a record and nothing else, and the response stays a 201.
 
+    **A send that is never answered is the same decision applied to latency, and
+    the failure clause alone does not make it.** A client carrying botocore's own
+    defaults waits a minute to connect, a minute to read, and retries on top of
+    both — so an endpoint that accepts the connection and then says nothing holds
+    this call for minutes without raising anything for the clause below to
+    swallow. The bound therefore belongs to this flow rather than to the queue
+    client, because the flow is what has a user waiting on it: whatever the
+    requester does with the call, the registration spends at most
+    ``_SCAN_REQUEST_TIMEOUT_SECONDS`` on it. Five seconds is one attempt of the
+    client the deployment wires in — ``sqs_client`` bounds a connect at two
+    seconds and a read at three — so the flow waits out a send that is still in
+    progress and never a retry, and it is under a twentieth of the 120 seconds a
+    worker gives one job. It is not a setting: no deployment's answer here is a
+    different order of magnitude, and the number decides nothing about who
+    matches whom. The timeout arrives in the clause below as ``TimeoutError``, so
+    it is recorded and answered like any other failure of the send.
+
     **The record carries the failure's type and never its text.** A queue
     client's failure renders the request it failed — the endpoint, and for a
     signing failure the credential scope with it — so what an operator gets is
@@ -205,7 +228,8 @@ async def _request_scan(scan_requester: ScanRequester, user_id: UUID) -> None:
     more than it means. What says "this happened" is the record above.
     """
     try:
-        await scan_requester(user_id)
+        async with asyncio.timeout(_SCAN_REQUEST_TIMEOUT_SECONDS):
+            await scan_requester(user_id)
     except Exception as exc:
         logger.warning(
             "The retroactive scan could not be requested (user_id=%s, type=%s): "
