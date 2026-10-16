@@ -1,0 +1,4 @@
+go test fuzz v1
+string("auth-code")
+string("st4te\n")
+string("st4te")

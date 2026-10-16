@@ -221,6 +221,27 @@ def test_the_shipped_allow_list_holds_the_bucket_the_job_contract_names() -> Non
     )
 
 
+def test_the_audience_this_service_requires_is_the_one_auth_stamps() -> None:
+    """``aud`` is an agreement between two deployments, and this is where both halves meet.
+
+    auth-service mints ``JWT_AUDIENCE`` (``smartdrive`` by default) into every
+    token it signs, and this service refuses a token that names anything else —
+    or names nothing at all. A value that drifted on either side is therefore
+    every authenticated request answered 401, while both services' own suites
+    stay green: each is self-consistent, and nothing but this reads both. So the
+    producer's default is taken from its source rather than remembered, anchored
+    on the environment lookup it is written in.
+    """
+    source = (
+        _REPO_ROOT / "services" / "auth-service" / "internal" / "config" / "config.go"
+    ).read_text(encoding="utf-8")
+
+    stamped = re.search(r'getEnv\("JWT_AUDIENCE", "([^"]+)"\)', source)
+    assert stamped is not None, "auth-service no longer defaults JWT_AUDIENCE in config.go"
+
+    assert build_config().jwt_audience == stamped.group(1)
+
+
 def test_the_shipped_dsn_names_something_this_service_own_files_provide() -> None:
     """A default that does not resolve is a deployment that never starts.
 
@@ -744,6 +765,31 @@ def test_allowed_buckets_are_required() -> None:
 def test_allowed_buckets_cannot_be_empty() -> None:
     with pytest.raises(ValidationError, match="s3_allowed_buckets"):
         build_config(s3_allowed_buckets=[])
+
+
+def test_an_empty_audience_is_refused_rather_than_read_as_a_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``JWT_AUDIENCE=`` is the form auth-service's own template calls safe, and it is not here.
+
+    auth-service's ``getEnv`` reads a set-but-empty variable as unset, so an
+    operator who writes ``JWT_AUDIENCE=`` there still gets ``smartdrive`` stamped
+    into every token, and its ``.env.example`` says so in as many words.
+    ``pydantic-settings`` does the opposite with the same variable —
+    ``env_ignore_empty`` defaults to false, so the value read here is ``""``. An
+    empty audience is not what that operator meant: it is ``aud`` claimed for
+    nobody, which PyJWT refuses for every token auth-service mints, since a
+    matching audience has to be a non-empty one. The failure is a 401 on every
+    authenticated request with nothing failing at boot, on one service only,
+    while both suites stay green.
+
+    So the empty value is refused where every other unusable setting is refused:
+    at configuration, before the process serves anything.
+    """
+    monkeypatch.setenv("JWT_AUDIENCE", "")
+
+    with pytest.raises(ValidationError, match="jwt_audience"):
+        build_config()
 
 
 def test_config_is_frozen() -> None:

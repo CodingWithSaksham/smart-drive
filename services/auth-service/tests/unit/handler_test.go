@@ -17,6 +17,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/google/uuid"
@@ -53,8 +54,10 @@ func (m *MockAuthService) RefreshToken(_ context.Context, refreshToken string) (
 	return resp, args.Error(1)
 }
 
-func (m *MockAuthService) Logout(_ context.Context, refreshToken string) error {
-	return m.Called(refreshToken).Error(0)
+func (m *MockAuthService) Logout(_ context.Context, refreshToken string) (uuid.UUID, error) {
+	args := m.Called(refreshToken)
+	id, _ := args.Get(0).(uuid.UUID)
+	return id, args.Error(1)
 }
 
 func (m *MockAuthService) GoogleOAuthLogin(_ context.Context, code string) (*models.AuthResponse, error) {
@@ -236,6 +239,30 @@ func TestRegisterHandler(t *testing.T) {
 		svc.On("Register", mock.Anything, mock.Anything).Return(errors.New("db timeout"))
 		resp := do(t, mk(svc), postJSON(t, "/register", validBody))
 		assertStatus(t, http.StatusInternalServerError, resp.StatusCode)
+	})
+
+	t.Run("service refuses the input — 400 validation_error", func(t *testing.T) {
+		t.Parallel()
+		// The refusal is the one the real validator produces, so the text
+		// asserted below moves with the validator rather than being a copy of
+		// it that can outlive it — which is what a hard-coded string was.
+		refusal := utils.ValidatePassword(strings.Repeat("a", 73))
+		if refusal == nil {
+			t.Fatal("the validator does not refuse a 73-byte password, so this test has no refusal to pass through")
+		}
+
+		svc := new(MockAuthService)
+		svc.On("Register", mock.Anything, mock.Anything).Return(refusal)
+		resp := do(t, mk(svc), postJSON(t, "/register", validBody))
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
+		var body map[string]string
+		readBody(t, resp, &body)
+		if body["error"] != "validation_error" {
+			t.Errorf("want validation_error, got %q", body["error"])
+		}
+		if body["message"] != refusal.Error() {
+			t.Errorf("message = %q, want the validator's own text %q", body["message"], refusal.Error())
+		}
 	})
 
 	t.Run("malformed JSON — 400", func(t *testing.T) {
@@ -603,6 +630,32 @@ func TestLoginHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("service refuses the input — 400 validation_error", func(t *testing.T) {
+		t.Parallel()
+		// Obtained from the validator rather than written out, so the text this
+		// test asserts is one the validator actually produces.
+		refusal := utils.ValidatePassword(strings.Repeat("a", 73))
+		if refusal == nil {
+			t.Fatal("the validator does not refuse a 73-byte password, so this test has no refusal to pass through")
+		}
+
+		svc := new(MockAuthService)
+		svc.On("Login", mock.Anything, mock.Anything).Return((*models.AuthResponse)(nil), refusal)
+		cache := new(MockUserCache)
+		cache.Test(t)
+
+		resp := do(t, mk(svc, cache), postJSON(t, "/login", validBody))
+		assertStatus(t, http.StatusBadRequest, resp.StatusCode)
+		var body map[string]string
+		readBody(t, resp, &body)
+		if body["error"] != "validation_error" {
+			t.Errorf("want validation_error, got %q", body["error"])
+		}
+		if body["message"] != refusal.Error() {
+			t.Errorf("message = %q, want the validator's own text %q", body["message"], refusal.Error())
+		}
+	})
+
 	t.Run("email not verified — 403 email_not_verified", func(t *testing.T) {
 		t.Parallel()
 		svc := new(MockAuthService)
@@ -735,7 +788,7 @@ func TestLogoutHandler(t *testing.T) {
 	t.Run("success — 200 with logged-out message", func(t *testing.T) {
 		t.Parallel()
 		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(nil)
+		svc.On("Logout", "header.refresh.sig").Return(uuid.New(), nil)
 		h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
 		app := newApp(http.MethodPost, "/logout", h.Logout)
 		resp := do(t, app, postJSON(t, "/logout", validBody))
@@ -747,23 +800,36 @@ func TestLogoutHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("already-revoked token — 401", func(t *testing.T) {
-		t.Parallel()
-		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(service.ErrRefreshTokenAlreadyRevoked)
-		h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
-		app := newApp(http.MethodPost, "/logout", h.Logout)
-		resp := do(t, app, postJSON(t, "/logout", validBody))
-		assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
-	})
+t.Run("already-revoked token — 401", func(t *testing.T) {
+	t.Parallel()
+	svc := new(MockAuthService)
+	svc.On("Logout", "header.refresh.sig").Return(uuid.Nil, service.ErrRefreshTokenAlreadyRevoked)
+	h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
+	app := newApp(http.MethodPost, "/logout", h.Logout)
+	resp := do(t, app, postJSON(t, "/logout", validBody))
+	assertStatus(t, http.StatusUnauthorized, resp.StatusCode)
+})
 
 	t.Run("service error — 500", func(t *testing.T) {
 		t.Parallel()
 		svc := new(MockAuthService)
-		svc.On("Logout", mock.Anything).Return(errors.New("db error"))
+		svc.On("Logout", "header.refresh.sig").Return(uuid.Nil, errors.New("db error"))
 		h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
 		app := newApp(http.MethodPost, "/logout", h.Logout)
 		assertStatus(t, http.StatusInternalServerError, do(t, app, postJSON(t, "/logout", validBody)).StatusCode)
+	})
+
+	// NewAuthHandler documents that a nil cache disables profile caching.
+	// Logout is the one route that reaches the cache on its success path, so
+	// this is where the disabled cache has to be survivable: without the nil
+	// guard the delete panics and a successful logout answers 500.
+	t.Run("cache disabled (nil) — logout still 200", func(t *testing.T) {
+		t.Parallel()
+		svc := new(MockAuthService)
+		svc.On("Logout", "header.refresh.sig").Return(uuid.New(), nil)
+		h := handlers.NewAuthHandler(svc, nil, 15*time.Minute)
+		app := newApp(http.MethodPost, "/logout", h.Logout)
+		assertStatus(t, http.StatusOK, do(t, app, postJSON(t, "/logout", validBody)).StatusCode)
 	})
 
 	t.Run("malformed JSON — 400", func(t *testing.T) {
@@ -862,6 +928,30 @@ func TestGetMeHandler(t *testing.T) {
 		}
 	})
 
+	// A stored value that is not a user — a truncated write, a key from another
+	// version of the struct — has to read as a miss. Without the Unmarshal
+	// check the handler would serve a zero-value user with a 200, which is
+	// worse than the cache fault: the caller cannot tell it apart from a real
+	// profile.
+	t.Run("corrupt cache entry — treated as a miss, serves from Locals", func(t *testing.T) {
+		t.Parallel()
+		user := &models.User{ID: uuid.New(), Email: "from-db@example.com", EmailVerified: true}
+		cache := new(MockUserCache)
+		cache.Test(t)
+		cache.On("Get", "user_profile:"+user.ID.String()).Return([]byte("{not a user"), nil)
+		cache.On("Set", "user_profile:"+user.ID.String(), mock.Anything, 15*time.Minute).Return(nil).Once()
+
+		resp := do(t, buildApp(user, cache, 15*time.Minute), getReq("/me"))
+		assertStatus(t, http.StatusOK, resp.StatusCode)
+
+		var body models.User
+		readBody(t, resp, &body)
+		if body.Email != "from-db@example.com" {
+			t.Errorf("want the Locals user, got %q", body.Email)
+		}
+		cache.AssertExpectations(t)
+	})
+
 	t.Run("no user in Locals — panic caught by recover → 500", func(t *testing.T) {
 		t.Parallel()
 		resp := do(t, buildApp(nil, noopCache(t), 15*time.Minute), getReq("/me"))
@@ -957,8 +1047,8 @@ func TestGetJWKSHandler(t *testing.T) {
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(sampleJWKS, nil)
 		h := handlers.NewJWKSHandler(p)
-		app := newApp(http.MethodGet, "/jwks", h.GetJWKS)
-		resp := do(t, app, getReq("/jwks"))
+		app := newApp(http.MethodGet, "/.well-known/jwks.json", h.GetJWKS)
+		resp := do(t, app, getReq("/.well-known/jwks.json"))
 		assertStatus(t, http.StatusOK, resp.StatusCode)
 		var body service.JWKS
 		readBody(t, resp, &body)
@@ -978,7 +1068,7 @@ func TestGetJWKSHandler(t *testing.T) {
 		t.Parallel()
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(&service.JWKS{Keys: []service.JWKSKey{}}, nil)
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		var body map[string]interface{}
 		readBody(t, resp, &body)
 		if _, ok := body["keys"]; !ok {
@@ -990,7 +1080,7 @@ func TestGetJWKSHandler(t *testing.T) {
 		t.Parallel()
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(sampleJWKS, nil)
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		b := rawBody(t, resp)
 		if !strings.Contains(string(b), `"n"`) || !strings.Contains(string(b), `"e"`) {
 			t.Error("JWKS must contain n and e fields")
@@ -1001,7 +1091,7 @@ func TestGetJWKSHandler(t *testing.T) {
 		t.Parallel()
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return((*service.JWKS)(nil), errors.New("key marshal failed"))
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		assertStatus(t, http.StatusInternalServerError, resp.StatusCode)
 	})
 
@@ -1013,7 +1103,7 @@ func TestGetJWKSHandler(t *testing.T) {
 		}}
 		p := new(MockJWKSProvider)
 		p.On("GetJWKS").Return(multi, nil)
-		resp := do(t, newApp(http.MethodGet, "/jwks", handlers.NewJWKSHandler(p).GetJWKS), getReq("/jwks"))
+		resp := do(t, newApp(http.MethodGet, "/.well-known/jwks.json", handlers.NewJWKSHandler(p).GetJWKS), getReq("/.well-known/jwks.json"))
 		var body service.JWKS
 		readBody(t, resp, &body)
 		if len(body.Keys) != 2 {

@@ -105,7 +105,12 @@ _TEST_ENV = {
     # Auth. AUTH_ENABLED is pinned to the value the service ships with: it is a
     # dev bypass a developer may well have exported while running the service,
     # and every token test asserts on a verifier that is switched on.
+    # JWT_AUDIENCE is pinned for the same reason, and to the same value it ships
+    # with: a developer who exported one while running the service against a
+    # different audience would otherwise decide — from their shell — whether a
+    # token carrying auth-service's own `aud` is accepted.
     "JWKS_URL": "http://test/jwks",
+    "JWT_AUDIENCE": "smartdrive",
     "AUTH_ENABLED": "true",
 }
 

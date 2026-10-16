@@ -116,7 +116,13 @@ type Photo struct {
 	QueuedAt    *time.Time `json:"queued_at,omitempty"`
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+
+	// UpdatedAt is indexed for the reconciler's sweep (`ListStale`), which asks
+	// for the photos that have sat in `uploaded` since before a cutoff and takes
+	// them oldest first. The index is partial on that one status, so it holds the
+	// rows the sweep is looking for — normally none — rather than one entry per
+	// photo ever uploaded, and it carries them in the order the sweep wants them.
+	UpdatedAt time.Time `json:"updated_at" gorm:"index:idx_photos_reconcile_sweep,where:status = 'uploaded'"`
 }
 
 func (Photo) TableName() string { return "photos" }

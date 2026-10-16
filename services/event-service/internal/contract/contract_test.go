@@ -1160,3 +1160,100 @@ func TestEveryFixtureIsCoveredByThisModule(t *testing.T) {
 		}
 	}
 }
+
+// ── one correlation rule, two decoders ────────────────────────────────────────
+
+// TestBothDecodersRefuseTheSameCorrelationAlike is the guard on the triple both
+// messages carry: job_key and the two ids it is built from.
+//
+// The body it builds holds exactly the four members the job and the result
+// share, so the same bytes reach both decoders' correlation block, and neither
+// has reached a field of its own when they do. A malformed triple must then
+// draw one refusal from both — same code, same field, same sentence — because
+// the two copies of the rule fail in one direction only: the queue that accepts
+// the body is the one that records a result under a key no photo is stored
+// against.
+func TestBothDecodersRefuseTheSameCorrelationAlike(t *testing.T) {
+	const (
+		eventID = "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"
+		photoID = "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d"
+		otherID = "11111111-2222-4333-8444-555555555555"
+	)
+
+	// correlationBody is those four members and nothing else: both decoders
+	// read it the same way as far as the correlation block, which is what makes
+	// a difference between their refusals a difference in that block.
+	correlationBody := func(change func(map[string]any)) []byte {
+		body := map[string]any{
+			"schema_version": SchemaVersion,
+			"job_key":        JobKey(uuid.MustParse(eventID), uuid.MustParse(photoID)),
+			"event_id":       eventID,
+			"photo_id":       photoID,
+		}
+		change(body)
+
+		out, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("encode the correlation body: %v", err)
+		}
+		return out
+	}
+
+	cases := []struct {
+		name   string
+		change func(map[string]any)
+		field  string // the member both decoders must name
+	}{
+		{"a job_key that is absent", func(m map[string]any) {
+			delete(m, "job_key")
+		}, "job_key"},
+		{"a job_key that is null", func(m map[string]any) {
+			m["job_key"] = nil
+		}, "job_key"},
+		{"a job_key that is not a string", func(m map[string]any) {
+			m["job_key"] = map[string]any{"evt": eventID}
+		}, "job_key"},
+		{"a job_key the ids beside it do not build", func(m map[string]any) {
+			m["job_key"] = JobKey(uuid.MustParse(otherID), uuid.MustParse(photoID))
+		}, "job_key"},
+		{"a job_key written the other way round", func(m map[string]any) {
+			m["job_key"] = "photo:" + photoID + "/evt:" + eventID
+		}, "job_key"},
+		{"an event_id that is absent", func(m map[string]any) {
+			delete(m, "event_id")
+		}, "event_id"},
+		{"an event_id that is not a UUID", func(m map[string]any) {
+			m["event_id"] = "event-1"
+		}, "event_id"},
+		{"a photo_id that is not a UUID", func(m map[string]any) {
+			m["photo_id"] = "photo-1"
+		}, "photo_id"},
+		{"a photo_id that is a number", func(m map[string]any) {
+			m["photo_id"] = 7
+		}, "photo_id"},
+		// Both read the ids before they hold the key to them, so a body wrong
+		// in both ways is refused for the id on both sides.
+		{"an unreadable event_id beside a job_key that does not match it", func(m map[string]any) {
+			m["job_key"] = JobKey(uuid.MustParse(otherID), uuid.MustParse(photoID))
+			m["event_id"] = "event-1"
+		}, "event_id"},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			body := correlationBody(tt.change)
+
+			jobRefusal := mustRefusal(t, decodeJob(body))
+			resultRefusal := mustRefusal(t, decodeResult(body))
+
+			if jobRefusal.Field != tt.field || resultRefusal.Field != tt.field {
+				t.Errorf("fields = %q (job) and %q (result), want %q",
+					jobRefusal.Field, resultRefusal.Field, tt.field)
+			}
+			if jobRefusal.Error() != resultRefusal.Error() {
+				t.Errorf("the same body draws two refusals:\n  job:    %v\n  result: %v",
+					jobRefusal, resultRefusal)
+			}
+		})
+	}
+}

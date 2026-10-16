@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"slices"
+	"sort"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -26,9 +28,9 @@ type Match = models.Match
 // It is a replace rather than an append for the reason reprocessing exists: a
 // second run is the authoritative answer, and a user it no longer reports must
 // not stay matched from the first. Within the surviving set the write is the
-// ON CONFLICT upsert the design calls for — (photo_id, user_id) is the identity
-// of a match and distance is the value a rerun may correct — which is what makes
-// an at-least-once delivery safe to apply twice.
+// ON CONFLICT upsert in upsertMatches — (photo_id, user_id) is the identity of a
+// match and distance is the value a rerun may correct — which is what makes an
+// at-least-once delivery safe to apply twice.
 //
 // What it replaces is its own rows, never the photo's. A user who registers
 // after the photo was processed is matched to it by a later scan, whose finding
@@ -42,24 +44,12 @@ type Match = models.Match
 // photo with its matches removed and not yet rewritten.
 func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, eventID uuid.UUID, matches []Match) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Nothing in the contract forbids a result from naming one user twice,
-		// and a single INSERT cannot touch the same row twice: Postgres refuses
-		// it with "ON CONFLICT DO UPDATE command cannot affect row a second
-		// time", which would fail the whole result. The list is a ranking by
-		// ascending distance, so the first sighting of a user is the one that
-		// placed them and the later ones add nothing.
-		seen := make(map[uuid.UUID]struct{}, len(matches))
+		matches = rankAndDedupeMatches(matches)
+
 		keep := make([]uuid.UUID, 0, len(matches))
-		deduplicated := make([]Match, 0, len(matches))
 		for _, match := range matches {
-			if _, duplicate := seen[match.UserID]; duplicate {
-				continue
-			}
-			seen[match.UserID] = struct{}{}
 			keep = append(keep, match.UserID)
-			deduplicated = append(deduplicated, match)
 		}
-		matches = deduplicated
 
 		// The source condition is not an optimisation and must not be dropped: it
 		// is what keeps a row this path does not own, which the list below cannot
@@ -75,51 +65,12 @@ func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, event
 			return err
 		}
 
-		if len(matches) == 0 {
-			return nil
-		}
-
-		now := time.Now()
-		rows := make([]models.PhotoFace, 0, len(matches))
-		for _, match := range matches {
-			rows = append(rows, models.PhotoFace{
-				ID:        uuid.New(),
-				PhotoID:   photoID,
-				EventID:   eventID,
-				UserID:    match.UserID,
-				Distance:  match.Distance,
-				Source:    "result",
-				CreatedAt: now,
-				UpdatedAt: now,
-			})
-		}
-
-		return tx.WithContext(ctx).Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "photo_id"}, {Name: "user_id"}},
-			DoUpdates: clause.AssignmentColumns([]string{"distance", "updated_at"}),
-		}).Create(&rows).Error
+		return upsertMatches(tx.WithContext(ctx), photoID, eventID, matches)
 	})
 }
 
 // AddMatch records one match a retroactive scan found, leaving every other row
 // of the photo alone.
-//
-// It is the additive half of the pair, because that is what a presence carries:
-// one (photo, user, distance) for a user who registered after the photo was
-// processed, and no ranking of the photo's other users. Replacing a photo with
-// it would erase a forward result that is still the authority for everyone else
-// in the frame, and would have nothing to order the remaining rows by.
-//
-// The write is the same ON CONFLICT upsert as ReplaceMatches, for the same
-// reason: (photo_id, user_id) is the identity of a match, so an at-least-once
-// delivery redelivers the same presence and corrects the distance rather than
-// adding a second row for the pair.
-//
-// The row is written as source "presence", which is what keeps it through a
-// later ReplaceMatches that cannot name its user; and the source is deliberately
-// not among the columns the conflict updates, so a row a result wrote stays a
-// result's and keeps being replaced by the forward path. Only the distance
-// moves, which is the one value a redelivered presence may correct.
 func (r *PhotoFaceRepository) AddMatch(ctx context.Context, photoID, eventID uuid.UUID, match models.Match) error {
 	now := time.Now()
 	row := models.PhotoFace{
@@ -137,4 +88,75 @@ func (r *PhotoFaceRepository) AddMatch(ctx context.Context, photoID, eventID uui
 		Columns:   []clause.Column{{Name: "photo_id"}, {Name: "user_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"distance", "updated_at"}),
 	}).Create(&row).Error
+}
+
+// rankAndDedupeMatches keeps one sighting per user — the best distance the
+// result reported for them — and returns the survivors in ascending distance.
+//
+// A single INSERT cannot touch the same row twice: Postgres refuses it with
+// "ON CONFLICT DO UPDATE command cannot affect row a second time", which would
+// fail the whole result, so a result naming one user twice has to be collapsed
+// before it is written. Which sighting survives is decided by distance, and it
+// is decided here rather than left to the order the list arrived in: the peer
+// sorts today, but nothing in the contract promises a ranking, and a list that
+// named a user twice with the worse distance first would otherwise store the
+// worse of the two as the match.
+func rankAndDedupeMatches(matches []Match) []Match {
+	// On a copy: the caller's slice is the decoder's, and sorting it underneath
+	// the caller would be a surprise nothing here needs to cause.
+	ranked := slices.Clone(matches)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		return ranked[i].Distance < ranked[j].Distance
+	})
+
+	seen := make(map[uuid.UUID]struct{}, len(ranked))
+	deduplicated := make([]Match, 0, len(ranked))
+	for _, match := range ranked {
+		if _, duplicate := seen[match.UserID]; duplicate {
+			continue
+		}
+		seen[match.UserID] = struct{}{}
+		deduplicated = append(deduplicated, match)
+	}
+	return deduplicated
+}
+
+// upsertMatches writes one row per match, and is the only place a match row is
+// written.
+//
+// Both halves of what a match write has to state are stated here and nowhere
+// else: the identity of a match, which is the (photo_id, user_id) conflict
+// target, and the fields a row carries. That is the point of the helper — every
+// path that writes matches goes through it, so a change to either is a change
+// all of them get.
+//
+// The conflict corrects the distance and the match time, the two values a
+// redelivery may legitimately update, so applying the same delivery twice leaves
+// one row per pair rather than an error or a duplicate.
+//
+// An empty list is a real answer — the peer saying the photo matched nobody —
+// and Create refuses an empty slice, so it returns before touching the database.
+func upsertMatches(tx *gorm.DB, photoID, eventID uuid.UUID, matches []Match) error {
+	if len(matches) == 0 {
+		return nil
+	}
+
+	now := time.Now()
+	rows := make([]models.PhotoFace, 0, len(matches))
+	for _, match := range matches {
+		rows = append(rows, models.PhotoFace{
+			ID:        uuid.New(),
+			PhotoID:   photoID,
+			EventID:   eventID,
+			UserID:    match.UserID,
+			Distance:  match.Distance,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+	}
+
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "photo_id"}, {Name: "user_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"distance", "updated_at"}),
+	}).Create(&rows).Error
 }

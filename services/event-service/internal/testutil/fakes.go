@@ -118,12 +118,31 @@ func (f *FakeFaces) AddMatch(_ context.Context, photoID, eventID uuid.UUID, matc
 	return nil
 }
 
+// LedgerRow is one row of the delivery ledger as this fake holds it, carrying
+// the two columns its decisions read: the peer's processed_at for the key, and
+// whether the outcome behind that claim reached the database.
+//
+// Applied is a marker rather than the applied_at the table stores, because
+// null-ness is the whole of what anything asks of that column — nothing reads
+// the moment it holds.
+type LedgerRow struct {
+	ProcessedAt time.Time
+	Applied     bool
+}
+
 // FakeResults is the delivery ledger: it keeps one timestamp per job key, which
 // is exactly the rule the real one enforces in SQL.
 type FakeResults struct {
-	Latest    time.Time
-	Seen      bool
-	Unapplied bool
+	// Ledger is the table, keyed the way the table is: one row per job key. A
+	// test seeds it to put a claim in front of the code under test; a delivery
+	// writes it.
+	//
+	// A row per key rather than one for the whole fake, because that identity is
+	// the ledger's core guarantee: a result for a key nothing holds lands
+	// whatever the other keys have recorded. One shared row refused the second
+	// key's first delivery whenever the first key had been applied, which is a
+	// refusal Postgres never makes.
+	Ledger    map[string]LedgerRow
 	RecordErr error
 	MarkErr   error
 	Applied   []string
@@ -135,11 +154,19 @@ func (f *FakeResults) MarkApplied(_ context.Context, jobKey string) error {
 		return f.MarkErr
 	}
 	f.Applied = append(f.Applied, jobKey)
-	// The marker clears with the write, exactly as the SQL does it: a claim that
-	// has been applied is not one a redelivery may take again. A double that left
-	// it set would admit a delivery the database refuses, and would prove a rule
-	// the real ledger does not have.
-	f.Unapplied = false
+	// The marker is written with the write, exactly as the SQL does it: a claim
+	// that has been applied is not one a redelivery may take again. A double that
+	// left it unset would admit a delivery the database refuses, and would prove a
+	// rule the real ledger does not have.
+	//
+	// Written on the key's own row, because the marker belongs to a claim rather
+	// than to the ledger: one shared flag marked every other key's claim applied
+	// along with this one. A key with no row is left alone, which is what the
+	// UPDATE is when its WHERE matches nothing.
+	if row, held := f.Ledger[jobKey]; held {
+		row.Applied = true
+		f.Ledger[jobKey] = row
+	}
 	return nil
 }
 
@@ -151,30 +178,57 @@ func (f *FakeResults) Record(_ context.Context, jobKey string, _ uuid.UUID, proc
 	// restated correctly, because nothing else checks it: the repository's own
 	// guard runs in Postgres and these tests never reach a database.
 	//
-	// A write lands when the result is newer than the record, or when the record
-	// was claimed and never applied. That second branch is what makes a crashed
+	// A write lands when the result is newer than the row's, or when the row was
+	// claimed and never applied. That second branch is what makes a crashed
 	// attempt retryable, and it applies only to a result that is not *older* than
 	// the claim — otherwise a redelivered older result would take the unapplied
 	// claim and overwrite a newer one's work.
-	newer := processedAt.After(f.Latest)
-	retryOfClaim := f.Unapplied && !processedAt.Before(f.Latest)
-	if f.Seen && !newer && !retryOfClaim {
-		return false, nil
+	//
+	// Read from the key's own row, as the guard reads the row it conflicted with,
+	// and only there: the guard hangs off the conflict, so a key with no row at
+	// all has nothing to be refused by and its first delivery always lands.
+	if row, held := f.Ledger[jobKey]; held {
+		newer := processedAt.After(row.ProcessedAt)
+		retryOfClaim := !row.Applied && !processedAt.Before(row.ProcessedAt)
+		if !newer && !retryOfClaim {
+			return false, nil
+		}
 	}
-	f.Seen = true
-	f.Latest = processedAt
-	f.Recorded = append(f.Recorded, jobKey)
+
+	if f.Ledger == nil {
+		f.Ledger = map[string]LedgerRow{}
+	}
 	// A fresh claim is unapplied, so a redelivery of it lands again — which is
 	// what makes a crashed attempt retryable rather than mistaken for a
 	// finished one.
-	f.Unapplied = true
+	f.Ledger[jobKey] = LedgerRow{ProcessedAt: processedAt}
+	f.Recorded = append(f.Recorded, jobKey)
 	return true, nil
 }
 
+// orEmpty keeps a listing's success path non-nil, which the real repository's
+// always is: each of its List methods allocates the slice before it queries, so
+// a page with no rows comes back as an empty slice rather than nil. The
+// difference is not cosmetic here — the handler hands the rows to a response
+// field tagged `json:"events"` or `json:"photos"`, and nil marshals to null
+// where an empty slice marshals to [] — so a test asserting over a fake that
+// returned nil would pin a body the service never sends.
+func orEmpty[T any](rows []T) []T {
+	if rows == nil {
+		return []T{}
+	}
+	return rows
+}
+
 type FakeEvents struct {
-	CreateErr  error
-	FindErr    error
-	Event      *models.Event
+	CreateErr error
+	FindErr   error
+	Event     *models.Event
+	// Events is the table this fake answers a read from, keyed the way the real
+	// one is: by id. Event is the row a test that holds exactly one writes, and
+	// it is resolved under its own id — one row means one id answers, not that
+	// every id does.
+	Events     map[uuid.UUID]models.Event
 	ListErr    error
 	CountErr   error
 	ChangedErr error
@@ -222,34 +276,46 @@ func (f *FakeEvents) Create(_ context.Context, event *models.Event) error {
 	return f.CreateErr
 }
 
-func (f *FakeEvents) FindByID(_ context.Context, _ uuid.UUID, visibleTo *uuid.UUID) (*models.Event, error) {
+// row resolves the event a read names, and only an event it names. The id is
+// compared, as the real query's `WHERE id = ?` compares it, rather than
+// answered from "do I hold any event at all": answering the latter made every
+// read succeed whatever it named, so a caller that passed the wrong id — or an
+// event that had been deleted — read as present, and a test could not tell the
+// two apart.
+func (f *FakeEvents) row(id uuid.UUID) (models.Event, bool) {
+	if event, held := f.Events[id]; held {
+		return event, true
+	}
+	if f.Event != nil && f.Event.ID == id {
+		return *f.Event, true
+	}
+	return models.Event{}, false
+}
+
+func (f *FakeEvents) FindByID(_ context.Context, id uuid.UUID, visibleTo *uuid.UUID) (*models.Event, error) {
 	f.LastFindVisibleTo = visibleTo
 	if f.FindErr != nil {
 		return nil, f.FindErr
 	}
-	if f.Event == nil {
+	event, held := f.row(id)
+	if !held {
 		return nil, interfaces.ErrEventNotFound
 	}
-	event := *f.Event
 	return &event, nil
 }
 
-// Exists answers the same question FindByID answers by succeeding: this fake
-// holds one event, so "is it there" and "does FindByID return it" are the same
-// fact, and a test that sets Event has set both.
-//
-// The id is compared, as the real query's `WHERE id = ?` compares it, rather
-// than answered from "do I hold any event at all". Answering the latter made
-// every probe succeed whatever it named, so a caller that passed the wrong id
-// — or an event that had been deleted — read as present, and a test could not
-// tell the two apart.
+// Exists answers the same question FindByID answers by succeeding: both resolve
+// the row by id, so "is it there" and "does FindByID return it" are the same
+// fact, and a test that configured the event has configured both. See row for
+// what the comparison buys.
 func (f *FakeEvents) Exists(_ context.Context, id uuid.UUID) (bool, error) {
 	f.ExistsCalls++
 	f.LastExistsID = id
 	if f.FindErr != nil {
 		return false, f.FindErr
 	}
-	return f.Event != nil && f.Event.ID == id, nil
+	_, held := f.row(id)
+	return held, nil
 }
 
 func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
@@ -258,7 +324,7 @@ func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.
 	if f.ListErr != nil {
 		return nil, f.ListErr
 	}
-	return f.Listed, nil
+	return orEmpty(f.Listed), nil
 }
 
 // Count returns the total a test configured, unfiltered.
@@ -303,9 +369,15 @@ func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interface
 }
 
 type FakePhotos struct {
-	BatchErr   error
-	FindErr    error
-	Photo      *models.Photo
+	BatchErr error
+	FindErr  error
+	Photo    *models.Photo
+	// Photos is the table this fake answers a lookup from, keyed the way the
+	// real one is: by id, with the job key a column on the row. Photo is the row
+	// a test that holds exactly one writes, and it is resolved under its own id
+	// and its own job key — one row means one of each answers, not that anything
+	// does.
+	Photos     map[uuid.UUID]models.Photo
 	ListErr    error
 	ChangedErr error
 	Listed     []models.Photo
@@ -379,30 +451,66 @@ func (f *FakePhotos) CreateBatch(_ context.Context, photos []models.Photo) error
 	return nil
 }
 
+// row resolves the photo a lookup by id names, and only a photo it names: a
+// fake that answered the row it held whatever it was asked made a caller
+// reading a photo back under the wrong id indistinguishable from one reading
+// the right one, and a row that had been deleted indistinguishable from one
+// that was there.
+func (f *FakePhotos) row(id uuid.UUID) (models.Photo, bool) {
+	if photo, held := f.Photos[id]; held {
+		return photo, true
+	}
+	if f.Photo != nil && f.Photo.ID == id {
+		return *f.Photo, true
+	}
+	return models.Photo{}, false
+}
+
+// rowForJobKey resolves the photo a lookup by job key names. The key is a column
+// on the row rather than the key of the table, so this reads the same rows the
+// id lookup does — and at most one row can carry a key, because it is derived
+// from that row's own event and photo ids.
+func (f *FakePhotos) rowForJobKey(jobKey string) (models.Photo, bool) {
+	for _, photo := range f.Photos {
+		if photo.JobKey == jobKey {
+			return photo, true
+		}
+	}
+	if f.Photo != nil && f.Photo.JobKey == jobKey {
+		return *f.Photo, true
+	}
+	return models.Photo{}, false
+}
+
 func (f *FakePhotos) FindByID(_ context.Context, id uuid.UUID) (*models.Photo, error) {
 	f.Finds = append(f.Finds, id)
 	if f.FindErr != nil {
 		return nil, f.FindErr
 	}
-	if f.Photo == nil {
+	photo, held := f.row(id)
+	if !held {
 		return nil, interfaces.ErrPhotoNotFound
 	}
-	photo := *f.Photo
 	return &photo, nil
 }
 
-// FindByJobKey answers exactly what FindByID answers, and it has to: the real
+// FindByJobKey answers the same pair FindByID answers, and it has to: the real
 // lookup resolves a row or reports interfaces.ErrPhotoNotFound, so (nil, nil) is
 // a pair the repository cannot produce. Returning it made a fresh fake panic a
 // caller that checked only the error and then read the photo it never got.
-func (f *FakePhotos) FindByJobKey(_ context.Context, _ string) (*models.Photo, error) {
+//
+// Resolved under the key it was handed, as `WHERE job_key = ?` resolves it: the
+// key is the only identifier a result and a job share, so a fake that answered
+// the row it held whatever it was asked would apply one photo's result to
+// another's.
+func (f *FakePhotos) FindByJobKey(_ context.Context, jobKey string) (*models.Photo, error) {
 	if f.FindErr != nil {
 		return nil, f.FindErr
 	}
-	if f.Photo == nil {
+	photo, held := f.rowForJobKey(jobKey)
+	if !held {
 		return nil, interfaces.ErrPhotoNotFound
 	}
-	photo := *f.Photo
 	return &photo, nil
 }
 
@@ -431,7 +539,7 @@ func (f *FakePhotos) ListByEvent(_ context.Context, _ uuid.UUID, userID *uuid.UU
 	if f.ListErr != nil {
 		return nil, f.ListErr
 	}
-	return f.Listed, nil
+	return orEmpty(f.Listed), nil
 }
 
 func (f *FakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time.Time, after uuid.UUID, limit int) ([]models.Photo, error) {
@@ -442,7 +550,7 @@ func (f *FakePhotos) ListChangedSince(_ context.Context, _ uuid.UUID, since time
 	if f.ListErr != nil {
 		return nil, f.ListErr
 	}
-	return f.Changed, nil
+	return orEmpty(f.Changed), nil
 }
 
 // transition is the stored write every status move stands for, guarded the way

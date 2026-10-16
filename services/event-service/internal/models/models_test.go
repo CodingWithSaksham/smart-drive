@@ -147,3 +147,66 @@ func TestComputedFieldsAreReadableWithoutBeingColumns(t *testing.T) {
 		t.Error("photo_count is not excluded from migration, so AutoMigrate creates a column nothing writes and the counting query returns it twice")
 	}
 }
+
+// TestTheReconcilerSweepHasAPartialIndexOfItsOwn pins the index the reconciler's
+// work queue runs on.
+//
+// ListStale asks for the photos that have sat in `uploaded` since before a
+// cutoff and takes them oldest first — every five minutes, for a set of rows
+// that is normally empty. With nothing to seek with, that query reads and sorts
+// every photo row ever written, and nothing about the sweep looks any different
+// when it does: the sweep still republishes the same photos, the same tests
+// pass, and the only witness is the database. So the index is pinned here,
+// where a dropped tag fails a test rather than a production query plan.
+//
+// The predicate is asserted as hard as the column, because the two are one
+// index rather than two ideas. A partial index is usable only for a query whose
+// WHERE clause the planner can prove falls inside the predicate, which is what
+// makes this one an index over the photos still waiting to be queued instead of
+// an entry for every photo ever uploaded — and the rows it would otherwise hold
+// are the finished ones, which no sweep can match and every sweep would walk
+// past.
+//
+// This is a schema-level assertion rather than a database test: what is pinned
+// is the definition AutoMigrate is handed, and this package never opens a
+// connection, so a migrated catalog is not something it can look at.
+func TestTheReconcilerSweepHasAPartialIndexOfItsOwn(t *testing.T) {
+	const name = "idx_photos_reconcile_sweep"
+
+	parsed, err := schema.Parse(&Photo{}, &sync.Map{}, schema.NamingStrategy{})
+	if err != nil {
+		t.Fatalf("parse the photos schema: %v", err)
+	}
+
+	var sweep *schema.Index
+	for _, idx := range parsed.ParseIndexes() {
+		if idx.Name == name {
+			sweep = idx
+			break
+		}
+	}
+	if sweep == nil {
+		t.Fatalf("photos has no index named %s, so the reconciler's sweep reads and sorts every photo row on every pass while looking for the handful left unqueued", name)
+	}
+
+	columns := make([]string, 0, len(sweep.Fields))
+	for _, field := range sweep.Fields {
+		columns = append(columns, field.DBName)
+	}
+
+	// updated_at alone, and not status in front of it: the predicate already
+	// leaves only one status in the index, so a status key would distinguish
+	// nothing while making every seek walk a second column first.
+	wantColumns := []string{"updated_at"}
+	if !slices.Equal(columns, wantColumns) {
+		t.Errorf("%s indexes %v, want %v: the sweep filters on status and orders by updated_at, and the predicate is what covers the status", name, columns, wantColumns)
+	}
+
+	// The exact predicate, not merely a non-empty one: `uploaded` is the state
+	// the sweep collects from, and a query for any other status must not be able
+	// to lean on this index.
+	const wantWhere = "status = 'uploaded'"
+	if sweep.Where != wantWhere {
+		t.Errorf("%s is partial on %q, want %q: without the predicate it is an entry per photo ever uploaded and the planner may stop using it altogether", name, sweep.Where, wantWhere)
+	}
+}

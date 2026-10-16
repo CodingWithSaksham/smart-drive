@@ -446,6 +446,183 @@ func TestPublicKeyServesACachedKeyWithoutFetching(t *testing.T) {
 	if got := requests.Load(); got != 0 {
 		t.Errorf("the key endpoint saw %d requests, want 0", got)
 	}
+
+	// This store has never refreshed, which is when the hash answers: a replica
+	// that has just started serves the set its peers already published instead of
+	// refusing every token until its own first tick. Once a refresh lands, the set
+	// that refresh parsed is what answers, and the test below this one is where
+	// that is measured.
+}
+
+// hashReads counts the HGETALL commands the store has issued, which is the
+// per-lookup Redis call the parsed set replaces and so the count that tells a
+// lookup answered from memory from one answered from the hash.
+func hashReads(commands []string) int {
+	reads := 0
+	for _, command := range commands {
+		if strings.HasPrefix(strings.ToUpper(command), "HGETALL ") {
+			reads++
+		}
+	}
+	return reads
+}
+
+// rotatableEndpoint serves a JWKS document the test can replace, which is what a
+// key rotation looks like from this side: the same configured endpoint, now
+// answering with a set that no longer carries the key the previous one did.
+func rotatableEndpoint(t *testing.T, document jwksDocument) (string, func(jwksDocument)) {
+	t.Helper()
+
+	var published atomic.Pointer[jwksDocument]
+	published.Store(&document)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		body, err := json.Marshal(*published.Load())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(server.Close)
+
+	return server.URL, func(next jwksDocument) { published.Store(&next) }
+}
+
+// TestPublicKeyReadsTheHashOnceRatherThanPerLookup is the finding this set
+// exists for. Verification runs on every authenticated request, and reading the
+// hash back on each of them costs a Redis round trip, a JSON decode, two base64
+// decodes and two big.Int allocations of a 2048-bit modulus — per request, for a
+// set that changes at most once per refresh interval.
+func TestPublicKeyReadsTheHashOnceRatherThanPerLookup(t *testing.T) {
+	key := validJWK()
+	server := newFakeRedis(t)
+	endpoint, requests := jwksEndpoint(t, jwksDocument{Keys: []JWK{key}})
+	store := NewJWKSService(server.client(t), testRedisKey, endpoint, time.Hour)
+
+	// The first lookup is the one that lands the refresh: it reads the empty
+	// hash, finds nothing to start from, and pays for the fetch. Every lookup
+	// after it is the state this test is about — a replica with a set in hand.
+	if _, err := store.PublicKey(context.Background(), key.Kid); err != nil {
+		t.Fatalf("PublicKey() error = %v, want nil", err)
+	}
+	warm := hashReads(server.commands())
+	if warm != 1 {
+		t.Fatalf("the hash was read %d times to warm the cache, want the 1 read a lookup before the first refresh costs", warm)
+	}
+
+	const lookups = 50
+	for i := range lookups {
+		if _, err := store.PublicKey(context.Background(), key.Kid); err != nil {
+			t.Fatalf("warm lookup %d error = %v, want nil", i+1, err)
+		}
+	}
+
+	if got := hashReads(server.commands()) - warm; got != 0 {
+		t.Errorf("%d warm lookups read the hash %d more times, want none: the set a refresh installed is what answers them", lookups, got)
+	}
+	// The fetch count says it from the other side: a lookup answered from memory
+	// did not go and ask auth-service either.
+	if got := requests.Load(); got != 1 {
+		t.Errorf("the key endpoint saw %d requests, want 1", got)
+	}
+}
+
+// TestPublicKeyStopsServingARetiredKeyWhenTheRefreshLands pins what the swap has
+// to keep true: a key the document no longer carries stops being served, in both
+// caches at once, rather than staying readable because the set was added to
+// instead of replaced.
+func TestPublicKeyStopsServingARetiredKeyWhenTheRefreshLands(t *testing.T) {
+	retired := validJWK()
+	rotatedIn := validJWK()
+	rotatedIn.Kid = "rotated-in"
+	// Different material rather than the same key under a new name: what is
+	// asserted below is which material is served after the rotation, and two
+	// identical moduli could not tell the retired key from the new one.
+	rotatedIn.N = encodeModulus(3072)
+
+	endpoint, rotate := rotatableEndpoint(t, jwksDocument{Keys: []JWK{retired}})
+	server := newFakeRedis(t)
+	store := NewJWKSService(server.client(t), testRedisKey, endpoint, time.Hour)
+
+	// The state a replica is in when a rotation reaches it: warmed from the
+	// document as it stands, with the key that is about to be retired in service.
+	if _, err := store.PublicKey(context.Background(), retired.Kid); err != nil {
+		t.Fatalf("PublicKey(%q) error = %v, want the key the endpoint publishes", retired.Kid, err)
+	}
+	reads := hashReads(server.commands())
+
+	// auth-service retires the old key and signs with a new one. The tick that
+	// follows is what makes that visible here, and a tick is something a test can
+	// only take by hand: fifteen minutes do not pass inside one.
+	rotate(jwksDocument{Keys: []JWK{rotatedIn}})
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh() error = %v, want nil", err)
+	}
+
+	// The retired key is refused from here on. A set that had grown, or a lookup
+	// that fell back to whatever the hash still held, would serve it again for as
+	// long as any replica kept it in the hash.
+	if _, err := store.PublicKey(context.Background(), retired.Kid); !errors.Is(err, interfaces.ErrKeyNotFound) {
+		t.Errorf("PublicKey(%q) error = %v, want it refused once a refresh retired the key", retired.Kid, err)
+	}
+
+	parsed, err := store.PublicKey(context.Background(), rotatedIn.Kid)
+	if err != nil {
+		t.Fatalf("PublicKey(%q) error = %v, want the key the new document carries", rotatedIn.Kid, err)
+	}
+	if bits := parsed.N.BitLen(); bits != 3072 {
+		t.Errorf("the served modulus is %d bits, want the 3072 the new key carries", bits)
+	}
+
+	// Neither lookup went near Redis, the refused one included: a miss is a
+	// refresh, and a refresh that is declined must not become a cache read either.
+	if got := hashReads(server.commands()) - reads; got != 0 {
+		t.Errorf("the lookups after the refresh read the hash %d more times, want none", got)
+	}
+
+	// The hash the other replicas read says the same thing, since it is the
+	// cross-replica source of truth: a set that still carried the retired key
+	// would keep it in service on every replica whose own refresh has not landed.
+	cached := server.cached()
+	if _, ok := cached[retired.Kid]; ok {
+		t.Errorf("the cached hash = %v, want the retired key %q gone from it", cached, retired.Kid)
+	}
+	if _, ok := cached[rotatedIn.Kid]; !ok {
+		t.Errorf("the cached hash = %v, want the key the new document carries (%q)", cached, rotatedIn.Kid)
+	}
+}
+
+// TestPublicKeyRefusesAKidlessTokenWhileTwoKeysAreCached moves the one-key rule
+// onto the parsed set, which is what a lookup reads once a refresh has landed.
+//
+// A kid-less token against two published keys is ambiguous — the signature
+// verifies under either one, and guessing wrong answers 401 to a good token half
+// the time — so the spec's answer is to refuse it, and that refusal is a rule
+// about trust rather than about how the cache is encoded. This is the arm that
+// shows the parsed set is not exempt from it.
+func TestPublicKeyRefusesAKidlessTokenWhileTwoKeysAreCached(t *testing.T) {
+	first, second := validJWK(), validJWK()
+	second.Kid = "second-kid"
+
+	server := newFakeRedis(t)
+	endpoint, _ := jwksEndpoint(t, jwksDocument{Keys: []JWK{first, second}})
+	store := NewJWKSService(server.client(t), testRedisKey, endpoint, time.Hour)
+
+	// Warmed from the two-key document, so what the lookups below read is the
+	// parsed set rather than the hash.
+	if _, err := store.PublicKey(context.Background(), first.Kid); err != nil {
+		t.Fatalf("PublicKey(%q) error = %v, want the key the endpoint publishes", first.Kid, err)
+	}
+
+	if _, err := store.PublicKey(context.Background(), ""); !errors.Is(err, interfaces.ErrKeyNotFound) {
+		t.Errorf("PublicKey(\"\") error = %v, want it refused while two keys are cached", err)
+	}
+	for _, kid := range []string{first.Kid, second.Kid} {
+		if _, err := store.PublicKey(context.Background(), kid); err != nil {
+			t.Errorf("PublicKey(%q) error = %v, want the key the endpoint publishes", kid, err)
+		}
+	}
 }
 
 func TestPublicKeyServesTheKeyTheRefreshInstalled(t *testing.T) {

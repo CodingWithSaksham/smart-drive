@@ -101,6 +101,9 @@ Returns:
 */
 func (r *UserRepository) FindByOAuth(provider, oauthID string) (*models.User, error) {
 	var user models.User
+	// These are the names models.User pins its columns to. Naming anything else
+	// — including what GORM's naming strategy would have derived — finds no
+	// column and no account.
 	err := r.db.Where("oauth_provider = ? AND oauth_id = ?", provider, oauthID).First(&user).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrUserNotFound

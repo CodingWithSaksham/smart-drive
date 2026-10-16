@@ -53,6 +53,20 @@ func newApplyFixtureWith(settings service.ServiceSettings) *applyFixture {
 	}
 }
 
+// claim seeds the ledger with the row a previous delivery of this key left: the
+// peer's processed_at for it, and whether the outcome behind that claim reached
+// the database.
+//
+// Seeded rather than taken through the fake's own Record, because what these
+// tests are about is a delivery arriving to find this state — a Record call
+// would also append to the fake's audit slices, and those are the assertions.
+func claim(fixture *applyFixture, jobKey string, processedAt time.Time, applied bool) {
+	if fixture.results.Ledger == nil {
+		fixture.results.Ledger = map[string]testutil.LedgerRow{}
+	}
+	fixture.results.Ledger[jobKey] = testutil.LedgerRow{ProcessedAt: processedAt, Applied: applied}
+}
+
 // resultFixture is one photo mid-pipeline, and a result naming it.
 func resultFixture(t *testing.T) (*applyFixture, uuid.UUID, uuid.UUID, contract.Result) {
 	t.Helper()
@@ -258,11 +272,10 @@ func TestApplyResultSkipsADuplicateOrStaleDelivery(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture, _, _, result := resultFixture(t)
-			// Something newer has already been applied for this job key. The
-			// fake's Record applies the ledger's own rule, so a result that is
-			// not newer is refused the claim.
-			fixture.results.Seen = true
-			fixture.results.Latest = time.Unix(result.ProcessedAt, 0).UTC()
+			// A claim on this job key is already in the ledger and its outcome
+			// reached the database. The fake's Record applies the ledger's own
+			// rule, so a delivery that is not newer is refused the claim.
+			claim(fixture, result.JobKey, time.Unix(result.ProcessedAt, 0).UTC(), true)
 			result.ProcessedAt = test.processed(result.ProcessedAt)
 
 			if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
@@ -289,9 +302,8 @@ func TestApplyResultRefusesAnOlderResultThatWouldTakeAnUnappliedClaim(t *testing
 	// so a guard of "admit anything while unapplied" lets the older result in —
 	// and it then overwrites the newer one's matches, rolling the photo back.
 	fixture, _, _, result := resultFixture(t)
-	fixture.results.Seen = true
-	fixture.results.Latest = time.Unix(result.ProcessedAt, 0).UTC()
-	fixture.results.Unapplied = true
+	// Claimed and never applied, which is the state a crashed attempt leaves.
+	claim(fixture, result.JobKey, time.Unix(result.ProcessedAt, 0).UTC(), false)
 	// A second earlier than the claim already sitting in the ledger.
 	result.ProcessedAt -= 60
 
@@ -314,9 +326,9 @@ func TestApplyResultRetriesItsOwnUnappliedClaim(t *testing.T) {
 	// The other half of the same rule: the *same* result redelivered after a
 	// failed attempt must land, or a crashed apply would strand the photo.
 	fixture, _, _, result := resultFixture(t)
-	fixture.results.Seen = true
-	fixture.results.Latest = time.Unix(result.ProcessedAt, 0).UTC()
-	fixture.results.Unapplied = true
+	// The key's own claim, unapplied: the same delivery coming back after a
+	// crashed attempt.
+	claim(fixture, result.JobKey, time.Unix(result.ProcessedAt, 0).UTC(), false)
 
 	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
 		t.Fatalf("ApplyResult: %v", err)
@@ -331,8 +343,9 @@ func TestApplyResultAppliesANewerReprocess(t *testing.T) {
 	// A reprocessed photo keeps the same job key by design, so a "have I seen
 	// this key" check would refuse exactly the result that should be applied.
 	fixture, _, _, result := resultFixture(t)
-	fixture.results.Seen = true
-	fixture.results.Latest = time.Unix(result.ProcessedAt-60, 0).UTC()
+	// An older claim, already applied: a redelivery newer than it is a straight
+	// reprocess rather than a duplicate.
+	claim(fixture, result.JobKey, time.Unix(result.ProcessedAt-60, 0).UTC(), true)
 
 	if err := fixture.svc.ApplyResult(context.Background(), result); err != nil {
 		t.Fatalf("ApplyResult: %v", err)

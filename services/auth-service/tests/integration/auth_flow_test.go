@@ -16,14 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/app"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/database"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -99,6 +98,16 @@ func ensureTestDB(adminURL string) error {
 		return fmt.Errorf("connect to admin database: %w", err)
 	}
 
+	// This pool is opened for one statement and no caller keeps a handle on it,
+	// so it is closed here rather than handed on. Every newTestEnv opens one,
+	// and a pool nobody closes holds its connection open for the life of the
+	// test binary.
+	sqlDB, err := db.DB()
+	if err != nil {
+		return fmt.Errorf("admin database pool: %w", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
 	var exists bool
 	if err := db.Raw(
 		"SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = ?)", testDBName,
@@ -148,8 +157,17 @@ func startRedis() (*redis.Client, error) {
 
 // newTestEnv connects to the compose-managed Postgres and Redis, resets both to
 // a known-empty state, and returns a fully wired Fiber app backed by real
-// infrastructure.
+// infrastructure. It trusts no proxy, which is the deployment default.
 func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+
+	return newTestEnvTrusting(t, nil)
+}
+
+// newTestEnvTrusting is newTestEnv with the server's TRUSTED_PROXIES set, so
+// the limiter's proxy handling can be driven through the app a deployment
+// serves rather than through a second app assembled beside it.
+func newTestEnvTrusting(t *testing.T, trustedProxies []string) *testEnv {
 	t.Helper()
 
 	if testing.Short() {
@@ -162,6 +180,15 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
+	// The pool is this test's and is released with it. Forty-one tests in this
+	// package each open one: left to the process's exit, they together hold
+	// more connections than the container's max_connections allows, and the
+	// test that asks for the last one gets "sorry, too many clients already".
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("underlying pool: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	redisClient, err := startRedis()
 	if err != nil {
@@ -185,13 +212,21 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("flush redis: %v", err)
 	}
 
-	// JWT service, backed by the committed test keypair.
+	// JWT service, backed by the committed test keypair. Issuer and audience are
+	// the configured pair a token must carry to be accepted at all.
 	cfg := &config.Config{
+		Server: config.ServerConfig{Env: "test", TrustedProxies: trustedProxies},
+		App:    config.AppConfig{FrontendURL: "http://localhost:5173"},
+		OAuth: config.OAuthConfig{
+			GoogleRedirectURL: "http://localhost:8081/v1/oauth/google/callback",
+		},
 		JWT: config.JWTConfig{
 			PrivateKeyPath:     "../fixtures/rsa/private.pem",
 			PublicKeyPath:      "../fixtures/rsa/public.pem",
 			AccessTokenExpiry:  15 * time.Minute,
 			RefreshTokenExpiry: 7 * 24 * time.Hour,
+			Issuer:             "auth-service",
+			Audience:           "smartdrive",
 		},
 	}
 
@@ -200,68 +235,33 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("init JWT service: %v", err)
 	}
 
-	// Wire the AuthService
+	// The service the tests call directly, for the two paths an HTTP request
+	// cannot reach: CreateOAuthExchangeCode and ExchangeOAuthCode, whose codes
+	// live in Redis rather than in the instance, so this one and the app's are
+	// interchangeable.
 	userRepo := repository.NewUserRepository(db)
 	tokenRepo := repository.NewTokenRepository(db)
 	emailer := &captureEmailSender{}
-
 	authSvc := service.NewAuthService(userRepo, tokenRepo, jwtSvc, emailer, nil, redisClient)
 
-	// Fiber app
-	authHandler := handlers.NewAuthHandler(authSvc, handlers.NewRedisUserCache(redisClient), 15*time.Minute)
-	jwksHandler := handlers.NewJWKSHandler(jwtSvc)
-
-	app := fiber.New(fiber.Config{
-		ErrorHandler: func(c fiber.Ctx, err error) error {
-			code := fiber.StatusInternalServerError
-			if e, ok := err.(*fiber.Error); ok {
-				code = e.Code
-			}
-			return c.Status(code).JSON(fiber.Map{"error": err.Error()})
-		},
+	// The app under test is the service's own, assembled by the constructor
+	// cmd/api calls — not a second one built here. The routes, the prefixes and
+	// the middleware are therefore the ones a deployment serves, and the /me
+	// route answers through the real RequireAuth rather than a copy of it.
+	// The production limiter, unsubstituted: ten requests a minute per client
+	// address. Every request here arrives from app.Test's one placeholder
+	// address, so the helpers clear the counters instead of the ceiling being
+	// raised — see clearRateLimits.
+	fiberApp, err := app.New(cfg, app.Deps{
+		DB:      db,
+		Redis:   redisClient,
+		Emailer: emailer,
 	})
-	app.Use(recover.New())
-	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
+	if err != nil {
+		t.Fatalf("assemble the app: %v", err)
+	}
 
-	auth := app.Group("/api/v1/auth")
-	auth.Post("/register", authHandler.Register)
-	auth.Post("/verify-otp", authHandler.VerifyOTP)
-	auth.Post("/resend-otp", authHandler.ResendOTP)
-	auth.Post("/login", authHandler.Login)
-	auth.Post("/refresh", authHandler.RefreshToken)
-	auth.Post("/logout", authHandler.Logout)
-
-	// /me uses the real JWT middleware
-	auth.Get("/me", func(c fiber.Ctx) error {
-		authHeader := c.Get("Authorization")
-		if !strings.HasPrefix(authHeader, "Bearer ") {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": "missing token",
-			})
-		}
-		token := strings.TrimPrefix(authHeader, "Bearer ")
-		claims, err := jwtSvc.ValidateToken(token)
-		if err != nil {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": err.Error(),
-			})
-		}
-		if claims.TokenType == "refresh" {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": "use access token",
-			})
-		}
-		user, err := userRepo.FindByEmail(claims.Email)
-		if err != nil {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-				"error": "unauthorized", "message": "user not found",
-			})
-		}
-		c.Locals("user", user)
-		return authHandler.GetMe(c)
-	})
-
-	return &testEnv{app: app, emailer: emailer, db: db, redis: redisClient, authSvc: authSvc}
+	return &testEnv{app: fiberApp, emailer: emailer, db: db, redis: redisClient, authSvc: authSvc}
 }
 
 // requestTimeout caps a single virtual request. The cap turns a wedged request
@@ -276,7 +276,14 @@ const requestTimeout = 120 * time.Second
 // error through its own channel instead: t.Fatalf from a non-test goroutine
 // runs runtime.Goexit, which would kill the worker before it sent its result
 // and leave the collector waiting forever.
+//
+// The counters are cleared first, and for the same reason get does it: this
+// suite is not about the limiter, but the limiter is on these routes.
 func postRaw(env *testEnv, path string, body any) (*http.Response, error) {
+	if err := clearRateLimits(env.redis); err != nil {
+		return nil, fmt.Errorf("clear rate limits: %w", err)
+	}
+
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest("POST", path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
@@ -292,8 +299,17 @@ func post(t *testing.T, env *testEnv, path string, body any) *http.Response {
 	return resp
 }
 
+// get clears the limiter's counters before the request, as postRaw does: the
+// limiter is live on these routes and every request carries the same placeholder
+// peer, so a suite that did not clear would answer to it instead of to the
+// handler it came to exercise.
 func get(t *testing.T, env *testEnv, path, bearerToken string) *http.Response {
 	t.Helper()
+
+	if err := clearRateLimits(env.redis); err != nil {
+		t.Fatalf("clear rate limits: %v", err)
+	}
+
 	req := httptest.NewRequest("GET", path, nil)
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
@@ -334,7 +350,7 @@ func mustBe(t *testing.T, want, got int) {
 func registerAndVerify(t *testing.T, env *testEnv, email, password string) models.AuthResponse {
 	t.Helper()
 
-	r1 := post(t, env, "/api/v1/auth/register", map[string]string{
+	r1 := post(t, env, "/v1/register", map[string]string{
 		"email": email, "password": password,
 	})
 	mustBe(t, http.StatusOK, r1.StatusCode)
@@ -344,7 +360,7 @@ func registerAndVerify(t *testing.T, env *testEnv, email, password string) model
 		t.Fatal("OTP was not captured — emailer not receiving calls")
 	}
 
-	r2 := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+	r2 := post(t, env, "/v1/verify-otp", map[string]string{
 		"email": email, "otp": otp,
 	})
 	mustBe(t, http.StatusOK, r2.StatusCode)
@@ -361,7 +377,7 @@ func TestRegister(t *testing.T) {
 
 	t.Run("new user — 200 and OTP stored in real Redis", func(t *testing.T) {
 		t.Parallel()
-		resp := post(t, env, "/api/v1/auth/register", map[string]string{
+		resp := post(t, env, "/v1/register", map[string]string{
 			"email": "alice@example.com", "password": "securepass1",
 		})
 		mustBe(t, http.StatusOK, resp.StatusCode)
@@ -382,10 +398,10 @@ func TestRegister(t *testing.T) {
 
 	t.Run("duplicate email — 409", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "bob@example.com", "password": "securepass1",
 		})
-		resp := post(t, env, "/api/v1/auth/register", map[string]string{
+		resp := post(t, env, "/v1/register", map[string]string{
 			"email": "bob@example.com", "password": "securepass1",
 		})
 		mustBe(t, http.StatusConflict, resp.StatusCode)
@@ -393,23 +409,56 @@ func TestRegister(t *testing.T) {
 
 	t.Run("invalid email format — 400 from real validator", func(t *testing.T) {
 		t.Parallel()
-		resp := post(t, env, "/api/v1/auth/register", map[string]string{
+		resp := post(t, env, "/v1/register", map[string]string{
 			"email": "not-an-email", "password": "securepass1",
 		})
-		mustBe(t, http.StatusInternalServerError, resp.StatusCode) // service returns err, handler → 500
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
 	})
 
 	t.Run("password too short — 400 from real validator", func(t *testing.T) {
 		t.Parallel()
-		resp := post(t, env, "/api/v1/auth/register", map[string]string{
+		resp := post(t, env, "/v1/register", map[string]string{
 			"email": "short@example.com", "password": "abc",
 		})
-		mustBe(t, http.StatusInternalServerError, resp.StatusCode)
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
+	})
+
+	// bcrypt refuses anything over 72 bytes, so before the validator capped it
+	// the only thing standing between this request and a 500 was the hash
+	// function's own error. The row asserts the refusal happens before the
+	// write, which a 500 from the hasher would also have produced — the tell is
+	// that nothing is left in Postgres.
+	t.Run("password over bcrypt's 72-byte limit — 400 and no user written", func(t *testing.T) {
+		t.Parallel()
+		const email = "toolong@example.com"
+		resp := post(t, env, "/v1/register", map[string]string{
+			"email": email, "password": strings.Repeat("a", 73),
+		})
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
+
+		var count int64
+		if err := env.db.Model(&models.User{}).Where("email = ?", email).Count(&count).Error; err != nil {
+			t.Fatalf("count user: %v", err)
+		}
+		if count != 0 {
+			t.Errorf("a refused registration left %d user row(s) behind", count)
+		}
+	})
+
+	// The limit is 72 bytes, not 72 characters: 25 three-byte runes are 75
+	// bytes. A rune-counting cap passes this request through to bcrypt, which
+	// counts bytes and answers 500.
+	t.Run("password of 25 three-byte characters (75 bytes) — 400", func(t *testing.T) {
+		t.Parallel()
+		resp := post(t, env, "/v1/register", map[string]string{
+			"email": "multibyte@example.com", "password": strings.Repeat("€", 25),
+		})
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
 	})
 
 	t.Run("user record written to real Postgres", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "dbcheck@example.com", "password": "securepass1",
 		})
 		var user models.User
@@ -432,11 +481,11 @@ func TestVerifyOTP(t *testing.T) {
 
 	t.Run("correct OTP — 200 with real JWT tokens", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "verify1@example.com", "password": "securepass1",
 		})
 		otp := env.emailer.lastOTPFor("verify1@example.com")
-		resp := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		resp := post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "verify1@example.com", "otp": otp,
 		})
 		mustBe(t, http.StatusOK, resp.StatusCode)
@@ -456,11 +505,11 @@ func TestVerifyOTP(t *testing.T) {
 
 	t.Run("correct OTP — email_verified flag set in Postgres", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "verify2@example.com", "password": "securepass1",
 		})
 		otp := env.emailer.lastOTPFor("verify2@example.com")
-		post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "verify2@example.com", "otp": otp,
 		})
 
@@ -473,10 +522,10 @@ func TestVerifyOTP(t *testing.T) {
 
 	t.Run("wrong OTP — 400", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "verify3@example.com", "password": "securepass1",
 		})
-		resp := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		resp := post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "verify3@example.com", "otp": "000000",
 		})
 		mustBe(t, http.StatusBadRequest, resp.StatusCode)
@@ -484,15 +533,15 @@ func TestVerifyOTP(t *testing.T) {
 
 	t.Run("OTP consumed — second attempt with same OTP fails", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "verify4@example.com", "password": "securepass1",
 		})
 		otp := env.emailer.lastOTPFor("verify4@example.com")
-		post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "verify4@example.com", "otp": otp,
 		})
 		// Second attempt with the same OTP
-		resp := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		resp := post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "verify4@example.com", "otp": otp,
 		})
 		mustBe(t, http.StatusBadRequest, resp.StatusCode)
@@ -500,15 +549,15 @@ func TestVerifyOTP(t *testing.T) {
 
 	t.Run("3 wrong attempts then 429", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "lockout@example.com", "password": "securepass1",
 		})
 		for i := 0; i < 3; i++ {
-			post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+			post(t, env, "/v1/verify-otp", map[string]string{
 				"email": "lockout@example.com", "otp": "000000",
 			})
 		}
-		resp := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		resp := post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "lockout@example.com", "otp": "000000",
 		})
 		mustBe(t, http.StatusTooManyRequests, resp.StatusCode)
@@ -516,11 +565,11 @@ func TestVerifyOTP(t *testing.T) {
 
 	t.Run("correct OTP — OTP deleted from Redis after use", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "verify5@example.com", "password": "securepass1",
 		})
 		otp := env.emailer.lastOTPFor("verify5@example.com")
-		post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "verify5@example.com", "otp": otp,
 		})
 		_, err := env.redis.Get(context.Background(), "otp:verify5@example.com").Result()
@@ -531,11 +580,11 @@ func TestVerifyOTP(t *testing.T) {
 
 	t.Run("returned access token is a valid RSA-signed JWT", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "jwtcheck@example.com", "password": "securepass1",
 		})
 		otp := env.emailer.lastOTPFor("jwtcheck@example.com")
-		resp := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		resp := post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "jwtcheck@example.com", "otp": otp,
 		})
 		var auth models.AuthResponse
@@ -556,12 +605,12 @@ func TestResendOTP(t *testing.T) {
 
 	t.Run("resend replaces old OTP in Redis with a new value", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "resend1@example.com", "password": "securepass1",
 		})
 		firstOTP := env.emailer.lastOTPFor("resend1@example.com")
 
-		resp := post(t, env, "/api/v1/auth/resend-otp", map[string]string{
+		resp := post(t, env, "/v1/resend-otp", map[string]string{
 			"email": "resend1@example.com",
 		})
 		mustBe(t, http.StatusOK, resp.StatusCode)
@@ -588,29 +637,29 @@ func TestResendOTP(t *testing.T) {
 
 	t.Run("resend resets attempt counter in Redis", func(t *testing.T) {
 		t.Parallel()
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "resend2@example.com", "password": "securepass1",
 		})
 		// Burn 3 attempts
 		for i := 0; i < 3; i++ {
-			post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+			post(t, env, "/v1/verify-otp", map[string]string{
 				"email": "resend2@example.com", "otp": "000000",
 			})
 		}
 		// Now locked out
-		lockResp := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		lockResp := post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "resend2@example.com", "otp": "000000",
 		})
 		mustBe(t, http.StatusTooManyRequests, lockResp.StatusCode)
 
 		// Resend clears the counter
-		post(t, env, "/api/v1/auth/resend-otp", map[string]string{
+		post(t, env, "/v1/resend-otp", map[string]string{
 			"email": "resend2@example.com",
 		})
 		newOTP := env.emailer.lastOTPFor("resend2@example.com")
 
 		// Should be able to try again
-		retryResp := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+		retryResp := post(t, env, "/v1/verify-otp", map[string]string{
 			"email": "resend2@example.com", "otp": newOTP,
 		})
 		mustBe(t, http.StatusOK, retryResp.StatusCode)
@@ -618,7 +667,7 @@ func TestResendOTP(t *testing.T) {
 
 	t.Run("resend for unknown email — 404", func(t *testing.T) {
 		t.Parallel()
-		resp := post(t, env, "/api/v1/auth/resend-otp", map[string]string{
+		resp := post(t, env, "/v1/resend-otp", map[string]string{
 			"email": "nobody@example.com",
 		})
 		mustBe(t, http.StatusNotFound, resp.StatusCode)
@@ -627,7 +676,7 @@ func TestResendOTP(t *testing.T) {
 	t.Run("resend for already-verified user — 400", func(t *testing.T) {
 		t.Parallel()
 		registerAndVerify(t, env, "resend3@example.com", "securepass1")
-		resp := post(t, env, "/api/v1/auth/resend-otp", map[string]string{
+		resp := post(t, env, "/v1/resend-otp", map[string]string{
 			"email": "resend3@example.com",
 		})
 		mustBe(t, http.StatusBadRequest, resp.StatusCode)
@@ -650,7 +699,7 @@ func TestLogin(t *testing.T) {
 
 	t.Run("correct credentials — 200 with real JWT pair", func(t *testing.T) {
 		t.Parallel()
-		resp := post(t, env, "/api/v1/auth/login", map[string]string{
+		resp := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		mustBe(t, http.StatusOK, resp.StatusCode)
@@ -663,24 +712,43 @@ func TestLogin(t *testing.T) {
 
 	t.Run("wrong password — 401", func(t *testing.T) {
 		t.Parallel()
-		resp := post(t, env, "/api/v1/auth/login", map[string]string{
+		resp := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": "wrongpassword",
 		})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
 	t.Run("unknown email — 401 (same as wrong password, no enumeration)", func(t *testing.T) {
-		resp := post(t, env, "/api/v1/auth/login", map[string]string{
+		resp := post(t, env, "/v1/login", map[string]string{
 			"email": "noone@example.com", "password": password,
 		})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
+	// The account exists and is verified, so the refusal cannot be the
+	// credentials: the password is malformed, and the answer has to say so
+	// rather than dress it up as a wrong password (401) or a service fault
+	// (500). bcrypt only refuses the length when hashing, so before the
+	// validator carried the cap this request reached the comparison path.
+	t.Run("password over bcrypt's 72-byte limit — 400 validation_error", func(t *testing.T) {
+		t.Parallel()
+		resp := post(t, env, "/v1/login", map[string]string{
+			"email": email, "password": strings.Repeat("a", 73),
+		})
+		mustBe(t, http.StatusBadRequest, resp.StatusCode)
+
+		var body map[string]string
+		decodeJSON(t, resp, &body)
+		if body["error"] != "validation_error" {
+			t.Errorf("want validation_error, got %q (message %q)", body["error"], body["message"])
+		}
+	})
+
 	t.Run("login before email verification — 403", func(t *testing.T) {
-		post(t, env, "/api/v1/auth/register", map[string]string{
+		post(t, env, "/v1/register", map[string]string{
 			"email": "unverified@example.com", "password": password,
 		})
-		resp := post(t, env, "/api/v1/auth/login", map[string]string{
+		resp := post(t, env, "/v1/login", map[string]string{
 			"email": "unverified@example.com", "password": password,
 		})
 		mustBe(t, http.StatusForbidden, resp.StatusCode)
@@ -692,7 +760,7 @@ func TestLogin(t *testing.T) {
 	})
 
 	t.Run("login stores new refresh token in Postgres", func(t *testing.T) {
-		resp := post(t, env, "/api/v1/auth/login", map[string]string{
+		resp := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		var auth models.AuthResponse
@@ -709,7 +777,7 @@ func TestLogin(t *testing.T) {
 	})
 
 	t.Run("response contains no password hash", func(t *testing.T) {
-		resp := post(t, env, "/api/v1/auth/login", map[string]string{
+		resp := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		body := rawJSON(t, resp)
@@ -728,14 +796,14 @@ func TestRefreshToken(t *testing.T) {
 	const password = "securepass1"
 	registerAndVerify(t, env, email, password)
 
-	loginResp := post(t, env, "/api/v1/auth/login", map[string]string{
+	loginResp := post(t, env, "/v1/login", map[string]string{
 		"email": email, "password": password,
 	})
 	var loginTokens models.AuthResponse
 	decodeJSON(t, loginResp, &loginTokens)
 
 	t.Run("valid refresh token — 200 with new JWT pair", func(t *testing.T) {
-		resp := post(t, env, "/api/v1/auth/refresh", map[string]string{
+		resp := post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": loginTokens.RefreshToken,
 		})
 		mustBe(t, http.StatusOK, resp.StatusCode)
@@ -748,14 +816,14 @@ func TestRefreshToken(t *testing.T) {
 
 	t.Run("token rotation — old token is revoked in Postgres after refresh", func(t *testing.T) {
 		// Get a fresh login to avoid consuming loginTokens
-		r := post(t, env, "/api/v1/auth/login", map[string]string{
+		r := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		var t1 models.AuthResponse
 		decodeJSON(t, r, &t1)
 
 		// Refresh
-		post(t, env, "/api/v1/auth/refresh", map[string]string{
+		post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": t1.RefreshToken,
 		})
 
@@ -768,39 +836,39 @@ func TestRefreshToken(t *testing.T) {
 	})
 
 	t.Run("reuse of rotated token — 401 (real revocation check)", func(t *testing.T) {
-		r := post(t, env, "/api/v1/auth/login", map[string]string{
+		r := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		var t1 models.AuthResponse
 		decodeJSON(t, r, &t1)
 
 		// First refresh succeeds
-		post(t, env, "/api/v1/auth/refresh", map[string]string{
+		post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": t1.RefreshToken,
 		})
 
 		// Second use of the now-rotated token must fail
-		resp := post(t, env, "/api/v1/auth/refresh", map[string]string{
+		resp := post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": t1.RefreshToken,
 		})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
 	t.Run("access token used as refresh token — 401 (wrong type claim)", func(t *testing.T) {
-		r := post(t, env, "/api/v1/auth/login", map[string]string{
+		r := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		var t1 models.AuthResponse
 		decodeJSON(t, r, &t1)
 
-		resp := post(t, env, "/api/v1/auth/refresh", map[string]string{
+		resp := post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": t1.AccessToken, // deliberately wrong
 		})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
 	t.Run("garbage string — 401", func(t *testing.T) {
-		resp := post(t, env, "/api/v1/auth/refresh", map[string]string{
+		resp := post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": "this.is.garbage",
 		})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
@@ -817,13 +885,13 @@ func TestLogout(t *testing.T) {
 	registerAndVerify(t, env, email, password)
 
 	t.Run("valid refresh token — 200 and token revoked in Postgres", func(t *testing.T) {
-		r := post(t, env, "/api/v1/auth/login", map[string]string{
+		r := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		var auth models.AuthResponse
 		decodeJSON(t, r, &auth)
 
-		resp := post(t, env, "/api/v1/auth/logout", map[string]string{
+		resp := post(t, env, "/v1/logout", map[string]string{
 			"refresh_token": auth.RefreshToken,
 		})
 		mustBe(t, http.StatusOK, resp.StatusCode)
@@ -837,30 +905,30 @@ func TestLogout(t *testing.T) {
 	})
 
 	t.Run("refresh after logout — 401 (token revoked)", func(t *testing.T) {
-		r := post(t, env, "/api/v1/auth/login", map[string]string{
+		r := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		var auth models.AuthResponse
 		decodeJSON(t, r, &auth)
 
-		post(t, env, "/api/v1/auth/logout", map[string]string{
+		post(t, env, "/v1/logout", map[string]string{
 			"refresh_token": auth.RefreshToken,
 		})
-		resp := post(t, env, "/api/v1/auth/refresh", map[string]string{
+		resp := post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": auth.RefreshToken,
 		})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
 	t.Run("double logout — 401 (already revoked)", func(t *testing.T) {
-		r := post(t, env, "/api/v1/auth/login", map[string]string{
+		r := post(t, env, "/v1/login", map[string]string{
 			"email": email, "password": password,
 		})
 		var auth models.AuthResponse
 		decodeJSON(t, r, &auth)
 
-		post(t, env, "/api/v1/auth/logout", map[string]string{"refresh_token": auth.RefreshToken})
-		resp := post(t, env, "/api/v1/auth/logout", map[string]string{"refresh_token": auth.RefreshToken})
+		post(t, env, "/v1/logout", map[string]string{"refresh_token": auth.RefreshToken})
+		resp := post(t, env, "/v1/logout", map[string]string{"refresh_token": auth.RefreshToken})
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 }
@@ -874,7 +942,7 @@ func TestGetMe(t *testing.T) {
 	auth := registerAndVerify(t, env, email, "securepass1")
 
 	t.Run("valid access token — 200 with correct user", func(t *testing.T) {
-		resp := get(t, env, "/api/v1/auth/me", auth.AccessToken)
+		resp := get(t, env, "/v1/me", auth.AccessToken)
 		mustBe(t, http.StatusOK, resp.StatusCode)
 		var user models.User
 		decodeJSON(t, resp, &user)
@@ -887,12 +955,12 @@ func TestGetMe(t *testing.T) {
 	})
 
 	t.Run("no token — 401", func(t *testing.T) {
-		resp := get(t, env, "/api/v1/auth/me", "")
+		resp := get(t, env, "/v1/me", "")
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
 	t.Run("refresh token used as access token — 401", func(t *testing.T) {
-		resp := get(t, env, "/api/v1/auth/me", auth.RefreshToken)
+		resp := get(t, env, "/v1/me", auth.RefreshToken)
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
@@ -902,12 +970,12 @@ func TestGetMe(t *testing.T) {
 			t.Skip("access token not a JWT")
 		}
 		tampered := parts[0] + "." + parts[1] + ".badsig"
-		resp := get(t, env, "/api/v1/auth/me", tampered)
+		resp := get(t, env, "/v1/me", tampered)
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
 	t.Run("password hash absent from response", func(t *testing.T) {
-		resp := get(t, env, "/api/v1/auth/me", auth.AccessToken)
+		resp := get(t, env, "/v1/me", auth.AccessToken)
 		body := rawJSON(t, resp)
 		if strings.Contains(body, "password_hash") {
 			t.Errorf("password_hash must not appear: %s", body)
@@ -924,20 +992,20 @@ func TestCompleteUserJourney(t *testing.T) {
 	const password = "securepass1"
 
 	// 1. Register
-	r1 := post(t, env, "/api/v1/auth/register", map[string]string{
+	r1 := post(t, env, "/v1/register", map[string]string{
 		"email": email, "password": password,
 	})
 	mustBe(t, http.StatusOK, r1.StatusCode)
 
 	// 2. Try to login before verifying — must fail
-	r2 := post(t, env, "/api/v1/auth/login", map[string]string{
+	r2 := post(t, env, "/v1/login", map[string]string{
 		"email": email, "password": password,
 	})
 	mustBe(t, http.StatusForbidden, r2.StatusCode)
 
 	// 3. Verify OTP
 	otp := env.emailer.lastOTPFor(email)
-	r3 := post(t, env, "/api/v1/auth/verify-otp", map[string]string{
+	r3 := post(t, env, "/v1/verify-otp", map[string]string{
 		"email": email, "otp": otp,
 	})
 	mustBe(t, http.StatusOK, r3.StatusCode)
@@ -945,17 +1013,17 @@ func TestCompleteUserJourney(t *testing.T) {
 	decodeJSON(t, r3, &firstTokens)
 
 	// 4. Access protected resource with access token
-	r4 := get(t, env, "/api/v1/auth/me", firstTokens.AccessToken)
+	r4 := get(t, env, "/v1/me", firstTokens.AccessToken)
 	mustBe(t, http.StatusOK, r4.StatusCode)
 
 	// 5. Logout
-	r5 := post(t, env, "/api/v1/auth/logout", map[string]string{
+	r5 := post(t, env, "/v1/logout", map[string]string{
 		"refresh_token": firstTokens.RefreshToken,
 	})
 	mustBe(t, http.StatusOK, r5.StatusCode)
 
 	// 6. Login again
-	r6 := post(t, env, "/api/v1/auth/login", map[string]string{
+	r6 := post(t, env, "/v1/login", map[string]string{
 		"email": email, "password": password,
 	})
 	mustBe(t, http.StatusOK, r6.StatusCode)
@@ -963,7 +1031,7 @@ func TestCompleteUserJourney(t *testing.T) {
 	decodeJSON(t, r6, &loginTokens)
 
 	// 7. Refresh
-	r7 := post(t, env, "/api/v1/auth/refresh", map[string]string{
+	r7 := post(t, env, "/v1/refresh", map[string]string{
 		"refresh_token": loginTokens.RefreshToken,
 	})
 	mustBe(t, http.StatusOK, r7.StatusCode)
@@ -971,19 +1039,19 @@ func TestCompleteUserJourney(t *testing.T) {
 	decodeJSON(t, r7, &refreshedTokens)
 
 	// 8. Old refresh token is now dead
-	r8 := post(t, env, "/api/v1/auth/refresh", map[string]string{
+	r8 := post(t, env, "/v1/refresh", map[string]string{
 		"refresh_token": loginTokens.RefreshToken,
 	})
 	mustBe(t, http.StatusUnauthorized, r8.StatusCode)
 
 	// 9. Final logout
-	r9 := post(t, env, "/api/v1/auth/logout", map[string]string{
+	r9 := post(t, env, "/v1/logout", map[string]string{
 		"refresh_token": refreshedTokens.RefreshToken,
 	})
 	mustBe(t, http.StatusOK, r9.StatusCode)
 
 	// 10. Confirm all tokens are dead
-	r10 := post(t, env, "/api/v1/auth/refresh", map[string]string{
+	r10 := post(t, env, "/v1/refresh", map[string]string{
 		"refresh_token": refreshedTokens.RefreshToken,
 	})
 	mustBe(t, http.StatusUnauthorized, r10.StatusCode)
@@ -1003,7 +1071,7 @@ func TestConcurrentRegistrations(t *testing.T) {
 			// Every path must send exactly one value: a worker that returned
 			// without sending would block the collector below forever .
 			// t.Fatalf in a non-test goroutine runs runtime.Goexit, killing the worker before its send).
-			resp, err := postRaw(env, "/api/v1/auth/register", map[string]string{
+			resp, err := postRaw(env, "/v1/register", map[string]string{
 				"email": email, "password": "securepass1",
 			})
 			if err != nil {
@@ -1065,7 +1133,7 @@ func TestJWKSEndpoint(t *testing.T) {
 		auth := registerAndVerify(t, env, fmt.Sprintf("jwks%d@example.com", time.Now().UnixNano()), "securepass1")
 		// If we can call /me with the access token and get 200, the JWT
 		// was signed with the private key that corresponds to the JWKS public key.
-		resp := get(t, env, "/api/v1/auth/me", auth.AccessToken)
+		resp := get(t, env, "/v1/me", auth.AccessToken)
 		mustBe(t, http.StatusOK, resp.StatusCode)
 	})
 }

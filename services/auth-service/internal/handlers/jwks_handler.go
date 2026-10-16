@@ -1,42 +1,36 @@
 package handlers
 
 import (
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 
 	"github.com/gofiber/fiber/v3"
 )
 
-// JWKSProvider is the minimal interface the JWKS handler depends on.
-type JWKSProvider interface {
-	GetJWKS() (*service.JWKS, error)
-}
-
 type JWKSHandler struct {
-	jwtService JWKSProvider
+	jwtService interfaces.JWKSProvider
 }
 
 /*
-NewJWKSHandler wires the JWKS handler to a JWKSProvider.
+NewJWKSHandler wires the JWKS handler to an interfaces.JWKSProvider.
 
 Args:
 
-	jwtService (JWKSProvider): Any type that can return a JWKS.
+	jwtService (interfaces.JWKSProvider): Any type that can return a JWKS.
 
 Returns:
 
 	*JWKSHandler: Ready-to-use JWKS handler.
 */
-func NewJWKSHandler(jwtService JWKSProvider) *JWKSHandler {
+func NewJWKSHandler(jwtService interfaces.JWKSProvider) *JWKSHandler {
 	return &JWKSHandler{jwtService: jwtService}
 }
 
 /*
-GetJWKS serves the public RSA key set used to verify JWT signatures, on both the
-standard discovery path and its alias.
+GetJWKS serves the public RSA key set used to verify JWT signatures, on the
+standard discovery path.
 
 GET /.well-known/jwks.json
-GET /jwks
 
 Returns:
 
