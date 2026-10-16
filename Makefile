@@ -2,6 +2,17 @@ SERVICES       := auth-service payment-service anti-virus-service event-service
 MODEL_DIR      := services/model
 GO_SERVICES    := $(addprefix services/,$(SERVICES))
 
+# SERVICES is the roadmap, not an inventory: payment-service and anti-virus-
+# service are named in the Caddyfile and are coming, and the two roots below
+# held shared Go code and tooling in the layout this repo grew out of. Running
+# a target over a directory that is not here fails the whole loop — `make
+# test-go` stopped at the first missing service and never reached event-service
+# — so the loops below iterate these instead: the same lists, filtered to what
+# this checkout actually has. Add a service to SERVICES and it is picked up
+# automatically; until the directory exists, nothing tries to enter it.
+PRESENT_GO     := $(wildcard $(GO_SERVICES))
+PRESENT_ROOTS  := $(wildcard internal tools)
+
 # Compose: every service dir owns a self-contained docker-compose.yml with its
 # deps inline. up/build run the files chained one at a time under the shared
 # project smartdrive — a single merged `-f` run would resolve every build
@@ -50,12 +61,14 @@ test-go:
 ifdef SERVICE
 	cd services/$(SERVICE) && go test ./... -race -count=1 -timeout=120s
 else
-	@for svc in $(GO_SERVICES); do \
+	@for svc in $(PRESENT_GO); do \
 	    echo "=== Testing $$svc ==="; \
-	    cd $$svc && go test ./... -race -count=1 -timeout=120s && cd -; \
+	    ( cd $$svc && go test ./... -race -count=1 -timeout=120s ) || exit 1; \
 	done
-	@cd internal && go test ./... -race -count=1
-	@cd tools   && go test ./... -race -count=1
+	@for dir in $(PRESENT_ROOTS); do \
+	    echo "=== Testing $$dir ==="; \
+	    ( cd $$dir && go test ./... -race -count=1 ) || exit 1; \
+	done
 endif
 
 test-python:
@@ -74,9 +87,9 @@ lint: lint-go lint-python
 
 lint-go:
 	go work sync
-	@for svc in $(GO_SERVICES) internal tools; do \
+	@for svc in $(PRESENT_GO) $(PRESENT_ROOTS); do \
 	    echo "Vetting $$svc"; \
-	    cd $$svc && go vet ./... && cd -; \
+	    ( cd $$svc && go vet ./... ) || exit 1; \
 	done
 
 lint-python:
@@ -85,20 +98,20 @@ lint-python:
 fmt: fmt-go fmt-python
 
 fmt-go:
-	gofmt -w -l services/ internal/ tools/
+	gofmt -w -l services/ $(PRESENT_ROOTS)
 
 fmt-python:
 	cd $(MODEL_DIR) && ruff format . && ruff check . --fix
 
 vet:
-	@for svc in $(GO_SERVICES) internal tools; do \
-	    cd $$svc && go vet ./... && cd -; \
+	@for svc in $(PRESENT_GO) $(PRESENT_ROOTS); do \
+	    ( cd $$svc && go vet ./... ) || exit 1; \
 	done
 
 tidy:
-	@for svc in $(GO_SERVICES) internal tools; do \
+	@for svc in $(PRESENT_GO) $(PRESENT_ROOTS); do \
 	    echo "=== Tidying $$svc ==="; \
-	    cd $$svc && go mod tidy && cd -; \
+	    ( cd $$svc && go mod tidy ) || exit 1; \
 	done
 	go work sync
 

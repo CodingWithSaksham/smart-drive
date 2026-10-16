@@ -602,6 +602,8 @@ async def test_the_consumer_polls_until_it_is_stopped(
 
     async def stop_after_three_polls() -> None:
         while len(client.received) < 3:
+            # A bare yield, so the gathered poller gets a turn: a task that
+            # never suspends would hold the loop and no poll would happen.
             await asyncio.sleep(0)
         consumer.stop()
 

@@ -46,6 +46,7 @@ type RefreshToken struct {
 	ExpiresAt time.Time `json:"expires_at" gorm:"not null"`
 	CreatedAt time.Time `json:"created_at"`
 	Revoked   bool      `json:"revoked"    gorm:"default:false"`
+	User      *User     `json:"-"          gorm:"foreignKey:UserID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 }
 
 // TableName overrides the default GORM table name.

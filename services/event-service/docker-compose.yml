@@ -1,11 +1,4 @@
-# event-service — PLACEHOLDER dev stack.
-# Consumes: postgres, redis, kafka (+zookeeper).
-#
-# The service has no code yet, so it sits behind the `events` profile:
-# `make up` and standalone stacks skip it. When the Dockerfile lands,
-# remove the profiles line and this note, then run as usual.
-#
-#   Full stack: make up --profile events   (once the service exists)
+# event-service development stack.
 #
 # The dependency definitions below are shared — keep them byte-identical to
 # their copies in the other service compose files so the -f merge resolves
@@ -14,31 +7,200 @@
 x-go-env: &go-env
   ENVIRONMENT: dev
   LOG_LEVEL: debug
-  JWKS_URL: http://auth-service:8081/jwks
+  JWKS_URL: http://auth-service:8081/.well-known/jwks.json
   OTEL_ENDPOINT: "" # set to otel-collector:4317 to enable tracing
 
 services:
   event-service:
     build:
-      context: .
+      context: ../event-service
       dockerfile: Dockerfile
     restart: unless-stopped
     networks: [smartdrive, postgres, redis]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
-      kafka: { condition: service_healthy }
+      event-service-localstack: { condition: service_healthy }
     ports:
       - "8084:8084"
+    # The file .env.example tells a developer to copy here. Without this the file
+    # is still read for ${POSTGRES_PASSWORD} interpolation but nothing in it ever
+    # reaches the container, so FRONTEND_URL silently keeps its built-in default —
+    # and a browser is refused by CORS for the default origin while the
+    # developer's own setting sits unread on disk. Not required: CI runs this
+    # stack with no .env at all.
+    #
+    # Anything an entry in `environment` below also names is not carried by this
+    # file: compose resolves those last, so a fixed value there would win over the
+    # developer's in silence. The tunables below are therefore interpolated with
+    # their defaults, and only the topology — service names, ports, bucket,
+    # credentials — is pinned, because those are what make this stack a stack.
+    env_file:
+      - path: .env
+        required: false
     environment:
       <<: *go-env
       SERVICE_NAME: event-service
       PORT: "8084"
+      REDIS_URL: redis://redis:6379
+      JWKS_REDIS_KEY: auth:jwks
+      JWKS_REFRESH_INTERVAL: "${JWKS_REFRESH_INTERVAL:-15m}"
       DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
-      KAFKA_BROKERS: kafka:9092
-      MODEL_GATEWAY_URL: http://model-gateway:8000
-      QUERY_SERVICE_ADDR: query-service:50052
-    profiles: [events] # ponytail: remove when services/event-service/Dockerfile exists
+      # Object storage. LocalStack stands in for Backblaze B2, and the AWS_*
+      # pair is what the SDK's credential chain falls back to when B2_* is unset.
+      B2_ENDPOINT_URL: http://event-service-localstack:4566
+      B2_REGION: us-east-1
+      B2_BUCKET: smartdrive-event-photos
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      MAX_IMAGE_SIZE_MB: "${MAX_IMAGE_SIZE_MB:-20}"
+      UPLOAD_URL_TTL: "${UPLOAD_URL_TTL:-15m}"
+      MAX_UPLOAD_BATCH: "${MAX_UPLOAD_BATCH:-100}"
+      SQS_REGION: "${SQS_REGION:-us-east-1}"
+      SQS_ENDPOINT_URL: "${SQS_ENDPOINT_URL:-http://event-service-localstack:4566}"
+      # Pinned rather than interpolated: these name this stack's own queue
+      # emulator, and a value from a developer's shell would send the service
+      # looking for queues that are not in this project.
+      SQS_JOB_QUEUE_URL: http://event-service-localstack:4566/000000000000/job-queue
+      SQS_RESULTS_QUEUE_URL: http://event-service-localstack:4566/000000000000/results-queue
+      SQS_WAIT_TIME_SECONDS: "${SQS_WAIT_TIME_SECONDS:-20}"
+      SQS_VISIBILITY_TIMEOUT: "${SQS_VISIBILITY_TIMEOUT:-60s}"
+
+  # Full suite: unit plus anything that can reach the stack below. `make test`
+  # runs the same thing without a container.
+  #
+  # `-p 1` runs one package at a time on purpose: `cmd/api`, `tests/integration`
+  # and `tests/smoke` all open the database below and all AutoMigrate it, so two
+  # packages starting together race on the same CREATE — the loser dies with a
+  # duplicate key on `pg_type_typname_nsp_index`, intermittently, which is worse
+  # than slow. A host run with DATABASE_URL set has to pass the same flag, and
+  # README.md has that command: `make test-go` does not carry it.
+  event-test:
+    build:
+      context: .
+      target: builder
+    profiles: [test]
+    networks: [smartdrive, postgres, redis]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      # The smoke tier uploads real bytes and publishes real jobs, and the
+      # environment below already points it here — so it has to be up before the
+      # suite starts, or those tests fail on a connection refused that says
+      # nothing about what they were checking.
+      event-service-localstack: { condition: service_healthy }
+    environment:
+      # The stack's own database rather than a second one beside it: this
+      # Postgres is disposable local infrastructure, so the suite runs against
+      # it and removes only the rows it created. Production is RDS, where the
+      # DSN is configuration.
+      DATABASE_URL: postgres://smartdrive:${POSTGRES_PASSWORD:-smartdrive}@postgres:5432/smartdrive?sslmode=disable
+      REDIS_URL: redis://redis:6379/1
+      JWKS_URL: http://auth-service:8081/.well-known/jwks.json
+      B2_BUCKET: smartdrive-event-photos
+      SQS_JOB_QUEUE_URL: http://event-service-localstack:4566/000000000000/job-queue
+      SQS_RESULTS_QUEUE_URL: http://event-service-localstack:4566/000000000000/results-queue
+      # Where the object store and the queues actually are. Without these the
+      # SDK falls through to the real AWS endpoints and tries to fetch an
+      # instance role off IMDS, which fails after a timeout with an error that
+      # names credentials rather than the missing endpoint — and the smoke
+      # tier's upload, which is the point of running it here, cannot land.
+      #
+      # Nothing caught this before because the integration tests reach only
+      # Postgres and Redis: a suite that never touches storage or a queue never
+      # notices that they were never pointed anywhere. Same values as the dev
+      # service above, and the same reasoning about the AWS_* pair.
+      B2_ENDPOINT_URL: http://event-service-localstack:4566
+      B2_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_ENDPOINT_URL: http://event-service-localstack:4566
+      SQS_REGION: us-east-1
+    command: go test ./... -race -count=1 -p 1
+
+  # ---- object storage and queue emulator for local development ----
+  #
+  # Scoped to this service rather than plain `localstack`: a service name is
+  # global in its compose project, face-recognition's test stack claims
+  # `localstack`, and its suite refuses a name two files in one project both
+  # declare. Its Postgres is `face-recognition-postgres` for the same reason.
+  #
+  # Presigned URLs are handed to the BROWSER, so the host in them has to resolve
+  # from the developer's machine, not just from inside the compose network. Add
+  # `127.0.0.1 event-service-localstack` to /etc/hosts — the same trick the
+  # Caddyfile asks for with api.smartdrive.app. Without it uploads fail with a
+  # DNS error rather than anything that points at the cause.
+  # Pinned to the 4.x line on purpose, and it must not be bumped casually.
+  #
+  # LocalStack consolidated localstack/localstack and -pro into one image on
+  # 2026-03-23 and began requiring LOCALSTACK_AUTH_TOKEN to start, including in
+  # CI; releases after that use calendar versions (2026.MM.patch). `4` resolves
+  # to the last semver release, which still starts without a token. Moving to
+  # `latest`, `stable` or any 2026.x tag means supplying a token here, or the
+  # container exits at startup and every presigned URL points at nothing.
+  event-service-localstack:
+    image: localstack/localstack:4
+    restart: unless-stopped
+    networks: [smartdrive]
+    environment:
+      SERVICES: s3,sqs
+      DEBUG: "0"
+    ports:
+      - "4566:4566"
+    volumes:
+      - ./localstack:/etc/localstack/init/ready.d:ro
+      - localstack-data:/var/lib/localstack
+    # Healthy means the resources exist, not just that the gateway answers.
+    #
+    # /_localstack/health reports that the emulator is up, and the ready.d script
+    # that creates the bucket and the queues runs *after* that — so a container
+    # waiting on the health endpoint alone can start against a stack whose bucket
+    # does not exist yet, and fail on its first upload with a NoSuchBucket that
+    # points at the object store rather than at the race. Both the dev service
+    # and the test profile depend on this, so the check is the one place to fix
+    # it.
+    #
+    # Each resource is asked for over HTTP instead of through `awslocal`: that CLI
+    # is a Python program, and one call costs 2.4s before it has done anything at
+    # all. Three of them made this probe 7.1s, and Docker only restarts its
+    # interval timer once a probe returns, so the cycle was 22.1s — 163 probes an
+    # hour, 489 interpreter starts and 178 CPU-seconds, with a Python process
+    # alive for a third of the time, inside the container that also emulates S3
+    # and SQS for every dev session and every test run, to re-derive a fact
+    # `init-aws.sh` settled once at startup. The same three questions — HEAD on
+    # the bucket, and GetQueueUrl, which is the call awslocal was making — take
+    # about 0.1s, and 16 CPU-seconds over the same hour.
+    #
+    # The bucket name is the variable `localstack/init-aws.sh` reads rather than a
+    # second copy of the literal, and it is escaped so compose hands the `${...}`
+    # to the shell inside the container, which is where that variable lives: the
+    # script and the probe resolve one name from one place and cannot disagree
+    # about which bucket was created. The queue names are literals in the script
+    # too, and the two lists agree.
+    #
+    # The interval is back to 5s, matching postgres and redis, and the timeout is
+    # 10s. Both were sized for the probe this one replaced: at ~7s per probe the
+    # interval had to be long enough that probes did not overlap, and the timeout
+    # long enough to cover one. At ~0.1s the probe leaves the interval almost
+    # entirely free, and shortening it is what lets the containers that wait on
+    # `service_healthy` — the dev service and every test run — start instead of
+    # waiting out an interval sized for a probe that no longer exists.
+    #
+    # The timeout keeps two orders of magnitude of headroom, because the failure
+    # this check was fixed for was reporting a healthy stack sick: a probe that
+    # times out under load reads as an outage.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS -o /dev/null http://localhost:4566/_localstack/health
+          && curl -fsS -o /dev/null -I "http://localhost:4566/$${B2_BUCKET:-smartdrive-event-photos}"
+          && curl -fsS -o /dev/null "http://localhost:4566/?Action=GetQueueUrl&QueueName=job-queue&Version=2012-11-05"
+          && curl -fsS -o /dev/null "http://localhost:4566/?Action=GetQueueUrl&QueueName=results-queue&Version=2012-11-05"
+          || exit 1
+      interval: 5s
+      timeout: 10s
+      retries: 20
 
   # ---- shared dependency: postgres (identical copy in auth/payment compose files) ----
   postgres:
@@ -79,49 +241,6 @@ services:
       timeout: 3s
       retries: 10
 
-  # ---- shared dependency: zookeeper (identical copy in av/model compose files) ----
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.16
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    volumes:
-      - zk-data:/var/lib/zookeeper/data
-      - zk-logs:/var/lib/zookeeper/log
-    networks: [smartdrive]
-    restart: unless-stopped
-
-  # ---- shared dependency: kafka (identical copy in av/model compose files) ----
-  kafka:
-    image: confluentinc/cp-kafka:7.5.16
-    depends_on: [zookeeper]
-    environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-      KAFKA_NUM_PARTITIONS: 8
-      KAFKA_LOG_RETENTION_HOURS: 168
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_MESSAGE_MAX_BYTES: 10485760
-    volumes:
-      - kafka-data:/var/lib/kafka/data
-    networks: [smartdrive]
-    restart: unless-stopped
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "kafka-broker-api-versions",
-          "--bootstrap-server",
-          "localhost:9092",
-        ]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-
 networks:
   smartdrive:
     driver: bridge
@@ -135,6 +254,4 @@ networks:
 volumes:
   pg-data:
   redis-data:
-  zk-data:
-  zk-logs:
-  kafka-data:
+  localstack-data:

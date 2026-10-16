@@ -31,6 +31,7 @@ GetJWKS serves the public RSA key set used to verify JWT signatures, on the
 standard discovery path.
 
 GET /.well-known/jwks.json
+GET /jwks
 
 Returns:
 

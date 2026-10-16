@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "job_key": "evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f/photo:b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "event_id": "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f",
+  "photo_id": "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "bucket": "smartdrive-event-photos",
+  "enqueued_at": 1730000000
+}
