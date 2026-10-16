@@ -1,24 +1,25 @@
-// Package contract is this service's half of the queue contract: the two
-// messages the asynchronous photo pipeline exchanges with the face-recognition
-// peer, and nothing else.
+// Package contract is this service's half of the queue contract: the four
+// messages the two queues carry for the photo pipeline and the retroactive
+// scan, and nothing else.
 //
 // The peer's copy of the same contract is
 // services/face-recognition/docs/contracts.md, enforced there by
 // services/face-recognition/schemas/messages.py and asserted against the
 // fixtures in services/face-recognition/schemas/fixtures/ — the same files this
 // package's tests read from tests/testdata/contract. This service publishes
-// Job and consumes Result; the peer does the opposite.
+// Job and consumes Result and Presence; the peer does the opposite.
 //
 // Each of those two queues now carries a second type beside the one this service
 // exchanges: the peer's API enqueues a scan request when a user registers, and
-// the peer answers it with a presence for every stored event face that scan
-// found the user in — the pair the retroactive-matching feature adds. So every
-// body names its own type in message_type, which each decoder reads after the
-// version and before any field of the message, and a body declaring anything but
-// the message that decoder owns is refused by name. A body is answered as the
-// type it declares, never as whichever decoder saw it first. The results queue
-// carries two types this service consumes, so it is read through DecodeMessage,
-// which reads the type and hands the body to the decoder that owns it.
+// the peer answers it with a presence for every photograph that scan found the
+// user in, at their closest matching face — the pair the retroactive-matching
+// feature adds. So every body names its own type in message_type, which each
+// decoder reads after the version and before any field of the message, and a
+// body declaring anything but the message that decoder owns is refused by name.
+// A body is answered as the type it declares, never as whichever decoder saw it
+// first. The results queue carries two types this service consumes, so it is
+// read through DecodeMessage, which reads the type and hands the body to the
+// decoder that owns it.
 //
 // Everything arriving from a queue is hostile until it is not: a producer
 // running a contract this deployment does not implement, a body that carries
@@ -60,8 +61,8 @@ const SchemaVersion = "1.0"
 // Each queue carries two. The job queue carries the job this service publishes
 // and the scan request the peer's API enqueues for the peer's worker when a user
 // registers; the results queue carries the result this service consumes and the
-// presence the peer publishes for each stored event face a retroactive scan
-// finds that user in.
+// presence the peer publishes for each photograph a retroactive scan finds the
+// user in, at the distance of that photograph's closest matching face.
 //
 // The names are a closed vocabulary, which is what makes the field a name rather
 // than a value: a body is read as the type it declares, and one declaring a type
@@ -285,14 +286,16 @@ type Result struct {
 	ProcessedAt   int64     `json:"processed_at"`
 }
 
-// Presence is one stored event face a retroactive scan found a newly registered
-// user in, as the peer publishes it.
+// Presence is one photograph a retroactive scan found a newly registered user
+// in, as the peer publishes it. One presence is published per photograph rather
+// than per stored face: the scan collapses a photograph's faces to the one
+// closest to the user, so the distance a presence carries is that face's.
 //
 // It is the answer to a scan request and not to a job: the user registered after
 // the photo was processed, so there is no job for this message to answer and no
-// job_key to key it by. What it names is the photo the stored face belongs to —
-// the id itself, not a key a consumer has to look the photo up by — and one
-// match for that user is what a consumer adds to it.
+// job_key to key it by. What it names is the photo the scan found them in — the
+// id itself, not a key a consumer has to look the photo up by — and one match
+// for that user is what a consumer adds to it.
 //
 // It is a type of its own rather than a second result because a result's JobKey
 // is the one this service mints and a presence has no job to key: read as a
@@ -302,8 +305,8 @@ type Result struct {
 //
 // Distance is the same index comparison a Match carries, under the same name and
 // held to the same rule — lower is better, 0.0 is identical, never renamed into
-// a confidence — because it is the same comparison for a face the scan probed
-// rather than one the forward pipeline matched.
+// a confidence — because it is the same comparison for the closest stored face
+// the scan probed rather than one the forward pipeline matched.
 type Presence struct {
 	SchemaVersion string    `json:"schema_version"`
 	MessageType   string    `json:"message_type"`
