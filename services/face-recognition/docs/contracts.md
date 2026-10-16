@@ -33,7 +33,7 @@ validate first or as a list of fields it was never going to have.
 | `SQS_JOB_QUEUE_URL` | `job` | Events — one per uploaded photo | face recognition's worker |
 | `SQS_JOB_QUEUE_URL` | `scan_request` | face recognition's API, when a user registers | face recognition's worker |
 | `SQS_RESULTS_QUEUE_URL` | `result` | face recognition's worker, for every terminal outcome | Events |
-| `SQS_RESULTS_QUEUE_URL` | `presence` | face recognition's worker, for each stored face a scan found the user in | Events |
+| `SQS_RESULTS_QUEUE_URL` | `presence` | face recognition's worker, for each photograph a scan found the user in | Events |
 
 The four names are a **closed vocabulary**, and which of the two queues a name
 rides is half of what it means: the same bytes read off the other queue are
@@ -109,7 +109,7 @@ face, and it is the only message on the job queue this service produces for
 itself. It says what the forward pipeline could not: a user who registers *after*
 an event must still see that event's photographs, so the worker scans the faces
 stored from completed jobs, and publishes one [`presence`](#presence-message--face-recognition--events)
-for each stored face the user is found in.
+for each photograph the user is found in.
 
 **A scan request carries a user and a moment and nothing else.** There is no
 `event_id` because the answer is not scoped to an event: the scan asks every
@@ -216,14 +216,18 @@ Queue: `SQS_RESULTS_QUEUE_URL`, `message_type` `"presence"`.
 | `schema_version` | string | Required. `"1.0"`. |
 | `event_id` | string | Required. The event the stored face was indexed under, which is how Events finds the photo. |
 | `photo_id` | string | Required. The photo the stored face was indexed under. |
-| `user_id` | string (uuid) | Required. The user the scan found in that face. |
-| `distance` | number | Required. The scan's cosine comparison for that stored face. Finite — see [the score is a distance](#the-score-is-a-distance). |
+| `user_id` | string (uuid) | Required. The user the scan found in that photograph. |
+| `distance` | number | Required. The scan's cosine comparison against the photograph's **closest** stored face — the best of that user's faces in it, and the value the finding is ranked by. Finite — see [the score is a distance](#the-score-is-a-distance). |
 | `matched_at` | integer | Required. Unix seconds at publication. |
 
 A presence is what a `scan_request` produces: the user registered after the
 event, the photo was processed before they existed, and the match the scan found
-is being added to it now. It is published once per stored face the user is found
-in.
+is being added to it now. It is published once per **photograph** the user is
+found in, never once per face: the photograph's stored faces are answered
+together, and the distance it carries is the **closest** of them, because
+several of a photograph's faces resembling one user is one finding rather than
+several — the same reduction the forward path makes when it reports one entry
+per user per photograph.
 
 **A presence must not go through the result path.** It is not a result for a
 photo: the photo was completed long ago and already has a set of matches. So
@@ -236,6 +240,89 @@ not a set that replaces what is stored. Two consequences follow, and both are
 deliberate: a presence can never be withdrawn (nothing removes it, not a
 reprocess and not a later result), and a rerun of the forward pipeline's result
 for that photo does not remove it either.
+
+### How Events applies a presence
+
+**The write is one upsert, and the row records which path wrote it.** A presence
+is stored as a single row keyed on `(photo_id, user_id)` — the identity of a
+match — so the key is also the idempotence: a redelivery corrects the distance
+on the row that is already there rather than adding a second row for the pair,
+and no other row of the photograph is touched. `photo_faces.source` marks which
+path wrote it — `'result'` for a row the forward pipeline wrote, `'presence'`
+for one a retroactive match wrote — and that column is what lets the forward
+path replace its own answer without destroying an answer it was never given.
+`ReplaceMatches` makes a photograph's matches exactly the ones a result carries,
+so it deletes the rows its own list does not name, and it holds that delete to
+`source = 'result'`: a result produced before the user registered cannot name
+them at all, so a delete over every row of the photograph would remove a match
+the result had no way to report, and nothing would put it back — the scan that
+found it has already run, and the registration that asked for it happens once.
+
+**The guard is a column rather than a clock**, which is worth recording because
+the clock is the obvious thing to reach for: comparing the row's `updated_at`,
+this service's clock, against the result's `processed_at`, the peer's clock,
+would decide the same question by comparing two machines' clocks, where the
+ledger's own comment is explicit that ordering has to "compare like with like".
+The column answers "who wrote this row" directly and needs no clock at all, and
+it is deliberately not among the columns the upsert's conflict updates: a row a
+result wrote stays a result's even when a presence arrives for the same user, so
+the forward path keeps replacing it and a redelivered presence corrects only the
+distance.
+
+**No photograph's status moves.** The additive upsert is the whole of the write:
+no transition, no completion, no failure. A photograph the forward path failed
+stays failed, and one still in flight simply gains a row — a presence is not
+news about a job, because the photograph was finished before the user it names
+existed.
+
+**Nothing about it enters `processed_results`.** That ledger is keyed on
+`job_key` alone and answers one question, whether this job has already been
+applied; a presence answers no job, so there is no key under which it could
+honestly be claimed, and an invented one is worse than none. The ledger resolves
+every delivery of a key against what it already holds under that key, so a
+presence's claim is a row the ledger then argues with — and the delivery that
+pays for it is a real result's. A result whose key a presence had claimed reads
+as a stale duplicate, and a duplicate is acknowledged **without being applied**,
+which is the ledger's whole purpose; its outcome would then vanish with no error
+anywhere, on neither side of the queue.
+
+### A presence can never be withdrawn
+
+Nothing removes a `source = 'presence'` row on its own: not a reprocess of the
+photograph, which replaces only the rows a result wrote; not a later result, for
+the same reason; not a rerun of the scan, which can only repeat or correct the
+match it found and never take one away. Deleting the photograph — or the event
+that holds it — takes the row with it, and nothing short of that does.
+
+**A false accept is therefore permanent**, and a deployment turning the scan on
+is choosing that too: the row stays until someone deletes it, and no rerun will.
+That is the price of a row the forward path cannot erase, since a row it cannot
+erase is one nothing else in the pipeline will revise either — and it is said
+here rather than left to be discovered.
+
+### The refusals a presence can draw
+
+Events refuses a presence it can never apply under one of two codes, both
+permanent and both naming the field `photo_id`:
+
+- `unknown_photo` — no photograph row holds the `photo_id` the message names. A
+  photograph row is written before its job is published, so a message naming one
+  that is not there is naming a row that is gone — its event was deleted, and
+  the photograph with it — and redelivering cannot bring it back.
+- `identifier_mismatch` — the message's `event_id` is not the event the stored
+  photograph belongs to. The pair is the peer's copy of what Events stored, so a
+  disagreement is a forged or corrupt body, and applying it would attach a match
+  to a photograph, and so to an event, the user has nothing to do with.
+
+Neither is retried. The refusal is permanent, so the delivery is logged under
+its code and the message is acknowledged rather than left for redelivery —
+except on the one delivery redrive will not repeat, which is left for the
+dead-letter queue instead. Nothing is published in answer: the results queue
+runs one way, and a refused presence has nobody to tell.
+
+The result path's own refusals cannot arise here. A presence carries no
+`job_key`, so no lookup of one can fail, and it reports nothing about
+processing, so no lifecycle move can be refused.
 
 ### The score is a `distance`
 
@@ -253,8 +340,10 @@ carrying one could not be read back off the queue.
 
 A match carries a user id and a distance and nothing else: no name, no image, no
 vector. A `presence` carries the same kind of measurement under the same name and
-held to the same rule, because it is the same index's comparison for a face the
-scan probed rather than one the forward pipeline matched.
+held to the same rule, because it is the same index's comparison — against the
+faces the scan probed rather than the ones the forward pipeline matched, and
+reduced the same way, to one number per photograph at that user's closest face
+among them.
 
 ## Validation rules
 
