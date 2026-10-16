@@ -56,9 +56,12 @@ are the two callers, and they read the same three settings —
 `tests/unit/test_vector_compatibility.py` is what holds them to it.
 
 **The width is not configurable.** It is stated once in the code — `EMBEDDING_DIM`
-in `indexer/inference.py` and in `database/models.py` — and once in the schema
-(`migrations/versions/001_initial.py`, column type and `ck_embedding_dim`). A
-width change is a code change plus a revision, never an environment variable.
+in `indexer/inference.py` and in `database/models.py` — and once per vector column
+in the schema: `migrations/versions/001_initial.py` builds
+`user_face_embeddings.embedding` with `ck_embedding_dim`, and
+`migrations/versions/002_event_faces.py` builds `event_faces.embedding` with
+`ck_event_faces_embedding_dim`. A width change is a code change plus a revision
+per column, never an environment variable.
 
 ## 3. What the service already does for you
 
@@ -170,18 +173,24 @@ is wrong matches.
 
 ## 7. Procedure B — a change of the embedding width
 
-The width is written in two code files and one revision, and a width change is
-the upgrade that most easily half-lands:
+The width is written in two code files and one revision per vector column, and a
+width change is the upgrade that most easily half-lands:
 
 1. `indexer/inference.py: EMBEDDING_DIM` and `database/models.py: EMBEDDING_DIM`
    change together. They are the width the engine produces and the width both
    write paths validate against; `tests/unit/test_vector_compatibility.py` fails
    if they disagree, and if either disagrees with the engine's default.
-2. Add a **new** alembic revision. Do not edit `001_initial`: it is a frozen
-   snapshot, and it says so. The new revision alters `embedding` to the new
-   width, replaces `ck_embedding_dim`, and rebuilds `ix_user_face_embeddings_hnsw`
-   — an HNSW index is built for one vector type, so it does not survive a column
-   type change.
+2. Add a **new** alembic revision. Do not edit `001_initial` or
+   `002_event_faces`: they are frozen snapshots, and they say so. Both tables
+   hold a vector column, so the new revision moves **both**: it alters
+   `embedding` to the new width in `user_face_embeddings` and in `event_faces`,
+   replaces each table's CHECK (`ck_embedding_dim` and
+   `ck_event_faces_embedding_dim`), and rebuilds both HNSW indexes
+   (`ix_user_face_embeddings_hnsw`, `ix_event_faces_hnsw`) — an HNSW index is
+   built for one vector type, so it does not survive a column type change.
+   Moving one table and not the other leaves the registration path writing
+   vectors the stored event faces cannot be compared against, which surfaces as
+   a dimension error rather than as the half-landed migration it is.
 3. Bump the identity as well. A width change is by definition a different vector
    space, so all of Procedure A applies — including re-registration.
 4. Follow Procedure A's deploy, window and verification steps.

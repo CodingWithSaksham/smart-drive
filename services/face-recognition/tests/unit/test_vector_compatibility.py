@@ -11,7 +11,7 @@ with confident, meaningless matches. No module owns both ends — the write
 happens in the signup flow and the query in the matching stage, and neither
 imports the other — so a test inside either one measures only its own half.
 
-Four things are deliberately **not** re-asserted here, because each layer's own
+Five things are deliberately **not** re-asserted here, because each layer's own
 module already measures its end of the path against the real thing:
 
 * that ``nearest_users`` filters on the triple, orders by cosine distance and
@@ -25,7 +25,11 @@ module already measures its end of the path against the real thing:
   result under the code ``incompatible_vector`` and deletes the message —
   ``tests/unit/indexer/test_sqs.py`` (Task 14);
 * that the registration flow writes the identity it was configured with —
-  ``tests/unit/api/test_signup.py``.
+  ``tests/unit/api/test_signup.py``;
+* that the width a fresh database is built with is the code's — the revision
+  chain builds two vector columns now, and what a migration *builds* is a fact
+  about the schema rather than about any revision file:
+  ``tests/integration/test_migration.py`` (Task 1).
 
 Those are the ends. This module is the joins: that the two write paths draw the
 same identity and the same width from one place, that the width they accept is
@@ -36,7 +40,6 @@ the consumer's classifier.
 
 from __future__ import annotations
 
-import importlib.util
 import inspect
 import io
 from dataclasses import dataclass, field
@@ -66,10 +69,7 @@ SERVICE_ROOT = Path(__file__).resolve().parents[2]
 # The one real photograph in the repository, so the registration flow runs over
 # bytes a client could actually send rather than a hand-built double.
 SAMPLE_FACE = SERVICE_ROOT / "tests" / "data" / "sample_face.jpg"
-# The revision a fresh database is built from, and the procedure this module's
-# document pins.
-MIGRATIONS = SERVICE_ROOT / "migrations" / "versions"
-INITIAL_MIGRATION = MIGRATIONS / "001_initial.py"
+# The procedure this module's document pins.
 UPGRADE_DOCUMENT = SERVICE_ROOT / "docs" / "model-upgrade.md"
 
 _USER_ID = UUID("8d3f0d0e-4f6e-4a1e-9d3e-2a52f1c9d4b7")
@@ -430,22 +430,6 @@ async def test_a_knob_that_moves_the_encoding_moves_the_recorded_identity(
 # ── One width, decided once ───────────────────────────────────────────────────
 
 
-def migration_dimension() -> int:
-    """``EMBEDDING_DIM`` as the initial revision declares it.
-
-    The revision is the DDL a fresh database is built from — ``alembic upgrade
-    head`` against an empty schema runs this file and nothing else — so a width
-    it states that the models and the code do not is a deployment where every
-    registration fails at the column. Loaded by path because its module name
-    starts with a digit and is not a valid identifier.
-    """
-    spec = importlib.util.spec_from_file_location("face_recognition_001_initial", INITIAL_MIGRATION)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return int(module.EMBEDDING_DIM)
-
-
 def engine_dimension() -> int:
     """The width the process's face engine will produce.
 
@@ -476,28 +460,6 @@ def test_the_embedding_dimension_is_one_number_in_every_layer() -> None:
     assert models.EMBEDDING_DIM == EMBEDDING_DIM
     assert column.type.dim == EMBEDDING_DIM
     assert engine_dimension() == EMBEDDING_DIM
-
-
-def test_the_revision_that_builds_the_column_states_the_same_width() -> None:
-    """While ``001`` is the whole schema, the width a fresh database gets is its number.
-
-    ``alembic upgrade head`` against an empty database runs that one file, so a
-    width it states that the code does not is a deployment where the column is
-    built at one size and every vector is written at another. The revision calls
-    itself a frozen snapshot — "a different size is a new revision, not an edit
-    to this one" — so the premise is asserted too: the day a second revision
-    exists, the width a fresh database is built with stops being this file's
-    statement and becomes the chain's, and that is a question for a real database
-    (``tests/integration/test_migration.py``) rather than for this module.
-    """
-    revisions = sorted(MIGRATIONS.glob("[0-9]*.py"))
-
-    assert len(revisions) == 1, (
-        f"{len(revisions)} revisions exist, so 001 is no longer the whole schema: verify the "
-        "chain's column width against a real database instead, and update "
-        "docs/model-upgrade.md rather than editing the frozen revision"
-    )
-    assert migration_dimension() == EMBEDDING_DIM
 
 
 async def test_the_width_the_flow_stores_is_the_width_the_engine_produces(
