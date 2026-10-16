@@ -403,8 +403,12 @@ async def test_a_rotation_is_one_refetch_for_every_token_waiting_on_it(client, r
 
     pending = [asyncio.create_task(http.get("/me", headers=token)) for token in tokens]
     while server.fetches < 2:  # the warm fetch was the first; this is the refetch
+        # A bare yield, not a wait: create_task only schedules, and the requests
+        # above advance one step per turn this task gives up.
         await asyncio.sleep(0)
     for _ in range(50):  # let the other two reach the miss and wait behind it
+        # Turns spent on purpose, with no condition left to poll: both have to
+        # get as far as the fetch in flight before the gate opens.
         await asyncio.sleep(0)
     server.gate.set()
 
@@ -440,8 +444,12 @@ async def test_a_kidless_rotation_is_one_refetch_for_every_token_waiting_on_it(c
     for _ in range(200):
         if server.fetches >= 2:  # the warm fetch was the first; this is the refetch
             break
+        # A bare yield, not a wait: create_task only schedules, and the requests
+        # above advance one step per turn this task gives up.
         await asyncio.sleep(0)
     for _ in range(50):  # let the other two fail and wait behind it
+        # Turns spent on purpose, with no condition left to poll: both have to
+        # reach the refetch in flight before the gate opens.
         await asyncio.sleep(0)
     server.gate.set()
 
@@ -733,8 +741,12 @@ async def test_a_cache_expiring_under_a_burst_is_refetched_once(rsa_keys, caplog
         for _ in range(200):
             if server.fetches >= 2:  # the warm fetch was the first; this is the refetch
                 break
+            # A bare yield, not a wait: create_task only schedules, and the
+            # requests above advance one step per turn this task gives up.
             await asyncio.sleep(0)
         for _ in range(50):  # let the other four reach the staleness check
+            # Turns spent on purpose, with no condition left to poll: all four
+            # have to be past the check before the gate opens.
             await asyncio.sleep(0)
         server.gate.set()
         keys = await asyncio.gather(*pending)
