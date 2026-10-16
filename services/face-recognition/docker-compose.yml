@@ -60,6 +60,18 @@ x-face-env: &face-env
   # which carries the same number and the measurement behind it.
   MATCH_MAX_DISTANCE: ${MATCH_MAX_DISTANCE:-0.078}
   MATCH_NEIGHBOURS: ${MATCH_NEIGHBOURS:-5}
+  # The retroactive scan's own pair, with the same rule: neither is a number this
+  # file may decide for a deployment. The tolerance has no default in code
+  # either, so a container run without it here stops at startup with pydantic's
+  # refusal rather than scanning at a tolerance nobody chose — and it is not the
+  # forward setting above, because the reverse direction compares one face
+  # against every stored face. 0.078 is the same placeholder as above, for a
+  # local run to start from; see `.env.example` for why it is not a calibration.
+  # The ceiling does have a default in code (1,000,000) and is named here only so
+  # a local run can lower it; reaching it logs a warning and returns a partial
+  # answer.
+  RETROACTIVE_MAX_DISTANCE: ${RETROACTIVE_MAX_DISTANCE:-0.078}
+  RETROACTIVE_MAX_PROBES: ${RETROACTIVE_MAX_PROBES:-1000000}
   # Object storage. No credentials are listed: aiobotocore reads its standard
   # AWS_* variables and credential chain, which is how a deployment supplies
   # them without a secret ever appearing in this file. The allow-list is the

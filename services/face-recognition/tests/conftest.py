@@ -73,8 +73,13 @@ _TEST_ENV = {
     # database instead — see above.
     "POSTGRES_DSN": _dsn(_WORKER_DATABASE) if _WORKER_DATABASE else _BASE_DSN,
     # Face matching has no defaults: the tests decide the tolerance explicitly.
+    # Both tolerances are pinned — the forward one and the retroactive scan's,
+    # which is its own setting because the reverse direction needs its own
+    # calibration. The value here is a starting point for the tests that do not
+    # care about it; the suites that do pass their own through `model_copy`.
     "MATCH_MAX_DISTANCE": "0.6",
     "MATCH_NEIGHBOURS": "5",
+    "RETROACTIVE_MAX_DISTANCE": "0.6",
     # SQS
     "SQS_JOB_QUEUE_URL": "http://localhost:4566/000000000000/job-queue",
     "SQS_RESULTS_QUEUE_URL": "http://localhost:4566/000000000000/results-queue",

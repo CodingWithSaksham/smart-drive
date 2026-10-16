@@ -535,6 +535,10 @@ REQUIRED = {
     "jwks_url": "http://auth/.well-known/jwks.json",
     "match_max_distance": 0.6,
     "match_neighbours": 5,
+    # The retroactive scan's tolerance is required like the forward one, and it
+    # is a different number on purpose: the reverse direction compares one face
+    # against every stored face, so the deployment owns its calibration too.
+    "retroactive_max_distance": 0.19,
     "s3_allowed_buckets": ["smartdrive-photos"],
     "sqs_job_queue_url": "http://sqs/jobs",
     "sqs_results_queue_url": "http://sqs/results",
@@ -583,10 +587,31 @@ def test_postgres_password_is_absent_from_repr() -> None:
     assert "user:**********@db:5432/smartdrive" in repr(cfg)
 
 
-@pytest.mark.parametrize("missing", ["match_max_distance", "match_neighbours", "sqs_job_queue_url"])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "match_max_distance",
+        "match_neighbours",
+        "retroactive_max_distance",
+        "sqs_job_queue_url",
+    ],
+)
 def test_settings_without_defaults_are_required(missing: str) -> None:
     with pytest.raises(ValidationError, match=missing):
         Config(_env_file=None, **required_without(missing))
+
+
+def test_the_scan_ceiling_defaults_where_the_tolerance_beside_it_does_not() -> None:
+    """One of the scan's two settings may have a default and the other may not.
+
+    The ceiling bounds what one registration may cost and is the same number for
+    every deployment's answer quality, so a default is a decision nothing has to
+    make. The tolerance decides who matches whom and is calibrated from a
+    deployment's own data — the reverse direction compares one face against every
+    face ever stored, so the forward setting is not evidence for it — which is why
+    it is required and its absence is a startup failure.
+    """
+    assert build_config().retroactive_max_probes == 1_000_000
 
 
 def test_match_settings_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:

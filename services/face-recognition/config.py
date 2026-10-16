@@ -129,6 +129,28 @@ class Config(BaseSettings):
     match_max_distance: float = Field(ge=0, le=2)  # cosine distance, so 0..2
     match_neighbours: int = Field(ge=1)
 
+    # The tolerance the retroactive scan runs at, and it is deliberately not
+    # `match_max_distance`. The two compare in opposite directions: the forward
+    # one asks whether a face resembles one of the registered users, while this
+    # one asks whether a registration resembles one of the faces the service has
+    # ever stored — so the number of comparisons, and with it the expected number
+    # of false accepts, scales with the size of the whole table rather than with
+    # the size of one gallery. Nothing has calibrated that trade-off in this
+    # repository, and the forward figure is not evidence about it: it is a
+    # measurement over one photograph (`tests/unit/test_config.py`), and the
+    # deployment's reverse direction needs its own data. Required with no default
+    # for the same reason as the forward one — a default here would silently
+    # decide who matches whom (`docs/retroactive-matching.md` §4).
+    retroactive_max_distance: float = Field(ge=0, le=2)  # cosine distance, so 0..2
+    # How far the scan's window may grow before it stops and says so. The bound
+    # exists because a scan that grew without end would hold a registration for
+    # ever, and it is a number of candidates rather than a time so that one
+    # user's answer cannot differ from another's because of machine load. A
+    # deployment whose catalogue is larger than this should raise it: reaching it
+    # means the scan returned an answer it could not prove complete, which it
+    # warns about, and the warning is what an operator acts on.
+    retroactive_max_probes: int = Field(default=1_000_000, ge=1)
+
     # Identity of the embeddings in the index, so a model or preprocessing
     # change can be re-indexed deliberately rather than mixed in.
     face_model_name: str = "dlib_face_recognition_resnet_model_v1"
