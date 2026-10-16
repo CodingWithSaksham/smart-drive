@@ -961,6 +961,22 @@ class StubJwks:
         return [self._key]
 
 
+class StubScanRequester:
+    """The queue client the registration route reaches, sending nothing.
+
+    It records the users it was asked about, so "the registration ran far enough
+    to ask for its scan" is checkable without a queue: the record below is about
+    what the *flow* logged, and a client that was never called would leave the
+    probe measuring a request that stopped before the line it is watching.
+    """
+
+    def __init__(self) -> None:
+        self.user_ids: list[UUID] = []
+
+    async def __call__(self, user_id: UUID) -> None:
+        self.user_ids.append(user_id)
+
+
 def _rgb(size: int = 16) -> np.ndarray:
     image = np.zeros((size, size, 3), dtype=np.uint8)
     image[:, :, 0], image[:, :, 1], image[:, :, 2] = 200, 20, 30
@@ -1023,6 +1039,7 @@ def test_no_record_carries_the_token_that_authenticated_a_request_or_the_signup_
     app.state.face_engine = StubEngine([_face(embedding=embedding)])
     app.state.session_factory = StubSessionFactory()
     app.state.jwks = StubJwks(rsa_keys[1])
+    app.state.scan_requester = StubScanRequester()
     # No lifespan: a TestClient entered as a context manager would load dlib and
     # open a database engine, and neither is what this test is about.
     client = TestClient(app)

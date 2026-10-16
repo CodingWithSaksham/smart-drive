@@ -30,6 +30,7 @@ import cv2
 import jwt
 import numpy as np
 import pytest
+from botocore.exceptions import EndpointConnectionError
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -44,6 +45,7 @@ from api.exceptions import SignupError
 from auth.jwks import JWKSProvider
 from config import config
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceError
+from schemas.messages import ScanRequestMessage, parse_job_queue_message
 
 if TYPE_CHECKING:
     import httpx2 as httpx
@@ -287,6 +289,70 @@ class StubJwks:
         return [self.public_key]
 
 
+class StubScanRequester:
+    """The app's queue client, reduced to the one call a registration makes.
+
+    The route reaches it through the provider, so this is what makes "the
+    registration asked for the token's user, once" checkable without a queue.
+    ``failure`` is a queue that will not take the message.
+    """
+
+    def __init__(self, failure: Exception | None = None) -> None:
+        self.failure = failure
+        self.user_ids: list[uuid.UUID] = []
+
+    async def __call__(self, user_id: uuid.UUID) -> None:
+        self.user_ids.append(user_id)
+        if self.failure is not None:
+            raise self.failure
+
+
+class StubSqsClient:
+    """The client the lifespan builds, reduced to being opened, used and closed.
+
+    ``sent`` is every ``send_message`` the process made with it, which is how the
+    configured queue is asserted: a client built for the wrong queue, or one the
+    lifespan never closes, is invisible from ``app.state`` alone.
+    """
+
+    def __init__(self) -> None:
+        self.opened = False
+        self.closed = False
+        self.sent: list[dict[str, Any]] = []
+
+    async def __aenter__(self) -> StubSqsClient:
+        self.opened = True
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> bool:
+        self.closed = True
+        return False
+
+    async def send_message(self, **kwargs: Any) -> dict[str, Any]:
+        self.sent.append(kwargs)
+        return {"MessageId": "m-1"}
+
+
+class StubSqsSession:
+    """aiobotocore's session, reduced to the one client the lifespan asks it for.
+
+    The real session resolves a credential chain and builds an aiohttp session
+    when it is asked for a client, and a unit test may do neither: what is under
+    test is which client the lifespan builds and with what. The arguments the
+    fake was called with are kept for the same reason the engine's are.
+    """
+
+    def __init__(self, client: StubSqsClient) -> None:
+        self.client = client
+        self.service: str | None = None
+        self.arguments: dict[str, Any] = {}
+
+    def create_client(self, service: str, **kwargs: Any) -> StubSqsClient:
+        self.service = service
+        self.arguments = kwargs
+        return self.client
+
+
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 
@@ -304,17 +370,29 @@ def repository(monkeypatch: pytest.MonkeyPatch) -> StubRepository:
 
 
 @pytest.fixture
-def app(engine: StubEngine, repository: StubRepository, rsa_keys) -> FastAPI:
+def scan_requester() -> StubScanRequester:
+    return StubScanRequester()
+
+
+@pytest.fixture
+def app(
+    engine: StubEngine,
+    repository: StubRepository,
+    scan_requester: StubScanRequester,
+    rsa_keys,
+) -> FastAPI:
     """``main.app``, with ``app.state`` filled the way its lifespan fills it.
 
     The middleware and the routes are the real ones; only the singletons the
-    lifespan would build are replaced.
+    lifespan would build are replaced — the queue client among them, since the
+    registration route now reaches one and nothing here may open a connection.
     """
     _, public_key = rsa_keys
     main.app.state.config = config
     main.app.state.face_engine = engine
     main.app.state.session_factory = StubSessionFactory(AsyncSession())
     main.app.state.jwks = StubJwks(public_key)
+    main.app.state.scan_requester = scan_requester
     return main.app
 
 
@@ -410,6 +488,52 @@ def test_the_response_carries_no_image_and_no_embedding(
     for needle in (image, face.embedding):
         for rendered in _rendered(needle):
             assert rendered not in response.text, f"the body carries {rendered[:60]!r}"
+
+
+# ── The retroactive scan a registration asks for ──────────────────────────────
+
+
+def test_a_registration_asks_the_queue_for_the_tokens_users_scan(
+    client: TestClient,
+    engine: StubEngine,
+    scan_requester: StubScanRequester,
+    rsa_keys,
+) -> None:
+    """A user who registers after an event must still see that event's photographs.
+
+    The message is what asks for that scan, so exactly one goes per registration
+    and it names the token's subject: a request for any other user would scan the
+    stored faces for somebody who never registered.
+    """
+    engine.faces = [_face(seed=3)]
+
+    response = _post(client, image=_png_bytes(_rgb()), token=_token(rsa_keys[0]))
+
+    assert response.status_code == 201
+    assert scan_requester.user_ids == [uuid.UUID(_SUB)]
+
+
+def test_a_scan_request_that_could_not_be_sent_is_still_a_201(
+    client: TestClient,
+    engine: StubEngine,
+    repository: StubRepository,
+    scan_requester: StubScanRequester,
+    rsa_keys,
+) -> None:
+    """The vector is stored before the queue is asked, so the registration stands.
+
+    Asserted at the route — the status a client sees — and not only in the flow's
+    own suite: an exception that reached the handler would be a 500 telling the
+    user their registration failed, when what happened is that one scan was lost.
+    """
+    engine.faces = [_face(seed=3)]
+    scan_requester.failure = EndpointConnectionError(endpoint_url="http://localhost:4566")
+
+    response = _post(client, image=_png_bytes(_rgb()), token=_token(rsa_keys[0]))
+
+    assert response.status_code == 201
+    assert repository.committed is True  # the row the 201 is a promise about
+    assert scan_requester.user_ids == [uuid.UUID(_SUB)]  # and the scan was attempted
 
 
 # ── Authentication ────────────────────────────────────────────────────────────
@@ -804,7 +928,23 @@ def built_engine(monkeypatch: pytest.MonkeyPatch) -> StubEngine:
     return engine
 
 
-async def test_the_lifespan_builds_the_process_singletons(built_engine: StubEngine) -> None:
+@pytest.fixture
+def sqs_session(monkeypatch: pytest.MonkeyPatch) -> StubSqsSession:
+    """The SQS session the lifespan builds its client from, replaced.
+
+    Same reason as the engine above, one layer down: the real session resolves
+    the process's credential chain and opens an aiohttp session when it is asked
+    for a client. A unit test has no credentials to resolve and no queue to
+    reach, and what it is asserting is what the lifespan *asked* for.
+    """
+    session = StubSqsSession(StubSqsClient())
+    monkeypatch.setattr(main.aiobotocore.session, "get_session", lambda: session)
+    return session
+
+
+async def test_the_lifespan_builds_the_process_singletons(
+    built_engine: StubEngine, sqs_session: StubSqsSession
+) -> None:
     app = FastAPI()
 
     async with main.lifespan(app):
@@ -813,6 +953,7 @@ async def test_the_lifespan_builds_the_process_singletons(built_engine: StubEngi
         assert isinstance(app.state.session_factory, async_sessionmaker)
         assert isinstance(app.state.face_engine, StubEngine)
         assert isinstance(app.state.jwks, JWKSProvider)
+        assert isinstance(app.state.scan_requester, main.SqsScanRequester)
         assert built_engine.initialized is True
         assert built_engine.arguments == {
             "detection_model": config.face_detection_model,
@@ -820,8 +961,60 @@ async def test_the_lifespan_builds_the_process_singletons(built_engine: StubEngi
         }
 
 
+async def test_the_lifespan_builds_the_queue_client_for_the_configured_queue_and_closes_it(
+    built_engine: StubEngine, sqs_session: StubSqsSession
+) -> None:
+    """Three ways this is wrong and silent, each asserted.
+
+    The client has to be an SQS one against the deployment's region and endpoint
+    — a client built for real AWS in a LocalStack deployment fails every send —
+    the message has to go to the *job* queue, which is where the worker looks for
+    a scan request, and the client has to be closed when serving stops, because
+    nothing else closes it. The send is made inside the lifespan, so the queue URL
+    is read from the client the process actually used rather than from config.
+    """
+    app = FastAPI()
+    client = sqs_session.client
+
+    async with main.lifespan(app):
+        await app.state.scan_requester(uuid.UUID(_SUB))
+
+    assert sqs_session.service == "sqs"
+    assert sqs_session.arguments == {
+        "region_name": config.sqs_region,
+        "endpoint_url": str(config.sqs_endpoint_url),
+    }
+    assert client.opened is True
+    assert [sent["QueueUrl"] for sent in client.sent] == [str(config.sqs_job_queue_url)]
+    assert client.closed is True
+
+
+async def test_the_queue_client_sends_the_contracts_own_body_for_the_user() -> None:
+    """What goes on the wire is the worker's body, so it is read the worker's way.
+
+    Parsed through ``parse_job_queue_message`` — the dispatcher the consumer
+    itself enters by — rather than by reading fields out of a dictionary, so a
+    body the worker would refuse cannot pass here. The moment is asserted to be a
+    unix second around now: a stamp of zero, or one in milliseconds, is a field no
+    consumer can act on, and the contract only says it is an integer.
+    """
+    client = StubSqsClient()
+    requester = main.SqsScanRequester(client=client, queue_url="http://localhost:4566/job-queue")
+    before = int(time.time())
+
+    await requester(uuid.UUID(_SUB))
+
+    after = int(time.time())
+    assert [sent["QueueUrl"] for sent in client.sent] == ["http://localhost:4566/job-queue"]
+    message = parse_job_queue_message(client.sent[0]["MessageBody"])
+    assert isinstance(message, ScanRequestMessage)
+    assert message.user_id == uuid.UUID(_SUB)
+    assert before <= message.requested_at <= after
+    assert message.schema_version == "1.0"
+
+
 async def test_the_lifespan_hands_the_engine_the_configured_knobs(
-    built_engine: StubEngine, monkeypatch: pytest.MonkeyPatch
+    built_engine: StubEngine, sqs_session: StubSqsSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The detector and the jitter count reach the engine, and they are not the defaults.
 

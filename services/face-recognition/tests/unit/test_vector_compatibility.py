@@ -94,6 +94,20 @@ class StubEngine(InferenceEngine):
         return list(self.faces)
 
 
+class StubScanRequester:
+    """The queue client a registration asks for its scan, sending nothing.
+
+    This module is about the identity and the width a registration writes, and
+    neither reading comes from the scan it asks for: a real client here would
+    need a queue and a credential chain, which no part of this question involves.
+    The flow's other inputs are the ones these tests arrange; this one is passed
+    because a registration has one.
+    """
+
+    async def __call__(self, user_id: UUID) -> None:
+        return None
+
+
 @dataclass(frozen=True)
 class RecordedWrite:
     """One call to ``upsert_embedding``, exactly as the registration made it."""
@@ -199,8 +213,9 @@ def index(monkeypatch: pytest.MonkeyPatch) -> RecordingIndex:
     """The embedding index at both of its call sites: the write and the query.
 
     Both modules imported the function into their own namespace, so both names
-    are patched. The flow's own inputs stay the four it names — the upload, the
-    user id, the engine and the settings — and no seam exists for a test.
+    are patched. The flow's own inputs stay the ones it names — the upload, the
+    user id, the engine, the session, the settings and the queue client — and no
+    seam exists for a test.
     """
     recorder = RecordingIndex()
     monkeypatch.setattr(signup, "upsert_embedding", recorder.upsert_embedding)
@@ -310,7 +325,12 @@ async def test_registration_and_the_event_path_read_one_identity(
     assert identity != recorded_identity(config)
 
     registration = await register_face(
-        upload(), user_id=_USER_ID, engine=engine, session=session, settings=settings
+        upload(),
+        user_id=_USER_ID,
+        engine=engine,
+        session=session,
+        settings=settings,
+        scan_requester=StubScanRequester(),
     )
     await match_faces(session, [face(seed=2)], settings=settings)
 
@@ -418,6 +438,7 @@ async def test_a_knob_that_moves_the_encoding_moves_the_recorded_identity(
             engine=engine,
             session=session,
             settings=settings_for({"face_preprocessing_version": "2.0", **updates}),
+            scan_requester=StubScanRequester(),
         )
 
     first, second = index.writes
@@ -481,7 +502,12 @@ async def test_the_width_the_flow_stores_is_the_width_the_engine_produces(
     session = object()
 
     await register_face(
-        upload(), user_id=_USER_ID, engine=engine, session=session, settings=settings
+        upload(),
+        user_id=_USER_ID,
+        engine=engine,
+        session=session,
+        settings=settings,
+        scan_requester=StubScanRequester(),
     )
 
     assert np.asarray(index.writes[0].embedding).shape == (models.EMBEDDING_DIM,)
@@ -490,7 +516,12 @@ async def test_the_width_the_flow_stores_is_the_width_the_engine_produces(
 
     with pytest.raises(SignupInvalidEmbeddingError):
         await register_face(
-            upload(), user_id=_USER_ID, engine=engine, session=session, settings=settings
+            upload(),
+            user_id=_USER_ID,
+            engine=engine,
+            session=session,
+            settings=settings,
+            scan_requester=StubScanRequester(),
         )
 
     assert len(index.writes) == 1
