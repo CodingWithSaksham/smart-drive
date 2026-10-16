@@ -36,14 +36,12 @@ repos:
           - --exit-non-zero-on-fix # fail if fixes were applied (forces re-stage)
           - --line-length=100
         types: [python]
-        exclude: "proto/.*_pb2.*\\.py$" # skip generated protobuf files
 
       # Formatter (black-compatible)
       - id: ruff-format
         name: ruff format
         args: [--line-length=100]
         types: [python]
-        exclude: "proto/.*_pb2.*\\.py$"
 
   # Commit citizen for good commit message habbits
   - repo: https://github.com/commitizen-tools/commitizen
