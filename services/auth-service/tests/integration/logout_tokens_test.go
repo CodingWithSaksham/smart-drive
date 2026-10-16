@@ -10,6 +10,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/google/uuid"
+	"gorm.io/gorm/clause"
 )
 
 // TestLogoutRevokesTokensItCannotRead pins the parse-failure half of Logout's
@@ -153,12 +154,36 @@ func mintRefreshToken(t *testing.T, user *models.User, expiry time.Duration) str
 	return token
 }
 
+// seedUser stores an account with this id unless the table already holds one.
+// The seeded rows in this package are fixtures for their tokens rather than for
+// an account, but refresh_tokens.user_id carries the foreign key
+// models.RefreshToken declares — OnDelete:CASCADE — so a token row cannot name
+// an account that does not exist, and the fixture has to bring one.
+//
+// The address is derived from the id, so two seeds for one user are the same row
+// and no test has to invent an email; OnConflict keeps a second call from
+// tripping the unique index instead.
+func seedUser(t *testing.T, env *testEnv, id uuid.UUID) {
+	t.Helper()
+
+	user := &models.User{
+		ID:        id,
+		Email:     id.String() + "@seed.invalid",
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+	if err := env.db.Clauses(clause.OnConflict{DoNothing: true}).Create(user).Error; err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+}
+
 // seedToken stores a refresh token row the way a login would, so the logout has
-// something to revoke. The hash is what the service looks up; the string itself
-// is never recoverable from the row.
+// something to revoke, along with the account it belongs to. The hash is what
+// the service looks up; the string itself is never recoverable from the row.
 func seedToken(t *testing.T, env *testEnv, token string, userID uuid.UUID) {
 	t.Helper()
 
+	seedUser(t, env, userID)
 	row := &models.RefreshToken{
 		ID:        uuid.New(),
 		UserID:    userID,

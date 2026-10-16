@@ -113,10 +113,16 @@ func TestRefreshTokenHonoursTheStoredExpiry(t *testing.T) {
 	}
 }
 
-// TestRefreshTokenRefusesADeletedAccount: the token is valid and its row is
-// live, and the account it names is gone. Minting a fresh pair here would hand
-// tokens to a user id nothing can look up, so the lookup failure has to end the
-// refresh rather than be reminted around.
+// TestRefreshTokenRefusesADeletedAccount: the account a live refresh token names
+// is deleted, and the refresh must end rather than mint a fresh pair for a user
+// id nothing can look up.
+//
+// refresh_tokens.user_id carries the foreign key models.RefreshToken declares —
+// OnDelete:CASCADE — so the delete takes the token row with it and the refusal
+// arrives at the token lookup, one step earlier than the user lookup the service
+// would otherwise reach on this path. Both ends refuse a session that cannot be
+// continued; what this pins is that the row does not outlive the account and no
+// pair is minted around its absence.
 func TestRefreshTokenRefusesADeletedAccount(t *testing.T) {
 	env := newTestEnv(t)
 	auth := registerAndVerify(t, env, "deleted-refresh@example.com", "securepass1")
@@ -125,13 +131,22 @@ func TestRefreshTokenRefusesADeletedAccount(t *testing.T) {
 		t.Fatalf("delete user: %v", err)
 	}
 
+	var rows int64
+	if err := env.db.Model(&models.RefreshToken{}).Where("user_id = ?", auth.User.ID).
+		Count(&rows).Error; err != nil {
+		t.Fatalf("count refresh tokens: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("refresh token rows for the deleted account = %d, want 0", rows)
+	}
+
 	resp := post(t, env, "/v1/refresh", map[string]string{"refresh_token": auth.RefreshToken})
 	mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 
 	var body models.ErrorResponse
 	decodeJSON(t, resp, &body)
-	if body.Message != "user not found" {
-		t.Errorf("message = %q, want the missing account to be named", body.Message)
+	if body.Message != "refresh token not found" {
+		t.Errorf("message = %q, want the refresh refused — the row is gone with the account", body.Message)
 	}
 }
 
