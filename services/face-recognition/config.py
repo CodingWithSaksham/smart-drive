@@ -208,6 +208,9 @@ class Config(BaseSettings):
           settings were not there. This is the accident ``.env.example`` warns
           about (`leave both unset — not present, rather than empty`), and it is
           also the documented way to say "use the chain", so it is not an error.
+          Empty is read as unset for both halves, and an empty ``SecretStr`` is
+          falsy as a plain string is, which is what makes the two tests below
+          truthiness rather than ``is None``.
         * **exactly one set** — a refusal, here, at configuration. Falling back
           to another credential set from a half-written pair is the guess this
           module refuses to make everywhere else, and it is a guess with a
@@ -219,26 +222,17 @@ class Config(BaseSettings):
         pydantic does, and a credential is the one value that must not reach a
         log through a message this service wrote.
         """
-        empty = object()
-        pair = {
-            "b2_access_key_id": self.b2_access_key_id or empty,
-            "b2_secret_access_key": self.b2_secret_access_key or empty,
-        }
-        unset = [name for name, value in pair.items() if value is empty]
-        if not unset:
-            return self
-        if len(unset) == 2:
-            # An empty value is unset, for both halves. The SecretStr is falsy
-            # when empty, which is what makes `or` the right test rather than
-            # `is None`.
+        key, secret = bool(self.b2_access_key_id), bool(self.b2_secret_access_key)
+        if key != secret:
+            raise ValueError(
+                "b2_access_key_id and b2_secret_access_key must both be set, or both be "
+                "left unset to use the standard AWS_* environment variables and credential "
+                "chain: exactly one of the pair is empty or unset here"
+            )
+        if not key:
             object.__setattr__(self, "b2_access_key_id", None)
             object.__setattr__(self, "b2_secret_access_key", None)
-            return self
-        raise ValueError(
-            f"{unset[0]} is empty or unset while the other half of the Backblaze B2 "
-            f"credential pair is set: set both, or leave both unset to use the "
-            f"standard AWS_* environment variables and credential chain"
-        )
+        return self
 
     @field_validator("log_level")
     @classmethod
