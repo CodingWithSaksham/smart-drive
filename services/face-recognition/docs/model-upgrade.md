@@ -285,6 +285,44 @@ for a window wider than `ef_search`'s own maximum, so that removing
 none of that removes is this section's hazard: the budget is finite, so a table
 holding *more* foreign candidates than the walk may visit still comes back short.
 
+### The window closes in one table and not in the other
+
+Everything above treats the mixed state as temporary. For
+`user_face_embeddings` it is: a re-registration replaces that user's one row —
+`upsert_embedding`'s `ON CONFLICT DO UPDATE`, the identity columns included — so
+a re-registration campaign drains the table of the previous identity, and the
+window closes with the last user who registers again. **`event_faces` has no
+equivalent step, so its half of the window does not close at all.** A stored
+event face is rewritten by exactly one thing — `replace_event_faces`, called
+from the event-photo pipeline as it processes a photograph — and that runs only
+while that photograph's job is being processed. Nothing here reprocesses one:
+there is no rerun route and no sweep, and the row keeps `event_id`, `photo_id`,
+its vector and the triple but no bucket and no object key, so this service
+cannot even assemble the job message that would fetch the photograph again
+(`JobMessage` carries both, `schemas/messages.py`). A redelivered message does
+not do it either: the ledger's row for the key is terminal, and a terminal row
+for the same photograph is acknowledged and deleted without running anything.
+
+**So the older triple stays in `event_faces` for good, and those rows are out of
+every scan that follows.** The scan narrows on the deployed triple, so a
+photograph whose faces were stored before the bump is not a candidate for any
+user who registers afterwards — until someone sends its job again, which is
+Events' action and not this service's, and under a key the ledger does not
+already hold terminal, or the consumer reads the delivery as a redelivery of the
+job it already ran and deletes it. For photographs belonging to events that are
+over and forgotten, that may never happen.
+
+**An operator should decide this rather than assume it away.** Either arrange
+the reprocessing with Events — each affected photograph's job sent again under a
+fresh key — or accept that events photographed before the upgrade are outside
+the retroactive scan from then on, and say so on the product side: a user who
+registers afterwards is shown nothing from them, and no answer says why. The
+stale rows are inert either way, since no query the deployment runs can reach
+them, and the README's Limitations already record that they are kept for ever.
+Two things are worth weighing before deleting them, which is the other way to
+close this out: a rollback (§6, step 5) is what would make them live again, and
+until then they are biometric data that nothing here uses.
+
 ## 10. Verification
 
 Through `psql`, before and after the rollout:
@@ -295,11 +333,15 @@ Through `psql`, before and after the rollout:
 -- preprocessing version as the derived string, e.g. 1.0+det=hog+jit=1 — at the
 -- *same* width in both tables, 128 or the new one. Two answers are not faults:
 -- event_faces reports no row at all when no event photo has been processed yet,
--- and it legitimately holds a second row for the *older* triple for as long as
--- §9's window lasts, which is the state a re-registration campaign has to walk
--- through rather than a half-landed deploy. What is a fault is a width that
--- differs between the tables, or a triple no release ever shipped — the
--- half-landed migration §7 warns about, invisible in the other table's answer.
+-- and it holds a row for the *older* triple until the photographs written under
+-- it are processed again — which, as §9's last note says, is not a window: a
+-- re-registration drains the older triple out of user_face_embeddings, and
+-- nothing drains it out of event_faces. A second row there is expected however
+-- long ago the upgrade happened, and what it means is that the events
+-- photographed before it are outside the retroactive scan rather than that the
+-- deploy half-landed. What is a fault is a width that differs between the
+-- tables, or a triple no release ever shipped — the half-landed migration §7
+-- warns about, invisible in the other table's answer.
 SELECT model_name, model_version, preprocessing_version,
        vector_dims(embedding) AS width, count(*)
 FROM user_face_embeddings
