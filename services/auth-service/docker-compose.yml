@@ -22,8 +22,8 @@ services:
     # is a copy of the tracked `.env.example` that a developer makes for local
     # work, and a deployment passes its configuration in through `environment`
     # below instead. Declared required, its absence aborts the whole merged
-    # `docker compose config`, so `make config` failed on a clean checkout over a
-    # file that was never meant to be committed.
+    # `docker compose config` on a clean checkout, over a file that was never
+    # meant to be committed.
     env_file:
       - path: .env
         required: false
