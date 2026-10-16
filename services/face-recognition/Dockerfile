@@ -10,8 +10,7 @@
 
 FROM python:3.11-slim AS builder
 
-# dlib's build dependencies, mirroring services/model (the other service in this
-# repo that compiles it). git is here because uv.lock sources
+# dlib's build dependencies. git is here because uv.lock sources
 # face-recognition-models from a git URL.
 RUN apt-get update && apt-get install -y --no-install-recommends \
   build-essential \
