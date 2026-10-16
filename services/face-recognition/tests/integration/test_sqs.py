@@ -134,6 +134,7 @@ _MATCHES_PAST_THE_CAP = 4_500
 
 def _job_body(**overrides: Any) -> str:
     values: dict[str, Any] = {
+        "message_type": "job",
         "schema_version": SCHEMA_VERSION,
         "job_key": _JOB_KEY,
         "event_id": _EVENT_ID,
@@ -481,6 +482,7 @@ def _result_for(body: str, matches: list[Match]) -> str:
     """The result body a completed job with these matches would publish."""
     job = JobMessage.model_validate_json(body)
     return ResultMessage(
+        message_type="result",
         schema_version=SCHEMA_VERSION,
         job_key=job.job_key,
         event_id=job.event_id,

@@ -9,9 +9,10 @@ because the stage above, the queue consumer (Task 14), is the one that classifie
 failures and already knows what happened.
 
 **The payload's shape is the guarantee, and the shape is the contract's.**
-``ResultMessage`` carries three correlation strings, a count, a list of
-``{user_id, distance}`` and a code, and nothing else: it forbids unknown fields
-at every level, and this module fills exactly those fields. So nothing else can
+``ResultMessage`` carries a declared ``message_type``, three correlation strings,
+a count, a list of ``{user_id, distance}`` and a code, and nothing else: it
+forbids unknown fields at every level, and this module fills exactly those
+fields. So nothing else can
 reach the wire whatever the caller hands over. The job's ``bucket`` and
 ``object_key`` — the one place a photo, a credential or a signed URL could live —
 are never copied. A ``Match`` subclass that also knows a name, an image or a
@@ -107,6 +108,7 @@ async def publish_result(
     caller to test before acknowledging the input message.
     """
     result = ResultMessage(
+        message_type="result",
         schema_version=SCHEMA_VERSION,
         job_key=job.job_key,
         event_id=job.event_id,

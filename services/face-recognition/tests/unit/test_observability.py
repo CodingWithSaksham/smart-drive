@@ -163,6 +163,7 @@ _SUB = "9f8c1e2a-7b3d-4c5e-8f01-2a3b4c5d6e7f"
 def _job(**overrides: Any) -> JobMessage:
     """A valid job message; the tests that vary a field name it."""
     values: dict[str, Any] = {
+        "message_type": "job",
         "schema_version": SCHEMA_VERSION,
         "job_key": _JOB_KEY,
         "event_id": _EVENT_ID,

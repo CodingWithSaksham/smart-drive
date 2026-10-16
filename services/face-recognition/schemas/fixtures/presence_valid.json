@@ -1,0 +1,9 @@
+{
+  "message_type": "presence",
+  "schema_version": "1.0",
+  "event_id": "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f",
+  "photo_id": "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "user_id": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "distance": 0.24,
+  "matched_at": 1730000020
+}

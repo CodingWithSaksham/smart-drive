@@ -127,6 +127,7 @@ def _job(**overrides: Any) -> JobMessage:
     event_id = str(uuid4())
     photo_id = str(uuid4())
     values: dict[str, Any] = {
+        "message_type": "job",
         "schema_version": SCHEMA_VERSION,
         "job_key": f"evt:{event_id}/photo:{photo_id}",
         "event_id": event_id,

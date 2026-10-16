@@ -1,16 +1,21 @@
 """Contract tests for the queue messages in ``schemas.messages``.
 
 Every payload here is a file under ``schemas/fixtures/`` — the same files
-``docs/contracts.md`` quotes — so a rule the documentation states and a rule
-these tests assert are one rule, written once. The check at the end of the
-module fails if a fixture exists that no case reads, so a case cannot be
-documented and left unasserted. The one body that is not a fixture is the one
-that is not JSON: no JSON file can carry it.
+``docs/contracts.md`` quotes and the same bytes the Events service vendors into
+its own suite — so a rule the documentation states and a rule these tests assert
+are one rule, written once. The check at the end of the module fails if a fixture
+exists that no case reads, so a case cannot be documented and left unasserted.
+The one body that is not a fixture is the one that is not JSON: no JSON file can
+carry it.
 
-Nothing here touches a queue, a database or a network: a contract is a shape,
-and the shapes are the files. The Events service that produces jobs and consumes
-results does not exist yet, so there is no peer to round-trip against; the
-fixtures carry that weight instead.
+Nothing here touches a queue, a database or a network: a contract is a shape, and
+the shapes are the files. Each queue carries two message types, and a body is read
+as the type it *declares*, so a fixture is read off the wire by its queue's
+dispatcher — :func:`~schemas.messages.parse_job_queue_message` or
+:func:`~schemas.messages.parse_results_queue_message`. The single-type parsers
+the dispatchers were added beside are asserted here too: the worker that only ever
+reads jobs still enters through one, and an unrecognised type must be refused by
+both.
 """
 
 from __future__ import annotations
@@ -29,10 +34,14 @@ from schemas.messages import (
     ContractError,
     JobMessage,
     Match,
+    PresenceMessage,
     ResultMessage,
+    ScanRequestMessage,
     UnknownSchemaVersionError,
     parse_job_message,
+    parse_job_queue_message,
     parse_result_message,
+    parse_results_queue_message,
 )
 
 if TYPE_CHECKING:
@@ -47,13 +56,27 @@ _FIXTURES = Path(__file__).resolve().parents[2] / "schemas" / "fixtures"
 # and the repository's `check-json` hook would be right to refuse it.
 _NOT_JSON_BODY = '{"schema_version": "1.0", "job_key": "evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f'
 
-# Fixtures that demonstrate a message the contract accepts.
-_VALID = (
-    "job_valid.json",
-    "result_valid.json",
-    "result_valid_no_matches.json",
-    "result_valid_nobody_matched.json",
-)
+# Fixture → the parser that reads it: the dispatcher of the queue its declared
+# type rides. That is the entrance a real consumer has, so every accepted body is
+# asserted through it.
+_VALID: dict[str, Callable[[str], BaseModel]] = {
+    "job_valid.json": parse_job_queue_message,
+    "scan_request_valid.json": parse_job_queue_message,
+    "result_valid.json": parse_results_queue_message,
+    "result_valid_no_matches.json": parse_results_queue_message,
+    "result_valid_nobody_matched.json": parse_results_queue_message,
+    "presence_valid.json": parse_results_queue_message,
+}
+
+# The whole vocabulary, and the model each name selects. Four types over two
+# queues; the set is asserted against the models' own `Literal`s below, so this
+# table cannot drift from what the models declare.
+_MESSAGE_MODELS: dict[str, type[BaseModel]] = {
+    "job": JobMessage,
+    "scan_request": ScanRequestMessage,
+    "result": ResultMessage,
+    "presence": PresenceMessage,
+}
 
 # A failure is a sentence about the message, not a copy of it. Caller text
 # reaches one only as a field name or a version-shaped `schema_version`, both
@@ -78,40 +101,61 @@ class _Refusal(NamedTuple):
 
 
 # fixture → the case it demonstrates. One fixture per case, named for what it
-# shows; the reason is the sentence ``docs/contracts.md`` gives for it.
+# shows; the reason is the sentence ``docs/contracts.md`` gives for it. The parser
+# is the queue's dispatcher, because that is where a body off the wire enters —
+# and for the two message-type fixtures it is the only entrance that can refuse
+# them, the type being read before any model is chosen.
 _REFUSALS: dict[str, _Refusal] = {
     "job_missing_event_id.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "event_id",
         "event_id is required, so a result can be correlated with the event it answers",
     ),
     "job_missing_photo_id.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "photo_id",
         "photo_id is required, to say which photo of the event was processed",
     ),
     "job_missing_job_key.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "job_key",
         "job_key is required; it is the job's idempotency key",
     ),
     "job_missing_bucket.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "bucket",
         "the location is two separate required fields, and bucket is absent",
     ),
     "job_missing_object_key.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "object_key",
         "the location is two separate required fields, and object_key is absent",
     ),
+    # The type is required too, and it is read before the rest of the body so that
+    # a malformed message is reported as the type it *claimed* to be. The second
+    # fixture carries a value outside the vocabulary — a presigned URL, credentials
+    # and all — and a fixed vocabulary is what makes that a payload in the field's
+    # place: the field is named and the value is never repeated.
+    "job_missing_message_type.json": _Refusal(
+        parse_job_queue_message,
+        ContractError,
+        "message_type",
+        "message_type is required; without it the body never says which type it is",
+    ),
+    "job_unknown_message_type.json": _Refusal(
+        parse_job_queue_message,
+        ContractError,
+        "message_type",
+        "message_type holds a value outside the four this contract defines, so it is "
+        "named rather than quoted",
+    ),
     "job_unknown_version.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         UnknownSchemaVersionError,
         "2.0",
         "schema_version names a contract this service does not implement",
@@ -119,27 +163,27 @@ _REFUSALS: dict[str, _Refusal] = {
     # The phrase each URL row must produce is the rejection's own wording, not
     # the field's name: a merely missing `bucket` also names `bucket`.
     "job_signed_url_in_bucket.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "must be a bare value",
         "bucket is a bare name, not a URL; a URL living inside a legitimate field is "
         "what the unknown-field check cannot catch",
     ),
     "job_signed_url_in_object_key.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "must be a bare value",
         "object_key is a bare key, not a presigned URL carrying a signature and credentials",
     ),
     "job_version_is_an_object.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         UnknownSchemaVersionError,
         "a JSON dict",
         "schema_version is an object carrying image bytes; a value of the wrong shape is "
         "named by its type and never shown",
     ),
     "job_signed_url_in_schema_version.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         UnknownSchemaVersionError,
         "a string that is not a version",
         "schema_version is a presigned URL: the echo admits a version and nothing else, "
@@ -149,20 +193,20 @@ _REFUSALS: dict[str, _Refusal] = {
     # The phrase names the failure, not the sender's key: a key is caller text,
     # and that a short one is reported at all is asserted on its own below.
     "job_base64_image.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "Extra inputs are not permitted",
         "the body carries the photo itself in an extra field; a job carries a location "
         "and nothing else",
     ),
     "job_not_an_object.json": _Refusal(
-        parse_job_message,
+        parse_job_queue_message,
         ContractError,
         "JSON object",
         "the body is valid JSON but not an object; this contract is one message, not a batch",
     ),
     "result_processing_status.json": _Refusal(
-        parse_result_message,
+        parse_results_queue_message,
         ContractError,
         "status",
         "processing is a database row state; a message is completed or failed, never in flight",
@@ -173,13 +217,16 @@ _REFUSALS: dict[str, _Refusal] = {
 # come back out of a failure. The value is read from the fixture, so no test
 # holds a copy of it. `schema_version` is on the list because the failure for an
 # unrecognised version is the one that quotes a caller value, and a field is
-# whatever the sender put there whatever its name suggests.
+# whatever the sender put there whatever its name suggests; `message_type` is on
+# it for the same reason — four names are a vocabulary and anything else is a
+# value the sender chose.
 _NEVER_ECHOED = {
     "job_base64_image.json": "image_base64",
     "job_signed_url_in_bucket.json": "bucket",
     "job_signed_url_in_object_key.json": "object_key",
     "job_version_is_an_object.json": "schema_version.image_base64",
     "job_signed_url_in_schema_version.json": "schema_version",
+    "job_unknown_message_type.json": "message_type",
 }
 
 
@@ -273,6 +320,78 @@ def test_the_valid_result_fixture_parses_and_answers_the_job() -> None:
     assert result.matches[0].distance < result.matches[1].distance
 
 
+def test_the_valid_scan_request_fixture_parses() -> None:
+    """A registration asking for the photographs it was not there for yet.
+
+    A user and the moment they asked, and nothing else: the answer is every event
+    the user appears in, so there is no event and no photo to name here, and no
+    ``job_key`` either — nothing about this message correlates with a job.
+    """
+    payload = _load("scan_request_valid.json")
+
+    message = parse_job_queue_message(_read("scan_request_valid.json"))
+
+    assert isinstance(message, ScanRequestMessage)
+    assert message.schema_version == SCHEMA_VERSION
+    assert str(message.user_id) == payload["user_id"]
+    assert message.requested_at == payload["requested_at"]
+
+
+def test_the_valid_presence_fixture_parses() -> None:
+    """One stored face a scan found a user in, named photo by photo.
+
+    The counterpart of a result, and deliberately a type of its own: it answers
+    no job, so it can carry no ``job_key``, and its ``distance`` is the scan's own
+    measurement rather than a match the forward pipeline found.
+    """
+    payload = _load("presence_valid.json")
+
+    message = parse_results_queue_message(_read("presence_valid.json"))
+
+    assert isinstance(message, PresenceMessage)
+    assert message.schema_version == SCHEMA_VERSION
+    assert (message.event_id, message.photo_id) == (payload["event_id"], payload["photo_id"])
+    assert str(message.user_id) == payload["user_id"]
+    assert message.distance == payload["distance"]
+    assert message.matched_at == payload["matched_at"]
+
+
+@pytest.mark.parametrize("name", _VALID)
+def test_a_valid_fixture_round_trips_through_the_parser_its_type_declares(name: str) -> None:
+    """Every accepted body is read by its queue's dispatcher, as the type it declares.
+
+    The table names one parser per fixture — the dispatcher of the queue that
+    fixture's type rides — so this asserts both halves at once: the dispatcher
+    returns the model the body's own ``message_type`` selects, and what the
+    contract serialises parses back as itself. The second half is the property the
+    queue depends on: a body this contract writes is a body it accepts.
+    """
+    body = _read(name)
+    declared = _load(name)["message_type"]
+
+    message = _VALID[name](body)
+
+    assert type(message) is _MESSAGE_MODELS[declared]
+    assert message.message_type == declared
+    assert _VALID[name](message.model_dump_json()) == message
+
+
+def test_the_vocabulary_is_the_four_types_the_models_declare() -> None:
+    """The table above cannot drift from the models: one name, one model, four types.
+
+    Each model names its own type in a one-member ``Literal``, which is what
+    pydantic checks, and this is the same four names read back out of those
+    ``Literal``s — so a type added to a model without a queue to ride, or a name
+    changed on one side only, fails here rather than at the first body.
+    """
+    declared = {
+        get_args(model.model_fields["message_type"].annotation)[0]
+        for model in _MESSAGE_MODELS.values()
+    }
+
+    assert declared == set(_MESSAGE_MODELS)
+
+
 @pytest.mark.parametrize(
     ("name", "faces_detected"),
     [
@@ -302,9 +421,68 @@ def test_every_field_of_every_message_is_required() -> None:
     absent, so a consumer reads a field without first asking whether it is
     there, and a producer that leaves one out is told rather than defaulted.
     """
-    for model in (JobMessage, ResultMessage, Match):
+    for model in (JobMessage, ScanRequestMessage, ResultMessage, PresenceMessage, Match):
         for name, field in model.model_fields.items():
             assert field.is_required(), f"{model.__name__}.{name}"
+
+
+def test_the_new_types_carry_exactly_the_fields_the_contract_gives_them() -> None:
+    """The two new shapes, field for field — no addition and no omission.
+
+    A scan request is a user and a moment; it has no ``event_id`` because the
+    answer is not scoped to an event, and no ``job_key`` because it answers no
+    job. A presence names the stored face's two ids, the user found in it and the
+    distance that found them. Those absences are the contract, so they are
+    asserted as tightly as the fields that are there.
+    """
+    assert set(ScanRequestMessage.model_fields) == {
+        "message_type",
+        "schema_version",
+        "user_id",
+        "requested_at",
+    }
+    assert set(PresenceMessage.model_fields) == {
+        "message_type",
+        "schema_version",
+        "event_id",
+        "photo_id",
+        "user_id",
+        "distance",
+        "matched_at",
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "parse", "extra"),
+    [
+        pytest.param(
+            "scan_request_valid.json",
+            parse_job_queue_message,
+            {"event_id": "5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"},
+            id="a-scan-request-scoped-to-one-event",
+        ),
+        pytest.param(
+            "presence_valid.json",
+            parse_results_queue_message,
+            {"job_key": "evt:5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f/photo:probe"},
+            id="a-presence-answering-a-job",
+        ),
+    ],
+)
+def test_the_new_types_forbid_an_unknown_field_too(
+    name: str, parse: Callable[[str], BaseModel], extra: dict[str, Any]
+) -> None:
+    """``extra="forbid"`` sits on every model, the two new ones included.
+
+    Both bodies here are the shape a producer would reach for if the type did not
+    exist: a scan request limited to one event, and a presence that answers a job.
+    Neither field is this contract's, so neither may be quietly ignored — a
+    presence carrying a ``job_key`` is a result wearing another type's name.
+    """
+    with pytest.raises(ContractError) as raised:
+        parse(json.dumps(_load(name) | extra))
+
+    assert next(iter(extra)) in str(raised.value)
 
 
 # ── The refused messages ──────────────────────────────────────────────────────
@@ -352,6 +530,132 @@ def test_the_contract_failure_family_is_permanent() -> None:
     assert UnknownSchemaVersionError.permanent is True
 
 
+# ── the type a body declares, and the queue it may declare it on ──────────────
+
+
+@pytest.mark.parametrize(
+    ("name", "other_queue", "declared"),
+    [
+        pytest.param(
+            "job_valid.json", parse_results_queue_message, "job", id="a-job-on-the-results-queue"
+        ),
+        pytest.param(
+            "scan_request_valid.json",
+            parse_results_queue_message,
+            "scan_request",
+            id="a-scan-request-on-the-results-queue",
+        ),
+        pytest.param(
+            "result_valid.json", parse_job_queue_message, "result", id="a-result-on-the-job-queue"
+        ),
+        pytest.param(
+            "presence_valid.json",
+            parse_job_queue_message,
+            "presence",
+            id="a-presence-on-the-job-queue",
+        ),
+    ],
+)
+def test_a_type_from_the_other_queue_is_refused_naming_what_it_declared(
+    name: str, other_queue: Callable[[str], BaseModel], declared: str
+) -> None:
+    """A body is read as the type it declares, and only where that type rides.
+
+    Which queue a body arrived on is half of what it is: a result off the job
+    queue is not a job, and reading it as one would answer a message that was
+    never a job. The refusal names the type the body declared — one of four fixed
+    strings, so repeating it cannot carry anything the sender chose — because the
+    first thing an operator needs is which queue the body belongs on.
+    """
+    with pytest.raises(ContractError) as raised:
+        other_queue(_read(name))
+
+    text = str(raised.value)
+    assert "message_type" in text
+    assert declared in text
+
+
+@pytest.mark.parametrize("name", sorted(_VALID))
+def test_a_body_that_declares_no_type_is_refused_by_either_queue(name: str) -> None:
+    """Without a type there is nothing to read the body against, on either queue.
+
+    The read sits before the model is chosen, for the same reason the version does:
+    a body that never says which type it is cannot be reported as the type it
+    claimed, and choosing whichever model happened to validate would answer a
+    message nobody sent.
+    """
+    payload = _load(name)
+    del payload["message_type"]
+
+    for dispatcher in (parse_job_queue_message, parse_results_queue_message):
+        with pytest.raises(ContractError) as raised:
+            dispatcher(json.dumps(payload))
+        assert "message_type" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("photo_indexed", id="a-name-from-a-message-that-does-not-exist"),
+        pytest.param({"image_base64": _BASE64}, id="an-object-carrying-the-photo"),
+    ],
+)
+def test_a_value_outside_the_vocabulary_is_named_and_never_quoted(value: Any) -> None:
+    """Four fixed names are the whole vocabulary, so a fifth value is not a type.
+
+    It is a payload in the field's place — a future contract's name, or a JSON
+    object that carries the photo — and a failure that repeated it would carry
+    whatever the sender put there out to whatever logs the refusal. The field is
+    named; the value is not.
+    """
+    payload = _load("job_valid.json") | {"message_type": value}
+
+    with pytest.raises(ContractError) as raised:
+        parse_job_queue_message(json.dumps(payload))
+
+    text = str(raised.value)
+    assert "message_type" in text
+    if isinstance(value, str):
+        assert value not in text
+    else:
+        assert "image_base64" not in text
+        assert _BASE64 not in text
+    assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
+
+
+@pytest.mark.parametrize(
+    ("parse", "name", "model", "other"),
+    [
+        pytest.param(
+            parse_job_message, "job_valid.json", JobMessage, "presence_valid.json", id="job"
+        ),
+        pytest.param(
+            parse_result_message,
+            "result_valid.json",
+            ResultMessage,
+            "scan_request_valid.json",
+            id="result",
+        ),
+    ],
+)
+def test_the_single_type_parsers_still_read_their_own_message(
+    parse: Callable[[str], BaseModel], name: str, model: type[BaseModel], other: str
+) -> None:
+    """The two parsers that were here before the dispatchers are still here.
+
+    A dispatcher is what a queue needs; a caller that already knows which message
+    it holds keeps the narrower entrance, and the worker reading the job queue
+    today is exactly that caller. So the single-type parsers stay, and each refuses
+    a body of another type rather than reading it as its own.
+    """
+    assert type(parse(_read(name))) is model
+
+    with pytest.raises(ContractError) as raised:
+        parse(_read(other))
+
+    assert "message_type" in str(raised.value)
+
+
 @pytest.mark.parametrize(
     ("path", "extra"),
     [
@@ -391,10 +695,11 @@ def test_the_score_is_a_distance_and_never_a_confidence() -> None:
     """
     assert set(Match.model_fields) == {"user_id", "distance"}
 
-    for model in (JobMessage, ResultMessage, Match):
+    for model in (JobMessage, ScanRequestMessage, ResultMessage, PresenceMessage, Match):
         assert "confidence" not in _field_names(model)
 
     assert "distance" in set(_json_keys(_load("result_valid.json")))
+    assert "distance" in set(_json_keys(_load("presence_valid.json")))
     for name in (*_VALID, *_REFUSALS):
         assert "confidence" not in set(_json_keys(_load(name))), name
 
@@ -413,6 +718,28 @@ def test_a_non_finite_distance_is_refused(value: float) -> None:
     """
     with pytest.raises(ValidationError):
         Match(user_id=UUID(int=1), distance=value)
+
+
+@pytest.mark.parametrize("value", [None, nan, inf, -inf], ids=["null", "nan", "inf", "-inf"])
+def test_a_presences_distance_is_a_finite_number_too(value: Any) -> None:
+    """The scan's distance is a distance, held to the same rule as a match's.
+
+    A presence names a user and how far the stored face was from their vector, and
+    a consumer applies it without re-measuring: a value that is not a finite
+    number — ``null``, or one of the three floats pydantic would write as ``null``
+    — is a row nobody can rank and nobody can refuse, so it never leaves as a
+    message the contract itself could not read back.
+    """
+    with pytest.raises(ValidationError):
+        PresenceMessage(
+            message_type="presence",
+            schema_version=SCHEMA_VERSION,
+            event_id="5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f",
+            photo_id="b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+            user_id=UUID(int=1),
+            distance=value,
+            matched_at=1730000020,
+        )
 
 
 @pytest.mark.parametrize("value", [None, nan, inf], ids=["null", "NaN", "Infinity"])
@@ -443,15 +770,17 @@ def test_a_refusal_never_echoes_the_offending_value(name: str) -> None:
     """A body can hold a photo or a signed URL; the failure must not carry it back.
 
     Pydantic echoes the input it refused in its own rendering of an error, and
-    the version branch is handed whatever the sender put under that key, so
-    neither may repeat a value: a base64 photo, or a URL with its signature and
-    credentials, otherwise ends up wherever the consumer logs the failure. The
-    length bound is the half that catches a *partial* echo — a failure is a
-    sentence about the message, and the only caller text it repeats is a bounded
-    field name and a version-shaped version.
+    both branches that read a field by hand — the version's and the type's — are
+    handed whatever the sender put under that key, so none of them may repeat a
+    value: a base64 photo, or a URL with its signature and credentials, otherwise
+    ends up wherever the consumer logs the failure. The length bound is the half
+    that catches a *partial* echo — a failure is a sentence about the message, and
+    the only caller text it repeats is a bounded field name, a version-shaped
+    version, and a type out of a vocabulary of four. Each fixture is read through
+    the entrance its own queue provides, which is the branch under test.
     """
     with pytest.raises(ContractError) as raised:
-        parse_job_message(_read(name))
+        _REFUSALS[name].parse(_read(name))
 
     text = str(raised.value)
     secret = _secret(name)
