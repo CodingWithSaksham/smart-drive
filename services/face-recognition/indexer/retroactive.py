@@ -188,9 +188,7 @@ async def scan_faces(
         rows = await nearest_event_faces(
             session,
             embedding,
-            model_name=settings.face_model_name,
-            model_version=settings.face_model_version,
-            preprocessing_version=settings.recorded_preprocessing_version,
+            **settings.identity,
             k=k,
         )
         _keep_the_closest(closest, rows, tolerance=tolerance)
