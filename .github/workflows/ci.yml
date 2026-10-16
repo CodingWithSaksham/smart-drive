@@ -2,9 +2,7 @@ name: CI
 
 on:
   push:
-    # fix-model is listed so this branch keeps a CI trigger of its own: the
-    # workflow that used to cover it was folded into this file.
-    branches: [main, fix-model]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -34,6 +32,18 @@ jobs:
         run: |
           docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
             --profile test run --rm --build auth-test
+
+  event-service:
+    name: event-service
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run event microservice tests
+        run: |
+          docker compose -p smartdrive -f services/event-service/docker-compose.yml \
+            --profile test run --rm --build event-test
 
   face-recognition:
     name: face-recognition (pytest suite)

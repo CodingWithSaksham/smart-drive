@@ -8,6 +8,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
 
@@ -272,6 +273,63 @@ func TestGetJWKS(t *testing.T) {
 	}
 	if key.E == "" {
 		t.Error("Missing E parameter")
+	}
+}
+
+// TestTokenHeadersMatchPublishedJWKS pins the contract the by-id verification
+// path depends on: every token this service signs carries the same kid it
+// publishes in its JWKS, so a verifier can select the signing key by id
+// instead of falling back to "the only cached key" (which breaks on rotation).
+func TestTokenHeadersMatchPublishedJWKS(t *testing.T) {
+	t.Parallel()
+	jwtService := setupJWTService(t)
+
+	jwks, err := jwtService.GetJWKS()
+	if err != nil {
+		t.Fatalf("GetJWKS() error = %v", err)
+	}
+	if len(jwks.Keys) == 0 {
+		t.Fatal("GetJWKS() returned no keys")
+	}
+	publishedKID := jwks.Keys[0].Kid
+	if publishedKID == "" {
+		t.Fatal("GetJWKS() published an empty kid")
+	}
+
+	user := &models.User{
+		ID:            uuid.New(),
+		Email:         "test@example.com",
+		EmailVerified: true,
+	}
+
+	generators := map[string]func(*models.User) (string, error){
+		"access token":  jwtService.GenerateAccessToken,
+		"refresh token": jwtService.GenerateRefreshToken,
+	}
+
+	for name, generate := range generators {
+		t.Run(name, func(t *testing.T) {
+			tokenString, err := generate(user)
+			if err != nil {
+				t.Fatalf("token generation error = %v", err)
+			}
+
+			token, _, err := jwt.NewParser().ParseUnverified(tokenString, jwt.MapClaims{})
+			if err != nil {
+				t.Fatalf("ParseUnverified() error = %v", err)
+			}
+
+			kid, ok := token.Header["kid"].(string)
+			if !ok || kid == "" {
+				t.Fatalf("token header kid = %v, want non-empty string", token.Header["kid"])
+			}
+			if kid != publishedKID {
+				t.Errorf("token header kid = %q, want %q (the kid GetJWKS publishes)", kid, publishedKID)
+			}
+			if alg := token.Method.Alg(); alg != "RS256" {
+				t.Errorf("token header alg = %q, want RS256", alg)
+			}
+		})
 	}
 }
 

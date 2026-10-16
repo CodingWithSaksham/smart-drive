@@ -18,7 +18,15 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
-    env_file: .env
+    # Optional, the way event-service and face-recognition declare theirs. `.env`
+    # is a copy of the tracked `.env.example` that a developer makes for local
+    # work, and a deployment passes its configuration in through `environment`
+    # below instead. Declared required, its absence aborts the whole merged
+    # `docker compose config`, so `make config` failed on a clean checkout over a
+    # file that was never meant to be committed.
+    env_file:
+      - path: .env
+        required: false
     ports:
       - "8081:8081"
     volumes:

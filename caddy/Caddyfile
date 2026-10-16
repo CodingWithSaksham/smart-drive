@@ -8,7 +8,9 @@
 #   /api/auth/       -> auth-service:8081
 #   /api/payments/   -> payment-service:8082
 #   /api/av/         -> anti-virus-service:8083
-#   /api/events/     -> event-service:8084   (placeholder upstream, 502 until it ships)
+#   /api/events/     -> event-service:8084   (prefix stripped; the service serves
+#                                             its API under /v1, so an event answers
+#                                             at /api/events/v1/{eventID})
 #   /api/model/      -> model-gateway:8000
 #   /api/faces/      -> api:8000             (services/face-recognition; Caddy
 #                                             runs in the same compose project,

@@ -105,6 +105,9 @@ func (s *JWTService) GenerateAccessToken(user *models.User) (string, error) {
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	// Stamp the key id the JWKS publishes, so a verifier selects the key by id
+	// instead of falling back to "the only cached key".
+	token.Header["kid"] = s.generateKeyID()
 	signedToken, err := token.SignedString(s.privateKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign access token: %w", err)
@@ -138,6 +141,9 @@ func (s *JWTService) GenerateRefreshToken(user *models.User) (string, error) {
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	// Stamp the key id the JWKS publishes, so a verifier selects the key by id
+	// instead of falling back to "the only cached key".
+	token.Header["kid"] = s.generateKeyID()
 	signedToken, err := token.SignedString(s.privateKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign refresh token: %w", err)
