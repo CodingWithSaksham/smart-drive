@@ -42,10 +42,10 @@ is the service's own defaults — and the module still passes under an exported
 the only one that needs a queue or a child process. Everything above calls
 ``scan_faces`` in this process; what no in-process call can reach is the path
 *around* it — a ``scan_request`` read off the job queue by the real dispatcher,
-branched before the ledger, answered with a presence this process can parse back
-out of LocalStack, and acknowledged only once that presence had left. So the last
-section spawns ``python worker.py`` the way ``test_worker_e2e.py`` does, with
-this module's fixtures for its surroundings: the schema it was built against, the
+branched before the ledger, answered with one presence per photograph the scan
+finds, and acknowledged only once the last of them had left. So the last section
+spawns ``python worker.py`` the way ``test_worker_e2e.py`` does, with this
+module's fixtures for its surroundings: the schema it was built against, the
 tolerance object the photographs were written under, and the two queues it uses
 and deletes.
 """
@@ -628,48 +628,70 @@ async def _send(sqs: Any, queue: str, body: str) -> None:
     await sqs.send_message(QueueUrl=queue, MessageBody=body)
 
 
-async def _await_presence(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT) -> Any | None:
-    """The next message to appear on ``queue``, or ``None`` if none does.
+async def _take_presences(sqs: Any, queue: str) -> list[PresenceMessage]:
+    """Every message on ``queue``, taken off it and read back through the contract as presences.
 
-    Polling rather than one receive, because the child takes seconds to load the
-    model before its first poll. The read hides what it returns for the queue's
-    own visibility window, which is what lets the read after it mean "and nothing
-    else arrived": every other presence of this request is published before the
-    acknowledgement, and the acknowledgement is waited for before that read.
+    **Consuming rather than sampling, and that is the whole point.** A plain
+    receive hides what it returns for the queue's visibility window and answers
+    with one batch, so a caller that read a single message and then asked whether
+    anything else had arrived would be asking a queue that was still holding it:
+    the second presence of a scan lands in the same batch as the first on a
+    machine this fast, and the read after it comes back empty for reasons that
+    have nothing to do with what was published. Here every receive is
+    ``VisibilityTimeout=0`` and every message is then deleted by its receipt
+    handle, so an iteration removes what it read: the loop ends at a genuinely
+    empty queue, and a message the worker published twice is two entries rather
+    than one.
+
+    Each body is parsed as a ``PresenceMessage`` rather than merely decoded, so a
+    scan that published a *result* for a registration — the one substitution that
+    would still ride this queue — fails here instead of passing as a presence.
     """
+    taken: list[PresenceMessage] = []
+    while True:
+        batch = await drain_queue(sqs, queue, VisibilityTimeout=0)
+        if not batch:
+            return taken
+        for message in batch:
+            presence = parse_results_queue_message(message["Body"])
+            assert isinstance(presence, PresenceMessage), (
+                f"a scan published a {type(presence).__name__}"
+            )
+            taken.append(presence)
+            await sqs.delete_message(QueueUrl=queue, ReceiptHandle=message["ReceiptHandle"])
+
+
+async def _presences_published(
+    sqs: Any, queues: Queues, worker: Worker, *, timeout: float = _QUEUE_TIMEOUT
+) -> list[PresenceMessage]:
+    """Every presence the worker publishes for the request in flight, waited for and taken whole.
+
+    Polling, because the child takes seconds to load the model before its first
+    poll, and it continues until the request has been *acknowledged* — the delete
+    that follows the last publish — so what is in hand when this returns is
+    everything that request produced rather than whichever presence arrived
+    first. The job queue's two counts are what says so: they separate waiting
+    from received-and-unacknowledged from gone, and ``(0, 0)`` after a presence
+    has already been taken cannot be "nothing was sent yet", because a presence
+    proves the worker had the message.
+
+    The request this drives always finds a photograph, which is what makes the
+    first presence taken that proof. A worker that never acknowledges fails here
+    with its log rather than being asserted against mid-flight.
+    """
+    taken: list[PresenceMessage] = []
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        delivered = await drain_queue(sqs, queue)
-        if delivered:
-            return delivered[0]
+        taken += await _take_presences(sqs, queues.results)
+        if taken and await queue_depth(sqs, queues.jobs) == (0, 0):
+            # Whatever landed between the take above and the acknowledgement,
+            # which is the last thing the scan does.
+            taken += await _take_presences(sqs, queues.results)
+            return taken
         await asyncio.sleep(_QUEUE_POLL_SECONDS)
-    return None
-
-
-async def _await_acknowledged(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT) -> None:
-    """Wait until the worker has finished with the scan request and deleted it.
-
-    The queue's two counts separate the three states a message can be in —
-    waiting, received and not acknowledged, gone — so ``(0, 0)`` is the worker
-    saying that this request is done: every presence published, the delete
-    after the last of them. It is the point the reads around it can be asserted
-    at instead of raced against.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if await queue_depth(sqs, queue) == (0, 0):
-            return
-        await asyncio.sleep(_QUEUE_POLL_SECONDS)
-    pytest.fail(f"the worker did not acknowledge the scan request within {timeout:.0f}s")
-
-
-async def _presence_for(sqs: Any, queues: Queues, worker: Worker) -> PresenceMessage:
-    """The one presence the worker owes the request in flight, read through the contract."""
-    delivered = await _await_presence(sqs, queues.results)
-    assert delivered is not None, f"no presence reached the results queue\n{worker.log()}"
-    message = parse_results_queue_message(delivered["Body"])
-    assert isinstance(message, PresenceMessage), f"a scan published a {type(message).__name__}"
-    return message
+    pytest.fail(
+        f"the worker did not acknowledge the scan request within {timeout:.0f}s\n{worker.log()}"
+    )
 
 
 def _finding(presence: PresenceMessage) -> tuple[str, str, UUID]:
@@ -701,9 +723,11 @@ async def test_the_worker_scans_for_a_new_user_and_replaying_the_request_is_the_
     merely inside the tolerance: a worker that scanned the wrong vector, or a
     different identity, could still land under a loose tolerance and would fail
     on the distance. The second photograph's face is past the tolerance, so a
-    scan that returned everything would publish it and fail the count. And the
-    third row is the registration itself, written by the app's own repository
-    call under the settings the child is handed.
+    scan that returned everything would publish a presence for it too, and the
+    set taken below — the whole queue, consumed at the acknowledgement, not the
+    first batch a receive happened to return — would hold two findings instead of
+    one. And the third row is the registration itself, written by the app's own
+    repository call under the settings the child is handed.
 
     **The replay is the second half.** The same body is delivered again — which
     is what a redelivery after a failed delete is, and what a re-run of the
@@ -731,22 +755,26 @@ async def test_the_worker_scans_for_a_new_user_and_replaying_the_request_is_the_
 
     async with _worker_process(queues, tmp_path, settings) as worker:
         await _send(sqs, queues.jobs, request)
-        first = await _presence_for(sqs, queues, worker)
-        await _await_acknowledged(sqs, queues.jobs)
-        assert await drain_queue(sqs, queues.results) == [], "one request publishes one presence"
+        first = await _presences_published(sqs, queues, worker)
+        # The acknowledgement, from outside: the worker deleted the request after
+        # its last publish, so the job queue is in neither count.
         assert await queue_depth(sqs, queues.jobs) == (0, 0), worker.log()
+        assert [_finding(presence) for presence in first] == [(event_id, photo_id, user_id)], (
+            "one photograph holds this user and one is past the tolerance"
+        )
+        assert first[0].distance < 0.05, (
+            f"the same face should be a near-exact hit: {first[0].distance}"
+        )
 
         await _send(sqs, queues.jobs, request)
-        second = await _presence_for(sqs, queues, worker)
-        await _await_acknowledged(sqs, queues.jobs)
-        assert await drain_queue(sqs, queues.results) == [], "and the replay publishes one"
+        second = await _presences_published(sqs, queues, worker)
+        assert await queue_depth(sqs, queues.jobs) == (0, 0), worker.log()
+        assert [_finding(presence) for presence in second] == [_finding(first[0])], (
+            "the replay publishes the same single finding"
+        )
+        assert second[0].distance == pytest.approx(first[0].distance)
 
         worker.stop()
         assert await worker.wait() == 0, worker.log()
 
-    assert _finding(first) == (event_id, photo_id, user_id)
-    assert first.distance < 0.05, f"the same face should be a near-exact hit: {first.distance}"
-    assert _finding(second) == _finding(first)
-    assert second.distance == pytest.approx(first.distance)
     assert await _counts(session) == before, "a scan reads both tables and writes neither"
-    assert await drain_queue(sqs, queues.jobs) == []

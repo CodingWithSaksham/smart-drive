@@ -2261,6 +2261,42 @@ async def test_a_scan_publishes_one_presence_per_photograph_it_found(
     )
 
 
+async def test_a_scan_that_finds_no_photograph_is_still_acknowledged(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    users: StubUsers,
+    scanner: StubScanner,
+) -> None:
+    """An empty answer is an answer, and the request that asked for it is finished.
+
+    A user in no stored photograph is the *common* case rather than an edge one —
+    a registration before the first event, or one whose face resembles nothing
+    already indexed — and it is the case where an acknowledgement made
+    conditional on the scan's rows would be invisible: no presence is published
+    either way, so nothing else here would move. What the failure would look like
+    is a scan request redelivered to the account's redrive limit and carried to
+    the dead-letter queue, with an empty answer for an operator to find and no
+    counter to say so.
+
+    So the delete is asserted beside the silence, and the scan is asserted to
+    have run: a worker that skipped a user with no matches would pass on the
+    other two, which is the one shape this test has to tell apart from the
+    correct one.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = []
+    client.script([_message(_scan_body())])
+
+    await consumer.poll_once()
+
+    assert scanner.calls, "the scan ran; it found nothing, which is a result"
+    assert client.sent == []
+    assert client.deleted == ["rh-1"], "an empty answer still finishes the request"
+    assert ledger.claims == []
+    assert consumer.counters.retried == 0, "and nothing is left for another delivery"
+
+
 async def test_a_scan_request_for_a_user_who_is_gone_is_acknowledged(
     consumer: JobConsumer,
     client: FakeSqsClient,
