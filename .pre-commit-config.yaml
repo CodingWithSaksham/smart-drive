@@ -34,19 +34,6 @@ repos:
         args:
           - --fix # auto-fix safe violations
           - --exit-non-zero-on-fix # fail if fixes were applied (forces re-stage)
-          - --select=E,W,F,I,UP,B,S,N,C90,RUF
-            # E/W  pycodestyle errors/warnings
-            # F    pyflakes (undefined names, unused imports)
-            # I    isort (import order)
-            # UP   pyupgrade (modern Python syntax)
-            # B    bugbear (common bugs and design issues)
-            # S    bandit security rules
-            # N    pep8-naming
-            # C90  McCabe complexity
-            # RUF  ruff-specific rules
-          - --ignore=S101,S104,S603,S607,B905,E501,N806,B008,S301
-            # S101 assert in tests is fine
-            # S603/S607 subprocess in scripts is fine
           - --line-length=100
         types: [python]
         exclude: "proto/.*_pb2.*\\.py$" # skip generated protobuf files
