@@ -565,6 +565,3 @@ func (s *AuthService) generateTokens(ctx context.Context, user *models.User) (*m
 		User:         user,
 	}, nil
 }
-
-// compile-time interface satisfaction check
-// (imported in service package to avoid circular dep — checked via build)
