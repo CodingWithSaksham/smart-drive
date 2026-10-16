@@ -65,7 +65,6 @@ from schemas.messages import (
     Match,
     PresenceMessage,
     ScanRequestMessage,
-    parse_result_message,
     parse_results_queue_message,
 )
 
@@ -560,7 +559,7 @@ class StubSessionFactory:
 def _only_result(client: FakeSqsClient) -> dict[str, Any]:
     """The single result body the client was handed, read through the contract."""
     assert len(client.sent) == 1, f"expected exactly one result, saw {len(client.sent)}"
-    return json.loads(parse_result_message(client.sent[0][1]).model_dump_json())
+    return json.loads(parse_results_queue_message(client.sent[0][1]).model_dump_json())
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -1807,7 +1806,7 @@ async def test_the_published_result_parses_back_through_the_contract(
     await consumer.poll_once()
 
     (_, body) = client.sent[0]
-    result = parse_result_message(body)
+    result = parse_results_queue_message(body)
     assert result.job_key == _JOB_KEY
     assert result.event_id == _EVENT_ID
     assert result.photo_id == _PHOTO_ID

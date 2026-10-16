@@ -24,8 +24,8 @@ geometry it set up rather than a constant a double was told to return.
 
 The photo-level answer is read back through the contract: :func:`_process_photo`
 makes the three calls the consumer's success path makes and parses the published
-body with :func:`~schemas.messages.parse_result_message`, so what is pinned is
-what Events would read — the count, the matches, their order, and the
+body with :func:`~schemas.messages.parse_results_queue_message`, so what is
+pinned is what Events would read — the count, the matches, their order, and the
 zero-match answers that are results rather than silence.
 """
 
@@ -46,7 +46,7 @@ from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceEngine
 from indexer.matching import match_faces
 from indexer.pipeline import detect_faces
 from indexer.results import publish_result
-from schemas.messages import JobMessage, parse_result_message
+from schemas.messages import JobMessage, parse_results_queue_message
 
 if TYPE_CHECKING:
     from config import Config
@@ -290,7 +290,7 @@ async def _process_photo(
         matches=matches,
     )
     (body,) = bodies
-    return parse_result_message(body)
+    return parse_results_queue_message(body)
 
 
 # ── The photo's faces: none, one, several ─────────────────────────────────────

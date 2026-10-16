@@ -12,10 +12,10 @@ Nothing here touches a queue, a database or a network: a contract is a shape, an
 the shapes are the files. Each queue carries two message types, and a body is read
 as the type it *declares*, so a fixture is read off the wire by its queue's
 dispatcher — :func:`~schemas.messages.parse_job_queue_message` or
-:func:`~schemas.messages.parse_results_queue_message`. The single-type parsers
-the dispatchers were added beside are asserted here too: the worker that only ever
-reads jobs still enters through one, and an unrecognised type must be refused by
-both.
+:func:`~schemas.messages.parse_results_queue_message`. Each queue has that one
+entrance and nothing narrower beside it, so every case below is read through it,
+including the two a dispatcher is what refuses: a type outside the four names, and
+a type that rides the other queue.
 """
 
 from __future__ import annotations
@@ -38,9 +38,7 @@ from schemas.messages import (
     ResultMessage,
     ScanRequestMessage,
     UnknownSchemaVersionError,
-    parse_job_message,
     parse_job_queue_message,
-    parse_result_message,
     parse_results_queue_message,
 )
 
@@ -282,7 +280,7 @@ def test_the_valid_job_fixture_parses() -> None:
     """The sample job message is the contract's happy path, field by field."""
     payload = _load("job_valid.json")
 
-    job = parse_job_message(_read("job_valid.json"))
+    job = parse_job_queue_message(_read("job_valid.json"))
 
     assert job.schema_version == SCHEMA_VERSION
     assert job.job_key == payload["job_key"]
@@ -299,9 +297,9 @@ def test_the_valid_job_fixture_parses() -> None:
 def test_the_valid_result_fixture_parses_and_answers_the_job() -> None:
     """The sample result message parses, and names the job it answers."""
     payload = _load("result_valid.json")
-    job = parse_job_message(_read("job_valid.json"))
+    job = parse_job_queue_message(_read("job_valid.json"))
 
-    result = parse_result_message(_read("result_valid.json"))
+    result = parse_results_queue_message(_read("result_valid.json"))
 
     assert result.schema_version == SCHEMA_VERSION
     assert (result.job_key, result.event_id, result.photo_id) == (
@@ -406,7 +404,7 @@ def test_a_completed_result_with_no_matches_is_valid(name: str, faces_detected: 
     whose faces matched nobody. Events has to tell them apart from "still
     pending", which is why this message is published at all rather than skipped.
     """
-    result = parse_result_message(_read(name))
+    result = parse_results_queue_message(_read(name))
 
     assert result.status == "completed"
     assert result.faces_detected == faces_detected
@@ -508,7 +506,7 @@ def test_an_unknown_schema_version_is_a_permanent_failure_of_its_own_type() -> N
     or its metric. The type carries that distinction; ``permanent`` still holds.
     """
     with pytest.raises(UnknownSchemaVersionError) as raised:
-        parse_job_message(_read("job_unknown_version.json"))
+        parse_job_queue_message(_read("job_unknown_version.json"))
 
     assert raised.value.code == "unknown_schema_version"
     assert raised.value.permanent is True
@@ -521,7 +519,7 @@ def test_a_missing_schema_version_is_unknown_rather_than_malformed() -> None:
     del payload["schema_version"]
 
     with pytest.raises(UnknownSchemaVersionError):
-        parse_job_message(json.dumps(payload))
+        parse_job_queue_message(json.dumps(payload))
 
 
 def test_the_contract_failure_family_is_permanent() -> None:
@@ -624,39 +622,6 @@ def test_a_value_outside_the_vocabulary_is_named_and_never_quoted(value: Any) ->
 
 
 @pytest.mark.parametrize(
-    ("parse", "name", "model", "other"),
-    [
-        pytest.param(
-            parse_job_message, "job_valid.json", JobMessage, "presence_valid.json", id="job"
-        ),
-        pytest.param(
-            parse_result_message,
-            "result_valid.json",
-            ResultMessage,
-            "scan_request_valid.json",
-            id="result",
-        ),
-    ],
-)
-def test_the_single_type_parsers_still_read_their_own_message(
-    parse: Callable[[str], BaseModel], name: str, model: type[BaseModel], other: str
-) -> None:
-    """The two parsers that were here before the dispatchers are still here.
-
-    A dispatcher is what a queue needs; a caller that already knows which message
-    it holds keeps the narrower entrance, and the worker reading the job queue
-    today is exactly that caller. So the single-type parsers stay, and each refuses
-    a body of another type rather than reading it as its own.
-    """
-    assert type(parse(_read(name))) is model
-
-    with pytest.raises(ContractError) as raised:
-        parse(_read(other))
-
-    assert "message_type" in str(raised.value)
-
-
-@pytest.mark.parametrize(
     ("path", "extra"),
     [
         pytest.param((), {"confidence": 0.97}, id="at-the-top-level"),
@@ -676,7 +641,7 @@ def test_an_unknown_field_is_refused(path: tuple[str | int, ...], extra: dict[st
     node |= extra
 
     with pytest.raises(ContractError) as raised:
-        parse_result_message(json.dumps(payload))
+        parse_results_queue_message(json.dumps(payload))
 
     assert next(iter(extra)) in str(raised.value)
 
@@ -757,7 +722,7 @@ def test_a_distance_that_is_not_a_number_is_refused_in_a_body(value: Any) -> Non
     payload["matches"][0]["distance"] = value
 
     with pytest.raises(ContractError) as raised:
-        parse_result_message(json.dumps(payload))
+        parse_results_queue_message(json.dumps(payload))
 
     assert "distance" in str(raised.value)
 
@@ -796,7 +761,7 @@ def test_a_validation_failure_suppresses_the_pydantic_error() -> None:
     chained it would print a base64 photo out of a `logging.exception`.
     """
     with pytest.raises(ContractError) as raised:
-        parse_job_message(_read("job_base64_image.json"))
+        parse_job_queue_message(_read("job_base64_image.json"))
 
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__ is True
@@ -814,7 +779,7 @@ def test_a_version_shaped_string_is_echoed_whole(version: str) -> None:
     payload = _load("job_valid.json") | {"schema_version": version}
 
     with pytest.raises(UnknownSchemaVersionError) as raised:
-        parse_job_message(json.dumps(payload))
+        parse_job_queue_message(json.dumps(payload))
 
     assert version in str(raised.value)
 
@@ -829,7 +794,7 @@ def test_a_credential_bearing_version_is_not_echoed_at_all() -> None:
     payload = _load("job_valid.json") | {"schema_version": version}
 
     with pytest.raises(UnknownSchemaVersionError) as raised:
-        parse_job_message(json.dumps(payload))
+        parse_job_queue_message(json.dumps(payload))
 
     text = str(raised.value)
     assert "s3cr3t-p4ssword" not in text
@@ -843,7 +808,7 @@ def test_a_version_shaped_number_is_bounded_too() -> None:
     payload = _load("job_valid.json") | {"schema_version": version}
 
     with pytest.raises(UnknownSchemaVersionError) as raised:
-        parse_job_message(json.dumps(payload))
+        parse_job_queue_message(json.dumps(payload))
 
     text = str(raised.value)
     assert version not in text
@@ -875,7 +840,7 @@ def test_an_extra_field_cannot_smuggle_a_payload_through_its_name(
     node[key] = 1
 
     with pytest.raises(ContractError) as raised:
-        parse_result_message(json.dumps(payload))
+        parse_results_queue_message(json.dumps(payload))
 
     text = str(raised.value)
     assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
@@ -896,7 +861,7 @@ def test_many_extra_fields_cannot_add_up_to_a_body() -> None:
     payload = _load("result_valid.json") | {f"{'K' * 3_000}{index}": 1 for index in range(50)}
 
     with pytest.raises(ContractError) as raised:
-        parse_result_message(json.dumps(payload))
+        parse_results_queue_message(json.dumps(payload))
 
     text = str(raised.value)
     assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
@@ -922,7 +887,7 @@ def test_a_long_sentence_is_cut_at_its_own_bound() -> None:
     ]
 
     with pytest.raises(ContractError) as raised:
-        parse_result_message(json.dumps(payload))
+        parse_results_queue_message(json.dumps(payload))
 
     text = str(raised.value)
     assert len(text) < _MAX_FAILURE_LENGTH, f"the failure is {len(text)} characters"
@@ -935,7 +900,7 @@ def test_an_extra_field_is_named_when_the_name_is_a_name() -> None:
     payload = _load("result_valid.json") | {"image_base64": _BASE64}
 
     with pytest.raises(ContractError) as raised:
-        parse_result_message(json.dumps(payload))
+        parse_results_queue_message(json.dumps(payload))
 
     text = str(raised.value)
     assert "image_base64" in text
@@ -951,7 +916,7 @@ def test_a_pathologically_nested_body_is_refused_like_any_other() -> None:
     the message.
     """
     with pytest.raises(ContractError) as raised:
-        parse_job_message("[" * 200_000 + "]" * 200_000)
+        parse_job_queue_message("[" * 200_000 + "]" * 200_000)
 
     assert raised.value.permanent is True
 
@@ -959,7 +924,7 @@ def test_a_pathologically_nested_body_is_refused_like_any_other() -> None:
 def test_a_body_that_is_not_json_is_refused_without_being_echoed() -> None:
     """``json.JSONDecodeError`` holds the whole document, so it is not chained either."""
     with pytest.raises(ContractError) as raised:
-        parse_job_message(_NOT_JSON_BODY)
+        parse_job_queue_message(_NOT_JSON_BODY)
 
     assert "5f0c1f2e" not in str(raised.value)
     assert raised.value.__cause__ is None

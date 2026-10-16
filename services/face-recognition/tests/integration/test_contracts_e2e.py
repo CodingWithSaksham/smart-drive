@@ -58,9 +58,7 @@ from schemas.messages import (
     PresenceMessage,
     ResultMessage,
     ScanRequestMessage,
-    parse_job_message,
     parse_job_queue_message,
-    parse_result_message,
     parse_results_queue_message,
 )
 
@@ -393,7 +391,7 @@ async def test_the_documented_job_round_trips_into_the_documented_result(
 
     messages = await _await_messages(sqs, queues.results)
     assert len(messages) == 1, f"expected one result, saw {len(messages)}"
-    published = parse_result_message(messages[0]["Body"])
+    published = parse_results_queue_message(messages[0]["Body"])
 
     # ``processed_at`` is the one field the publisher fills in; everything else is
     # the documented body, compared through the contract's own model.
@@ -418,7 +416,7 @@ async def test_the_documented_job_round_trips_into_the_documented_result(
 
 def _documented_job_is_answered_by(published: ResultMessage, job_body: str) -> None:
     """The result answers the job the fixture names, field for field."""
-    job = parse_job_message(job_body)
+    job = parse_job_queue_message(job_body)
     assert (published.job_key, published.event_id, published.photo_id) == (
         job.job_key,
         job.event_id,

@@ -44,9 +44,11 @@ every contract failure is **permanent**. An unparseable body, a missing field, a
 unknown version and a location carrying a URL will none of them succeed on a
 retry, so a consumer classifies by the type it caught and deletes the message.
 The transient half of that taxonomy belongs to the storage and inference layers,
-and combining the two is the consumer's job. The single-type parsers those
-dispatchers were added beside stay for a caller that already knows which message
-it holds, the worker reading the job queue being one.
+and combining the two is the consumer's job. Each queue has that one entrance and
+no narrower one beside it: a caller always reads a body as the type it declares,
+because a second way in would be a second place the four names have to agree, and
+the caller a narrower parser would serve — one already holding a job the queue's
+own bytes never confirmed — is one that has yet to read the body at all.
 
 The Events service exists now — it publishes a job for every uploaded photo and
 consumes the results queue — so this contract is pinned from both ends: by the
@@ -222,9 +224,9 @@ class Match(BaseModel):
 
     The distance is a finite number. ``float`` would also admit NaN and the
     infinities, and pydantic serialises all three to ``null`` in JSON — a body
-    this contract's own :func:`parse_result_message` refuses — so a match built
-    with one could not be read back once it was on the queue, after the producer
-    had already recorded the job as finished. Refusing the value here is what
+    this contract's own :func:`parse_results_queue_message` refuses — so a match
+    built with one could not be read back once it was on the queue, after the
+    producer had already recorded the job as finished. Refusing the value here is what
     keeps the two directions of the contract consistent, and it is a property of
     the wire rather than of the index: the matching stage's distances are finite
     already, because the vectors it compares are.
@@ -353,26 +355,6 @@ def parse_results_queue_message(body: str | bytes) -> ResultMessage | PresenceMe
     read the other's message as one of its own.
     """
     return _dispatch(_RESULTS_QUEUE_MESSAGES, "results queue", body)
-
-
-def parse_job_message(body: str | bytes) -> JobMessage:
-    """Read one queue body as a job message, or raise :class:`ContractError`.
-
-    The narrower entrance, kept for the caller that already knows what it holds —
-    the worker reading the job queue today. A body declaring another type is
-    refused by the model's own ``Literal`` rather than read as a job.
-    """
-    return _parse(JobMessage, body)
-
-
-def parse_result_message(body: str | bytes) -> ResultMessage:
-    """Read one queue body as a result message — the same rules, the other direction."""
-    return _parse(ResultMessage, body)
-
-
-def _parse(model: type[_Model], body: str | bytes) -> _Model:
-    """Decode ``body`` and validate it as ``model``, or refuse it permanently."""
-    return _validate(model, _decode(body))
 
 
 def _dispatch(messages: dict[str, type[_Model]], queue: str, body: str | bytes) -> _Model:

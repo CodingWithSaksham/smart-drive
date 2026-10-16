@@ -45,9 +45,10 @@ holds a presigned URL there, credentials and all, and the refusal repeats none o
 it).
 
 Both queues are read through a dispatcher: `parse_job_queue_message` for the job
-queue, `parse_results_queue_message` for the results queue. `parse_job_message`
-and `parse_result_message` remain beside them for a caller that already knows
-which message it holds — the worker reading the job queue today is one.
+queue, `parse_results_queue_message` for the results queue. Each queue has that
+one entrance and no narrower parser beside it: a body is always read as the type
+it declares, so a caller that "already knows" which message it holds would be one
+that has yet to read the body.
 
 ## Job message — Events → face recognition
 

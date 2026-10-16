@@ -99,7 +99,7 @@ from database.models import JobStatus, ProcessedJob, UserFaceEmbedding
 from database.repositories import upsert_embedding
 from database.session import create_engine, create_session_factory
 from indexer.inference import InferenceEngine
-from schemas.messages import SCHEMA_VERSION, JobMessage, parse_result_message
+from schemas.messages import SCHEMA_VERSION, JobMessage, parse_results_queue_message
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -691,7 +691,7 @@ async def test_the_worker_takes_one_real_photo_to_the_results_queue(
         worker.signal()
         assert await worker.wait() == 0, worker.log()
 
-    result = parse_result_message(delivered["Body"])
+    result = parse_results_queue_message(delivered["Body"])
     assert result.schema_version == SCHEMA_VERSION
     assert result.status == "completed"
     assert result.error is None
@@ -846,7 +846,7 @@ async def test_a_signal_mid_flight_leaves_the_job_unacknowledged_and_finishes_it
     assert delivered is not None, (
         f"a job that was in flight when the signal arrived published nothing\n{worker.log()}"
     )
-    result = parse_result_message(delivered["Body"])
+    result = parse_results_queue_message(delivered["Body"])
     assert result.status == "completed"
     assert any(match.user_id == registered for match in result.matches), result.matches
 
@@ -892,7 +892,7 @@ async def test_the_worker_refuses_an_object_past_the_configured_image_size(
         delivered = await _await_result(aws.sqs, queues.results)
 
     assert delivered is not None, f"the refusal never reached the results queue\n{worker.log()}"
-    result = parse_result_message(delivered["Body"])
+    result = parse_results_queue_message(delivered["Body"])
     assert result.status == "failed"
     assert result.error == "object_too_large", result.error
 

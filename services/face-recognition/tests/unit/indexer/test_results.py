@@ -34,7 +34,7 @@ from schemas.messages import (
     JobMessage,
     Match,
     ResultMessage,
-    parse_result_message,
+    parse_results_queue_message,
 )
 
 pytestmark = pytest.mark.unit
@@ -310,7 +310,7 @@ async def test_the_result_correlates_with_the_job_it_answers(
 
     await publish_result(job, faces_detected=1, matches=[], publisher=publisher)
 
-    result = parse_result_message(publisher.bodies[0])
+    result = parse_results_queue_message(publisher.bodies[0])
     assert result.job_key == job.job_key
     assert result.event_id == job.event_id
     assert result.photo_id == job.photo_id
@@ -325,9 +325,9 @@ async def test_the_published_body_parses_back_through_the_contract(
 ) -> None:
     """What this stage publishes is what the contract's own parser accepts.
 
-    ``parse_result_message`` is the consumer's reader, so parsing the published
-    body with it is the round trip: there is no second serialiser to drift from
-    the contract, and the matches survive it with their values intact.
+    ``parse_results_queue_message`` is the consumer's reader, so parsing the
+    published body with it is the round trip: there is no second serialiser to
+    drift from the contract, and the matches survive it with their values intact.
     """
     matches = [Match(user_id=_USER, distance=0.19), Match(user_id=_OTHER_USER, distance=0.42)]
 
@@ -335,7 +335,7 @@ async def test_the_published_body_parses_back_through_the_contract(
 
     (body,) = publisher.bodies
     assert isinstance(body, str), "the publisher is handed the serialised body, not the model"
-    result = parse_result_message(body)
+    result = parse_results_queue_message(body)
     assert result == ResultMessage(
         message_type="result",
         schema_version=SCHEMA_VERSION,
