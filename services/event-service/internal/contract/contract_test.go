@@ -21,11 +21,11 @@ import (
 // implementations, so the two suites are held to the same bytes; re-copy them
 // with
 //
-//	cp ../../face-recognition/schemas/fixtures/*.json \
+//	cp ../face-recognition/schemas/fixtures/*.json \
 //	    tests/testdata/contract/
 //
-// from the repository root, and the guard at the bottom of this file fails if a
-// fixture arrives that no case here reads.
+// from this service's directory, and the guard at the bottom of this file fails
+// if a fixture arrives that no case here reads.
 const fixtureDir = "../../tests/testdata/contract"
 
 // fixtureCase is one fixture, the direction it is read in, and the refusal it
@@ -46,8 +46,8 @@ type fixtureCase struct {
 	part string
 }
 
-// fixtureCases is every fixture in the directory: the four the contract accepts
-// and the thirteen it refuses. One case per file, named for what it shows, with
+// fixtureCases is every fixture in the directory: the five the contract accepts
+// and the sixteen it refuses. One case per file, named for what it shows, with
 // the reason docs/contracts.md gives for it.
 var fixtureCases = []fixtureCase{
 	// The happy paths.
@@ -55,6 +55,11 @@ var fixtureCases = []fixtureCase{
 	{"result_valid.json", decodeResult, "", "", ""},
 	{"result_valid_no_matches.json", decodeResult, "", "", ""},
 	{"result_valid_nobody_matched.json", decodeResult, "", "", ""},
+	// A scan request is the job queue's other type, and one this service never
+	// receives: the peer's API enqueues it for the peer's worker. It is read
+	// here all the same — the contract is one document with two implementations,
+	// and a fixture no case reads is a claim nothing checks.
+	{"scan_request_valid.json", decodeScanRequest, "", "", ""},
 
 	// A required field is missing. Every field is required, so a consumer reads
 	// one without first asking whether the producer sent it.
@@ -70,6 +75,20 @@ var fixtureCases = []fixtureCase{
 	{"job_unknown_version.json", decodeJob, "unknown_schema_version", "schema_version", "2.0"},
 	{"job_version_is_an_object.json", decodeJob, "unknown_schema_version", "schema_version", "a JSON dict"},
 	{"job_signed_url_in_schema_version.json", decodeJob, "unknown_schema_version", "schema_version", "a string that is not a version"},
+
+	// The type, read at the same point and for the same reason: two messages
+	// share each queue, and a body is answered as the type it declares. The
+	// second fixture carries a presigned URL under the key — four names are the
+	// whole vocabulary, so a value outside it is a payload in the field's place,
+	// and the field is named while the value is not.
+	{"job_missing_message_type.json", decodeJob, "invalid_message", "message_type", "is required"},
+	{"job_unknown_message_type.json", decodeJob, "invalid_message", "message_type", `must be "job"`},
+
+	// A presence is the results queue's other type, and one this service does not
+	// consume yet. Read here it must draw the refusal that names the type the
+	// body declared rather than the first field of a result it does not carry,
+	// which is what a decoder without that guard reports.
+	{"presence_valid.json", decodeResult, "invalid_message", "message_type", `must be "result"`},
 
 	// A URL inside a field that must hold a bare value. The unknown-field check
 	// cannot catch this one — the field is a real field — so it is a check of
@@ -137,6 +156,30 @@ func decodeJob(body []byte) error {
 func decodeResult(body []byte) error {
 	_, err := DecodeResult(body)
 	return err
+}
+
+// decodeScanRequest reads the job queue's other type as far as this service can
+// read it: the version and the type the body declares, which are the two members
+// every message of this contract carries and the two read before any model is
+// chosen.
+//
+// This service neither publishes nor consumes a scan request — it is the peer's
+// API and the peer's worker that exchange one — so there is no message of its
+// own to decode the body into, and the fixture is read regardless. That is the
+// point of the vendoring rule: the contract is one document with two
+// implementations, and a fixture no case reads is a claim nothing checks.
+func decodeScanRequest(body []byte) error {
+	obj, err := object(body)
+	if err != nil {
+		return err
+	}
+	if err := checkVersion(obj); err != nil {
+		return err
+	}
+	if err := checkMessageType(obj, MessageTypeScanRequest); err != nil {
+		return err
+	}
+	return nil
 }
 
 // mutate builds a body the fixture directory has no file for, by decoding a
@@ -231,6 +274,13 @@ func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
 		if job.SchemaVersion != SchemaVersion {
 			t.Errorf("SchemaVersion = %q, want %q", job.SchemaVersion, SchemaVersion)
 		}
+		// The type the body declares, read after the version and before anything
+		// else in it. The queue this service publishes to carries a second type,
+		// so the message says which it is rather than leaving the consumer to
+		// guess.
+		if job.MessageType != MessageTypeJob {
+			t.Errorf("MessageType = %q, want %q", job.MessageType, MessageTypeJob)
+		}
 		if job.EventID != eventID || job.PhotoID != photoID {
 			t.Errorf("ids = %s/%s, want %s/%s", job.EventID, job.PhotoID, eventID, photoID)
 		}
@@ -258,6 +308,9 @@ func TestTheAcceptedFixturesDecodeFieldByField(t *testing.T) {
 			t.Fatalf("DecodeResult: %v", err)
 		}
 
+		if result.MessageType != MessageTypeResult {
+			t.Errorf("MessageType = %q, want %q", result.MessageType, MessageTypeResult)
+		}
 		if result.Status != StatusCompleted {
 			t.Errorf("Status = %q, want %q", result.Status, StatusCompleted)
 		}
@@ -345,6 +398,24 @@ func TestUnfixturedBodiesAreRefused(t *testing.T) {
 		{"a result with no schema_version", mutate(t, "result_valid.json", func(m map[string]any) {
 			delete(m, "schema_version")
 		}), decodeResult, "unknown_schema_version", "schema_version"},
+
+		// The type is required too, and it is read next — before the
+		// unknown-field check and before any field of the message — so a body is
+		// answered as the type it declares. One that says it is the other
+		// direction's message is refused for that alone, where reading it with
+		// the wrong decoder would report it as a message missing the fields this
+		// direction has and carrying five it has no place for.
+		{"a job with no message_type", mutate(t, "job_valid.json", func(m map[string]any) {
+			delete(m, "message_type")
+		}), decodeJob, "invalid_message", "message_type"},
+		{"a result with no message_type", mutate(t, "result_valid.json", func(m map[string]any) {
+			delete(m, "message_type")
+		}), decodeResult, "invalid_message", "message_type"},
+		{"a result read as a job", readFixture(t, "result_valid.json"), decodeJob, "invalid_message", "message_type"},
+		{"a job read as a result", readFixture(t, "job_valid.json"), decodeResult, "invalid_message", "message_type"},
+		{"a result declaring a presence", mutate(t, "result_valid.json", func(m map[string]any) {
+			m["message_type"] = MessageTypePresence
+		}), decodeResult, "invalid_message", "message_type"},
 
 		// Every field is required, and the ones no fixture drops.
 		{"a job with no enqueued_at", mutate(t, "job_valid.json", func(m map[string]any) {
@@ -643,6 +714,21 @@ func TestARefusalIsBoundedAndNeverCarriesTheBody(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("a URL under message_type is not repeated", func(t *testing.T) {
+		// The type is the one field a refusal could be tempted to quote, because
+		// the vocabulary it is held to is four fixed names and a reader would
+		// like to know which one arrived. It is still a position a sender fills:
+		// this fixture holds a presigned URL there, credentials and all, and
+		// nothing of it comes back.
+		refusal := mustRefusal(t, decodeJob(readFixture(t, "job_unknown_message_type.json")))
+
+		for _, secret := range []string{"https://", "X-Amz-Signature", "X-Amz-Credential", "AKIAIOSFODNN7EXAMPLE"} {
+			if strings.Contains(refusal.Error(), secret) {
+				t.Errorf("the refusal carries %q out of the body", secret)
+			}
+		}
+	})
 }
 
 // ── the key, and the way out ──────────────────────────────────────────────────
@@ -673,6 +759,7 @@ func TestEncodeJobRoundTrips(t *testing.T) {
 	eventID := uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f")
 	photoID := uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d")
 	job := Job{
+		MessageType:   MessageTypeJob,
 		SchemaVersion: SchemaVersion,
 		JobKey:        JobKey(eventID, photoID),
 		EventID:       eventID,
@@ -717,6 +804,7 @@ func TestEncodeJobRefusesAJobItWouldNotConsume(t *testing.T) {
 	// A job cannot be published carrying a signed URL: the fetch would go
 	// wherever the URL points, with the credentials the message carried.
 	job := Job{
+		MessageType:   MessageTypeJob,
 		SchemaVersion: SchemaVersion,
 		JobKey:        JobKey(uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"), uuid.MustParse("b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d")),
 		EventID:       uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"),

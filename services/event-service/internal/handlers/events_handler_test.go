@@ -706,6 +706,12 @@ func TestCompleteUpload(t *testing.T) {
 					if job.JobKey != contract.JobKey(eventID, photoID) {
 						t.Errorf("job key = %q, want %q", job.JobKey, contract.JobKey(eventID, photoID))
 					}
+					// The type the body declares, without which the peer refuses
+					// the message: the job queue carries the peer's scan request
+					// too, so a job says that it is one.
+					if job.MessageType != contract.MessageTypeJob {
+						t.Errorf("job message type = %q, want %q", job.MessageType, contract.MessageTypeJob)
+					}
 					if job.Bucket == "" {
 						t.Error("job carries no bucket, so the peer cannot fetch the object")
 					}

@@ -200,6 +200,7 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 	// The same key the confirmation would have used, so a job that did reach the
 	// queue is acknowledged by the peer rather than processed twice.
 	job := contract.Job{
+		MessageType:   contract.MessageTypeJob,
 		SchemaVersion: contract.SchemaVersion,
 		JobKey:        contract.JobKey(photo.EventID, photo.ID),
 		EventID:       photo.EventID,

@@ -9,6 +9,15 @@
 // package's tests read from tests/testdata/contract. This service publishes
 // Job and consumes Result; the peer does the opposite.
 //
+// Each of those two queues now carries a second type beside the one this service
+// exchanges: the peer's API enqueues a scan request when a user registers, and
+// the peer answers it with a presence for every stored event face that scan
+// found the user in — the pair the retroactive-matching feature adds. So every
+// body names its own type in message_type, which each decoder reads after the
+// version and before any field of the message, and a body declaring anything but
+// the message that decoder owns is refused by name. A body is answered as the
+// type it declares, never as whichever decoder saw it first.
+//
 // Everything arriving from a queue is hostile until it is not: a producer
 // running a contract this deployment does not implement, a body that carries
 // the photo itself, a signed URL inside a field that is supposed to hold a bare
@@ -43,6 +52,27 @@ import (
 // deployment does not implement is refused as an unknown version rather than
 // reported as a list of fields it was never going to have.
 const SchemaVersion = "1.0"
+
+// The four message types, and the two this service's messages are.
+//
+// Each queue carries two. The job queue carries the job this service publishes
+// and the scan request the peer's API enqueues for the peer's worker when a user
+// registers; the results queue carries the result this service consumes and the
+// presence the peer publishes for each stored event face a retroactive scan
+// finds that user in.
+//
+// The names are a closed vocabulary, which is what makes the field a name rather
+// than a value: a body is read as the type it declares, and one declaring a type
+// the decoder reading it does not own is refused by name. The two that are not
+// this service's own are named here all the same, because a vocabulary is not
+// half a document — the peer's half speaks these four strings, and a reader of
+// this one needs the whole set to know what "not a job" means.
+const (
+	MessageTypeJob         = "job"
+	MessageTypeScanRequest = "scan_request"
+	MessageTypeResult      = "result"
+	MessageTypePresence    = "presence"
+)
 
 // The two refusal codes.
 const (
@@ -124,12 +154,12 @@ var matchFields = []string{"user_id", "distance"}
 // renamed score in the message.
 var (
 	jobFields = []string{
-		"schema_version", "job_key", "event_id", "photo_id",
+		"message_type", "schema_version", "job_key", "event_id", "photo_id",
 		"bucket", "object_key", "enqueued_at",
 	}
 	resultFields = []string{
-		"schema_version", "job_key", "event_id", "photo_id", "status",
-		"faces_detected", "matches", "error", "processed_at",
+		"message_type", "schema_version", "job_key", "event_id", "photo_id",
+		"status", "faces_detected", "matches", "error", "processed_at",
 	}
 )
 
@@ -187,7 +217,15 @@ func JobKey(eventID, photoID uuid.UUID) string {
 // fetches it from, two separate fields so that a bucket allow-list needs the
 // message and nothing else. `distance`, bytes, crops and credentials never
 // appear — a job carries an object location and nothing else.
+//
+// MessageType says which of the job queue's two messages this is, and it is
+// always MessageTypeJob: the peer's API enqueues a scan request onto the same
+// queue, so a body names its own type rather than leaving a consumer to read it
+// as whatever that queue usually holds. It has no default here — a job built
+// without one is refused by EncodeJob, which is what stops this service from
+// publishing a body the peer will not read.
 type Job struct {
+	MessageType   string    `json:"message_type"`
 	SchemaVersion string    `json:"schema_version"`
 	JobKey        string    `json:"job_key"`
 	EventID       uuid.UUID `json:"event_id"`
@@ -220,7 +258,13 @@ type Match struct {
 // Error is null when the status is completed and carries the failure's code
 // when it is failed. That pairing is the producer's obligation rather than a
 // rule this package enforces, exactly as the peer does not enforce it.
+//
+// MessageType says which of the results queue's two messages this is, and it is
+// always MessageTypeResult: a presence rides the same queue, and it is a type of
+// its own rather than a second result because it answers no job — a result's
+// JobKey is the one this service mints, and a presence has no job to key.
 type Result struct {
+	MessageType   string    `json:"message_type"`
 	SchemaVersion string    `json:"schema_version"`
 	JobKey        string    `json:"job_key"`
 	EventID       uuid.UUID `json:"event_id"`
@@ -238,7 +282,9 @@ type Result struct {
 // the two directions have genuinely different rules — a job has the bare-value
 // checks on its location, a result has status, matches and a finite distance —
 // and a single decoder would have to ask which one it was before it could read
-// anything.
+// anything. Each decoder answers that for itself instead: it reads the type the
+// body declares, and a body that declares anything but a job is refused rather
+// than read with the wrong rules.
 func DecodeJob(body []byte) (Job, error) {
 	obj, err := object(body)
 	if err != nil {
@@ -247,11 +293,15 @@ func DecodeJob(body []byte) (Job, error) {
 	if err = checkVersion(obj); err != nil {
 		return Job{}, err
 	}
+	if err = checkMessageType(obj, MessageTypeJob); err != nil {
+		return Job{}, err
+	}
 	if err = only(obj, jobFields...); err != nil {
 		return Job{}, err
 	}
 
 	var job Job
+	job.MessageType = MessageTypeJob
 	job.SchemaVersion = SchemaVersion
 	if job.JobKey, err = field[string](obj, "job_key"); err != nil {
 		return Job{}, err
@@ -284,6 +334,10 @@ func DecodeJob(body []byte) (Job, error) {
 }
 
 // DecodeResult reads one queue body as a result message.
+//
+// The type is read first here exactly as it is in DecodeJob: the results queue
+// carries a second type, and a body that declares one this decoder does not own
+// is refused by name rather than read as a result missing its job.
 func DecodeResult(body []byte) (Result, error) {
 	obj, err := object(body)
 	if err != nil {
@@ -292,11 +346,15 @@ func DecodeResult(body []byte) (Result, error) {
 	if err = checkVersion(obj); err != nil {
 		return Result{}, err
 	}
+	if err = checkMessageType(obj, MessageTypeResult); err != nil {
+		return Result{}, err
+	}
 	if err = only(obj, resultFields...); err != nil {
 		return Result{}, err
 	}
 
 	var result Result
+	result.MessageType = MessageTypeResult
 	result.SchemaVersion = SchemaVersion
 	if result.JobKey, err = field[string](obj, "job_key"); err != nil {
 		return Result{}, err
@@ -428,6 +486,33 @@ func only(obj map[string]json.RawMessage, allowed ...string) *Error {
 	// a different one on each run.
 	sort.Strings(extra)
 	return refuse(extra[0], "is not a field of this message")
+}
+
+// checkMessageType reads message_type and holds it to the one type the decoder
+// calling it owns.
+//
+// It is read at the same point the version is — before the unknown-field check
+// and before any field of the message — because a body is read as the type it
+// declares, not as whichever decoder saw it first. Two messages share each
+// queue, and the other one's fields are not this one's: a result handed to the
+// job decoder would otherwise come back as a job missing half a job and
+// carrying five fields it has no place for, which is a report about a message
+// nobody sent. The one thing wrong with it is the type it declared, and that is
+// what a caller is told.
+//
+// The declared value is never repeated, though the vocabulary it is held to is
+// four fixed names. This is a position a sender fills, and what sits in it is as
+// likely to be a URL as a type — four names are what a legitimate producer puts
+// there, not what every body does.
+func checkMessageType(obj map[string]json.RawMessage, own string) *Error {
+	declared, err := field[string](obj, "message_type")
+	if err != nil {
+		return err
+	}
+	if declared != own {
+		return refuse("message_type", `must be "`+own+`" and nothing else`)
+	}
+	return nil
 }
 
 // checkVersion reads schema_version before anything else in the body, so a

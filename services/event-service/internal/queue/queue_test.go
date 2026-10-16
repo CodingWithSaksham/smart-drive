@@ -276,7 +276,7 @@ func redrivePolicy(maxReceiveCount string) map[string]string {
 // failedResult is a terminal failure as the peer publishes one: status failed,
 // an empty ranking, and the failure's code in error.
 func failedResult(jobKey string) string {
-	return `{"schema_version":"1.0",` +
+	return `{"message_type":"result","schema_version":"1.0",` +
 		`"job_key":"` + jobKey + `",` +
 		`"event_id":"5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f",` +
 		`"photo_id":"b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",` +
@@ -363,6 +363,7 @@ func handleReturning(err error, calls *atomic.Int32) ResultHandler {
 
 func TestPublishJob(t *testing.T) {
 	job := contract.Job{
+		MessageType:   contract.MessageTypeJob,
 		SchemaVersion: contract.SchemaVersion,
 		JobKey:        validJobKey,
 		EventID:       uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"),

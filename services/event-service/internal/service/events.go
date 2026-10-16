@@ -685,6 +685,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 	// The job is published only now: the object exists and the row is committed,
 	// so a message on the queue always names something that can be fetched.
 	job := contract.Job{
+		MessageType:   contract.MessageTypeJob,
 		SchemaVersion: contract.SchemaVersion,
 		JobKey:        contract.JobKey(photo.EventID, photo.ID),
 		EventID:       photo.EventID,
