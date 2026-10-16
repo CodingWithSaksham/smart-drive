@@ -15,6 +15,14 @@ requested triple, that is :class:`IncompatibleVectorError` rather than an empty
 answer — "the data is incompatible" and "nobody has registered yet" must not be
 the same event.
 
+``replace_event_faces`` is the module's other writer of a vector, and it writes
+the ones no index holds: one row per face detected in an event photograph, kept
+so a user who registers after the event is matched against photographs the
+pipeline has already processed and forgotten. A photograph's rows are replaced
+wholesale — deleted and re-inserted in one transaction with one commit — because
+a redelivered job re-detects the same photograph rather than recognising its
+faces, and because a failed insert has to leave the rows the photograph had.
+
 The rest of the module is the queue consumer's ledger, over ``processed_jobs``:
 ``claim_job`` takes a job key or reports that someone else holds it,
 ``existing_job`` reads the row one already has — its state and the two
@@ -37,10 +45,10 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Interval, cast, exists, func, literal, select, update
+from sqlalchemy import Interval, cast, delete, exists, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from database.models import JobStatus, ProcessedJob, UserFaceEmbedding
+from database.models import EventFace, JobStatus, ProcessedJob, UserFaceEmbedding
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -99,6 +107,80 @@ async def upsert_embedding(
             },
         )
     )
+    await session.commit()
+
+
+async def replace_event_faces(
+    session: AsyncSession,
+    *,
+    event_id: str,
+    photo_id: str,
+    embeddings: Sequence[Sequence[float] | NDArray[np.floating]],
+    model_name: str,
+    model_version: str,
+    preprocessing_version: str,
+) -> None:
+    """Store ``embeddings`` as ``photo_id``'s faces, replacing whatever was there.
+
+    One row per face, and **every** face the caller detected rather than only the
+    ones that matched a registered user. A face left out because it already
+    matched somebody is invisible to a second user it also resembles, and nothing
+    afterwards recovers it: the job holds the only evidence the face was ever
+    there, and the job then drops it.
+
+    The photograph's rows are deleted first and the given ones inserted after,
+    with **one commit at the end** — and that single commit is what makes the
+    delete safe rather than destructive. An insert the database refuses leaves
+    the transaction aborted, so the delete goes with it: the photograph keeps the
+    rows it had, and the caller's own failure handling rolls the session back. A
+    delete committed on its own would instead turn one refused vector into a
+    photograph with no faces at all, and that is evidence no redelivery can
+    reconstruct — the job would have to fetch and re-detect the original bytes.
+
+    Delete-first rather than inserting and then removing the rows that are no
+    longer there: the second shape has to read the new ids back (``RETURNING
+    id``) to tell them from the old ones, and it buys no atomicity this does not
+    already have. There is no ``session.begin()`` either: these are statements in
+    whatever transaction the session already holds, and this module's rule is
+    statements followed by one commit (see the module docstring). At the one call
+    site, ``claim_job`` has just committed, so nothing else is pending.
+
+    Zero embeddings is legitimate and means the photograph has no faces: its rows
+    are deleted and nothing is inserted. That is what "no faces" has to mean once
+    a photograph's vectors are remembered, and it is also how a redelivered job
+    whose detector now finds none leaves the table as its own run describes it.
+
+    ``id`` and ``created_at`` are deliberately not written: the column's
+    Python-side default and its server default supply them, so a caller has no
+    value to invent for either. The identity triple is recorded on every row for
+    the reason ``upsert_embedding`` records it — a vector is only comparable
+    within one such triple — and here it is also the filter a later scan for a
+    new user runs under.
+
+    The write is committed before returning, like every other write in this
+    module: a pipeline that goes on to publish is one whose faces are already
+    durable.
+    """
+    await session.execute(delete(EventFace).where(EventFace.photo_id == photo_id))
+    if embeddings:
+        # One statement for the photograph's faces, so a photo with twenty of
+        # them is one round trip. The column default is applied per row, which
+        # is what gives each row its own id.
+        await session.execute(
+            insert(EventFace).values(
+                [
+                    {
+                        "event_id": event_id,
+                        "photo_id": photo_id,
+                        "embedding": embedding,
+                        "model_name": model_name,
+                        "model_version": model_version,
+                        "preprocessing_version": preprocessing_version,
+                    }
+                    for embedding in embeddings
+                ]
+            )
+        )
     await session.commit()
 
 

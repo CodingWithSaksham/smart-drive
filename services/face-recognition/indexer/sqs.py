@@ -7,6 +7,18 @@ whether the message may be acknowledged. The stages it drives decide nothing
 about that — detection, matching and retrieval each report their own typed
 failures, and result assembly publishes what it is handed.
 
+**A job leaves the faces it detected behind, and that is deliberate.** Those
+vectors are the one thing about a photograph that outlives its job: they are
+written to ``event_faces`` immediately after detection, before matching and
+before anything is published, so a user who registers after the event can be
+matched against photographs this service has already processed and forgotten.
+``database.models.EventFace`` records why *every* detected face is stored and not
+only the unmatched ones; what belongs here is the placement, and the publish is
+what makes it matter — a result that could not be sent is left for redelivery,
+and the photograph's faces must be durable whether or not that delivery comes
+back. That write is the vectors' one destination and the only place they are
+kept: they are counted in the records around it and never written to one.
+
 **The acknowledgement rule is the one that matters: never delete before
 publishing.** A deleted message is a photo nobody will ever be told about, so the
 result reaches the queue first and the delete follows it. The window between the
@@ -145,6 +157,7 @@ from database.repositories import (
     existing_job,
     mark_job_completed,
     mark_job_failed,
+    replace_event_faces,
 )
 from indexer.inference import InferenceError
 from indexer.matching import match_faces
@@ -664,6 +677,16 @@ class JobConsumer:
         duration is measured from the first stage to the last, and a failure is
         timed with it — a histogram that only ever saw successes would make a
         pipeline that is slow *and* broken look like one that is neither.
+
+        Where the face write sits among the stages is this method's decision: the
+        faces go to ``event_faces``
+        (:func:`~database.repositories.replace_event_faces`) after detection,
+        before the index is queried and before the result is published. Matching
+        runs afterwards so it is matching a photograph whose faces are already
+        durable, and the publish is last because the faces have to be durable by
+        the time a result could be sent at all. Storing them is not a stage of
+        its own and writes no record of its own — the face count it stores is the
+        one the inference record above and the result below already carry.
         """
         started = time.monotonic()
         faces: list[DetectedFace] | None = None
@@ -690,6 +713,22 @@ class JobConsumer:
                 *_correlation_of(job),
                 len(faces),
                 extra={STAGE_FIELD: "inference"},
+            )
+            # The faces are written down before anything is matched against them
+            # and before anything is published, because the vectors are all a
+            # later registration can be matched against: the photograph is let go
+            # at the end of this job, and a publish that failed would otherwise
+            # leave it with no stored face at all. Every detected face is stored,
+            # not only the unmatched ones — a face that matched somebody else is
+            # still evidence for a second user it resembles.
+            await replace_event_faces(
+                session,
+                event_id=job.event_id,
+                photo_id=job.photo_id,
+                embeddings=[face.embedding for face in faces],
+                model_name=self._settings.face_model_name,
+                model_version=self._settings.face_model_version,
+                preprocessing_version=self._settings.recorded_preprocessing_version,
             )
             matches = await match_faces(session, faces, settings=self._settings)
             logger.info(

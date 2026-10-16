@@ -27,19 +27,25 @@ that is all this module adds:
   deployment's configured endpoint, region, queue URLs, bucket and allow-list —
   the smoke check a rollout runs — and no configured secret reaches a log record
   at the deployment's own log level.
+* **The faces a job leaves behind.** A job that gets as far as detecting stores
+  one row per face it found, under the photograph's own ``photo_id``, before
+  anything is published — so a later registration has something to be matched
+  against. Two tests say that from outside the process: the rows are there when
+  the job completes, and they are there when the publish that follows the write
+  fails.
 
 The storage adapter is doubled and dlib is never loaded, so this module needs
-neither production credentials nor a real user photo; the one test that decodes
-anything uses the committed portrait, and only so the engine's failure travels
-through the real stage.
+neither production credentials nor a real user photo; the tests that decode
+anything use the committed portrait, and only so the real stage — the engine's
+failure in one, the faces a job stores in another — runs with real bytes in it.
 
 Rows are the other hazard. ``nearest_users`` applies ``LIMIT k`` inside the
 query, so a vector left in ``user_face_embeddings`` by an earlier run crowds a
 later one out of its own neighbours — measured, not assumed. No test here writes
-an embedding, and both tables are emptied before each one. The smoke check's row
-is deleted by primary key together with the probe message it belongs to; the one
-path where it is deliberately kept instead is the walk's cleanup, which says why
-and what it costs.
+a user embedding, and all three tables are emptied before each one. The smoke
+check's row is deleted by primary key together with the probe message it
+belongs to; the one path where it is deliberately kept instead is the walk's
+cleanup, which says why and what it costs.
 """
 
 from __future__ import annotations
@@ -54,6 +60,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import aiobotocore.session
+import numpy as np
 import pytest
 from botocore.exceptions import ClientError
 from conftest import build_schema_from_scratch, create_queue, drain_queue, queue_depth
@@ -61,11 +68,11 @@ from pydantic import SecretStr
 from sqlalchemy import delete, func, select, text
 
 from config import Config, config
-from database.models import JobStatus, ProcessedJob
+from database.models import EventFace, JobStatus, ProcessedJob
 from database.repositories import claim_job, mark_job_completed
 from database.session import create_engine, create_session_factory
 from indexer import sqs as indexer_sqs
-from indexer.inference import DetectedFace, InferenceEngine, InferenceError
+from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceEngine, InferenceError
 from indexer.results import publish_result
 from indexer.sqs import JobConsumer, SqsResultPublisher
 from s3.storage import ObjectNotFound, S3Storage, TransientStorageError
@@ -180,14 +187,17 @@ class StubStorage:
 
 @dataclass
 class StubEngine(InferenceEngine):
-    """The engine boundary, answering with a failure instead of dlib.
+    """The engine boundary, answering with faces or with a failure instead of dlib.
 
     A real engine minus the model, so the *stage* above it runs for real: the
-    bytes are decoded, the raster is built, and whatever this raises is raised
-    from inside ``detect_faces`` — the path the classification has to survive.
+    bytes are decoded, the raster is built, and whatever this returns or raises
+    comes out of ``detect_faces`` — the path the classification has to survive.
+    No faces is the default, because most tests here are about what happens to
+    the message rather than about what was in the photograph.
     """
 
     failure: BaseException | None = None
+    faces: list[DetectedFace] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -196,9 +206,9 @@ class StubEngine(InferenceEngine):
         """A no-op: the process's own engine is the one that loads the model."""
 
     def detect(self, image: Any) -> list[DetectedFace]:
-        if self.failure is None:
-            return []
-        raise self.failure
+        if self.failure is not None:
+            raise self.failure
+        return list(self.faces)
 
 
 # ── The database ──────────────────────────────────────────────────────────────
@@ -224,13 +234,14 @@ async def engine() -> AsyncIterator[AsyncEngine]:
 async def empty_ledger(engine: AsyncEngine) -> None:
     """Every test starts with no rows, whichever fixtures it asks for.
 
-    Both tables: a ``processed_jobs`` row left by another test would turn this
-    one's delivery into a duplicate, and an embedding left by another module
-    would make the index "incompatible" rather than empty. Either way the test
-    would be asserting about someone else's data.
+    All three tables: a ``processed_jobs`` row left by another test would turn
+    this one's delivery into a duplicate, an embedding left by another module
+    would make the index "incompatible" rather than empty, and a stored event
+    face left behind by another test would be read back as this one's. Either
+    way the test would be asserting about someone else's data.
     """
     async with create_session_factory(engine)() as session:
-        await session.execute(text("TRUNCATE processed_jobs, user_face_embeddings"))
+        await session.execute(text("TRUNCATE processed_jobs, user_face_embeddings, event_faces"))
         await session.commit()
 
 
@@ -566,6 +577,121 @@ async def test_an_inference_failure_is_retried_and_its_code_is_published_last(
     assert consumer.counters.dlq_events == 1
     assert await queue_depth(sqs, queues.jobs) == (0, 1), "the evidence must stay for redrive"
     assert await _await_dead_letter(sqs, queues) is not None
+
+
+# ── The faces a job leaves behind ─────────────────────────────────────────────
+
+
+def _unit_vector(axis: int) -> np.ndarray:
+    """An L2-normalised 128-d vector: dlib-shaped, and the width the column takes."""
+    vector = np.zeros(EMBEDDING_DIM, dtype=np.float32)
+    vector[axis] = 1.0
+    return vector
+
+
+async def _stored_faces(session_factory: Any, photo_id: str) -> list[Any]:
+    """The rows one photograph has stored, read on a session of its own."""
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(
+                EventFace.event_id,
+                EventFace.embedding,
+                EventFace.model_name,
+                EventFace.model_version,
+                EventFace.preprocessing_version,
+            ).where(EventFace.photo_id == photo_id)
+        )
+        return list(rows.all())
+
+
+async def test_a_processed_job_stores_one_row_per_detected_face(
+    sqs: Any,
+    queues: Queues,
+    consumer_factory: Any,
+    settings: Config,
+    session_factory: Any,
+) -> None:
+    """A job's detected faces are durable under its photograph before it is done.
+
+    Detection is the only moment those vectors exist: the worker embeds each
+    face, matches it against the users registered at that instant and then lets
+    the photograph go, so a user who registers afterwards has nothing to be
+    matched against unless the vectors outlive the job. This runs the real
+    stage — the committed portrait is decoded and the raster built for real, with
+    only the engine doubled — and then reads the whole table a later registration
+    would: one row per face, under the job's own ``photo_id`` and ``event_id``,
+    carrying the identity triple the index is queried with.
+
+    Read after the job has been acknowledged, so what is asserted is the state a
+    settled delivery left rather than a write still sitting in the session.
+    """
+    faces = [DetectedFace(embedding=_unit_vector(0)), DetectedFace(embedding=_unit_vector(1))]
+    consumer = consumer_factory(
+        settings=settings,
+        storage=StubStorage(image=PORTRAIT.read_bytes()),
+        engine=StubEngine(faces=faces),
+    )
+    job = _job()
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=job.model_dump_json())
+
+    assert await consumer.poll_once() == 1
+
+    messages = await _await_messages(sqs, queues.results)
+    assert len(messages) == 1
+    assert parse_result_message(messages[0]["Body"]).faces_detected == len(faces)
+
+    rows = await _stored_faces(session_factory, job.photo_id)
+    assert len(rows) == len(faces)
+    assert {row.event_id for row in rows} == {job.event_id}
+    assert {row.model_name for row in rows} == {settings.face_model_name}
+    assert {row.model_version for row in rows} == {settings.face_model_version}
+    assert {row.preprocessing_version for row in rows} == {settings.recorded_preprocessing_version}
+    # The two vectors that were detected, one row each.
+    assert sorted(row.embedding[0] for row in rows) == [0.0, 1.0]
+
+    settled = await _row(session_factory, job.job_key)
+    assert settled is not None
+    assert settled.status is JobStatus.COMPLETED
+
+
+async def test_the_faces_are_stored_before_the_result_is_published(
+    sqs: Any,
+    queues: Queues,
+    consumer_factory: Any,
+    settings: Config,
+    session_factory: Any,
+) -> None:
+    """A job whose result cannot be published still leaves its photograph's faces.
+
+    The write is deliberately before the publish, and the failure provoked here
+    is why: the results queue does not exist, so the job ends with nothing
+    announced, nothing acknowledged and the message left for redelivery — which
+    may be another attempt much later, or a redrive that never comes. A
+    photograph whose faces were only stored after a successful publish is one a
+    late registration can never be matched into, and nothing would record that it
+    should have been.
+    """
+    missing = f"{_ENDPOINT}/000000000000/gone-{uuid4().hex[:12]}"
+    settings = settings.model_copy(update={"sqs_results_queue_url": missing})
+    faces = [DetectedFace(embedding=_unit_vector(0))]
+    consumer = consumer_factory(
+        settings=settings,
+        storage=StubStorage(image=PORTRAIT.read_bytes()),
+        engine=StubEngine(faces=faces),
+    )
+    job = _job()
+    await sqs.send_message(QueueUrl=queues.jobs, MessageBody=job.model_dump_json())
+
+    assert await consumer.poll_once() == 1
+
+    assert len(await _stored_faces(session_factory, job.photo_id)) == len(faces)
+    # Nothing was announced and nothing was acknowledged: the message is still
+    # this delivery's, and the ledger holds the job in flight rather than done.
+    assert consumer.counters.published == 0
+    assert await queue_depth(sqs, queues.jobs) == (0, 1)
+    row = await _row(session_factory, job.job_key)
+    assert row is not None
+    assert row.status is JobStatus.PROCESSING
 
 
 # ── The deployment's own two services ─────────────────────────────────────────
