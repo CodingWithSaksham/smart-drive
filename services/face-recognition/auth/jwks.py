@@ -51,16 +51,15 @@ def _verification_key(jwk: dict[str, Any]) -> RSAPublicKey:
     return cast("RSAPublicKey", RSAAlgorithm.from_jwk(jwk))
 
 
-def _same_key(left: RSAPublicKey | None, right: RSAPublicKey | None) -> bool:
+def _same_key(left: RSAPublicKey, right: RSAPublicKey) -> bool:
     """Whether two keys are the same key, by material rather than by object.
 
     Every fetch rebuilds the keys from the document, so the object a refetch
     hands over is never the object the cache held before it: object identity
     would read a document that has not changed as a new answer and spend a
-    verification on it.
+    verification on it. Both sides are elements of the candidate lists
+    :func:`_same_keys` walks, which hold the document's keys and nothing else.
     """
-    if left is None or right is None:
-        return left is right
     return left.public_numbers() == right.public_numbers()
 
 
