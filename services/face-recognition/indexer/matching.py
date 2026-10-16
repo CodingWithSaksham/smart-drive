@@ -95,9 +95,9 @@ async def match_faces(
     ``faces`` is the previous stage's output type, so the two stages share one
     vocabulary and no caller has to strip vectors out before asking. The
     configured neighbour count, distance cap and model identity are forwarded
-    unchanged — the identity's preprocessing version being the derived
-    ``Config.recorded_preprocessing_version``, which is the one the registration
-    flow writes — and ``session`` is used only to run the query. A failure from
+    unchanged — the identity being ``Config.identity``, one value the
+    registration flow writes the same way, rather than three settings spelled
+    out here as well — and ``session`` is used only to run the query. A failure from
     the query ends the job without a partial result; see the module docstring for
     which failures those are and why none of them is renamed.
     """
@@ -106,9 +106,7 @@ async def match_faces(
         candidates = await nearest_users(
             session,
             face.embedding,
-            model_name=settings.face_model_name,
-            model_version=settings.face_model_version,
-            preprocessing_version=settings.recorded_preprocessing_version,
+            **settings.identity,
             k=settings.match_neighbours,
             max_distance=settings.match_max_distance,
         )

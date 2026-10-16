@@ -282,6 +282,34 @@ class Config(BaseSettings):
         )
 
     @property
+    def identity(self) -> dict[str, str]:
+        """The three values a stored vector is signed with, as the one value they are.
+
+        A vector means nothing on its own: it is comparable only with vectors
+        produced by the same model, version and preprocessing, and every writer
+        and reader of the index passes exactly those three — as the keyword
+        arguments ``database/repositories.py`` takes them by. So they are one
+        value rather than three settings that must be spelled out in agreement,
+        and a call site is ``**settings.identity``.
+
+        That is not tidiness. Six sites used to compose the triple by hand, and a
+        fourth component added to one of them is invisible to the others: the
+        vectors of two pipelines are then compared as though one had produced
+        both, every distance still lands in ``[0, 2]``, and nothing fails. One
+        definition is what makes that a change rather than a drift.
+
+        The preprocessing version is the derived
+        :attr:`recorded_preprocessing_version` and never the raw
+        ``face_preprocessing_version``: the composed string is what a row
+        records, and the base is only an input to it.
+        """
+        return {
+            "model_name": self.face_model_name,
+            "model_version": self.face_model_version,
+            "preprocessing_version": self.recorded_preprocessing_version,
+        }
+
+    @property
     def max_image_size_bytes(self) -> int:
         """``max_image_size_mb`` as a byte count — the one number the byte caps use.
 

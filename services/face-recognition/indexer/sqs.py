@@ -703,20 +703,22 @@ class JobConsumer:
             await self._delete(message)
             return
 
-        recorded = (user.model_name, user.model_version, user.preprocessing_version)
-        deployed = (
-            self._settings.face_model_name,
-            self._settings.face_model_version,
-            self._settings.recorded_preprocessing_version,
-        )
+        # Both sides are read through ``Config.identity``'s own key names: the
+        # deployed half is that mapping, and the recorded half is the same
+        # components read off the row. A fourth component is therefore compared
+        # here the moment it is added there — where a hand-spelled second triple
+        # would have gone on comparing three and ranking two pipelines' vectors
+        # against each other, which is the failure this whole check exists for.
+        deployed = self._settings.identity
+        recorded = {component: getattr(user, component) for component in deployed}
         if recorded != deployed:
             logger.warning(
                 "A scan request's user was registered under another pipeline (user_id=%s, "
-                "recorded=%s/%s/%s, deployed=%s/%s/%s): the scan is skipped rather than "
-                "ranking vectors from two pipelines against each other",
+                "recorded=%s, deployed=%s): the scan is skipped rather than ranking "
+                "vectors from two pipelines against each other",
                 request.user_id,
-                *recorded,
-                *deployed,
+                recorded,
+                deployed,
             )
             await self._delete(message)
             return
@@ -857,9 +859,7 @@ class JobConsumer:
                 event_id=job.event_id,
                 photo_id=job.photo_id,
                 embeddings=[face.embedding for face in faces],
-                model_name=self._settings.face_model_name,
-                model_version=self._settings.face_model_version,
-                preprocessing_version=self._settings.recorded_preprocessing_version,
+                **self._settings.identity,
             )
             matches = await match_faces(session, faces, settings=self._settings)
             logger.info(

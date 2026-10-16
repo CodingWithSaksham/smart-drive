@@ -177,12 +177,7 @@ async def register_face(
 
     logger.info("stored face embedding for user %s", user_id)
     await _request_scan(scan_requester, user_id)
-    return RegistrationResult(
-        user_id=user_id,
-        model_name=settings.face_model_name,
-        model_version=settings.face_model_version,
-        preprocessing_version=settings.recorded_preprocessing_version,
-    )
+    return RegistrationResult(user_id=user_id, **settings.identity)
 
 
 async def _request_scan(scan_requester: ScanRequester, user_id: UUID) -> None:
@@ -321,19 +316,12 @@ async def _store(
     transaction would turn the returned success into a promise about a commit
     that has not happened yet.
 
-    The identity written is the same one ``indexer/matching.py`` queries with,
-    both read from the settings: the triple's preprocessing version is the
-    derived ``recorded_preprocessing_version``, so the detector and jitter
-    settings that move the encoding move the recorded identity with them.
+    The identity written is the same one ``indexer/matching.py`` queries with —
+    both pass ``Config.identity``, the one place the three fields are composed —
+    so the detector and jitter settings that move the encoding move the recorded
+    identity with them.
     """
     try:
-        await upsert_embedding(
-            session,
-            user_id,
-            embedding,
-            model_name=settings.face_model_name,
-            model_version=settings.face_model_version,
-            preprocessing_version=settings.recorded_preprocessing_version,
-        )
+        await upsert_embedding(session, user_id, embedding, **settings.identity)
     except SQLAlchemyError as exc:
         raise PersistenceFailedError("the embedding could not be stored") from exc

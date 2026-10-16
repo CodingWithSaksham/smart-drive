@@ -648,6 +648,32 @@ def test_the_image_size_limit_is_the_same_number_in_bytes() -> None:
     assert build_config().max_image_size_bytes == 20 * 1024 * 1024
 
 
+def test_the_identity_is_the_three_fields_the_index_is_keyed_by() -> None:
+    """The triple every writer and reader of the index passes, derived once.
+
+    Six sites used to compose these three by hand, and a component added to some
+    of them is the quietest failure this service has: two pipelines' vectors rank
+    against each other and every distance still looks ordinary. So what is
+    asserted is the composition itself — the raw base is not what a row records,
+    and the two knobs that move the encoding are inside the string the index is
+    queried with. The keys are the parameter names the repositories take, which
+    is what makes ``**settings.identity`` a call site.
+    """
+    identity = build_config(
+        face_model_name="arcface_r100",
+        face_model_version="3.1",
+        face_preprocessing_version="2.0",
+        face_detection_model="cnn",
+        num_jitters=4,
+    ).identity
+
+    assert identity == {
+        "model_name": "arcface_r100",
+        "model_version": "3.1",
+        "preprocessing_version": "2.0+det=cnn+jit=4",
+    }
+
+
 def test_secret_settings_are_secret_and_absent_from_repr() -> None:
     cfg = build_config(
         b2_access_key_id="application-key-id",
