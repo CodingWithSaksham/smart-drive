@@ -31,6 +31,7 @@ import jwt
 import numpy as np
 import pytest
 from botocore.exceptions import EndpointConnectionError
+from conftest import StubScanRequester
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -287,24 +288,6 @@ class StubJwks:
 
     async def get_key(self, kid: str | None) -> list[RSAPublicKey]:
         return [self.public_key]
-
-
-class StubScanRequester:
-    """The app's queue client, reduced to the one call a registration makes.
-
-    The route reaches it through the provider, so this is what makes "the
-    registration asked for the token's user, once" checkable without a queue.
-    ``failure`` is a queue that will not take the message.
-    """
-
-    def __init__(self, failure: Exception | None = None) -> None:
-        self.failure = failure
-        self.user_ids: list[uuid.UUID] = []
-
-    async def __call__(self, user_id: uuid.UUID) -> None:
-        self.user_ids.append(user_id)
-        if self.failure is not None:
-            raise self.failure
 
 
 class StubSqsClient:

@@ -49,6 +49,7 @@ from uuid import UUID
 
 import numpy as np
 import pytest
+from conftest import StubScanRequester
 from starlette.datastructures import UploadFile
 
 from api import signup
@@ -92,20 +93,6 @@ class StubEngine(InferenceEngine):
 
     def detect(self, image: np.ndarray) -> list[DetectedFace]:
         return list(self.faces)
-
-
-class StubScanRequester:
-    """The queue client a registration asks for its scan, sending nothing.
-
-    This module is about the identity and the width a registration writes, and
-    neither reading comes from the scan it asks for: a real client here would
-    need a queue and a credential chain, which no part of this question involves.
-    The flow's other inputs are the ones these tests arrange; this one is passed
-    because a registration has one.
-    """
-
-    async def __call__(self, user_id: UUID) -> None:
-        return None
 
 
 @dataclass(frozen=True)

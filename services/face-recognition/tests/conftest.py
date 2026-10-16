@@ -15,7 +15,8 @@ module would otherwise copy lives: the migration steps
 (:func:`build_schema_from_scratch`, :func:`upgrade_to_head`), the three SQS calls
 every integration module makes (:func:`create_queue`, :func:`queue_depth`,
 :func:`drain_queue` — near-identical copies of which had accumulated in four of
-them), and the child process that answers what importing the API installs.
+them), the queue client a registration is handed (:class:`StubScanRequester`),
+and the child process that answers what importing the API installs.
 Modules reach them with ``from conftest import ...``, the precedent the migration
 steps already set.
 """
@@ -27,6 +28,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -236,6 +238,39 @@ async def drain_queue(sqs: Any, queue: str, **kwargs: Any) -> list[dict[str, Any
         QueueUrl=queue, MaxNumberOfMessages=10, WaitTimeSeconds=0, **kwargs
     )
     return response.get("Messages", [])
+
+
+# ── The queue client a registration is handed, for tests with no queue ────────
+
+
+class StubScanRequester:
+    """The app's queue client, reduced to the one call a registration makes.
+
+    Six modules drove a registration and only one of them had a queue, so each
+    carried its own copy of this. What all of them need is the same two things:
+    the call answers without a send — nothing outside
+    ``tests/integration/test_signup.py`` reads a scan request back, and a real
+    client would want a credential chain and an endpoint none of them has — and
+    the users it was asked about are recorded, which is how "the registration
+    asked for *this* user's scan" is checkable at all. ``failure`` is a queue
+    that will not take the message, for the paths that assert what a send that
+    fails leaves behind.
+
+    The one module still carrying its own is ``tests/unit/api/test_signup.py``,
+    whose stub is given the repository write and records whether the vector had
+    been committed by the time the scan was asked for — an ordering claim this
+    client has no way to express, and one that belongs with that module's
+    tests rather than here.
+    """
+
+    def __init__(self, failure: Exception | None = None) -> None:
+        self.failure = failure
+        self.user_ids: list[UUID] = []
+
+    async def __call__(self, user_id: UUID) -> None:
+        self.user_ids.append(user_id)
+        if self.failure is not None:
+            raise self.failure
 
 
 # ── What importing the API installs, measured where it can be ─────────────────

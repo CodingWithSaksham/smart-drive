@@ -72,7 +72,7 @@ import httpx2 as httpx
 import jwt
 import numpy as np
 import pytest
-from conftest import create_queue, drain_queue, upgrade_to_head
+from conftest import StubScanRequester, create_queue, drain_queue, upgrade_to_head
 from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import delete, func, select
 
@@ -221,23 +221,6 @@ class _RecordingS3Client:
             return {}
 
         return recorded
-
-
-class StubScanRequester:
-    """The queue client the registration route reaches, sending nothing.
-
-    The app every other test in this module drives is wired with this one, so
-    those tests need no queue and no LocalStack: what they assert is about the
-    registration, and a scan request is a message this module cannot read back
-    from them anyway. The test that is about the message replaces this with the
-    process's real client over a queue of its own.
-    """
-
-    def __init__(self) -> None:
-        self.user_ids: list[UUID] = []
-
-    async def __call__(self, user_id: UUID) -> None:
-        self.user_ids.append(user_id)
 
 
 # ── Fixtures: the image material ──────────────────────────────────────────────

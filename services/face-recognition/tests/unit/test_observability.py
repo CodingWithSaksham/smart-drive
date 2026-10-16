@@ -61,6 +61,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from conftest import (
     API_IMPORT_PROBE_LOGGER,
     API_IMPORT_PROBE_MESSAGE,
+    StubScanRequester,
     record_from_a_freshly_imported_api,
 )
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -959,22 +960,6 @@ class StubJwks:
 
     async def get_key(self, kid: str | None) -> list[RSAPublicKey]:
         return [self._key]
-
-
-class StubScanRequester:
-    """The queue client the registration route reaches, sending nothing.
-
-    It records the users it was asked about, so "the registration ran far enough
-    to ask for its scan" is checkable without a queue: the record below is about
-    what the *flow* logged, and a client that was never called would leave the
-    probe measuring a request that stopped before the line it is watching.
-    """
-
-    def __init__(self) -> None:
-        self.user_ids: list[UUID] = []
-
-    async def __call__(self, user_id: UUID) -> None:
-        self.user_ids.append(user_id)
 
 
 def _rgb(size: int = 16) -> np.ndarray:

@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from conftest import StubScanRequester
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -25,23 +26,10 @@ from indexer.inference import InferenceEngine
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from uuid import UUID
 
 pytestmark = pytest.mark.unit
 
 DSN = "postgresql+psycopg://smartdrive:smartdrive@localhost:5432/smartdrive"
-
-
-class StubScanRequester:
-    """The app's queue client, reduced to a callable that sends nothing.
-
-    Nothing in this module sends a message: what is under test is that the
-    provider hands a request the app's own object, and a stub is what makes
-    "the app's own" checkable without a queue.
-    """
-
-    async def __call__(self, user_id: UUID) -> None:
-        return None
 
 
 @pytest.fixture
