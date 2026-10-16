@@ -683,16 +683,10 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 	photo.Status = models.PhotoStatusUploaded
 
 	// The job is published only now: the object exists and the row is committed,
-	// so a message on the queue always names something that can be fetched.
-	job := contract.Job{
-		SchemaVersion: contract.SchemaVersion,
-		JobKey:        contract.JobKey(photo.EventID, photo.ID),
-		EventID:       photo.EventID,
-		PhotoID:       photo.ID,
-		Bucket:        photo.Bucket,
-		ObjectKey:     photo.ObjectKey,
-		EnqueuedAt:    time.Now().Unix(),
-	}
+	// so a message on the queue always names something that can be fetched. It is
+	// built by the same helper the reconciler uses, so the message a sweep
+	// republishes is the one this publish attempted.
+	job := jobFor(*photo)
 	if err := s.jobs.PublishJob(ctx, job); err != nil {
 		// A publish failure is not the client's problem and not a reason to fail
 		// the confirmation: the bytes are stored and the row is committed, and

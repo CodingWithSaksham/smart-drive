@@ -253,16 +253,7 @@ func DecodeJob(body []byte) (Job, error) {
 
 	var job Job
 	job.SchemaVersion = SchemaVersion
-	if job.JobKey, err = field[string](obj, "job_key"); err != nil {
-		return Job{}, err
-	}
-	if job.EventID, err = id(obj, "event_id"); err != nil {
-		return Job{}, err
-	}
-	if job.PhotoID, err = id(obj, "photo_id"); err != nil {
-		return Job{}, err
-	}
-	if err = checkJobKey(job.JobKey, job.EventID, job.PhotoID); err != nil {
+	if job.JobKey, job.EventID, job.PhotoID, err = correlate(obj); err != nil {
 		return Job{}, err
 	}
 	if job.Bucket, err = field[string](obj, "bucket"); err != nil {
@@ -298,16 +289,7 @@ func DecodeResult(body []byte) (Result, error) {
 
 	var result Result
 	result.SchemaVersion = SchemaVersion
-	if result.JobKey, err = field[string](obj, "job_key"); err != nil {
-		return Result{}, err
-	}
-	if result.EventID, err = id(obj, "event_id"); err != nil {
-		return Result{}, err
-	}
-	if result.PhotoID, err = id(obj, "photo_id"); err != nil {
-		return Result{}, err
-	}
-	if err = checkJobKey(result.JobKey, result.EventID, result.PhotoID); err != nil {
+	if result.JobKey, result.EventID, result.PhotoID, err = correlate(obj); err != nil {
 		return Result{}, err
 	}
 	if result.Status, err = field[string](obj, "status"); err != nil {
@@ -561,6 +543,33 @@ func checkJobKey(key string, eventID, photoID uuid.UUID) *Error {
 		return refuse("job_key", jobKeyReason)
 	}
 	return nil
+}
+
+// correlate reads the correlation triple both messages carry — job_key and the
+// two ids it is built from — and holds the key to the ids beside it.
+//
+// One function rather than the same three lines in each decoder, because this
+// is one rule rather than one rule per direction: the key the system looks a
+// photo up by is the key this service mints, whatever queue the message
+// arrived on. A copy per decoder errs in one direction only — a rule added to
+// one of them accepts, off the other queue, the body it was written to refuse.
+func correlate(obj map[string]json.RawMessage) (string, uuid.UUID, uuid.UUID, *Error) {
+	key, err := field[string](obj, "job_key")
+	if err != nil {
+		return "", uuid.Nil, uuid.Nil, err
+	}
+	eventID, err := id(obj, "event_id")
+	if err != nil {
+		return "", uuid.Nil, uuid.Nil, err
+	}
+	photoID, err := id(obj, "photo_id")
+	if err != nil {
+		return "", uuid.Nil, uuid.Nil, err
+	}
+	if err = checkJobKey(key, eventID, photoID); err != nil {
+		return "", uuid.Nil, uuid.Nil, err
+	}
+	return key, eventID, photoID, nil
 }
 
 // checkBare refuses a location that carries a URL scheme. A message holding one

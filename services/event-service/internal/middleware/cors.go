@@ -42,10 +42,17 @@ func ConfigureCORS(frontendURL string) fiber.Handler {
 			"Accept",
 			"Authorization",
 		},
-		// No rate limiter here, so no X-RateLimit-* or Retry-After to expose:
-		// advertising headers that never appear is a promise the service cannot
-		// keep, and a client that reads them would be reading nulls.
-		ExposeHeaders:    []string{},
+		// X-Request-Id and nothing else. There is no rate limiter here, so no
+		// X-RateLimit-* or Retry-After to expose: advertising headers that never
+		// appear is a promise the service cannot keep, and a client that reads
+		// them would be reading nulls.
+		//
+		// The request id is the exception because the service does send it on
+		// every response — requestid.New() is registered in app.go, and without
+		// this line a browser cannot read it. The id is the only handle a user
+		// has to quote for a failure an operator would otherwise have to find by
+		// timestamp.
+		ExposeHeaders:    []string{fiber.HeaderXRequestID},
 		AllowCredentials: true,
 		MaxAge:           3600,
 	})

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
@@ -83,6 +84,24 @@ type JWKSService struct {
 	mu          sync.Mutex
 	lastAttempt time.Time
 
+	// parsed is the key set a successful Refresh installed, decoded once and
+	// read by every request that verifies a token. Reading the hash back per
+	// request is what this replaces: it costs a Redis round trip and two big.Int
+	// allocations of a 2048-bit modulus on a path that runs per request, for a
+	// set that changes at most once per refresh interval.
+	//
+	// Nil until a refresh lands in this process, which is a state with an answer
+	// of its own — see cachedKey.
+	//
+	// It is a whole set swapped in one Store and never a map that is added to: a
+	// key a rotation left out has to stop being served, and a reader has to see
+	// one set or the next rather than a half-built mixture of the two. The Redis
+	// hash stays the cross-replica source of truth; this is a per-process copy of
+	// it, so a replica whose refresh succeeds stops serving the key that refresh
+	// retired, and one that has not refreshed yet keeps serving what it holds
+	// until its own next tick.
+	parsed atomic.Pointer[map[string]*rsa.PublicKey]
+
 	// refreshing serialises the refresh a key miss triggers. Without it every
 	// caller that arrives during a rotation misses the cache, declines to
 	// refresh because the floor has just been stamped, and is told its token is
@@ -108,9 +127,10 @@ func NewJWKSService(redisClient *redis.Client, redisKey, endpoint string, interv
 // Start refreshes once and then on every interval until ctx is cancelled, and
 // returns a join handle: a function that returns once the refresher has stopped.
 //
-// Nothing here is fatal. Until keys are cached the middleware rejects tokens,
-// and the first lookup that misses refreshes early rather than waiting out a
-// tick — so a cold start costs one request, not one interval.
+// Nothing here is fatal. A replica that has not cached a set of its own yet
+// answers lookups out of the hash its peers wrote, and the first lookup that
+// misses even there refreshes early rather than waiting out a tick — so a cold
+// start costs one request, not one interval.
 //
 // The handle is what lets the process that starts this loop release the Redis
 // client underneath it safely: the refresher writes the key set through that
@@ -177,11 +197,14 @@ func (s *JWKSService) Start(ctx context.Context) func() {
 	return func() { <-stopped }
 }
 
-// Refresh fetches the key set and swaps it into Redis.
+// Refresh fetches the key set, swaps it into Redis and then into this process.
 //
 // The replacement is built under a temporary key and moved into place with
 // RENAME inside one transaction, so a reader sees either the whole old set or
-// the whole new one and never a partially written set.
+// the whole new one and never a partially written set. Both swaps are wholesale
+// for the same reason: a key the new document leaves out is a key that has been
+// retired, and a set that were added to instead of replaced would keep serving
+// it — here, and through this hash, to every replica.
 func (s *JWKSService) Refresh(ctx context.Context) error {
 	s.mu.Lock()
 	s.lastAttempt = time.Now()
@@ -202,6 +225,7 @@ func (s *JWKSService) Refresh(ctx context.Context) error {
 	// cached, and every request 401s. The keys and values of a Redis hash are
 	// strings on the wire in any case.
 	values := make(map[string]string, len(document.Keys))
+	parsed := make(map[string]*rsa.PublicKey, len(document.Keys))
 	for _, key := range document.Keys {
 		if err := validateKey(key); err != nil {
 			// One unusable key does not invalidate the set. Refusing the whole
@@ -214,7 +238,20 @@ func (s *JWKSService) Refresh(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("encode key %q: %w", key.Kid, err)
 		}
+		// Decoded here rather than per lookup. This is the one point at which the
+		// material is known good — validateKey has just accepted it — and a
+		// refusal at this point is one refresh that keeps the previous set, where
+		// a refusal at lookup time is every request failing on a key the set
+		// already holds.
+		publicKey, err := parseJWK(key)
+		if err != nil {
+			// Unreachable while parseJWK only decodes what validateKey has
+			// checked, and deliberately fatal rather than a skipped key: what it
+			// guards is a nil in the set the middleware hands to the verifier.
+			return fmt.Errorf("parse key %q: %w", key.Kid, err)
+		}
 		values[key.Kid] = string(encoded)
+		parsed[key.Kid] = publicKey
 	}
 	if len(values) == 0 {
 		return errors.New("JWKS contains no usable RS256 keys")
@@ -235,6 +272,12 @@ func (s *JWKSService) Refresh(ctx context.Context) error {
 		_ = s.redis.Del(ctx, temporaryKey).Err()
 		return fmt.Errorf("replace cached JWKS: %w", err)
 	}
+
+	// Published to this process only once the write has landed. A refresh that
+	// could not reach Redis has to leave this replica answering the way its peers
+	// do, and a set swapped in ahead of the write is one only this process would
+	// ever hold — for as long as it takes a later, successful refresh to cover it.
+	s.parsed.Store(&parsed)
 	return nil
 }
 
@@ -250,19 +293,32 @@ var errNoKeysCached = errors.New("no signing keys are cached")
 
 // PublicKey returns the public key that verifies a token's signature.
 //
+// It runs on every authenticated request and on none of the times a key changes,
+// so the parse belongs to Refresh and the lookup is a map read: a set that is
+// already decoded, verified and installed.
+//
+// A kid that set does not name is a rotation or a process that has not refreshed
+// yet, and both cost one refresh rather than a key materialised from wherever
+// this process can reach. auth-service is the authority a peer's refresh read
+// too, so taking the answer from there rather than from the hash a peer wrote is
+// what keeps a key this process has seen retired from coming back through a set
+// that is older than the one it validated.
+//
 // A token with no kid resolves only while exactly one key is cached, which is
 // what the JWKS spec prescribes and what auth-service relied on before it began
 // stamping a kid into the header.
 func (s *JWKSService) PublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	keys, err := s.cachedKeys(ctx)
-	if err != nil {
-		return nil, err
+	key, err := s.cachedKey(ctx, kid)
+	if err == nil {
+		return key, nil
 	}
 
-	if len(keys) > 0 {
-		if encoded, missErr := selectKey(keys, kid); missErr == nil {
-			return parseRSAPublicKey(encoded)
-		}
+	// Only a miss is worth a fetch. A cache that cannot be read, and a cached key
+	// that is unusable, are answered the same way by auth-service — so fetching
+	// on those paths would put a request to a second service behind every request
+	// that is already failing.
+	if !errors.Is(err, interfaces.ErrKeyNotFound) && !errors.Is(err, errNoKeysCached) {
+		return nil, err
 	}
 
 	// Either the cache is empty or the token named a key it does not hold, and
@@ -284,15 +340,42 @@ func (s *JWKSService) PublicKey(ctx context.Context, kid string) (*rsa.PublicKey
 
 	// Re-read whether or not this caller refreshed: another may have done it
 	// while this one waited on the lock.
-	keys, err = s.cachedKeys(ctx)
+	key, err = s.cachedKey(ctx, kid)
 	if err != nil {
 		return nil, err
 	}
-	if len(keys) == 0 {
+	return key, nil
+}
+
+// cachedKey answers one lookup from the cache as it stands, without refreshing.
+//
+// Which of the two sources answers is the whole of the cold-start rule. The set
+// a successful Refresh parsed answers while it exists. Until one has landed —
+// a start whose initial sync has not finished — the Redis hash answers directly,
+// so that a replica joining a running deployment authenticates from the set its
+// peers already published instead of refusing every token until its own first
+// tick. Reading the hash again once a refresh has landed is what this cache
+// exists to stop, and it is also the one way a set a peer fetched earlier could
+// put a key this process has seen retired back into service.
+//
+// The two ways a lookup comes back empty are told apart here because they are
+// different facts: errNoKeysCached is a service with nothing to verify with,
+// while interfaces.ErrKeyNotFound is a token that named a key the set does not
+// hold.
+func (s *JWKSService) cachedKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if keys := s.parsed.Load(); keys != nil {
+		return selectKey(*keys, kid)
+	}
+
+	values, err := s.cachedKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(values) == 0 {
 		return nil, errNoKeysCached
 	}
 
-	encoded, err := selectKey(keys, kid)
+	encoded, err := selectKey(values, kid)
 	if err != nil {
 		return nil, err
 	}
@@ -303,13 +386,21 @@ func (s *JWKSService) PublicKey(ctx context.Context, kid string) (*rsa.PublicKey
 //
 // Readiness asks this rather than pinging Redis: a reachable Redis holding no key
 // set leaves this service unable to authenticate anything, and a ping cannot see
-// the difference.
+// the difference. What this process can authenticate with is the set its own
+// refresh parsed, so that set answers first: the hash is an eviction candidate
+// under the allkeys-lru policy the TTL above describes, and a probe reading only
+// the hash would pull a replica out of rotation for a key set it is still
+// verifying tokens against.
 func (s *JWKSService) KeysCached(ctx context.Context) (int, error) {
-	keys, err := s.cachedKeys(ctx)
+	if keys := s.parsed.Load(); keys != nil {
+		return len(*keys), nil
+	}
+
+	values, err := s.cachedKeys(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return len(keys), nil
+	return len(values), nil
 }
 
 func (s *JWKSService) cachedKeys(ctx context.Context) (map[string]string, error) {
@@ -340,21 +431,30 @@ func (s *JWKSService) refreshIfDue(ctx context.Context) error {
 // selectKey picks the cached key that verifies a token: the one the token names,
 // or the only cached key when the token carries no kid. With two keys published
 // a kid-less token is ambiguous, and ambiguity is refused rather than guessed.
-func selectKey(keys map[string]string, kid string) (string, error) {
+//
+// It is generic over what is cached because the rule is one rule, and the two
+// sets it is asked about — the encoded keys the hash holds and the parsed keys a
+// refresh installed — are the same keys under the same kids. A second copy of
+// this function is how the two would come to disagree about the one-key case,
+// which is a rule about trust rather than about encoding.
+func selectKey[T any](keys map[string]T, kid string) (T, error) {
 	if kid != "" {
-		encoded, ok := keys[kid]
+		value, ok := keys[kid]
 		if !ok {
-			return "", fmt.Errorf("%w: kid %q", interfaces.ErrKeyNotFound, kid)
+			var zero T
+			return zero, fmt.Errorf("%w: kid %q", interfaces.ErrKeyNotFound, kid)
 		}
-		return encoded, nil
+		return value, nil
 	}
 	if len(keys) != 1 {
-		return "", fmt.Errorf("%w: token has no kid and %d keys are cached", interfaces.ErrKeyNotFound, len(keys))
+		var zero T
+		return zero, fmt.Errorf("%w: token has no kid and %d keys are cached", interfaces.ErrKeyNotFound, len(keys))
 	}
-	for _, encoded := range keys {
-		return encoded, nil
+	for _, value := range keys {
+		return value, nil
 	}
-	return "", fmt.Errorf("%w: no keys are cached", interfaces.ErrKeyNotFound)
+	var zero T
+	return zero, fmt.Errorf("%w: no keys are cached", interfaces.ErrKeyNotFound)
 }
 
 // validateKey refuses a key this service must not trust, so the refusal happens
@@ -394,6 +494,12 @@ func validateKey(key JWK) error {
 	return nil
 }
 
+// parseRSAPublicKey decodes one encoded JWK, the form the cache holds a key in.
+//
+// It validates again on the way in rather than trusting the writer: the hash is
+// written by a refresh, but nothing guarantees that refresh was this version of
+// this service, and a key materialised without the bounds check is one the
+// verifier would be handed anyway.
 func parseRSAPublicKey(encoded string) (*rsa.PublicKey, error) {
 	var key JWK
 	if err := json.Unmarshal([]byte(encoded), &key); err != nil {
@@ -402,7 +508,17 @@ func parseRSAPublicKey(encoded string) (*rsa.PublicKey, error) {
 	if err := validateKey(key); err != nil {
 		return nil, fmt.Errorf("cached JWKS key %q is unusable: %w", key.Kid, err)
 	}
+	return parseJWK(key)
+}
 
+// parseJWK turns key material validateKey has accepted into the key the
+// verifier is handed.
+//
+// Split out of parseRSAPublicKey so a refresh decodes the JWK it already holds
+// instead of round-tripping through the JSON it has just produced for Redis:
+// both callers end up in the same two base64 decodes and the same two big.Int
+// allocations, and this is the one place that decides what those are.
+func parseJWK(key JWK) (*rsa.PublicKey, error) {
 	n, err := decodeBase64URL(key.N)
 	if err != nil {
 		return nil, fmt.Errorf("decode modulus: %w", err)

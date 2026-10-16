@@ -2,6 +2,7 @@ package testutil_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -351,5 +352,384 @@ func TestMarkFailedStampsTheTimeTheRowStopped(t *testing.T) {
 	}
 	if fake.Photo.FailureCode != "undecodable_image" {
 		t.Errorf("failure code = %q, want %q", fake.Photo.FailureCode, "undecodable_image")
+	}
+}
+
+// TestRecordKeepsOneRowPerJobKey covers the ledger's identity, which the fake
+// had wrong in the one direction that hides bugs.
+//
+// It held a single timestamp for the whole fake — one Seen/Latest/Unapplied
+// triple — while its own docstring claimed one timestamp per job key, so a
+// delivery for a *second* key was refused whenever the first key had been
+// applied. Postgres never refuses that: the guard hangs off the row the INSERT
+// conflicted with, and a key with no row has nothing to conflict with. The
+// first case is the sequence from the review — Record(job-a, 10:00),
+// MarkApplied(job-a), Record(job-b, 09:00) — which lands in the table and was
+// refused here.
+//
+// The same-key cases come with it, because fixing the per-key half must not
+// quietly drop the staleness guard the fake exists to hold: the fake restates
+// the repository's rule, and nothing else checks that restatement, since the
+// real guard runs in Postgres and these tests never reach a database.
+func TestRecordKeepsOneRowPerJobKey(t *testing.T) {
+	ten := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	nine, eleven := ten.Add(-time.Hour), ten.Add(time.Hour)
+
+	// record is one delivery, reported the way the repository reports it.
+	record := func(t *testing.T, ledger *testutil.FakeResults, jobKey string, processedAt time.Time) bool {
+		t.Helper()
+
+		landed, err := ledger.Record(context.Background(), jobKey, uuid.New(), processedAt)
+		if err != nil {
+			t.Fatalf("Record(%s): %v", jobKey, err)
+		}
+		return landed
+	}
+	// mustRecord is a delivery the case is not about, so a setup the ledger
+	// refused fails as itself rather than as the delivery under test.
+	mustRecord := func(t *testing.T, ledger *testutil.FakeResults, jobKey string, processedAt time.Time) {
+		t.Helper()
+
+		if !record(t, ledger, jobKey, processedAt) {
+			t.Fatalf("the setup delivery for %s was refused", jobKey)
+		}
+	}
+	markApplied := func(t *testing.T, ledger *testutil.FakeResults, jobKey string) {
+		t.Helper()
+
+		if err := ledger.MarkApplied(context.Background(), jobKey); err != nil {
+			t.Fatalf("MarkApplied(%s): %v", jobKey, err)
+		}
+	}
+
+	tests := []struct {
+		name string
+		// deliver drives the ledger to the delivery under test and reports
+		// whether that delivery landed, which is the assertion.
+		deliver func(t *testing.T, ledger *testutil.FakeResults) bool
+		want    bool
+	}{
+		{
+			// The review's sequence. job-b has no row, so its claim lands
+			// whatever job-a's row says — including that job-a's was applied
+			// a moment earlier.
+			name: "a second job key lands although the first was applied",
+			deliver: func(t *testing.T, ledger *testutil.FakeResults) bool {
+				t.Helper()
+
+				mustRecord(t, ledger, "job-a", ten)
+				markApplied(t, ledger, "job-a")
+
+				return record(t, ledger, "job-b", nine)
+			},
+			want: true,
+		},
+		{
+			name: "the same result delivered twice is refused",
+			deliver: func(t *testing.T, ledger *testutil.FakeResults) bool {
+				t.Helper()
+
+				mustRecord(t, ledger, "job-a", ten)
+				markApplied(t, ledger, "job-a")
+
+				return record(t, ledger, "job-a", ten)
+			},
+			want: false,
+		},
+		{
+			// The roll-back the guard exists to prevent: an older result must
+			// not move a photo past a state it has already reached.
+			name: "a replay older than the applied result is refused",
+			deliver: func(t *testing.T, ledger *testutil.FakeResults) bool {
+				t.Helper()
+
+				mustRecord(t, ledger, "job-a", ten)
+				markApplied(t, ledger, "job-a")
+
+				return record(t, ledger, "job-a", nine)
+			},
+			want: false,
+		},
+		{
+			// A reprocessed photo keeps its job key by design, so a plain "have
+			// I seen this key" check would refuse exactly the result that should
+			// be applied.
+			name: "a reprocess newer than the applied result lands",
+			deliver: func(t *testing.T, ledger *testutil.FakeResults) bool {
+				t.Helper()
+
+				mustRecord(t, ledger, "job-a", ten)
+				markApplied(t, ledger, "job-a")
+
+				return record(t, ledger, "job-a", eleven)
+			},
+			want: true,
+		},
+		{
+			// The claim is taken before the outcome is applied, so an attempt
+			// that died leaves one behind. Reading it as a duplicate would
+			// strand the photo for good.
+			name: "a redelivery of a claim that was never applied lands",
+			deliver: func(t *testing.T, ledger *testutil.FakeResults) bool {
+				t.Helper()
+
+				mustRecord(t, ledger, "job-a", ten)
+
+				return record(t, ledger, "job-a", ten)
+			},
+			want: true,
+		},
+		{
+			// The other half of that branch, and the reason it is not "admit
+			// anything while unapplied": an older result taking the unapplied
+			// claim would overwrite the newer one's work.
+			name: "an older result may not take a claim that was never applied",
+			deliver: func(t *testing.T, ledger *testutil.FakeResults) bool {
+				t.Helper()
+
+				mustRecord(t, ledger, "job-a", ten)
+
+				return record(t, ledger, "job-a", nine)
+			},
+			want: false,
+		},
+		{
+			// The marker belongs to a claim, not to the ledger: applying one
+			// key's outcome must leave every other key's claim retryable.
+			name: "marking one key applied leaves another key's claim unapplied",
+			deliver: func(t *testing.T, ledger *testutil.FakeResults) bool {
+				t.Helper()
+
+				mustRecord(t, ledger, "job-a", ten)
+				mustRecord(t, ledger, "job-b", ten)
+				markApplied(t, ledger, "job-a")
+
+				return record(t, ledger, "job-b", ten)
+			},
+			want: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ledger := &testutil.FakeResults{}
+
+			if got := test.deliver(t, ledger); got != test.want {
+				t.Errorf("Record = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// TestPhotoLookupsAnswerOnlyTheKeyTheyWereAsked covers the reads that used to
+// discard what they were handed and answer the row the fake held.
+//
+// ApplyResult correlates a result with a photo by job key, and the confirmation
+// path reads a photo back by id. Both lookups answered the held row whatever
+// they were asked for, so a result naming the key of a photo this service does
+// not have was applied to the one it does — the identifiers still matched the
+// row the fake handed over — and the real `WHERE job_key = ?` answers
+// interfaces.ErrPhotoNotFound there, which the service turns into
+// unknown_job_key. A service that looked a result or a photo up under the wrong
+// key passed every unit test.
+func TestPhotoLookupsAnswerOnlyTheKeyTheyWereAsked(t *testing.T) {
+	heldID, otherID := uuid.New(), uuid.New()
+	held := models.Photo{ID: heldID, JobKey: "job-held", Status: models.PhotoStatusQueued}
+	other := models.Photo{ID: otherID, JobKey: "job-other", Status: models.PhotoStatusQueued}
+
+	// Two ways of holding rows, both of which have to answer the same way: the
+	// single row a test writes for the one-photo fixtures, and the rows a test
+	// writes when the lookup being tested is which of them answers.
+	single := func() *testutil.FakePhotos { return &testutil.FakePhotos{Photo: &held} }
+	both := func() *testutil.FakePhotos {
+		return &testutil.FakePhotos{Photo: &held, Photos: map[uuid.UUID]models.Photo{otherID: other}}
+	}
+
+	t.Run("a job key the fake holds is answered", func(t *testing.T) {
+		photo, err := single().FindByJobKey(context.Background(), held.JobKey)
+		if err != nil {
+			t.Fatalf("FindByJobKey(%q): %v", held.JobKey, err)
+		}
+		if photo.ID != heldID {
+			t.Errorf("photo = %s, want the row whose key it is, %s", photo.ID, heldID)
+		}
+	})
+
+	t.Run("a job key nothing holds is not found", func(t *testing.T) {
+		photo, err := single().FindByJobKey(context.Background(), other.JobKey)
+
+		if !errors.Is(err, interfaces.ErrPhotoNotFound) {
+			t.Errorf("error = %v, want %v — a key with no row is not-found, not the row that happens to be held", err, interfaces.ErrPhotoNotFound)
+		}
+		if photo != nil {
+			t.Errorf("photo = %+v, want nil alongside the not-found", photo)
+		}
+	})
+
+	t.Run("the key is what selects the row, not the order they are held in", func(t *testing.T) {
+		photo, err := both().FindByJobKey(context.Background(), other.JobKey)
+		if err != nil {
+			t.Fatalf("FindByJobKey(%q): %v", other.JobKey, err)
+		}
+		if photo.ID != otherID {
+			t.Errorf("photo = %s, want %s, the row that key names", photo.ID, otherID)
+		}
+	})
+
+	t.Run("an id the fake holds is answered", func(t *testing.T) {
+		photo, err := single().FindByID(context.Background(), heldID)
+		if err != nil {
+			t.Fatalf("FindByID(%s): %v", heldID, err)
+		}
+		if photo.ID != heldID {
+			t.Errorf("photo = %s, want %s", photo.ID, heldID)
+		}
+	})
+
+	t.Run("an id nothing holds is not found", func(t *testing.T) {
+		photo, err := single().FindByID(context.Background(), otherID)
+
+		if !errors.Is(err, interfaces.ErrPhotoNotFound) {
+			t.Errorf("error = %v, want %v — a deleted row and one that never existed read the same way", err, interfaces.ErrPhotoNotFound)
+		}
+		if photo != nil {
+			t.Errorf("photo = %+v, want nil alongside the not-found", photo)
+		}
+	})
+
+	t.Run("the id is what selects the row, not the order they are held in", func(t *testing.T) {
+		photo, err := both().FindByID(context.Background(), otherID)
+		if err != nil {
+			t.Fatalf("FindByID(%s): %v", otherID, err)
+		}
+		if photo.ID != otherID {
+			t.Errorf("photo = %s, want %s, the row that id names", photo.ID, otherID)
+		}
+	})
+}
+
+// TestEventLookupsAnswerOnlyTheKeyTheyWereAsked is the same defect seen from the
+// event side, where a wrong id is a status code rather than a wrong photo.
+//
+// GET /v1/<some other uuid> resolved to the one event the fake held and answered
+// 200, where `Where("events.id = ?")` answers interfaces.ErrEventNotFound and the
+// route answers 404. The existence probe beside it agrees with the read, which
+// is what its own docstring claims: both resolve a row by id, so a fake that
+// held one event answered for every id and a test could not tell the two apart.
+func TestEventLookupsAnswerOnlyTheKeyTheyWereAsked(t *testing.T) {
+	heldID, otherID := uuid.New(), uuid.New()
+	held := models.Event{ID: heldID, Name: "Convocation"}
+	other := models.Event{ID: otherID, Name: "Farewell"}
+
+	single := func() *testutil.FakeEvents { return &testutil.FakeEvents{Event: &held} }
+	both := func() *testutil.FakeEvents {
+		return &testutil.FakeEvents{Event: &held, Events: map[uuid.UUID]models.Event{otherID: other}}
+	}
+
+	t.Run("an id the fake holds is answered", func(t *testing.T) {
+		event, err := single().FindByID(context.Background(), heldID, nil)
+		if err != nil {
+			t.Fatalf("FindByID(%s): %v", heldID, err)
+		}
+		if event.ID != heldID {
+			t.Errorf("event = %s, want %s", event.ID, heldID)
+		}
+	})
+
+	t.Run("an id nothing holds is not found", func(t *testing.T) {
+		event, err := single().FindByID(context.Background(), otherID, nil)
+
+		if !errors.Is(err, interfaces.ErrEventNotFound) {
+			t.Errorf("error = %v, want %v — a deleted event and one that never existed read the same way", err, interfaces.ErrEventNotFound)
+		}
+		if event != nil {
+			t.Errorf("event = %+v, want nil alongside the not-found", event)
+		}
+	})
+
+	t.Run("the id is what selects the row, not the order they are held in", func(t *testing.T) {
+		event, err := both().FindByID(context.Background(), otherID, nil)
+		if err != nil {
+			t.Fatalf("FindByID(%s): %v", otherID, err)
+		}
+		if event.ID != otherID {
+			t.Errorf("event = %s, want %s, the row that id names", event.ID, otherID)
+		}
+	})
+
+	t.Run("the existence probe answers for the same rows the read does", func(t *testing.T) {
+		exists, err := both().Exists(context.Background(), otherID)
+		if err != nil {
+			t.Fatalf("Exists(%s): %v", otherID, err)
+		}
+		if !exists {
+			t.Errorf("Exists(%s) = false, but the read resolves that row", otherID)
+		}
+
+		exists, err = single().Exists(context.Background(), otherID)
+		if err != nil {
+			t.Fatalf("Exists(%s): %v", otherID, err)
+		}
+		if exists {
+			t.Errorf("Exists(%s) = true, and the read answers not-found for it", otherID)
+		}
+	})
+}
+
+// TestListingsAnswerAnEmptyPageRatherThanNil covers the one difference between
+// an empty page and no page, which stays invisible until it is serialised.
+//
+// Every real List allocates its slice before it queries, so a listing that
+// matched nothing comes back as an empty slice. The fakes returned the field
+// they were configured with instead, which is nil when a test configured
+// nothing — and the handler hands those rows to a response field tagged
+// `json:"events"`, where a nil slice marshals to null. A page that encodes as
+// null is a body the service never sends, and its client's `data.events.map`
+// throws where it would have iterated nothing.
+func TestListingsAnswerAnEmptyPageRatherThanNil(t *testing.T) {
+	tests := []struct {
+		name string
+		// list is the call under test over a fake nothing was configured on,
+		// which is the state a route only reading the page starts from.
+		list func() (any, error)
+	}{
+		{
+			name: "an event listing",
+			list: func() (any, error) {
+				return (&testutil.FakeEvents{}).List(context.Background(), 50, 0, nil)
+			},
+		},
+		{
+			name: "a photo listing",
+			list: func() (any, error) {
+				return (&testutil.FakePhotos{}).ListByEvent(context.Background(), uuid.New(), nil, 50, 0)
+			},
+		},
+		{
+			name: "a progress poll",
+			list: func() (any, error) {
+				return (&testutil.FakePhotos{}).ListChangedSince(context.Background(), uuid.New(), time.Now(), uuid.Nil, 50)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rows, err := test.list()
+			if err != nil {
+				t.Fatalf("list: %v", err)
+			}
+
+			// Asserted through the encoding rather than as a nil check, because
+			// the encoding is the consequence: [] and null are the same length
+			// in Go and two different bodies on the wire.
+			body, err := json.Marshal(rows)
+			if err != nil {
+				t.Fatalf("marshal the page: %v", err)
+			}
+			if string(body) != "[]" {
+				t.Errorf("an empty page encodes as %s, want []", body)
+			}
+		})
 	}
 }
