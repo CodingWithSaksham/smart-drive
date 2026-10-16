@@ -4,9 +4,10 @@ Where this service stands against the tracker issues (#28–#48 for Events, #10�
 and what is deliberately left to other work.
 
 The contract this service is built against is
-**`services/face-recognition/docs/contracts.md`** — two SQS queues, all fields required, unknown
-fields refused, `schema_version` `"1.0"`. That document states its own producer and consumer "are not
-implemented yet"; this service is the peer it was written for.
+**`services/face-recognition/docs/contracts.md`** — two SQS queues carrying four messages, all fields
+required, unknown fields refused, `message_type` naming which of the four a body is, `schema_version`
+`"1.0"`. Both ends of it are implemented now: this service consumes the results queue, and the peer it
+was written for produces the results.
 
 ## Status
 
@@ -15,14 +16,14 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
 
 | # | Title | Status | Where it stands |
 |---|---|---|---|
-| 28 | Define processing and result contracts | **done** | `internal/contract` — both messages, strict validation, and the peer's own 17 fixtures asserted |
+| 28 | Define processing and result contracts | **done** | `internal/contract` — job, result and presence decoded, the four-name vocabulary enforced, and the peer's own 21 fixtures asserted |
 | 29 | Publish photo-processing jobs to SQS | **done** | published on confirmation, after the object exists and the row is committed; a failed publish leaves the photo `uploaded` for the reconciler |
-| 30 | Consume face-matching results from SQS | **done** | `internal/queue` long-polls the results queue; `ApplyResult` correlates, cross-checks and persists |
+| 30 | Consume face-matching results from SQS | **done** | `internal/queue` long-polls the results queue and hands on whichever of its two types a body declared; `ApplyResult` correlates, cross-checks and persists, and `ApplyPresence` adds the scan's match without claiming the ledger or moving the photo |
 | 31 | Store event photos in private B2 | **done** | `internal/storage`; private objects, presigned direct upload, nothing proxied through the API |
 | 32 | Reliable photo-ingestion state transitions | **done** | `models.PhotoStatus` + `CanTransitionTo`; every move also guarded in the `UPDATE`, so a concurrent writer cannot drive an illegal one |
 | 33 | Make photo-job publication idempotent | **done** | `job_key = evt:<event_id>/photo:<photo_id>`, stable across retries; the peer acknowledges a key it has already recorded |
 | 34 | Track processing status per photo | **done** | status, transition rules, timestamps, and the status on every photo a listing returns |
-| 35 | Associate multiple face matches with a photo | **done** | unique `(photo_id, user_id)`, zero-or-many rows per photo, replace-on-reprocess |
+| 35 | Associate multiple face matches with a photo | **done** | unique `(photo_id, user_id)`, zero-or-many rows per photo, and `source`, which scopes replace-on-reprocess to the rows a result wrote |
 | 36 | Validate event and photo ownership before accepting results | **partial** | HTTP write authorization is implemented; result correlation will resolve photos through Events-owned rows only |
 | 37 | Handle duplicate and out-of-order results | **done** | the ledger advances only for a newer `processed_at`, so a duplicate is a no-op and a replay cannot roll a photo back |
 | 38 | Configure SQS retry, visibility and dead-letter behaviour | **done** | `SQS_*` settings; the redrive maximum is read from the queue itself, and the LocalStack init script creates the dead-letter queues |

@@ -4,9 +4,50 @@ Owns events, the photos uploaded to them, and the face matches found in those ph
 of the photo pipeline; a separate face-recognition service does the detection, embedding and matching.
 
 **The boundary.** This service owns event and photo metadata, object references and match results. The
-CV service owns embeddings and inference. Neither reads the other's database. They exchange two SQS
-messages, specified in `services/face-recognition/docs/contracts.md`, and this document does not
-restate that contract — read it there.
+CV service owns embeddings and inference. Neither reads the other's database. Between them, two SQS
+queues carry **four** messages — a `job` and a `scan_request` on the job queue, a `result` and a
+`presence` on the results queue — specified in `services/face-recognition/docs/contracts.md`, and
+this document does not restate that contract: the four names, which queue each rides and every
+field's rules all live there. Every body declares which of the four it is in a required
+`message_type`, so it is read as the type it declares rather than as whichever shape it resembles.
+The `scan_request` is the one that never reaches this service: it is the message the peer's API
+enqueues for the peer's own worker.
+
+A match can arrive from two directions now. A **result** reports a photo the forward pipeline has just
+processed; a **presence** reports a user the peer's retroactive scan found in a photo that was
+processed before they registered. The second is applied differently, and that difference is the
+design.
+
+## A retroactive match
+
+A user who registers *after* an event still sees that event's photographs. The peer scans the faces
+stored from completed jobs and publishes a `presence` naming the user it found, the photograph they
+were found in and the distance between the two; this service adds that match to the photo the message
+names.
+
+**It moves no status.** The write adds one row and stops there: no transition, no completion. A photo
+the forward path failed stays failed, and one still in flight simply gains a row.
+
+**It never enters the ledger.** `processed_results` is keyed on `job_key` and a presence answers no
+job, so there is no key under which it could honestly be claimed — and an invented one is worse
+than none, because that row is what the ledger's staleness guard then argues with. The delivery that
+pays for it is a real result's: a result whose key a presence had claimed reads as a stale duplicate
+and is acknowledged without being applied, so the photo's actual outcome would disappear with no
+error anywhere.
+
+**It is additive.** The write is an upsert on `(photo_id, user_id)`, the identity of a match, so an
+at-least-once delivery applies the same presence twice and corrects the distance rather than adding a
+second row for the pair; no other row of the photo is touched. The forward path cannot undo it either,
+because `photo_faces.source` records which path wrote a row and `ReplaceMatches` deletes only the rows
+whose source is `'result'`. A result produced before the registration cannot name that user at all, so
+a delete over every row of the photo would silently remove a match that result never had the
+information to report — and the scan has already run, so nothing would put it back.
+
+**A presence can never be withdrawn.** Nothing revises or removes a `source = 'presence'` row — not a
+reprocess, not a later result, not a rerun of the scan. The only thing that takes such a row away is
+deleting the photo it belongs to, which takes everything that photo held with it. That is the price of
+a row the forward path cannot erase, and a deployment should know it before the scan is turned on: a
+false accept is permanent until someone deletes it by hand.
 
 ## How a photo gets processed
 
