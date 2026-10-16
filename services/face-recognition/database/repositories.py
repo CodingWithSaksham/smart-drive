@@ -23,6 +23,15 @@ wholesale — deleted and re-inserted in one transaction with one commit — bec
 a redelivered job re-detects the same photograph rather than recognising its
 faces, and because a failed insert has to leave the rows the photograph had.
 
+``nearest_event_faces`` reads those rows back: the ``k`` faces nearest a newly
+registered user's embedding, each with the event and photograph it was found in,
+nearest first. It narrows by the identity triple and by nothing else — the
+tolerance is the caller's, applied in Python, and the caller wants every event at
+once — and its ``k`` is the caller's window on the ordering rather than a cap on
+the answer. An empty result is a legitimate one, meaning a user in no stored
+photograph: that is why this reader returns an empty list where ``nearest_users``
+raises, and the difference is deliberate.
+
 The rest of the module is the queue consumer's ledger, over ``processed_jobs``:
 ``claim_job`` takes a job key or reports that someone else holds it,
 ``existing_job`` reads the row one already has — its state and the two
@@ -231,6 +240,65 @@ async def nearest_users(
         )
 
     return [(row.user_id, row.distance) for row in rows if row.distance <= max_distance]
+
+
+async def nearest_event_faces(
+    session: AsyncSession,
+    embedding: Sequence[float] | NDArray[np.floating],
+    *,
+    model_name: str,
+    model_version: str,
+    preprocessing_version: str,
+    k: int,
+) -> list[tuple[str, str, float]]:
+    """The stored faces nearest to ``embedding``, as ``(event_id, photo_id, distance)``.
+
+    The probe the retroactive scan is built on: one top-``k`` query over the faces
+    ``replace_event_faces`` stored, nearest first, so a user who registers after an
+    event is matched against photographs the pipeline has already processed and
+    forgotten. ``distance`` is cosine distance in ``[0, 2]``, computed by
+    PostgreSQL, and only rows from the given ``model_name``, ``model_version`` and
+    ``preprocessing_version`` are ranked — a vector is only comparable with one
+    from the same pipeline, so another triple's rows are not candidates.
+
+    **``k`` is the caller's and it grows.** It is a window on the ordering rather
+    than a result cap, and that is the one rule that matters here: rows arrive
+    sorted by distance, so what a fixed cap would cut correlates with event,
+    lighting and camera, and a user could lose every photograph of one event while
+    the result still read as a complete success — systematic truncation, not
+    merely a smaller answer. A caller that grows ``k`` until the table is
+    exhausted or everything inside its tolerance is in hand degrades to
+    approximation instead, which is the failure a product can accept. The
+    ``ORDER BY`` carries the query's other half for the same reason it carries
+    this one: pgvector's HNSW index serves top-``k`` queries only, so it is the
+    ordering that keeps the statement index-eligible.
+
+    Nothing here is filtered by distance: the tolerance belongs to the caller,
+    who compares it in Python against the distances returned — a range predicate
+    (``embedding <=> :query <= tolerance``) plans as a Seq Scan, and no setting
+    changes that (``docs/retroactive-matching.md`` §2). Nor is anything filtered
+    by ``event_id``: the caller wants every event at once and groups the result
+    downstream, so asking for one album at a time would buy nothing and lose the
+    faces of the events the user had forgotten (§3).
+
+    An empty answer is a legitimate result — a registered user who appears in no
+    photograph — so, unlike :func:`nearest_users`, a populated table with no
+    comparable row is not :class:`IncompatibleVectorError`. This is a read, and
+    commits nothing.
+    """
+    distance = EventFace.embedding.cosine_distance(embedding)
+    statement = (
+        select(EventFace.event_id, EventFace.photo_id, distance.label("distance"))
+        .where(
+            EventFace.model_name == model_name,
+            EventFace.model_version == model_version,
+            EventFace.preprocessing_version == preprocessing_version,
+        )
+        .order_by(distance)
+        .limit(k)
+    )
+    rows = (await session.execute(statement)).all()
+    return [(row.event_id, row.photo_id, row.distance) for row in rows]
 
 
 async def claim_job(

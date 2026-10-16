@@ -39,6 +39,7 @@ from config import config
 from database.models import EventFace, UserFaceEmbedding
 from database.repositories import (
     IncompatibleVectorError,
+    nearest_event_faces,
     nearest_users,
     replace_event_faces,
     upsert_embedding,
@@ -133,6 +134,18 @@ async def matches(session: AsyncSession, *, k: int = 10, max_distance: float = 2
         preprocessing_version=PREPROCESSING_VERSION,
         k=k,
         max_distance=max_distance,
+    )
+
+
+async def scan(session: AsyncSession, *, k: int = 10) -> list[tuple[str, str, float]]:
+    """One probe of the scan, for the identity the tests store faces under."""
+    return await nearest_event_faces(
+        session,
+        QUERY,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+        preprocessing_version=PREPROCESSING_VERSION,
+        k=k,
     )
 
 
@@ -654,6 +667,99 @@ async def test_rows_all_beyond_max_distance_return_no_matches(session: AsyncSess
     await register(session, uuid4(), OPPOSITE)
 
     assert await matches(session, max_distance=0.5) == []
+
+
+# ── nearest_event_faces ───────────────────────────────────────────────────────
+
+
+async def test_nearest_event_faces_orders_by_ascending_cosine_distance(
+    session: AsyncSession,
+) -> None:
+    """Four faces in four events, inserted farthest-first so the order is the distance's.
+
+    The distances are the exact fractions the module's constants were chosen for
+    — ``1 - 1``, ``1 - 4/5``, ``1 - 3/5`` and ``1 - (-3/5)`` — worked out by hand
+    rather than read back out of the query the probe runs. Each face carries the
+    event and the photograph it was found in, and the four are in four different
+    events, so what comes back is one answer spanning events rather than one
+    event's answer.
+    """
+    at = {
+        "opposite": (str(uuid4()), str(uuid4())),
+        "three_fifths": (str(uuid4()), str(uuid4())),
+        "four_fifths": (str(uuid4()), str(uuid4())),
+        "identical": (str(uuid4()), str(uuid4())),
+    }
+    for name, embedding in (
+        ("opposite", OPPOSITE),
+        ("three_fifths", THREE_FIFTHS),
+        ("four_fifths", FOUR_FIFTHS),
+        ("identical", IDENTICAL),
+    ):
+        event_id, photo_id = at[name]
+        await store_faces(session, photo_id, [embedding], event_id=event_id)
+
+    found = await scan(session)
+
+    assert found == [
+        (*at["identical"], pytest.approx(0.0)),
+        (*at["four_fifths"], pytest.approx(0.2)),
+        (*at["three_fifths"], pytest.approx(0.4)),
+        (*at["opposite"], pytest.approx(1.6)),
+    ]
+
+
+async def test_rows_of_another_identity_triple_are_not_candidates(session: AsyncSession) -> None:
+    """A face from another pipeline is never ranked, and an empty answer is not an error.
+
+    A model change replaces the encoder and a preprocessing change moves the
+    vectors, so a row stored under any other triple — here one under another
+    ``model_name``, one under another ``model_version`` and one under another
+    ``preprocessing_version`` — is not comparable with the query and is not a
+    candidate. Each impostor is the vector *closest* to the query, at distance
+    zero, so a filter missing any one of the three conjuncts would return it
+    rather than merely leave it out.
+
+    The table is populated and the answer is empty, which is the one thing this
+    probe does differently from ``nearest_users``: that function raises
+    ``IncompatibleVectorError`` for this shape, because for it a populated table
+    with no comparable row means the stored vectors are unusable. A user who
+    appears in no stored photograph is not an error, so the scan has to be able
+    to say so with an empty list.
+    """
+    await store_faces(session, str(uuid4()), [IDENTICAL], model_name="some_other_model")
+    await store_faces(session, str(uuid4()), [IDENTICAL], model_version="2.0")
+    await store_faces(session, str(uuid4()), [IDENTICAL], preprocessing_version="2.0")
+
+    assert await scan(session) == []
+
+
+async def test_k_bounds_the_number_of_faces(session: AsyncSession) -> None:
+    """``k`` cuts the answer at the far end, so what is left out is the farthest rows.
+
+    The cap is a window over the ordering rather than an arbitrary subset, which
+    is what makes a small ``k`` a smaller answer instead of a different one: with
+    ``k=2`` the two nearest faces come back and the two farther ones are the ones
+    left out. The four are stored farthest-first, so the pair that comes back is
+    not the pair that was written first.
+    """
+    nearest, second, third, farthest = (str(uuid4()) for _ in range(4))
+    for photo_id, embedding in (
+        (farthest, OPPOSITE),
+        (third, THREE_FIFTHS),
+        (second, FOUR_FIFTHS),
+        (nearest, IDENTICAL),
+    ):
+        await store_faces(session, photo_id, [embedding])
+
+    found = await scan(session, k=2)
+
+    assert [photo_id for _, photo_id, _ in found] == [nearest, second]
+
+
+async def test_an_empty_table_returns_no_faces(session: AsyncSession) -> None:
+    """Nothing has been stored yet — a valid empty answer, never an error."""
+    assert await scan(session) == []
 
 
 # ── the engine's ceilings ─────────────────────────────────────────────────────
