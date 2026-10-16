@@ -28,8 +28,10 @@ ledger, which is keyed by exactly that string: the branch in
 ``processed_jobs``, and :meth:`JobConsumer._scan` is the whole of what happens to
 one. The scan itself is ``indexer/retroactive.py``'s and the message it publishes
 is ``indexer/presence.py``'s; what this module adds is the discipline it already
-applies to a job's result — one presence per photograph the scan found, and the
-acknowledgement only after the last of them is on the queue. A request whose user
+applies to a job's result — one presence per photograph the scan found, published
+ten to a queue call (:class:`SqsPresencePublisher`, because the number of them is
+what the stored table decides), and the acknowledgement only after the last of
+them is on the queue. A request whose user
 is gone, or whose stored vector belongs to another pipeline, is acknowledged
 without a scan, because no redelivery can change either of those. A publish that
 fails is a redelivery of the whole scan, which is safe: a presence is upserted
@@ -325,7 +327,7 @@ def classify_failure(exc: BaseException) -> Failure:
         return Failure("inference_error", permanent=False)
     if isinstance(exc, TimeoutError):
         return Failure("job_timeout", permanent=False)
-    if isinstance(exc, (ResultTooLargeError, StorageError, PipelineError)):
+    if isinstance(exc, (BatchPublishError, ResultTooLargeError, StorageError, PipelineError)):
         return Failure(exc.code, permanent=exc.permanent)
     if isinstance(exc, SQLAlchemyError):
         return Failure("database_error", permanent=False)
@@ -393,6 +395,93 @@ class SqsResultPublisher:
         response = await self._client.send_message(QueueUrl=self._queue_url, MessageBody=body)
         message_id = response.get("MessageId")
         self.message_id = message_id if isinstance(message_id, str) else None
+
+
+# The most messages one ``SendMessageBatch`` call may carry. SQS refuses a
+# larger batch rather than trimming it, so this is the platform's number and not
+# a tuning knob: a scan publishes as many calls as the number needs.
+_MAX_BATCH_MESSAGES: Final = 10
+
+
+class BatchPublishError(Exception):
+    """The queue took part of a batch, so the batch did not land whole.
+
+    ``SendMessageBatch`` answers with a per-entry ``Failed`` list rather than
+    refusing the call, so a batch can come back half-applied and only a caller
+    that reads the list can tell. For a scan's presences that has to read as a
+    failure: the request is acknowledged once every presence is on the queue,
+    and an entry the queue would not take is a photograph the waiting user is
+    never told about — whatever the other nine entries did.
+
+    ``code`` and ``permanent`` follow the shape of the other taxonomies on this
+    path, and the code is the results queue's own: the channel that failed is the
+    one an operator alarms on, and nothing about the request is wrong, so the
+    redelivery that re-runs the scan and publishes again is the whole answer.
+    Republishing is safe — a presence is upserted onto its own row downstream, so
+    a second delivery corrects a distance rather than adding a match.
+    """
+
+    code: ClassVar[str] = RESULTS_QUEUE_ERROR
+    permanent: ClassVar[bool] = False
+
+
+class SqsPresencePublisher:
+    """A scan's presences, published ten to a call instead of a round trip each.
+
+    A scan is the one path here whose length is not one message: it publishes a
+    presence per photograph the user was found in, and nothing bounds how many
+    that is. Awaiting a ``send_message`` per presence made that length a serial
+    round trip each — measured at roughly 30 ms against a queue, so a few
+    thousand photographs ran past ``job_timeout_seconds``, and the delivery SQS
+    made after the visibility window re-ran the scan and started again from the
+    first photograph, until redrive carried the request to the dead-letter queue
+    with the user's answer never sent. ``SendMessageBatch`` carries ten of them
+    per call, in the order the scan returned them.
+
+    It is a ``Publisher`` like any other — ``indexer/presence.py`` hands it one
+    body and learns nothing about batching — and the one thing its caller has to
+    know is that a body may still be held when that call returns:
+    :meth:`flush` is what puts the tail on the queue, and the scan calls it
+    before it acknowledges the request.
+
+    **Nothing is deleted until every publish has succeeded**, which stays true
+    across batches: a refusal raises out of the call that was being made, so the
+    batches after it are never attempted and the request is left for redelivery.
+    The scan then runs again from the start, and the presences already published
+    are upserted onto their own rows downstream rather than duplicated.
+    """
+
+    def __init__(self, *, client: Any, queue_url: str) -> None:
+        self._client = client
+        self._queue_url = queue_url
+        self._held: list[str] = []
+
+    async def __call__(self, body: str) -> None:
+        """Hold ``body`` for the next batch, sending one once the batch is full."""
+        self._held.append(body)
+        if len(self._held) >= _MAX_BATCH_MESSAGES:
+            await self.flush()
+
+    async def flush(self) -> None:
+        """Send everything held, or raise — the caller's message stays unacknowledged.
+
+        The batch is taken out of the buffer before the call, so a refusal cannot
+        re-send it from a second flush. Nothing reads the buffer after a raise
+        either: the failure leaves the scan for redelivery, which starts from an
+        empty publisher rather than from whatever was held here.
+        """
+        if not self._held:
+            return
+        batch, self._held = self._held, []
+        response = await self._client.send_message_batch(
+            QueueUrl=self._queue_url,
+            Entries=[{"Id": str(index), "MessageBody": body} for index, body in enumerate(batch)],
+        )
+        failed = response.get("Failed")
+        if failed:
+            raise BatchPublishError(
+                f"the queue refused {len(failed)} of the {len(batch)} messages in a batch"
+            )
 
 
 @dataclass
@@ -663,10 +752,13 @@ class JobConsumer:
         the stored event faces are scanned
         (:func:`~indexer.retroactive.scan_faces`), one presence is published per
         photograph the scan found (``indexer/presence.py``), and the message is
-        deleted only after the last of them reached the queue. A publish failure
-        is therefore a redelivery rather than a silence: the message comes back,
-        the whole scan runs again, and each presence is upserted onto its own row
-        downstream — correcting a distance rather than adding a match.
+        deleted only after the last of them reached the queue. The presences go
+        out in batches (:class:`SqsPresencePublisher`) and the flush below is
+        what publishes the tail, so what a failure can leave behind is a partial
+        batch rather than a partial message. A publish failure is therefore a
+        redelivery rather than a silence: the message comes back, the whole scan
+        runs again, and each presence is upserted onto its own row downstream —
+        correcting a distance rather than adding a match.
 
         Two outcomes are answers rather than errors, and both are acknowledged
         for the same reason: no redelivery can change either of them.
@@ -724,10 +816,13 @@ class JobConsumer:
             return
 
         found = await scan_faces(session, user.embedding, settings=self._settings)
-        # One publisher for the scan rather than one per presence: the object
-        # exists to keep the ``MessageId`` a *result* was sent with, and nothing
-        # records one for a presence.
-        publisher = self._new_publisher()
+        # One batching publisher for the scan rather than the per-job result
+        # publisher: this is the path whose number of messages the data decides,
+        # so it goes out ten to a call. The flush is what publishes the tail —
+        # the photographs that did not fill a batch — and it happens before the
+        # delete below, which is this path's half of the rule the job path
+        # states: the acknowledgement comes after the last publish, never before.
+        publisher = SqsPresencePublisher(client=self._client, queue_url=self._results_queue_url)
         for event_id, photo_id, distance in found:
             await publish_presence(
                 publisher=publisher,
@@ -736,6 +831,7 @@ class JobConsumer:
                 user_id=request.user_id,
                 distance=distance,
             )
+        await publisher.flush()
         logger.info(
             "A scan finished (user_id=%s, photographs=%d): one presence published for each",
             request.user_id,

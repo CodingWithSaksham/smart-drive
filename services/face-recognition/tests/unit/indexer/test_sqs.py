@@ -221,21 +221,32 @@ def _gap_before_the_claim(monkeypatch: pytest.MonkeyPatch, clock: _Clock, second
 class FakeSqsClient:
     """The SQS seam: scripted receipts and a log of every call it was given.
 
-    ``calls`` is the ordered log — ``receive``, ``send``, ``delete``,
-    ``attributes`` — because the consumer's central rule is about the *order* of
-    two of them. ``sent`` keeps the bodies, and the message id it answers with is
-    derived from the body, so a test can tell which result a row recorded.
+    ``calls`` is the ordered log — ``receive``, ``send``, ``send_batch``,
+    ``delete``, ``attributes`` — because the consumer's central rule is about the
+    *order* of two of them. ``sent`` keeps the bodies, whether they went one at a
+    time or in a batch, and the message id it answers with is derived from the
+    body, so a test can tell which result a row recorded. ``sent_batches`` keeps
+    the batch as it was handed over, which is the only place a test can see how
+    many messages one call carried.
+
+    ``refused_batch`` is the queue's per-entry refusal: the N-th batch call comes
+    back with a ``Failed`` list naming its last entry instead of a delivered one.
+    That is the shape worth being able to reach, because ``SendMessageBatch``
+    reports it rather than refusing the call, and a test has to be able to show
+    what the consumer does with a batch that landed in part.
     """
 
     def __init__(self) -> None:
         self.received: list[dict[str, Any]] = []
         self.batches: list[list[dict[str, Any]]] = []
         self.sent: list[tuple[str, str]] = []
+        self.sent_batches: list[list[str]] = []
         self.deleted: list[str] = []
         self.calls: list[str] = []
         self.attributes_asked = 0
         self.redrive_policy: str | None = None
         self.send_failure: BaseException | None = None
+        self.refused_batch: int | None = None
         self._next_message_id = 0
 
     def script(self, *batches: list[dict[str, Any]]) -> None:
@@ -257,11 +268,30 @@ class FakeSqsClient:
         self.calls.append("send")
         if self.send_failure is not None:
             raise self.send_failure
+        self._delivered(str(kwargs["MessageBody"]))
+        return {"MessageId": self.sent[-1][0]}
+
+    async def send_message_batch(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("send_batch")
+        entries = list(kwargs["Entries"])
+        self.sent_batches.append([str(entry["MessageBody"]) for entry in entries])
+        if self.refused_batch == len(self.sent_batches):
+            # Everything but the last entry was taken, which is what a partial
+            # batch looks like from the caller's side: a successful call whose
+            # ``Failed`` list names what did not land.
+            landed, refused = entries[:-1], entries[-1]
+            for entry in landed:
+                self._delivered(str(entry["MessageBody"]))
+            return {"Failed": [{"Id": str(refused["Id"]), "Code": "InternalError"}]}
+        for entry in entries:
+            self._delivered(str(entry["MessageBody"]))
+        return {}
+
+    def _delivered(self, body: str) -> None:
+        """One body that reached the queue: kept, with the id a send would answer with."""
         self._next_message_id += 1
-        body = str(kwargs["MessageBody"])
         message_id = f"msg-{json.loads(body)['photo_id']}-{self._next_message_id}"
         self.sent.append((message_id, body))
-        return {"MessageId": message_id}
 
     async def delete_message(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append("delete")
@@ -2235,10 +2265,11 @@ async def test_a_scan_publishes_one_presence_per_photograph_it_found(
 
     The scan has already collapsed a photograph's faces to one entry at its best
     distance (``indexer/retroactive.py``), so a row here *is* a photograph: the
-    worker neither deduplicates nor batches, and a second rule over evidence it
-    cannot see would hide the day that stage's rule changed. What the order of
-    operations pins is the job path's own guarantee — the acknowledgement is the
-    last thing that happens, so a presence that never left is never lost.
+    worker neither collapses nor deduplicates the rows it is handed, and a second
+    rule over evidence it cannot see would hide the day that stage's rule
+    changed. What the order of operations pins is the job path's own guarantee —
+    the acknowledgement is the last thing that happens, so a presence that never
+    left is never lost.
     """
     users.seed(_SCAN_USER)
     scanner.found = [
@@ -2253,11 +2284,88 @@ async def test_a_scan_publishes_one_presence_per_photograph_it_found(
     published = _presences(client)
     assert [(p.event_id, p.photo_id, p.distance) for p in published] == scanner.found
     assert {p.user_id for p in published} == {_SCAN_USER}
-    sends = [index for index, call in enumerate(client.calls) if call == "send"]
-    assert len(sends) == len(scanner.found), f"one publish per row, not {client.calls}"
-    assert client.calls.index("delete") > max(sends), (
+    assert [len(batch) for batch in client.sent_batches] == [3], (
+        f"three presences ride one call, not {client.calls}"
+    )
+    publishes = [index for index, call in enumerate(client.calls) if call == "send_batch"]
+    assert client.calls.index("delete") > max(publishes), (
         f"the delete did not follow the last publish: {client.calls}"
     )
+
+
+async def test_a_scan_publishes_more_presences_than_one_batch_holds_in_two_calls(
+    consumer: JobConsumer, client: FakeSqsClient, users: StubUsers, scanner: StubScanner
+) -> None:
+    """Eleven photographs are two queue calls, not eleven.
+
+    A scan's length is the number of photographs the user was found in, and
+    nothing bounds it: the whole table of stored faces is what it searches. One
+    ``send_message`` per photograph made that length a serial round trip each —
+    five thousand photographs is minutes of them — so the scan ran past the
+    bound on its own job, was cancelled mid-loop, and the redelivery after the
+    visibility window re-ran it from the first photograph to fail the same way.
+    The count of calls is what pins the fix; the split is what pins the maximum
+    SQS takes in one, since a batch of eleven would be refused outright.
+
+    The tail is a batch of one here, and it is published by the flush the scan
+    makes before it acknowledges: a held-back last presence would be a scan that
+    answered with one photograph missing and was deleted anyway.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = [
+        (_SCAN_EVENT, f"{_SCAN_PHOTO}-{index}", 0.1 + index / 100) for index in range(11)
+    ]
+    client.script([_message(_scan_body())])
+
+    await consumer.poll_once()
+
+    assert [len(batch) for batch in client.sent_batches] == [10, 1]
+    published = _presences(client)
+    assert [(p.event_id, p.photo_id) for p in published] == [
+        (_SCAN_EVENT, f"{_SCAN_PHOTO}-{index}") for index in range(11)
+    ], "the order the scan returned is the order the queue was handed"
+    assert client.deleted == ["rh-1"], "the tail went out before the request was acknowledged"
+
+
+async def test_a_scan_whose_second_batch_was_refused_deletes_nothing(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    users: StubUsers,
+    scanner: StubScanner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A batch that landed in part is a scan that has not answered, so nothing is acknowledged.
+
+    ``SendMessageBatch`` reports the entries it would not take in a ``Failed``
+    list instead of refusing the call, so a half-applied batch is something the
+    caller has to notice for itself — and it must, because the request's rule is
+    about every presence: the ones in the refused batch are photographs a
+    waiting user is never told about, and acknowledging the request would delete
+    the only thing that remembers to send them. The redelivery re-runs the scan
+    whole, which is what makes a partial batch safe: a presence is upserted onto
+    its own row downstream, so republishing one corrects a distance rather than
+    adding a match.
+
+    The first batch landed — ten of the eleven presences are on the queue — and
+    the test asserts the request is still where a redelivery will find it.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = [
+        (_SCAN_EVENT, f"{_SCAN_PHOTO}-{index}", 0.1 + index / 100) for index in range(11)
+    ]
+    client.refused_batch = 2
+    client.script([_message(_scan_body())])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    assert [len(batch) for batch in client.sent_batches] == [10, 1]
+    assert len(client.sent) == 10, "the refused entry never reached the queue"
+    assert client.deleted == [], "a presence is unsent, so the request is not acknowledged"
+    assert consumer.counters.published == 0, "a scan is not a completed publication"
+    assert consumer.counters.retried == 1
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert indexer_sqs.RESULTS_QUEUE_ERROR in text, "the failure is named for the queue it was from"
 
 
 async def test_a_scan_that_finds_no_photograph_is_still_acknowledged(
@@ -2379,38 +2487,35 @@ async def test_a_scan_whose_presence_could_not_be_published_deletes_nothing(
     scanner: StubScanner,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failure part-way through the presences leaves the message for redelivery.
+    """A batch the queue refuses outright leaves the message for redelivery.
 
-    The send of the *second* presence is the one refused, which is the case worth
-    pinning: the first reached the queue, and the message still may not be
-    acknowledged — it is deleted only after the last publish succeeded, and the
-    scan is retried as a whole rather than resumed. That is safe by construction
-    rather than by luck: the consumer upserts a presence onto its own row, so the
-    redelivery republishes the first one and corrects it instead of duplicating
-    it. The counter is the operator's half of the same fact — deferred, not
-    refused — and the log names the queue that failed.
+    A refusal of the call rather than of an entry, which is the other half of
+    what a batch can answer: nothing from it reached the queue, and the message
+    still may not be acknowledged — it is deleted only after the last publish
+    succeeded, and the scan is retried as a whole rather than resumed. That is
+    safe by construction rather than by luck: the consumer upserts a presence
+    onto its own row, so a redelivery republishes what did land and corrects it
+    instead of duplicating it. The counter is the operator's half of the same
+    fact — deferred, not refused — and the log names the queue that failed.
 
-    A worker that acknowledged the message here would drop the presences the
-    retry never sent, and nothing would ever report them.
+    A worker that acknowledged the message here would drop every presence the
+    batch held, and nothing would ever report them.
     """
-    delivered = client.send_message
 
-    async def refuse_the_second_send(**kwargs: Any) -> dict[str, Any]:
-        if len(client.sent) == 1:
-            raise ClientError(
-                {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "SendMessage"
-            )
-        return await delivered(**kwargs)
+    async def refuse_the_batch(**kwargs: Any) -> dict[str, Any]:
+        raise ClientError(
+            {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "SendMessageBatch"
+        )
 
     users.seed(_SCAN_USER)
     scanner.found = [(_SCAN_EVENT, _SCAN_PHOTO, 0.08), (_SCAN_EVENT, f"{_SCAN_PHOTO}-b", 0.21)]
-    client.send_message = refuse_the_second_send  # type: ignore[method-assign]
+    client.send_message_batch = refuse_the_batch  # type: ignore[method-assign]
     client.script([_message(_scan_body())])
 
     with caplog.at_level(logging.WARNING):
         await consumer.poll_once()
 
-    assert len(client.sent) == 1, "the first presence was published; the second never left"
+    assert client.sent == [], "nothing reached the queue"
     assert client.deleted == [], "nothing is acknowledged while a presence is unsent"
     assert consumer.counters.published == 0, "a scan is not a completed publication"
     assert consumer.counters.retried == 1
