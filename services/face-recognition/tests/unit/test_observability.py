@@ -72,8 +72,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.repositories
+import indexer.exceptions
 import indexer.inference
-import indexer.pipeline
 import main
 import observability
 import s3.exceptions
@@ -1360,7 +1360,7 @@ def _codes(family: type[BaseException]) -> set[str]:
 _FAILURE_MODULES = (
     database.repositories,
     indexer.inference,
-    indexer.pipeline,
+    indexer.exceptions,
     indexer_sqs,
     s3.exceptions,
     schemas.messages,
