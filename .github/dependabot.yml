@@ -1,13 +1,12 @@
 version: 2
 
 updates:
-  # One entry, three module directories: each service is its own Go module
+  # One entry, two module directories: each service is its own Go module
   # (go.work is gitignored, so there is no workspace root to point at).
   - package-ecosystem: gomod
     directories:
       - /services/auth-service
-      - /services/payment-service
-      - /services/anti-virus-service
+      - /services/event-service
     schedule:
       interval: weekly
       day: monday
@@ -26,7 +25,7 @@ updates:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: uv
-    directory: /services/model
+    directory: /services/face-recognition
     schedule:
       interval: weekly
       day: monday
@@ -45,14 +44,13 @@ updates:
         update-types: ["minor", "patch"]
 
   # Bumps the pinned base images inside each service's Dockerfile (including
-  # the uv tag in services/model). Only `default-days` is supported for docker
-  # and github-actions — semver-*-days are silently ignored there.
+  # the uv tag in services/face-recognition). Only `default-days` is supported
+  # for docker and github-actions — semver-*-days are silently ignored there.
   - package-ecosystem: docker
     directories:
       - /services/auth-service
-      - /services/payment-service
-      - /services/anti-virus-service
-      - /services/model
+      - /services/event-service
+      - /services/face-recognition
     schedule:
       interval: weekly
       day: monday
