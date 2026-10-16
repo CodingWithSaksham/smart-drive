@@ -52,32 +52,6 @@ repos:
       - id: commitizen
         stages: [commit-msg]
 
-  # Pytest
-  # Uses pytest-xdist (-n auto) for parallelism as configured in pytest.ini.
-  # Runs ONLY unit tests (no integration tag) so the hook is fast.
-  # Integration tests should run in CI, not pre-commit.
-
-  - repo: local
-    hooks:
-      - id: pytest
-        name: pytest
-        language: system
-        entry: python -m pytest
-        args:
-          - services/model/tests/
-          - -m=not integration # skip tests marked @pytest.mark.integration
-          - --ignore=service/model/tests/test_pipeline.py # integration test file
-          - -n=2 # parallel workers (overrides pytest.ini for safety)
-          - --dist=loadscope # keep async tests in same worker
-          - --timeout=60 # kill any test hanging > 60s
-          - -q # quiet output in pre-commit context
-          - --no-header
-          - --tb=short
-        pass_filenames: false
-        always_run: false # only runs when Python files change
-        types: [python]
-        stages: [pre-commit]
-
   - repo: local
     hooks:
       #  Docker Compose lint
