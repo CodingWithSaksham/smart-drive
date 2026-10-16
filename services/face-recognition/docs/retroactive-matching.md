@@ -62,7 +62,7 @@ shape is decided by a limitation worth stating plainly:
 
 **pgvector's HNSW index serves top-`k` queries only. There is no indexed "give me
 everything within distance *d*".** Measured on this deployment's image
-(`pgvector/pgvector:pg18`, pgvector 0.8.7, 20,000 rows of `vector(128)`):
+(`pgvector/pgvector:0.8.7-pg18`, 20,000 rows of `vector(128)`):
 
 ```sql
 -- Plans as Seq Scan, 5.175 ms. The index is not used, and no setting changes that.
@@ -87,6 +87,9 @@ loop:
            LIMIT k
     keep the rows whose distance is within the tolerance
     if fewer than k rows came back:          stop   -- the table is exhausted
+                                                     -- and warn if the farthest
+                                                     -- row in hand is still a
+                                                     -- match (§5 explains why)
     if the k-th distance is past tolerance:  stop   -- everything inside is in hand
     k *= 4
 ```
@@ -125,8 +128,13 @@ table, concludes the index prunes nothing when every row must come back, and pla
 **Seq Scan + Sort**. Measured on the same table, **9.679 ms** for
 `LIMIT 9223372036854775807` against **7.433 ms** for the bare range predicate. It is
 the worst of the options — no index, and a sort of the whole table on top of the scan.
-Pruning happens only when the limit is small enough to make most of the table
-irrelevant.
+**Both figures are full-table scans and neither is a row count**, which is what §8
+now says about them: the `LIMIT` form returns every row the table holds and the range
+predicate only the rows inside its tolerance, so the difference between the two
+figures is the sort and not a per-row rate. Re-measured for §8 on a fresh 20,000-row
+fixture, the same shape: a **Seq Scan + Sort** returning all 20,000 rows at 14.683 ms,
+against 6.177 ms for the range predicate. Pruning happens only when the limit is small
+enough to make most of the table irrelevant.
 
 ## 3. The scan is unscoped by event, and that is a choice
 
@@ -178,9 +186,9 @@ against a live index.**
 
 The mitigation is `hnsw.iterative_scan`, which continues the walk until `k` rows
 survive the filter. It is present in this build — `ef_search = 40`,
-`iterative_scan = off`, `max_scan_tuples = 20000`, `scan_mem_multiplier = 1` — and it
-is **not** a fix for §2's range-predicate question, which was measured and which no
-setting helps.
+`iterative_scan = off`, `max_scan_tuples = 20000`, `scan_mem_multiplier = 1` are the
+defaults — and it is **not** a fix for §2's range-predicate question, which was
+measured and which no setting helps.
 
 **Enabling it is no longer deferred: `nearest_event_faces` sets it, in
 `strict_order`, on the transaction its probe runs in.** §5's original reasoning —
@@ -192,18 +200,34 @@ table would return forty photographs and call the answer complete. The probe
 therefore sets, transaction-locally:
 
 * `hnsw.ef_search` to the window it was asked for, clamped to pgvector's `1..1000`,
-  because the setting is validated and errors outside that range; and
+  because the setting is validated and errors outside that range;
 * `hnsw.iterative_scan = strict_order`, so a window wider than 1000 keeps filling —
   and fills **in distance order**, which the scan's exit condition reads
   (`rows[-1]` is only the farthest row of the window if the window is ordered).
-  `relaxed_order` would be faster and is wrong here for exactly that reason.
+  `relaxed_order` would be faster and is wrong here for exactly that reason;
+* `hnsw.max_scan_tuples` to the window, never below pgvector's own 20,000 default;
+  and
+* `hnsw.scan_mem_multiplier` to its maximum, so that the memory half of the walk's
+  budget cannot stop it below the tuple half.
 
-`hnsw.max_scan_tuples` is deliberately left at its 20,000 default: measured on a
-30,000-row table, raising it to 60,000 changed the rows a 25,000-row window returned
-not at all (23,885 either way), so the traversal ends when it runs out of candidates
-rather than at that bound. The hazard §9 describes is therefore live for
-`nearest_users`, which does **not** set any of this, and not for this probe; see
-`docs/model-upgrade.md` §9, which is written for the upgrade window and names both.
+**The walk has two more budgets, and they stop it short of the window rather than at
+the window's size.** An iterative scan ends when it has visited
+`hnsw.max_scan_tuples` tuples *or* when the memory it retains passes `work_mem` times
+`hnsw.scan_mem_multiplier`; either one hands the caller fewer rows than it asked for,
+which is the same short window §2 is about. This was measured twice and the first
+reading of it was wrong. A 25,000-row window on a 30,000-row table returned **20,214**
+rows with the defaults and **25,000** — every row — once `max_scan_tuples` was raised:
+the tuple cap was the stop. A 64,000-row window on a 120,000-row table returned
+**24,118** rows even with `max_scan_tuples` at 500,000, and **64,000** once the memory
+budget was raised too: there the memory cap was the stop. What the note recorded as
+"raising `max_scan_tuples` changed nothing, so the walk ran out of candidates" was a
+single measurement in which the *other* half of the budget was the binding one, and
+the inference drawn from it — that the setting is irrelevant — was false.
+
+The hazard §9 describes is therefore live for `nearest_users`, which does **not** set
+any of this, and reduced for this probe, whose walk is given the budget its window
+implies; see `docs/model-upgrade.md` §9, which is written for the upgrade window and
+names both.
 
 ## 6. Open inputs
 
@@ -241,7 +265,12 @@ request path. Neither is true today.
 ## 8. How these numbers were taken
 
 Three fixtures, each in a throwaway table in the tmpfs-backed test container, none of
-them touching a production table. All against `pgvector/pgvector:pg18`, pgvector 0.8.7.
+them touching a production table. All against `pgvector/pgvector:0.8.7-pg18`, which
+the compose files pin: **0.8 is the floor this design needs** — `hnsw.iterative_scan`
+arrived in pgvector 0.8.0, and against an older server the `set_config` calls in
+`nearest_event_faces` raise nothing, because an unknown dotted setting is accepted as
+a placeholder — so a build without it would answer §5's question by truncating
+silently rather than by failing.
 
 - **Post-filtering.** Two events in one table: 20,000 rows of `vector(3)` at cosine
   ≈ 0.138 from the probe, and 20,000 at ≈ 0.0001. The query filtered to the *farther*
@@ -254,7 +283,22 @@ them touching a production table. All against `pgvector/pgvector:pg18`, pgvector
   **Index Scan**, with the range predicate unchanged by `iterative_scan`.
 - **Timing.** The same table under `EXPLAIN (ANALYZE)`: 5.175 ms for the range
   predicate at a 0.078 tolerance and 7.433 ms at 0.9; 0.400 ms for `LIMIT 5`; 0.410 ms
-  for `LIMIT 1000`; 9.679 ms for the maximum-`bigint` `LIMIT`.
+  for `LIMIT 1000`; 9.679 ms for the maximum-`bigint` `LIMIT`. **Those figures are
+  answers of three different sizes, and the note did not say so when it first
+  recorded them.** `LIMIT 1000` at the default `ef_search = 40` is a *forty-row*
+  answer (§2): re-measured for this note on 20,000 distinct rows, it returns
+  exactly 40, through the index. So 0.410 ms is the cost of reading forty rows,
+  and `LIMIT 5` under that same default is the only one of the pair that is what
+  it reads as. The maximum-`bigint` figure is not a forty-row answer and is not
+  an index path at all: that form plans as a **Seq Scan + Sort** and returns
+  *every* row the table holds — re-measured, all 20,000 rows in 14.683 ms, and
+  the same shape at 4,000 rows and at 120,000. So the comparison §2 draws between
+  it and the range predicate is a full-table scan against another full-table
+  scan, and that is all it is: the two return different numbers of rows — all of
+  them against the ones inside the tolerance — and the difference between the
+  figures is the sort, not a per-row rate. Nothing here licenses comparing a
+  figure taken at one `ef_search` with one taken at another, and nothing taken
+  before this note should be read as if it had stated its row count.
 
 The first fixture is `vector(3)` while the other two are `vector(128)`. HNSW behaviour
 does not depend on dimension, so the post-filtering result carries over — but the

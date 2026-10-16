@@ -296,7 +296,13 @@ people. It bounds how far the scan's window may grow before it stops, as a
 number of candidates rather than a time, so one user's answer cannot differ from
 another's because of machine load; reaching it means the answer could not be
 proved complete, which the scan logs a warning about rather than failing the
-registration over. A deployment whose stored faces outnumber it raises it.
+registration over. A deployment whose stored faces outnumber it raises it. The
+scan logs one other warning, for the answer it cannot prove either: a window that
+comes back shorter than it asked for is read as a table with nothing more in it,
+and when the farthest row in hand is still inside the tolerance that reading
+cannot be told apart from a walk pgvector stopped early — see §5 of
+`docs/retroactive-matching.md`, which is where the probe's own settings are
+recorded.
 
 Two things that look like settings and are not:
 

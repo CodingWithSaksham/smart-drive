@@ -257,23 +257,33 @@ was taken) — it is that no such fixture is built and the setting is not shippe
 for that reader. The procedural mitigation is to keep the window short: one
 deploy, then re-register users promptly.
 
-**The retroactive scan is the second reader, and it is worse off without the
-setting.** `indexer/retroactive.py` stops when a probe returns fewer rows than the
-window it asked for, on the reading that the table has no more rows to give. That
-reading is false for exactly the reason this section is about: the walk returns
-its nearest candidates without regard to identity, the filter discards them
-afterwards, and during a mixed window the probe can come back short with matching
-rows still outside it — so a scan for a user whose photographs span the boundary
-returns an incomplete set **without** the warning its own ceiling raises, because
-that warning fires only when the ceiling binds. There is a second and unrelated
-way the window comes back short, measured and recorded in
-`docs/retroactive-matching.md` §2: pgvector's HNSW walk returns at most
-`hnsw.ef_search` rows whatever the `LIMIT` says, and that default is 40.
+**The retroactive scan is the second reader of the same index**, through the probe
+over `event_faces` that `nearest_event_faces` builds, and `indexer/retroactive.py`
+stops when that probe returns fewer rows than the window it asked for, on the
+reading that the table has no more rows to give. That reading is false for
+exactly the reason this section is about: the walk returns its nearest candidates
+without regard to identity, the filter discards them afterwards, and during a
+mixed window the probe can come back short with matching rows still outside it —
+so a scan for a user whose photographs span the boundary returns an incomplete
+set. The scan does now warn when it stops on a short window whose farthest row is
+still inside its tolerance, which is this defect's shape whenever some of the
+wanted identity's rows *were* reached; what stays silent is the case measured
+here, where every row the walk surfaced was discarded and the probe came back
+with nothing to compare. There is a second and unrelated way the window comes
+back short, measured and recorded in `docs/retroactive-matching.md` §2:
+pgvector's HNSW walk returns at most `hnsw.ef_search` rows whatever the `LIMIT`
+says, and that default is 40; a third is the walk's own resource budget, which
+stops it short of a window it could have filled (`retroactive-matching.md` §5).
 `nearest_event_faces` therefore sets `hnsw.ef_search` to the window it was asked
-for and `hnsw.iterative_scan = strict_order`, transaction-locally. **Whoever
-changes that probe must keep both settings**: the scan's own exit condition
-depends on them, and no test in this repository exercises the index path without
-the sequential scan forcibly disabled.
+for, `hnsw.iterative_scan = strict_order`, `hnsw.max_scan_tuples` to the window
+and `hnsw.scan_mem_multiplier` to its maximum, all transaction-locally.
+**Whoever changes that probe must keep all four settings**: the scan's own exit
+condition depends on them, and `tests/integration/test_retroactive.py` holds them
+— its two index-path scenarios force the sequential scan off, and the second asks
+for a window wider than `ef_search`'s own maximum, so that removing
+`iterative_scan` alone fails it rather than passing alongside `ef_search`. What
+none of that removes is this section's hazard: the budget is finite, so a table
+holding *more* foreign candidates than the walk may visit still comes back short.
 
 ## 10. Verification
 
