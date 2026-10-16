@@ -41,6 +41,7 @@ from starlette.datastructures import UploadFile
 
 import main
 import observability
+import sqs_client
 from api import signup
 from api.exceptions import SignupError
 from auth.jwks import JWKSProvider
@@ -921,7 +922,7 @@ def sqs_session(monkeypatch: pytest.MonkeyPatch) -> StubSqsSession:
     reach, and what it is asserting is what the lifespan *asked* for.
     """
     session = StubSqsSession(StubSqsClient())
-    monkeypatch.setattr(main.aiobotocore.session, "get_session", lambda: session)
+    monkeypatch.setattr(sqs_client.aiobotocore.session, "get_session", lambda: session)
     return session
 
 

@@ -78,6 +78,7 @@ import main
 import observability
 import s3.exceptions
 import schemas.messages
+import sqs_client
 import worker
 from api import signup
 from auth.middleware import UNAUTHENTICATED_PATHS
@@ -1862,7 +1863,7 @@ async def test_a_failure_the_worker_never_anticipated_is_reported_by_type_and_no
     """
     secret = f"sigv4 string-to-sign for {_SIGNED_URL}"
     monkeypatch.setattr(
-        worker.aiobotocore,
+        sqs_client.aiobotocore,
         "session",
         SimpleNamespace(
             get_session=lambda: _RefusingSession(
@@ -1903,7 +1904,7 @@ async def test_a_cancellation_is_not_a_failure_and_the_boundary_does_not_swallow
     it on the path a supervisor's SIGTERM takes.
     """
     monkeypatch.setattr(
-        worker.aiobotocore,
+        sqs_client.aiobotocore,
         "session",
         SimpleNamespace(get_session=lambda: _RefusingSession(asyncio.CancelledError())),
     )

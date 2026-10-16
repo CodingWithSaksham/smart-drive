@@ -1,0 +1,48 @@
+"""The SQS client both processes build, from the one place that decides how.
+
+Two processes run from this image and both talk to the same queue: the API sends
+the scan request a registration asks for (``main.SqsScanRequester``), and the
+worker consumes jobs and publishes results and presences (``indexer.sqs``). Each
+of them used to construct its own client — the same ``get_session``, the same
+``create_client`` and the same two arguments, copied — so the copy was the risk:
+a region or an endpoint override applied to one process left the other talking
+to different queues, and nothing anywhere would notice. The API would answer
+201 for a registration whose scan was enqueued where its own worker is not
+listening, and the user would wait for photographs that are never looked for.
+
+The region and the endpoint are the deployment's and come from the settings
+singleton. Credentials deliberately do not: they are resolved by botocore's
+standard chain — a task role in the real deployment, ``AWS_*`` in a local run —
+which is the same rule ``s3/storage.py`` follows, and the reason there is no
+key-pair setting for SQS anywhere in this service.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import aiobotocore.session
+
+if TYPE_CHECKING:
+    from aiobotocore.session import ClientCreatorContext
+
+    from config import Config
+
+
+def create_sqs_client(settings: Config) -> ClientCreatorContext:
+    """This deployment's SQS client, as the context manager its owner enters and closes.
+
+    Returned unentered because the two processes hold it for different spans and
+    each ends it itself: the lifespan wraps its whole serving life in it, so a
+    registration in flight still has a queue, and the worker opens it around the
+    job loop and closes it after the last batch. Entering it is what builds the
+    real client and resolves the credential chain, which is why both entrypoints
+    do that at a point they choose — the worker not until the face model has
+    loaded, the API before it serves.
+    """
+    session = aiobotocore.session.get_session()
+    return session.create_client(
+        "sqs",
+        region_name=settings.sqs_region,
+        endpoint_url=str(settings.sqs_endpoint_url) if settings.sqs_endpoint_url else None,
+    )

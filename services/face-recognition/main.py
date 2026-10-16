@@ -5,7 +5,6 @@ from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
-import aiobotocore.session
 from fastapi import FastAPI, Response
 
 from api.routes.faces import router as faces_router
@@ -17,6 +16,7 @@ from database.session import create_engine, create_session_factory
 from indexer.inference import InferenceEngine
 from observability import METRICS_CONTENT_TYPE, install_logging, render_metrics
 from schemas.messages import SCHEMA_VERSION, ScanRequestMessage
+from sqs_client import create_sqs_client
 
 
 class SqsScanRequester:
@@ -136,12 +136,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # be a shutdown that closed the queue out from under a registration still in
     # flight — and the order between the three does not matter, since none of
     # them closes anything another uses.
-    aws_session = aiobotocore.session.get_session()
-    async with aws_session.create_client(
-        "sqs",
-        region_name=config.sqs_region,
-        endpoint_url=str(config.sqs_endpoint_url) if config.sqs_endpoint_url else None,
-    ) as client:
+    async with create_sqs_client(config) as client:
         app.state.scan_requester = SqsScanRequester(
             client=client, queue_url=str(config.sqs_job_queue_url)
         )

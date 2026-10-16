@@ -67,7 +67,6 @@ import logging
 import signal
 from typing import TYPE_CHECKING
 
-import aiobotocore.session
 from prometheus_client import start_http_server
 
 from config import config
@@ -76,6 +75,7 @@ from indexer.inference import InferenceEngine, InferenceError
 from indexer.sqs import JobConsumer
 from observability import install_logging
 from s3.storage import S3Storage
+from sqs_client import create_sqs_client
 
 if TYPE_CHECKING:
     from wsgiref.simple_server import WSGIServer
@@ -214,13 +214,11 @@ async def _serve_jobs() -> int:
     # deployment had said were acceptable. Held here rather than built inline
     # below because the loop's end is what closes it.
     storage = S3Storage(max_size_bytes=config.max_image_size_bytes)
-    aws_session = aiobotocore.session.get_session()
     try:
-        async with aws_session.create_client(
-            "sqs",
-            region_name=config.sqs_region,
-            endpoint_url=str(config.sqs_endpoint_url) if config.sqs_endpoint_url else None,
-        ) as client:
+        # The same client the API builds, from the same place: a worker pointed
+        # somewhere else than the process enqueuing its jobs is a scan nobody
+        # ever answers, and nothing else would say so.
+        async with create_sqs_client(config) as client:
             consumer = JobConsumer(
                 client=client,
                 settings=config,
