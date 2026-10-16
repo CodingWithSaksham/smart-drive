@@ -26,7 +26,10 @@ that is all this module adds:
   worker makes and the storage read the adapter makes are exercised against the
   deployment's configured endpoint, region, queue URLs, bucket and allow-list —
   the smoke check a rollout runs — and no configured secret reaches a log record
-  at the deployment's own log level.
+  at the deployment's own log level. One check in that section is written so
+  that a *running* stack cannot fail it: the configured results queue has a
+  consumer the moment the service is up, and the check that sends to it skips,
+  with its reason, when that consumer has taken the probe.
 * **The faces a job leaves behind.** A job that gets as far as detecting stores
   one row per face it found, under the photograph's own ``photo_id``, before
   anything is published — so a later registration has something to be matched
@@ -76,7 +79,7 @@ from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceEngine, Infe
 from indexer.results import publish_result
 from indexer.sqs import JobConsumer, SqsResultPublisher
 from s3.storage import ObjectNotFound, S3Storage, TransientStorageError
-from schemas.messages import SCHEMA_VERSION, JobMessage, parse_result_message
+from schemas.messages import SCHEMA_VERSION, JobMessage, parse_results_queue_message
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -127,6 +130,14 @@ _DEPLOYMENT_MAX_RECEIVE_COUNT = 5
 # for a minute could spend a stranger's redrive budget.
 _PROBE_RECOVERY_MARGIN_SECONDS = 15.0
 _PROBE_RECOVERY_ATTEMPTS = 5
+
+# How long the results-queue reachability check waits for its own probe to come
+# back before it reports the queue as having a consumer. Long enough that a
+# consumer slower than this test is still caught, short enough that a developer
+# running the suite against a live stack is not left waiting on a check that is
+# about to skip; a probe published to a queue with nothing attached is there on
+# the first read.
+_RESULTS_READBACK_SECONDS = 8.0
 
 
 def _job(**overrides: Any) -> JobMessage:
@@ -425,7 +436,7 @@ async def test_one_batch_settles_each_polarity_its_own_way(
     # it says what happened, correlated with the job it answered.
     messages = await _await_messages(sqs, queues.results)
     assert len(messages) == 1, f"a result was published for a job that deserved none: {messages}"
-    result = parse_result_message(messages[0]["Body"])
+    result = parse_results_queue_message(messages[0]["Body"])
     assert (result.job_key, result.event_id, result.photo_id) == (
         gone.job_key,
         gone.event_id,
@@ -562,7 +573,7 @@ async def test_an_inference_failure_is_retried_and_its_code_is_published_last(
 
     messages = await _await_messages(sqs, queues.results)
     assert len(messages) == 1, "the last delivery published no single terminal result"
-    result = parse_result_message(messages[0]["Body"])
+    result = parse_results_queue_message(messages[0]["Body"])
     assert result.status == "failed"
     # The code, not a generic one: without the consumer's explicit arm this would
     # be "unclassified_error", which tells an operator nothing about the model.
@@ -638,7 +649,7 @@ async def test_a_processed_job_stores_one_row_per_detected_face(
 
     messages = await _await_messages(sqs, queues.results)
     assert len(messages) == 1
-    assert parse_result_message(messages[0]["Body"]).faces_detected == len(faces)
+    assert parse_results_queue_message(messages[0]["Body"]).faces_detected == len(faces)
 
     rows = await _stored_faces(session_factory, job.photo_id)
     assert len(rows) == len(faces)
@@ -729,6 +740,7 @@ def _secrets_to_search_for() -> list[str]:
 
 
 async def test_the_deployment_can_walk_its_own_queues(
+    queues: Queues,
     session_factory: Any,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
@@ -769,8 +781,9 @@ async def test_the_deployment_can_walk_its_own_queues(
     no policy holds satisfies — a green light on a queue with no policy at all.
 
     Nothing of this test's is left behind — the ledger row it writes is deleted
-    by primary key and the probe messages are taken back off both queues; the
-    one exception, and what it costs, is in the cleanup's own comment.
+    by primary key and the probe messages are taken back off both queues, one of
+    them the deployment's and one this module created; the one exception, and
+    what it costs, is in the cleanup's own comment.
 
     Where a call *lands* is the narrower residual: the walk proves the delete's
     outcome — the probe gone from the deployment's job queue — not that the
@@ -889,24 +902,31 @@ async def test_the_deployment_can_walk_its_own_queues(
                 f"{(visible, invisible)} against a baseline of {baseline}"
             )
 
-            # Send, through the same publisher the worker uses, and read it back
-            # off the configured results queue — the direction Events depends on.
+            # Send, through the same publisher the worker uses, and read it back —
+            # the direction Events depends on. The claim stated here is that the
+            # *publisher* is correct, so it is made on this test's own results
+            # queue, where nothing else is listening. The configured queue has a
+            # consumer in any stack that is up — the event-service long-polls it,
+            # refuses a body it cannot read as a result, and takes the message
+            # before this test can — so a read-back over there states something
+            # about who is attached rather than about this code. That half is the
+            # separate reachability test below, which skips when it cannot see.
             probe = _job()
             await publish_result(
                 probe,
-                publisher=SqsResultPublisher(client=client, queue_url=results_queue),
+                publisher=SqsResultPublisher(client=client, queue_url=queues.results),
                 faces_detected=0,
             )
             delivered = [
                 message
-                for message in await _await_messages(client, results_queue)
+                for message in await _await_messages(client, queues.results)
                 if probe.job_key in message["Body"]
             ]
-            assert delivered, "the deployment's results queue took no result"
-            published = parse_result_message(delivered[0]["Body"])
+            assert delivered, "a published result did not come back off a queue of this test's own"
+            published = parse_results_queue_message(delivered[0]["Body"])
             assert published.job_key == probe.job_key
             await client.delete_message(
-                QueueUrl=results_queue, ReceiptHandle=delivered[0]["ReceiptHandle"]
+                QueueUrl=queues.results, ReceiptHandle=delivered[0]["ReceiptHandle"]
             )
         finally:
             # Leave both surfaces as they were found, whether the walk above
@@ -964,6 +984,94 @@ async def test_the_deployment_can_walk_its_own_queues(
 
     for secret in _secrets_to_search_for():
         assert secret not in caplog.text, f"a configured secret reached a log record: {secret}"
+
+
+async def test_the_deployment_can_reach_its_own_results_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The configured results queue resolves and takes a message — and who else is attached decides the rest.
+
+    The other half of what the walk above checks, and it stays on the URL the
+    deployment configures: a renamed queue, a URL that lost its account id, or an
+    endpoint that moved all have to fail somewhere, and the results queue is
+    written to rather than read from, so a check of it is a check of
+    ``SendMessage``. That much is deterministic, and what follows it is not. A
+    stack that is up has the event-service consumer long-polling this same
+    queue; the consumer refuses a body it cannot read as a result, which this
+    probe is — it is a job message published to the results queue — and takes it
+    off the queue before this test can read it back. Measured with the stack up:
+    the probe was taken, the read came back empty, and the publisher's
+    correctness was being reported as a failure of the deployment's own consumer.
+
+    So the claims are split. The publisher's half — send, receive, parse back —
+    is asserted in the walk above, on a queue this module created and nothing
+    else is attached to. Here the queue resolves, the probe is published through
+    the same publisher the worker uses, and if it is not there to read back the
+    test *skips* and says what it saw: that is a statement about a consumer, not
+    about this code, and a skip is the honest way to make it. What it deliberately
+    does not do is skip the whole walk whenever a stack is up, which would remove
+    the coverage exactly where the deployment is most real.
+    """
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _SMOKE_KEY_ID)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", _SMOKE_APPLICATION_KEY)
+    monkeypatch.setenv("AWS_DEFAULT_REGION", config.sqs_region)
+
+    aws_session = aiobotocore.session.get_session()
+    endpoint = str(config.sqs_endpoint_url) if config.sqs_endpoint_url else None
+    results_queue = str(config.sqs_results_queue_url)
+
+    async with aws_session.create_client(
+        "sqs", region_name=config.sqs_region, endpoint_url=endpoint
+    ) as client:
+        await _ensure_queue(client, results_queue)
+        # The queue's own answer, before anything is sent: an ARN that names the
+        # queue the URL names, which is the part of this check a consumer cannot
+        # take away from it.
+        attributes = await client.get_queue_attributes(
+            QueueUrl=results_queue, AttributeNames=["QueueArn"]
+        )
+        arn = attributes["Attributes"]["QueueArn"]
+        assert arn.rsplit(":", 1)[-1] == results_queue.rstrip("/").rsplit("/", 1)[-1], (
+            f"the configured results queue URL resolves to another queue: {arn}"
+        )
+
+        probe = _job()
+        await publish_result(
+            probe,
+            publisher=SqsResultPublisher(client=client, queue_url=results_queue),
+            faces_detected=0,
+        )
+        # Read *this* probe back, rather than the first message the queue hands
+        # over: this queue is not this test's own, so it can hold anything from
+        # earlier — a probe a previous run left behind, a result a neighbour
+        # published — and a read that stopped at the first of those would call
+        # the queue busy without ever looking for its own message. Each read
+        # takes what it returns with no visibility timeout, so what is not this
+        # probe is not hidden from anyone else by this test having looked at it.
+        deadline = time.monotonic() + _RESULTS_READBACK_SECONDS
+        delivered: list[dict[str, Any]] = []
+        while not delivered and time.monotonic() < deadline:
+            delivered = [
+                message
+                for message in await drain_queue(client, results_queue, VisibilityTimeout=0)
+                if probe.job_key in message["Body"]
+            ]
+            if not delivered:
+                await asyncio.sleep(0.2)
+
+        if not delivered:
+            visible, invisible = await queue_depth(client, results_queue)
+            pytest.skip(
+                f"a consumer is attached to the deployment's results queue ({results_queue}): "
+                f"the probe was taken before this test could read it back, so a visible "
+                f"result was not observed (visible={visible}, invisible={invisible})"
+            )
+
+        published = parse_results_queue_message(delivered[0]["Body"])
+        assert published.job_key == probe.job_key
+        await client.delete_message(
+            QueueUrl=results_queue, ReceiptHandle=delivered[0]["ReceiptHandle"]
+        )
 
 
 async def test_the_deployment_can_read_its_own_bucket_and_logs_no_secret(
