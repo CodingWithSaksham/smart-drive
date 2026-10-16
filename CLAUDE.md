@@ -81,10 +81,6 @@ Clients → **Caddy** (`caddy/Caddyfile`, host `api.smartdrive.app`, `tls intern
 - Tests: `asyncio_mode = auto`, xdist `--dist=loadscope`, strict markers `unit`/`integration`, shared fixtures in `tests/conftest.py` (reuse them). Ruff config: line-length 100, ANN enforced outside tests.
 - When asked whether a framework can do something, verify against the installed version — don't assert from memory (see `tasks/lessons.md`).
 
-### Protobuf
-
-`buf.gen.yaml` at root generates from `api/proto/{auth,face}` into Go stubs under `services/<svc>/internal/gen/` and Python stubs via `services/model/scripts/compile_proto.sh`.
-
 ### Git
 
 - **Commits are allowed in this repo.** You may run `git commit` (and `git add` to stage it) once the work is verified — tests run, output checked. This deliberately overrides the global `~/.claude/CLAUDE.md` "NEVER commit or push" rule, for this project only.
