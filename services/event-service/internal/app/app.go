@@ -305,14 +305,15 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	// The results consumer runs for the life of the process. The queue owns the
 	// decision to acknowledge a message and everything about redelivery, so the
-	// service is handed only the outcome: it says what a result means, and the
-	// transport decides what happens to the message that carried it.
+	// service is handed only the outcome: it says what a result or a presence
+	// means, and the transport decides what happens to the message that carried
+	// it.
 	//
 	// Started through startLoop so that Close waits for it: a consumer that is
 	// mid-handler when the pool is closed fails that delivery for a reason the
 	// shutdown invented, and the message comes back.
 	app.startLoop(func(ctx context.Context) {
-		handle := func(ctx context.Context, result contract.Result, _ queue.Delivery) error {
+		handle := func(ctx context.Context, message contract.Message, _ queue.Delivery) error {
 			// Bounded per message. The database calls underneath run on the
 			// process context otherwise, and this loop is the only place they do:
 			// the request path has the timeout middleware and the sweeper has its
@@ -320,7 +321,21 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			applyCtx, cancelApply := context.WithTimeout(ctx, applyTimeout)
 			defer cancelApply()
 
-			return eventService.ApplyResult(applyCtx, result)
+			if message.Result != nil {
+				return eventService.ApplyResult(applyCtx, *message.Result)
+			}
+
+			// A presence, which nothing applies yet: the applier is a task of its
+			// own and this arm is the seam it will land in.
+			//
+			// The failure is transient rather than permanent, and that is the point
+			// of it. A permanent refusal is acknowledged, and acknowledging deletes
+			// the message — so a match this service could still store would be lost
+			// silently. Transient leaves it on the queue, where redrive owns what
+			// happens next and an operator can watch them accumulate until the
+			// applier exists to drain them. Refusing here is deliberate, not a
+			// stand-in for one.
+			return errors.New("app: a presence message has no applier yet")
 		}
 		if err := queues.ConsumeResults(ctx, handle); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("queue: the results consumer stopped: %v", err)
