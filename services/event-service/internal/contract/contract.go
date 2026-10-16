@@ -42,6 +42,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -690,14 +691,9 @@ func element(raw json.RawMessage, path string) (map[string]json.RawMessage, *Err
 // check: encoding/json matches a key to a field case-insensitively, so such a
 // decoder would read `EVENT_ID` as `event_id` and let the renamed key through.
 func only(obj map[string]json.RawMessage, allowed ...string) *Error {
-	known := make(map[string]struct{}, len(allowed))
-	for _, name := range allowed {
-		known[name] = struct{}{}
-	}
-
 	var extra []string
 	for name := range obj {
-		if _, ok := known[name]; !ok {
+		if !slices.Contains(allowed, name) {
 			extra = append(extra, name)
 		}
 	}
