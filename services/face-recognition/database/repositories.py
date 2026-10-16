@@ -71,6 +71,23 @@ from database.models import EventFace, JobStatus, ProcessedJob, UserFaceEmbeddin
 # which pgvector validates and errors outside of (1..1000).
 _EF_SEARCH_MAX = 1000
 
+# The floor under ``hnsw.max_scan_tuples``, which is pgvector's own default for
+# it rather than a number of this module's choosing. The setting bounds how many
+# tuples an iterative walk may visit, and the window alone is the wrong bound for
+# it: the walk visits rows the identity filter then discards, so it has to see
+# more tuples than the rows it returns, and a budget of the window is *smaller*
+# than the default for every window under this one. See
+# :func:`nearest_event_faces` for the measurement.
+_SCAN_TUPLES_FLOOR = 20_000
+
+# The multiple of ``work_mem`` an HNSW walk may retain before it stops, at the
+# maximum pgvector accepts (1..1000). It is a ceiling on the scan's own memory
+# and not an allocation — what a walk holds follows the tuples it actually
+# visits, which ``hnsw.max_scan_tuples`` bounds — and the maximum is what keeps
+# the memory half of the budget from ending a walk below the tuple half, a stop
+# neither the caller nor the query can see. See :func:`nearest_event_faces`.
+_SCAN_MEM_MULTIPLIER = 1000
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from uuid import UUID
@@ -321,13 +338,39 @@ async def nearest_event_faces(
     clamped to ``_EF_SEARCH_MAX``, the largest value pgvector accepts — and sets
     ``hnsw.iterative_scan`` to ``strict_order``, which is what lets a window wider
     than that maximum keep filling, in distance order, which the ordering here and
-    any caller's reading of ``rows[-1]`` depend on. Both are set ``is_local``, so
-    they last no longer than the transaction the probe runs in rather than
-    following the session. ``hnsw.max_scan_tuples`` is deliberately left at its
-    default: measured on a 30,000-row table, raising it from 20,000 to 60,000
-    changed the rows a 25,000-row window returned not at all (23,885 either way),
-    so what stops the walk there is the traversal reaching the end of its
-    candidates, not that setting.
+    any caller's reading of ``rows[-1]`` depend on.
+
+    **Two further budgets bound that same walk, and both are raised here.** An
+    iterative scan stops when it has visited ``hnsw.max_scan_tuples`` tuples
+    (20,000 by default) *or* when the memory it has retained — the visited rows
+    and the candidates still to explore — passes ``work_mem`` times
+    ``hnsw.scan_mem_multiplier`` (4 MB times 1 by default). Either one ends the walk
+    with fewer rows than the window asked for, and a short window is read by the
+    caller as a table with nothing more in it, so the budget is not a tuning
+    knob: it is the difference between a window and a silently truncated answer.
+    Measured with the sequential scan disabled and the probe's ``ef_search`` and
+    ``iterative_scan`` in place, a 25,000-row window on a 30,000-row table came
+    back with 20,214 rows at the defaults and with all 25,000 once
+    ``max_scan_tuples`` was raised — the tuple cap was the stop; a 64,000-row
+    window on a 120,000-row table came back with 24,118 rows even with
+    ``max_scan_tuples`` at 500,000, and with all 64,000 once the memory budget
+    was raised too — there the memory cap was the stop, at the same
+    ``max_scan_tuples``. Which half binds first depends on how much of a walk is
+    retained rather than returned, so both are raised:
+    ``hnsw.max_scan_tuples`` to the window, never below ``_SCAN_TUPLES_FLOOR`` —
+    a window of its own size is enough when nothing is filtered out, and the
+    floor is what keeps the default's headroom for the case that filters: on a
+    table holding two identities, a 1,000-row window over the *farther* one
+    filled with a 20,000-tuple budget and returned **no rows at all** with
+    1,000; and ``hnsw.scan_mem_multiplier`` to ``_SCAN_MEM_MULTIPLIER``, so the
+    memory half of the budget cannot end a walk below the tuple half.
+
+    All four settings are set ``is_local``, so they last no longer than the
+    transaction the probe runs in rather than following the session. The memory
+    budget is raised through ``hnsw.scan_mem_multiplier`` and not through
+    ``work_mem`` for that same reason: ``work_mem`` is transaction-wide, so
+    raising it here would quietly change the plan of every other statement that
+    transaction runs, while the multiplier reaches this scan alone.
 
     Nothing here is filtered by distance: the tolerance belongs to the caller,
     who compares it in Python against the distances returned — a range predicate
@@ -347,6 +390,8 @@ async def nearest_event_faces(
         select(
             func.set_config("hnsw.ef_search", str(min(max(k, 1), _EF_SEARCH_MAX)), True),
             func.set_config("hnsw.iterative_scan", "strict_order", True),
+            func.set_config("hnsw.max_scan_tuples", str(max(k, _SCAN_TUPLES_FLOOR)), True),
+            func.set_config("hnsw.scan_mem_multiplier", str(_SCAN_MEM_MULTIPLIER), True),
         )
     )
     distance = EventFace.embedding.cosine_distance(embedding)
