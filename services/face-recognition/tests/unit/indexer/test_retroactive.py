@@ -263,6 +263,50 @@ async def test_the_ceiling_returns_what_it_has_and_warns_rather_than_stopping_qu
     assert str(START_K) in record.getMessage()
 
 
+async def test_the_window_never_exceeds_the_configured_ceiling(
+    session: Any, repository: StubRepository
+) -> None:
+    """The grown window is clamped to the ceiling, so the largest probe is the ceiling itself.
+
+    The loop checks the ceiling *before* growing and would otherwise multiply
+    right past it: a ceiling of 1500 would issue a 4000-row window before
+    noticing it had crossed, and the shipped default would issue a 1,024,000-row
+    one. What is asserted is the sequence of windows the scan actually asks for.
+    """
+    settings = config.model_copy(
+        update={"retroactive_max_distance": 0.42, "retroactive_max_probes": 1_500}
+    )
+    repository.answer(*_inside(START_K))
+    repository.answer(("evt-a", "photo-a", 0.20))
+
+    found = await scan_faces(session, _vector(), settings=settings)
+
+    assert [call.k for call in repository.calls] == [START_K, 1_500]
+    assert found[-1] == ("evt-a", "photo-a", 0.20)
+
+
+async def test_a_ceiling_below_the_starting_window_is_the_first_window(
+    session: Any, repository: StubRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ceiling under ``START_K`` starts the scan at the ceiling, not four windows later.
+
+    Without the clamp the first probe would ask for ``START_K`` rows and the
+    ceiling would only be noticed afterwards, so the bound would not bound the
+    first query at all — and the answer would come back marked incomplete, which
+    is the warning's job, at a size nobody configured.
+    """
+    settings = config.model_copy(
+        update={"retroactive_max_distance": 0.42, "retroactive_max_probes": 250}
+    )
+    repository.answer(*_inside(250))
+
+    with caplog.at_level(logging.WARNING):
+        found = await scan_faces(session, _vector(), settings=settings)
+
+    assert [call.k for call in repository.calls] == [250]
+    assert len(found) == 250
+
+
 # ── What each window's rows become ────────────────────────────────────────────
 
 

@@ -65,6 +65,12 @@ from sqlalchemy.dialects.postgresql import insert
 
 from database.models import EventFace, JobStatus, ProcessedJob, UserFaceEmbedding
 
+# ``hnsw.ef_search`` is the number of candidates pgvector's HNSW walk fills before
+# it returns anything, and it is therefore the largest number of rows an index
+# scan yields whatever the ``LIMIT`` says — 40 by default, up to this maximum,
+# which pgvector validates and errors outside of (1..1000).
+_EF_SEARCH_MAX = 1000
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from uuid import UUID
@@ -305,6 +311,24 @@ async def nearest_event_faces(
     this one: pgvector's HNSW index serves top-``k`` queries only, so it is the
     ordering that keeps the statement index-eligible.
 
+    **The walk's own budget is raised to the window, and that is not optional.**
+    pgvector's HNSW scan fills a candidate queue of ``hnsw.ef_search`` rows and
+    returns at most that many whatever the ``LIMIT`` says — 40 by default — so a
+    caller asking for 1000 rows would be handed 40 and would read the short window
+    as a table with nothing more in it. Measured on a 1,000-row fixture with the
+    sequential scan disabled: 40 rows at the default, 1000 with this function's
+    own settings. So the probe sets ``hnsw.ef_search`` to the window asked for —
+    clamped to ``_EF_SEARCH_MAX``, the largest value pgvector accepts — and sets
+    ``hnsw.iterative_scan`` to ``strict_order``, which is what lets a window wider
+    than that maximum keep filling, in distance order, which the ordering here and
+    any caller's reading of ``rows[-1]`` depend on. Both are set ``is_local``, so
+    they last no longer than the transaction the probe runs in rather than
+    following the session. ``hnsw.max_scan_tuples`` is deliberately left at its
+    default: measured on a 30,000-row table, raising it from 20,000 to 60,000
+    changed the rows a 25,000-row window returned not at all (23,885 either way),
+    so what stops the walk there is the traversal reaching the end of its
+    candidates, not that setting.
+
     Nothing here is filtered by distance: the tolerance belongs to the caller,
     who compares it in Python against the distances returned — a range predicate
     (``embedding <=> :query <= tolerance``) plans as a Seq Scan, and no setting
@@ -318,6 +342,13 @@ async def nearest_event_faces(
     comparable row is not :class:`IncompatibleVectorError`. This is a read, and
     commits nothing.
     """
+    # The walk's budget, set before the query and scoped to this transaction.
+    await session.execute(
+        select(
+            func.set_config("hnsw.ef_search", str(min(max(k, 1), _EF_SEARCH_MAX)), True),
+            func.set_config("hnsw.iterative_scan", "strict_order", True),
+        )
+    )
     distance = EventFace.embedding.cosine_distance(embedding)
     statement = (
         select(EventFace.event_id, EventFace.photo_id, distance.label("distance"))

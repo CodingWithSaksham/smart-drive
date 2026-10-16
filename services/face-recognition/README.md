@@ -88,7 +88,8 @@ this service writes:
   **biometric data about people who have not registered**: a face, reduced to a
   vector, kept after the photograph it came from was dropped, and it is the
   whole mechanism by which a user who registers later is shown the events they
-  missed. Nothing deletes it; see Limitations.
+  missed. Nothing deletes it except a reprocess of the same photograph, which
+  replaces its rows; see Limitations.
 - **Object storage** is read-only here: no code path in this service writes an
   object.
 - **API responses** carry the user id and the identity of the stored vector on
@@ -526,10 +527,12 @@ per-stage records are all fields in that JSON, not prose.
 
 Said out loud, because a reader deploying this should know them:
 
-- **Event faces are kept for ever, and nothing deletes them.** Every face
-  detected in an event photo is a row in `event_faces` that outlives the job
-  that wrote it and the photograph it was detected in; the only thing that
-  rewrites those rows is a reprocess of the same photograph. **This is biometric
+- **Event faces are kept for ever, and nothing but a reprocess deletes them.**
+  Every face detected in an event photo is a row in `event_faces` that outlives
+  the job that wrote it and the photograph it was detected in; the only thing
+  that removes or rewrites those rows is a reprocess of the same photograph,
+  which deletes them first and re-detects — so a reprocess whose detector finds
+  no face deletes a photograph's rows without writing any. **This is biometric
   data about people who have not registered with this service**, and an
   unbounded retention period is the version of that which is hardest to defend.
   `docs/retroactive-matching.md` §6 states retention as an open input and

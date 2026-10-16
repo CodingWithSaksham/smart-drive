@@ -334,6 +334,42 @@ async def test_a_photograph_with_several_matching_faces_is_one_entry_at_its_best
     ]
 
 
+# ── The index path ────────────────────────────────────────────────────────────
+
+# pgvector's HNSW walk returns at most ``hnsw.ef_search`` rows, whatever the
+# ``LIMIT`` says — the setting sizes the candidate queue the walk fills, and its
+# default is 40. The scan's exit condition reads a short window as "the table is
+# exhausted", so on the index path a window of a thousand would come back with
+# forty rows and the scan would call that a complete answer.
+_EF_SEARCH_DEFAULT = 40
+
+
+async def test_a_window_far_wider_than_ef_search_comes_back_with_every_row(
+    session: AsyncSession, settings: Config
+) -> None:
+    """Forced onto the index path, a start-sized window returns every row rather than forty of them.
+
+    The cap exists only on the index path, and the planner prefers a sequential
+    scan and a sort at this fixture's size — which is why no other scenario here
+    has ever exercised it, and why this one turns the sequential scan off for the
+    duration of its transaction. Forced, the plan is an index scan of
+    ``ix_event_faces_hnsw`` (measured when this was written; a differently tuned
+    machine could still pick another index, and this test deliberately asserts no
+    plan). What is asserted is the number: a thousand photographs, a window of
+    ``START_K`` = 1000, and all thousand back. Without the probe's own settings
+    pgvector returns ``_EF_SEARCH_DEFAULT`` rows, the window reads as short, and
+    the scan stops there without the warning the ceiling raises.
+    """
+    photo_ids, _ = await _store_photographs(session, _spread(0.05, 0.34, 1000), settings=settings)
+    await session.execute(text("SET LOCAL enable_seqscan = off"))
+
+    found = await scan_faces(session, _QUERY, settings=settings)
+
+    assert len(found) > _EF_SEARCH_DEFAULT
+    assert len(found) == 1000
+    assert {photo_id for _, photo_id, _ in found} == set(photo_ids)
+
+
 # ── The window grows until the answer is complete ─────────────────────────────
 
 

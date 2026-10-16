@@ -74,9 +74,12 @@ own; when it binds, the scan returns what it holds *and logs a warning naming
 it*, since a silent early exit is the same class of failure as a fixed ``LIMIT``
 — an answer that is short and indistinguishable from a complete one. The bound
 is a number of candidates rather than a time, so one user's answer cannot differ
-from another's because of machine load. It is also not a result cap: it is only
-reachable when the window is full of matches, which is the case a scan is
-supposed to serve.
+from another's because of machine load, and it binds the window itself rather
+than being checked after the fact: the first window is ``min(START_K, ceiling)``
+and every growth is clamped to the ceiling, so no probe ever asks the database
+for more than the configured number of candidates. It is also not a result cap:
+it is only reachable when the window is full of matches, which is the case a scan
+is supposed to serve.
 
 The identity triple comes from the settings, its preprocessing version being the
 *derived* ``Config.recorded_preprocessing_version`` — the same value ingest wrote
@@ -145,7 +148,13 @@ async def scan_faces(
     matching the stage below it.
     """
     tolerance = settings.retroactive_max_distance
-    k = START_K
+    ceiling = settings.retroactive_max_probes
+    # The window starts at ``START_K`` unless the ceiling is lower, and every
+    # growth is clamped to the ceiling: the bound is on what the scan may ask the
+    # database for, so without the clamp the largest probe would be up to
+    # ``GROWTH`` times the configured value — a 1,024,000-row window at the
+    # shipped default — and the ceiling would only be noticed after it was spent.
+    k = min(START_K, ceiling)
     closest: dict[tuple[str, str], float] = {}
     while True:
         rows = await nearest_event_faces(
@@ -172,7 +181,7 @@ async def scan_faces(
         # enable it before this exit can be relied on.
         if len(rows) < k or (rows and rows[-1][2] > tolerance):
             return _ordered_answer(closest)
-        if k >= settings.retroactive_max_probes:
+        if k >= ceiling:
             found = _ordered_answer(closest)
             logger.warning(
                 "the retroactive scan stopped at its ceiling "
@@ -180,7 +189,7 @@ async def scan_faces(
                 "%dth nearest face is at distance %r, still inside the tolerance %r, so "
                 "the answer is incomplete and the photographs past that window were "
                 "never looked at",
-                settings.retroactive_max_probes,
+                ceiling,
                 k,
                 len(found),
                 k,
@@ -188,7 +197,7 @@ async def scan_faces(
                 tolerance,
             )
             return found
-        k *= GROWTH
+        k = min(k * GROWTH, ceiling)
 
 
 def _keep_the_closest(

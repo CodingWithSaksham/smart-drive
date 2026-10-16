@@ -18,14 +18,18 @@ Everything below follows from one sentence:
 
 ## 1. What the service does today, and what it would have to remember
 
-The worker decodes a photo, detects every face, embeds each one, asks the index which
-registered users they resemble, publishes the matches and drops everything. Nothing
-about a person who has not registered survives the job.
+The worker decodes a photo, detects every face, embeds each one, writes those vectors
+to `event_faces`, asks the index which registered users they resemble, publishes the
+matches and drops everything else — the photograph, the crop and the encoding it was
+built from. Nothing about a person who has not registered survives the job *except
+those vectors*.
 
-**That is the whole difficulty.** The evidence needed to match a user later is
-destroyed at the moment it is produced, and it is destroyed on purpose — see
-"What is never kept, in any sink" in the README. So a late registration has exactly
-two ways to find old photographs, and they differ in what they cost:
+**That one exception is the whole design.** Without it, the evidence needed to match
+a user later would be destroyed at the moment it is produced: the job holds the only
+copy and the job ends. The README's "What is never kept, in any sink — and the one
+thing that is kept" says exactly this, and the retention question §6 leaves open is
+about that one row rather than about the photograph. With it, a registration that
+arrives late has two ways to find old photographs, and they differ in what they cost:
 
 | | Re-run the album's jobs | Store the faces, scan them |
 |---|---|---|
@@ -64,14 +68,14 @@ everything within distance *d*".** Measured on this deployment's image
 -- Plans as Seq Scan, 5.175 ms. The index is not used, and no setting changes that.
 SELECT id FROM probe WHERE embedding <=> (SELECT embedding FROM q) <= 0.078;
 
--- Plans as Index Scan. 0.400 ms at k = 5, and 0.410 ms at k = 1000.
-SELECT id FROM probe ORDER BY embedding <=> (SELECT embedding FROM q) LIMIT 1000;
+-- Plans as Index Scan. 0.400 ms at k = 5.
+SELECT id FROM probe ORDER BY embedding <=> (SELECT embedding FROM q) LIMIT 5;
 ```
 
 A range predicate stays a sequential scan with `hnsw.iterative_scan` set to either
-`off` or `relaxed_order` — that setting is for filtered top-`k` queries and does not
-apply here. So an indexed scan has to be written as top-`k`, and the only way to make
-that complete is to let `k` grow:
+`off` or `relaxed_order` — that setting continues a *top-`k`* walk and does not make a
+range predicate indexable. So an indexed scan has to be written as top-`k`, and the
+only way to make that complete is to let `k` grow:
 
 ```
 k = 1000
@@ -86,6 +90,20 @@ loop:
     if the k-th distance is past tolerance:  stop   -- everything inside is in hand
     k *= 4
 ```
+
+**The `k = 1000` timing this note first recorded was measuring 40 rows.** pgvector's
+HNSW walk fills a candidate queue of `hnsw.ef_search` rows and returns **at most that
+many, whatever the `LIMIT` says**; the default is 40. Re-measured on this deployment's
+image, 1,000 distinct rows with the sequential scan disabled: `LIMIT 1000` returns
+**40 rows** at the defaults, and 1,000 with `SET hnsw.ef_search = 1000`. So "0.410 ms
+at `LIMIT 1000`" was the cost of a forty-row answer, and §5's `ef_search = 40` is why.
+**No measurement of an index-path answer is meaningful unless the `ef_search` that
+produced it is stated**, and every window a caller asks for needs the walk raised to
+it: `nearest_event_faces` sets, transaction-locally, `hnsw.ef_search` to the window it
+was asked for (clamped to pgvector's 1..1000) and `hnsw.iterative_scan =
+strict_order`, which is what lets a window wider than 1000 keep filling. Without them
+a window of 1,000 returns 40 rows, and the loop above reads that short window as "the
+table is exhausted" — the silent truncation this whole note is about.
 
 **The `LIMIT` grows; it is never a result cap, and this is the one rule that
 matters.** A fixed `LIMIT` is not "some false negatives" — it is *systematic*
@@ -162,9 +180,30 @@ The mitigation is `hnsw.iterative_scan`, which continues the walk until `k` rows
 survive the filter. It is present in this build — `ef_search = 40`,
 `iterative_scan = off`, `max_scan_tuples = 20000`, `scan_mem_multiplier = 1` — and it
 is **not** a fix for §2's range-predicate question, which was measured and which no
-setting helps. Enabling it for this table is a fresh decision rather than a reversal
-of §9, but §9 should be cited wherever it is enabled, so that turning on one without
-the other is deliberate rather than accidental.
+setting helps.
+
+**Enabling it is no longer deferred: `nearest_event_faces` sets it, in
+`strict_order`, on the transaction its probe runs in.** §5's original reasoning —
+that the post-filter only becomes selective after the first model upgrade, so nothing
+needs it today — was incomplete, and §2 is where it fails: `iterative_scan` also
+governs whether a window of `k` can be **filled at all**. With the defaults, a
+`LIMIT 1000` returns 40 rows, so a caller that reads a short window as an exhausted
+table would return forty photographs and call the answer complete. The probe
+therefore sets, transaction-locally:
+
+* `hnsw.ef_search` to the window it was asked for, clamped to pgvector's `1..1000`,
+  because the setting is validated and errors outside that range; and
+* `hnsw.iterative_scan = strict_order`, so a window wider than 1000 keeps filling —
+  and fills **in distance order**, which the scan's exit condition reads
+  (`rows[-1]` is only the farthest row of the window if the window is ordered).
+  `relaxed_order` would be faster and is wrong here for exactly that reason.
+
+`hnsw.max_scan_tuples` is deliberately left at its 20,000 default: measured on a
+30,000-row table, raising it to 60,000 changed the rows a 25,000-row window returned
+not at all (23,885 either way), so the traversal ends when it runs out of candidates
+rather than at that bound. The hazard §9 describes is therefore live for
+`nearest_users`, which does **not** set any of this, and not for this probe; see
+`docs/model-upgrade.md` §9, which is written for the upgrade window and names both.
 
 ## 6. Open inputs
 

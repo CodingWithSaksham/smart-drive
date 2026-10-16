@@ -248,24 +248,48 @@ identities:
    window does not by itself mean the upgrade went wrong.
 
 The mitigation that exists is `hnsw.iterative_scan` (0.8.0+), set on the session
-the match runs in. It is **not** enabled here: the setting was deliberately
-deferred rather than shipped unmeasured. It is not that the case cannot be
-exercised — a temporary table of 40 000 rows with an HNSW index over it is a
-~20-second integration fixture that does not touch `user_face_embeddings` at all
-(that is how the measurement above was taken) — it is that no such fixture is
-built and the setting is not shipped. The procedural mitigation is to keep the
-window short: one deploy, then re-register users promptly.
+the match runs in. For **`nearest_users`** — the forward matcher — it is still
+**not** enabled: the setting was deliberately deferred there rather than shipped
+unmeasured. It is not that the case cannot be exercised — a temporary table of
+40 000 rows with an HNSW index over it is a ~20-second integration fixture that
+does not touch `user_face_embeddings` at all (that is how the measurement above
+was taken) — it is that no such fixture is built and the setting is not shipped
+for that reader. The procedural mitigation is to keep the window short: one
+deploy, then re-register users promptly.
+
+**The retroactive scan is the second reader, and it is worse off without the
+setting.** `indexer/retroactive.py` stops when a probe returns fewer rows than the
+window it asked for, on the reading that the table has no more rows to give. That
+reading is false for exactly the reason this section is about: the walk returns
+its nearest candidates without regard to identity, the filter discards them
+afterwards, and during a mixed window the probe can come back short with matching
+rows still outside it — so a scan for a user whose photographs span the boundary
+returns an incomplete set **without** the warning its own ceiling raises, because
+that warning fires only when the ceiling binds. There is a second and unrelated
+way the window comes back short, measured and recorded in
+`docs/retroactive-matching.md` §2: pgvector's HNSW walk returns at most
+`hnsw.ef_search` rows whatever the `LIMIT` says, and that default is 40.
+`nearest_event_faces` therefore sets `hnsw.ef_search` to the window it was asked
+for and `hnsw.iterative_scan = strict_order`, transaction-locally. **Whoever
+changes that probe must keep both settings**: the scan's own exit condition
+depends on them, and no test in this repository exercises the index path without
+the sequential scan forcibly disabled.
 
 ## 10. Verification
 
 Through `psql`, before and after the rollout:
 
 ```sql
--- Which identities do the two tables hold, and at which width? Expect one row
--- per table: the deployed triple — the preprocessing version as the derived
--- string, e.g. 1.0+det=hog+jit=1 — and the *same* width in both, 128 or the new
--- one. A table still reporting the old width is the half-landed migration §7
--- warns about, and it is invisible in the other table's answer.
+-- Which identities do the two tables hold, and at which width? Each row comes
+-- with its count, and what is expected is the deployed triple — the
+-- preprocessing version as the derived string, e.g. 1.0+det=hog+jit=1 — at the
+-- *same* width in both tables, 128 or the new one. Two answers are not faults:
+-- event_faces reports no row at all when no event photo has been processed yet,
+-- and it legitimately holds a second row for the *older* triple for as long as
+-- §9's window lasts, which is the state a re-registration campaign has to walk
+-- through rather than a half-landed deploy. What is a fault is a width that
+-- differs between the tables, or a triple no release ever shipped — the
+-- half-landed migration §7 warns about, invisible in the other table's answer.
 SELECT model_name, model_version, preprocessing_version,
        vector_dims(embedding) AS width, count(*)
 FROM user_face_embeddings
@@ -281,6 +305,25 @@ GROUP BY 1, 2, 3, 4;
 -- Both columns and their constraints, as the database has them.
 \d user_face_embeddings
 \d event_faces
+```
+
+```sql
+-- §9's window, seen from the retroactive scan's probe: a window of 1000 on a
+-- table big enough for the HNSW index must come back full, not forty rows.
+-- pgvector returns at most `hnsw.ef_search` rows whatever the LIMIT says, and
+-- the scan reads a short window as an exhausted table — so 40 rows here means
+-- the probe is not setting the walk's budget and a late registration will be
+-- shown forty photographs with no warning at all. `<vector>` is any registered
+-- user's embedding, e.g. via
+--   SELECT embedding FROM user_face_embeddings LIMIT 1;
+BEGIN;
+SET LOCAL hnsw.ef_search = 1000;
+SET LOCAL hnsw.iterative_scan = strict_order;
+SELECT count(*) FROM (
+    SELECT id FROM event_faces ORDER BY embedding <=> '<vector>'::vector LIMIT 1000
+) AS window;
+COMMIT;
+-- Expect the number of rows in event_faces, or 1000, whichever is smaller.
 ```
 
 Then, end to end: register a test user through `POST /faces/register` and check

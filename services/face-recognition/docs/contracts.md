@@ -264,10 +264,20 @@ this service's clock, against the result's `processed_at`, the peer's clock,
 would decide the same question by comparing two machines' clocks, where the
 ledger's own comment is explicit that ordering has to "compare like with like".
 The column answers "who wrote this row" directly and needs no clock at all, and
-it is deliberately not among the columns the upsert's conflict updates: a row a
-result wrote stays a result's even when a presence arrives for the same user, so
-the forward path keeps replacing it and a redelivered presence corrects only the
-distance.
+it is deliberately not among the columns the upsert's conflict updates. **That
+makes the mark permanent in both directions, and the second is the surprising
+one.** A row a result wrote stays a result's even when a presence arrives for the
+same user, so the forward path keeps replacing it and a redelivered presence
+corrects only the distance. A row a *presence* wrote stays a presence's: a later
+`ReplaceMatches` never deletes it — its delete is scoped to `source = 'result'` —
+and where a result's list does name that same user the upsert corrects the
+distance on the presence's row without claiming it, so the row remains a
+presence's for good, through every reprocess after it. That is the direction to
+fail in under reordered messages, because a match withdrawn by a later forward
+result could never be restored — the scan that found it has already run, and the
+registration that asked for it happens once — but it does mean a photograph whose
+job is re-run keeps a retroactive match that the re-run's own result did not
+report, and it is the reason a presence can never be withdrawn.
 
 **No photograph's status moves.** The additive upsert is the whole of the write:
 no transition, no completion, no failure. A photograph the forward path failed
