@@ -3,8 +3,9 @@
 What travels over SQS, and only that: the job Events enqueues for this service and
 the result this service publishes back, plus the pair the retroactive matching
 feature adds — the scan request this service's API enqueues for its own worker
-when a user registers, and the presence the worker publishes for each stored event
-face a scan finds that user in. The HTTP layer's bodies live in ``api/schemas``;
+when a user registers, and the presence the worker publishes for each photograph
+a scan finds that user in — one message per photograph, at the closest of the
+user's stored faces in it. The HTTP layer's bodies live in ``api/schemas``;
 nothing here imports a route, a database model or a storage client, and no route
 imports this.
 
@@ -188,7 +189,8 @@ class ScanRequestMessage(BaseModel):
 
     The registration path enqueues this, so it is the one message on the job queue
     this service produces for itself: the API's user is the worker's user, and the
-    answer is published as a ``presence`` per stored face rather than as a result.
+    answer is published as a ``presence`` per photograph the user is found in —
+    at the closest of that photograph's stored faces — rather than as a result.
 
     It names a **user and a moment, and nothing else**. There is no ``event_id``
     because the answer is not scoped to one event — the scan asks every stored
@@ -270,11 +272,15 @@ class ResultMessage(BaseModel):
 
 
 class PresenceMessage(BaseModel):
-    """One stored event face a retroactive scan found a registered user in.
+    """One photograph a retroactive scan found a registered user in.
 
     Published by the worker for a ``scan_request`` — the user registered after the
     event, so nothing in this message was ever a job: the photo was processed
     before the user existed and the match the scan found is being added to it now.
+    A photograph is one message, never one per face: several of its stored faces
+    resembling the same user is one finding, at the closest of them — the same
+    reduction the forward path makes when it reports one entry per user per
+    photograph.
 
     It is therefore **its own type rather than a second result**, and the consuming
     side must not put it through the result path. A result's ``job_key`` has to
@@ -286,12 +292,13 @@ class PresenceMessage(BaseModel):
     replaces nothing — a second delivery of the same presence is the same single
     match, not a set.
 
-    ``distance`` is the scan's own cosine comparison for that stored face, finite
-    for a match's reason and named rather than relabelled for a match's reason:
-    lower is better, and ``confidence`` would rank the other way round.
-    ``matched_at`` is unix seconds at publication. ``event_id`` and ``photo_id``
-    are the two the stored face was indexed under, which is how the consumer finds
-    the photo to attach the match to.
+    ``distance`` is the scan's own cosine comparison against the photograph's
+    **closest** stored face — the best of that user's faces in it, and the value
+    the finding is ranked by — finite for a match's reason and named rather than
+    relabelled for a match's reason: lower is better, and ``confidence`` would
+    rank the other way round. ``matched_at`` is unix seconds at publication.
+    ``event_id`` and ``photo_id`` are the two the photograph was indexed under,
+    which is how the consumer finds the photo to attach the match to.
     """
 
     model_config = ConfigDict(extra="forbid")

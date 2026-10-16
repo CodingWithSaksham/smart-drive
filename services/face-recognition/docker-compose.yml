@@ -135,13 +135,27 @@ services:
   # Dockerfile exists to start by default.
   api:
     <<: *face-recognition
-    # No AWS_* or B2_* here, deliberately: no route of this service reads an
-    # object. It takes the signup photo as an upload and hands the bytes to the
-    # decoder; the bucket is read by the worker alone. An API credential would
-    # be a credential it never uses. (The anchor's `env_file` still forwards a
-    # developer's own `.env` wholesale, so a local run may carry one; this file
-    # defines none, and a deployment supplies this container's environment
-    # explicitly, which is where the distinction matters.)
+    # The API has a queue client of its own now, and it is the reason there are
+    # credentials here: a registration sends one scan request to SQS
+    # (`main.SqsScanRequester`). Still no B2_* — no route of this service reads
+    # an object, the bucket is read by the worker alone, and a B2 credential
+    # would be a credential it never uses. The AWS_* pair is not decoration
+    # either: the enqueue failure is swallowed on purpose, because a queue
+    # outage must not turn a stored registration into a refused one, and that
+    # same clause is what makes a missing credential quiet — the process starts,
+    # every registration answers 201, and every scan is lost behind a warning.
+    # They sit on the service rather than in the anchor above for the worker's
+    # reason below: environment credentials outrank an instance or task role, so
+    # a local default in the anchor would outrank the role a deployment gave the
+    # task. (The anchor's `env_file` still forwards a developer's own `.env`
+    # wholesale, so a local run may carry one; this file defines none, and a
+    # deployment supplies this container's environment explicitly, which is
+    # where the distinction matters.)
+    environment:
+      <<: *face-env
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
     #
     # /healthz answers without touching the database, the model or storage, so
     # it is the probe that says the process is alive; start_period covers the
@@ -171,11 +185,12 @@ services:
       # botocore chain has nothing else to offer — no instance profile, no task
       # role — so without these the worker cannot poll a queue at all.
       #
-      # They are here, on the one service that reads a queue and a bucket, and
+      # They are here, on each of the two services that talks to a queue, and
       # NOT in the shared anchor above: botocore prefers environment credentials
       # to an instance or task role, so a default in the anchor would silently
       # outrank the role a deployment gave the task — a local convenience that
-      # becomes a production credential bug.
+      # becomes a production credential bug. The API's copy is its own, for the
+      # scan request it sends.
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
