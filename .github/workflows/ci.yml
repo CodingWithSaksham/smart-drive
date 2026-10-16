@@ -89,8 +89,7 @@ jobs:
       # image compiles it from the official source — but this runner has two
       # cores, where that compile is ten-plus minutes of a two-thousand-minute
       # budget. So the sdist is not installed here at all; the wheel below
-      # provides the same `dlib` module. The model service's job uses the same
-      # shape for the same reason.
+      # provides the same `dlib` module.
       - name: Install dependencies
         working-directory: services/face-recognition
         run: uv sync --frozen --all-groups --no-install-package dlib
