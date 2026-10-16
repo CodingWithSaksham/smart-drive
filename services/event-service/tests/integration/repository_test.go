@@ -996,3 +996,174 @@ func TestPhotoFaceRepositoryReplacesRatherThanAppends(t *testing.T) {
 		}
 	})
 }
+
+// TestPhotoFaceRepositoryKeepsARowItDidNotWrite is the guard that lets a
+// retroactive match survive the forward path.
+//
+// A user who registers after an event is matched to that event's already
+// processed photos by a scan, which reaches this service as a presence and is
+// applied additively — AddMatch, never ReplaceMatches. The forward result for
+// that same photo was produced before the user registered, so it cannot name
+// them: applying it again, as a redelivery or as a reprocess that reaches the
+// same answer, must not delete a row it never wrote. What narrows the delete to
+// the rows this path owns is `source`, and both directions of it are asserted
+// here — a row the incoming list omits is still removed when a result wrote it,
+// because otherwise a reprocess could never narrow a photo.
+func TestPhotoFaceRepositoryKeepsARowItDidNotWrite(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusCompleted, 1)
+	photoID := photos[0].ID
+	alice, bob, carol := uuid.New(), uuid.New(), uuid.New()
+
+	// The forward result, naming the two users it could know about.
+	if err := f.faces.ReplaceMatches(ctx, photoID, f.event.ID, []models.Match{
+		{UserID: alice, Distance: 0.10},
+		{UserID: bob, Distance: 0.40},
+	}); err != nil {
+		t.Fatalf("ReplaceMatches: %v", err)
+	}
+
+	// Carol registers afterwards, and the scan finds her in this photo. The
+	// presence is additive: nothing the result wrote is removed by it.
+	if err := f.faces.AddMatch(ctx, photoID, f.event.ID, models.Match{UserID: carol, Distance: 0.30}); err != nil {
+		t.Fatalf("AddMatch: %v", err)
+	}
+
+	t.Run("every row records the path that wrote it", func(t *testing.T) {
+		// The column is the whole mechanism. Without it the two kinds of row are
+		// indistinguishable, and the delete below has nothing to narrow on.
+		byUser := facesByUser(f.matches(t, photoID))
+		if len(byUser) != 3 {
+			t.Fatalf("stored %d rows, want the result's two and the scan's one", len(byUser))
+		}
+		if got := byUser[carol].Source; got != "presence" {
+			t.Errorf("the scan's row has source %q, want %q", got, "presence")
+		}
+		for _, userID := range []uuid.UUID{alice, bob} {
+			if got := byUser[userID].Source; got != "result" {
+				t.Errorf("the result's row for %s has source %q, want %q", userID, got, "result")
+			}
+		}
+	})
+
+	// The same result applied again — a redelivery, or a reprocess reaching the
+	// same answer — names alice only. To this delete's WHERE clause a user the
+	// rerun dropped and a user it could never have known about are otherwise one
+	// case, and the source is what tells them apart.
+	if err := f.faces.ReplaceMatches(ctx, photoID, f.event.ID, []models.Match{
+		{UserID: alice, Distance: 0.10},
+	}); err != nil {
+		t.Fatalf("ReplaceMatches: %v", err)
+	}
+
+	t.Run("a presence row the list cannot name survives", func(t *testing.T) {
+		// Nothing else would put it back: the scan that wrote it has already run,
+		// and the registration it came from happens once.
+		faces := f.matches(t, photoID)
+		byUser := facesByUser(faces)
+		row, still := byUser[carol]
+		if !still {
+			t.Fatalf("stored %v, want the scan's row for carol", faces)
+		}
+		if row.Distance != 0.30 {
+			t.Errorf("distance = %v, want the 0.30 the scan reported", row.Distance)
+		}
+		if row.Source != "presence" {
+			t.Errorf("source = %q, want %q", row.Source, "presence")
+		}
+	})
+
+	t.Run("a result row the list omits is still removed", func(t *testing.T) {
+		// The other direction, and it is not decoration: a delete that removed
+		// nothing would leave every user of every earlier run matched for ever,
+		// which is what a replace exists to prevent.
+		faces := f.matches(t, photoID)
+		if _, present := facesByUser(faces)[bob]; present {
+			t.Errorf("stored %v, want bob gone: the rerun no longer reports him", faces)
+		}
+	})
+}
+
+// TestPhotoFaceRepositoryAddsAMatch covers the write the presence path makes on
+// its own: one match, added, with nothing else touched.
+//
+// It is the half of the pair that has no delete at all. A presence carries a
+// single (photo, user, distance) and no ranking of the photo's other users, so a
+// replace here would both erase the forward result's rows and have nothing to
+// put in their place.
+func TestPhotoFaceRepositoryAddsAMatch(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	photos := f.photo(t, models.PhotoStatusCompleted, 1)
+	photoID := photos[0].ID
+	carol := uuid.New()
+
+	if err := f.faces.AddMatch(ctx, photoID, f.event.ID, models.Match{UserID: carol, Distance: 0.44}); err != nil {
+		t.Fatalf("AddMatch: %v", err)
+	}
+
+	t.Run("one row, at the distance the scan reported", func(t *testing.T) {
+		faces := f.matches(t, photoID)
+		if len(faces) != 1 {
+			t.Fatalf("stored %d rows, want the one match", len(faces))
+		}
+		if faces[0].UserID != carol || faces[0].Distance != 0.44 {
+			t.Errorf("stored %v, want carol at 0.44", faces[0])
+		}
+		if faces[0].Source != "presence" {
+			t.Errorf("source = %q, want %q — the row is what tells a later replace not to remove it", faces[0].Source, "presence")
+		}
+	})
+
+	t.Run("a redelivered presence corrects the distance rather than adding a row", func(t *testing.T) {
+		// At-least-once delivery, and the upsert is the whole of the idempotence:
+		// (photo_id, user_id) is the identity of a match, so the same presence
+		// arriving twice leaves one row holding the newer distance.
+		if err := f.faces.AddMatch(ctx, photoID, f.event.ID, models.Match{UserID: carol, Distance: 0.31}); err != nil {
+			t.Fatalf("AddMatch: %v", err)
+		}
+
+		faces := f.matches(t, photoID)
+		if len(faces) != 1 {
+			t.Fatalf("stored %d rows for one pair, want 1", len(faces))
+		}
+		if faces[0].Distance != 0.31 {
+			t.Errorf("distance = %v, want the corrected 0.31", faces[0].Distance)
+		}
+	})
+
+	t.Run("a presence about a user a result already matched leaves the row the result's", func(t *testing.T) {
+		// The row keeps the provenance of the path that wrote it, and that is the
+		// safe direction: relabelling it here would make it immune to the very
+		// delete that keeps a reprocess meaningful, while the presence adds nothing
+		// the row does not already hold.
+		dan := uuid.New()
+		if err := f.faces.ReplaceMatches(ctx, photoID, f.event.ID, []models.Match{{UserID: dan, Distance: 0.20}}); err != nil {
+			t.Fatalf("ReplaceMatches: %v", err)
+		}
+		if err := f.faces.AddMatch(ctx, photoID, f.event.ID, models.Match{UserID: dan, Distance: 0.18}); err != nil {
+			t.Fatalf("AddMatch: %v", err)
+		}
+
+		row := facesByUser(f.matches(t, photoID))[dan]
+		if row.Source != "result" {
+			t.Errorf("source = %q, want %q", row.Source, "result")
+		}
+		if row.Distance != 0.18 {
+			t.Errorf("distance = %v, want the corrected 0.18", row.Distance)
+		}
+	})
+}
+
+// facesByUser keys a photo's stored rows by the user they match, so an
+// assertion names a user rather than a position in the distance ranking.
+func facesByUser(faces []models.PhotoFace) map[uuid.UUID]models.PhotoFace {
+	byUser := make(map[uuid.UUID]models.PhotoFace, len(faces))
+	for _, face := range faces {
+		byUser[face.UserID] = face
+	}
+	return byUser
+}
