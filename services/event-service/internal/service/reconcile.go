@@ -197,17 +197,10 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 		return false, fmt.Errorf("stat object %q: %w", photo.ObjectKey, statErr)
 	}
 
-	// The same key the confirmation would have used, so a job that did reach the
-	// queue is acknowledged by the peer rather than processed twice.
-	job := contract.Job{
-		SchemaVersion: contract.SchemaVersion,
-		JobKey:        contract.JobKey(photo.EventID, photo.ID),
-		EventID:       photo.EventID,
-		PhotoID:       photo.ID,
-		Bucket:        photo.Bucket,
-		ObjectKey:     photo.ObjectKey,
-		EnqueuedAt:    time.Now().Unix(),
-	}
+	// The same job the confirmation builds, from the one place a job is built: a
+	// job that did reach the queue is then acknowledged by the peer rather than
+	// processed twice, and that has to hold for every field the peer reads.
+	job := jobFor(photo)
 	publishCtx, cancelPublish := storageCtx(ctx)
 	err := s.jobs.PublishJob(publishCtx, job)
 	cancelPublish()
@@ -224,4 +217,25 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 
 	log.Printf("reconcile: republished job %s for photo %s", job.JobKey, photo.ID)
 	return true, nil
+}
+
+// jobFor is the one place a job message is assembled, so the confirmation and
+// the reconciler cannot disagree about what the peer is sent.
+//
+// The two send the same message on purpose: a key the peer has already recorded
+// is acknowledged without being processed again, which is what makes a second
+// copy safe and the recovery above worth attempting at all. Two copies of the
+// literal make that agreement something every change has to remember — and the
+// copy that is missed publishes a message the peer refuses, from the path whose
+// whole job is photographs nobody is watching.
+func jobFor(photo models.Photo) contract.Job {
+	return contract.Job{
+		SchemaVersion: contract.SchemaVersion,
+		JobKey:        contract.JobKey(photo.EventID, photo.ID),
+		EventID:       photo.EventID,
+		PhotoID:       photo.ID,
+		Bucket:        photo.Bucket,
+		ObjectKey:     photo.ObjectKey,
+		EnqueuedAt:    time.Now().Unix(),
+	}
 }

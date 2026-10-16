@@ -11,6 +11,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 
 	"github.com/google/uuid"
 )
@@ -46,6 +47,45 @@ func reconcileFixtureTicking(interval time.Duration, photos ...models.Photo) *ap
 	fixture := newApplyFixtureWith(settings)
 	fixture.photos.Stale = photos
 	return fixture
+}
+
+// pngHead is the start of a real PNG as the standard library's sniffer reads it,
+// which is the format gate a confirmation has to pass before anything is queued.
+var pngHead = []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D}
+
+// confirmationFixture is one photo a client has just been handed upload URLs
+// for, with a bucket that answers for the original and not for the thumbnail
+// beside it — the state the confirmation path is driven from, without the HTTP
+// layer in the way.
+func confirmationFixture() (*applyFixture, uuid.UUID, uuid.UUID) {
+	eventID := uuid.New()
+	photoID := uuid.New()
+
+	fixture := newApplyFixture()
+	fixture.photos.Photo = &models.Photo{
+		ID:        photoID,
+		EventID:   eventID,
+		Bucket:    "test-bucket",
+		ObjectKey: objectkey.Original(eventID, photoID, objectkey.DefaultExtension),
+		JobKey:    contract.JobKey(eventID, photoID),
+		// Pending, where a client that has only been handed its upload URLs leaves
+		// the row. The confirmation's first write is guarded on this state, so a
+		// row left unset would send it down the retry path instead.
+		Status: models.PhotoStatusPending,
+	}
+	fixture.blobs.StatSize = 1024
+	fixture.blobs.Prefix = pngHead
+	// The original resolves; the thumbnail beside it does not, which is what a
+	// client that downscaled nothing leaves behind.
+	thumbnailKey := objectkey.Thumbnail(eventID, photoID)
+	fixture.blobs.StatErrOnCall = func(_ int, key string) error {
+		if key == thumbnailKey {
+			return interfaces.ErrObjectNotFound
+		}
+		return nil
+	}
+
+	return fixture, eventID, photoID
 }
 
 func TestReconcileRepublishesAPhotoLeftUnqueued(t *testing.T) {
@@ -90,6 +130,133 @@ func TestReconcileRepublishesAPhotoLeftUnqueued(t *testing.T) {
 	if !fixture.photos.StaleHadDeadline {
 		t.Error("the sweeper's own query carried no deadline, so one stall would end it for the life of the process")
 	}
+}
+
+// TestTheConfirmationAndTheReconcilerPublishTheSameJob asserts the agreement
+// between the two paths by driving both and comparing what they sent.
+//
+// Field for field, because that is the whole of the agreement: the peer
+// acknowledges a key it has already recorded rather than processing the photo
+// again, which is what makes a republish safe, and that only holds while the
+// republished message is the one the confirmation sent. A field added to the
+// contract, or a change to the key convention, made on one path only is what
+// this catches — and the path that is missed is the recovery path, the one that
+// exists for photographs nobody is watching.
+func TestTheConfirmationAndTheReconcilerPublishTheSameJob(t *testing.T) {
+	fixture, eventID, photoID := confirmationFixture()
+	// The confirmation's publish is the one that fails, which is the case the
+	// reconciler exists for: the row it leaves `uploaded` is what a sweep picks
+	// up, and the message it republishes has to be the one that was lost.
+	fixture.jobs.ErrOnCall = func(attempt int) error {
+		if attempt == 1 {
+			return errors.New("the queue is unreachable")
+		}
+		return nil
+	}
+
+	if _, err := fixture.svc.CompleteUpload(context.Background(), eventID, photoID); err != nil {
+		t.Fatalf("CompleteUpload: %v — a failed publish is the reconciler's to recover, not the client's to fail", err)
+	}
+
+	// The row as the confirmation left it, read rather than assumed: the sweep
+	// below is only the recovery this test is about while the row still reads
+	// `uploaded`.
+	if fixture.photos.Photo.Status != models.PhotoStatusUploaded {
+		t.Fatalf("the photo reads %q after the failed publish, want uploaded — that is the state the sweeper looks for",
+			fixture.photos.Photo.Status)
+	}
+	stuck := *fixture.photos.Photo
+	// Aged, because the sweep only takes rows older than a normal confirmation
+	// takes to publish. The fields the message is built from are the row's.
+	stuck.UpdatedAt = time.Now().Add(-time.Hour)
+	fixture.photos.Stale = []models.Photo{stuck}
+
+	if _, err := fixture.svc.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+
+	if len(fixture.jobs.Published) != 2 {
+		t.Fatalf("published %d jobs, want the confirmation's attempt and the sweep's", len(fixture.jobs.Published))
+	}
+	confirmed, swept := fixture.jobs.Published[0], fixture.jobs.Published[1]
+
+	// enqueued_at is the one field the two may differ on: it is the clock at
+	// publish time rather than part of what the message names. Zeroed on these
+	// copies — the fake's slice keeps its own — so the comparison below covers
+	// every field that identifies the job, and asserted first so a helper that
+	// forgot to stamp it still fails.
+	if confirmed.EnqueuedAt == 0 || swept.EnqueuedAt == 0 {
+		t.Errorf("a job went out with no enqueued_at: confirmation %+v, sweep %+v", confirmed, swept)
+	}
+	confirmed.EnqueuedAt, swept.EnqueuedAt = 0, 0
+	if confirmed != swept {
+		t.Errorf("the two paths published different jobs, so a peer that acknowledged one would refuse the other:\n"+
+			"confirmation: %+v\nsweep:        %+v", fixture.jobs.Published[0], fixture.jobs.Published[1])
+	}
+}
+
+// TestTheConfirmationAndTheReconcilerAnswerAnIllegalMarkDifferently pins the one
+// place the two paths deliberately part ways, in both directions.
+//
+// The job is published before the row records it, so a result can land in
+// between and move the photo past `queued`: the mark then has no legal move left
+// to make, and failing the request would report an error for a confirmation that
+// did its work. The reconciler is not on that ordering and must not borrow the
+// answer — a mark it could not write leaves the row out of step with a job that
+// is already on the queue, and the count the sweep logs as recovered work is
+// exactly what answering it the confirmation's way would inflate.
+func TestTheConfirmationAndTheReconcilerAnswerAnIllegalMarkDifferently(t *testing.T) {
+	t.Run("the confirmation answers with the row", func(t *testing.T) {
+		fixture, eventID, photoID := confirmationFixture()
+		fixture.photos.MarkErr = interfaces.ErrIllegalTransition
+
+		photo, err := fixture.svc.CompleteUpload(context.Background(), eventID, photoID)
+		if err != nil {
+			t.Fatalf("CompleteUpload: %v — a result overtaking the confirmation is not a failed confirmation", err)
+		}
+		if photo == nil || photo.ID != photoID {
+			t.Fatalf("photo = %+v, want the row for %s", photo, photoID)
+		}
+		// The publish precedes the mark, which is why the mark can lose the race
+		// this case is about: without the job there would be nothing for a result
+		// to have overtaken.
+		if len(fixture.jobs.Published) != 1 || fixture.jobs.Published[0].PhotoID != photoID {
+			t.Errorf("published %v, want one job naming %s", fixture.jobs.Published, photoID)
+		}
+	})
+
+	t.Run("and a mark that failed for any other reason is still an error", func(t *testing.T) {
+		fixture, eventID, photoID := confirmationFixture()
+		refused := errors.New("connection refused")
+		fixture.photos.MarkErr = refused
+
+		if _, err := fixture.svc.CompleteUpload(context.Background(), eventID, photoID); !errors.Is(err, refused) {
+			t.Fatalf("CompleteUpload = %v, want %v: the race is the only failure the confirmation answers with the row", err, refused)
+		}
+	})
+
+	t.Run("the reconciler reports the row it could not move", func(t *testing.T) {
+		photo := stuckPhoto()
+		fixture := reconcileFixture(photo)
+		fixture.photos.MarkErr = interfaces.ErrIllegalTransition
+
+		recovered, err := fixture.svc.ReconcileOnce(context.Background())
+		if err != nil {
+			t.Fatalf("ReconcileOnce: %v — one photo's failed mark is a log line, not the pass's", err)
+		}
+		// Not recovered: the row never recorded the job, and this is the number
+		// the sweep logs as work it saved. Taking the refusal for success would
+		// claim a recovery that did not happen.
+		if recovered != 0 {
+			t.Errorf("recovered %d photos, want 0: the mark was refused, so the row still reads uploaded", recovered)
+		}
+		// The job went out before the mark was attempted, so the work is on the
+		// queue — which is what makes the next pass's republish safe: the peer
+		// ignores a key it has already recorded.
+		if len(fixture.jobs.Published) != 1 {
+			t.Errorf("published %d jobs, want 1 — the publish precedes the mark", len(fixture.jobs.Published))
+		}
+	})
 }
 
 func TestReconcileOnlyLooksAtPhotosThatWereNeverQueued(t *testing.T) {
