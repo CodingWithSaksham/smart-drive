@@ -2,7 +2,7 @@
 #
 # SmartDrive — Caddy reverse proxy (replaces nginx/nginx.conf)
 #
-# Topology: Client -> Caddy (:80/:443/:50052) -> upstream services (Docker DNS)
+# Topology: Client -> Caddy (:80/:443) -> upstream services (Docker DNS)
 #
 # Routes (prefix stripped, as nginx did via `rewrite ^/api/X/(.*) /$1`):
 #   /api/auth/       -> auth-service:8081
@@ -16,7 +16,6 @@
 #                                             runs in the same compose project,
 #                                             so `api` is that service's name)
 #   /ws/             -> event-service:8084   (websockets upgrade automatically)
-#   :50052 (gRPC)    -> query-service:50052  (h2c passthrough)
 #
 # Dev TLS: `tls internal` generates a self-signed cert on first start —
 # no cert files needed. Point api.smartdrive.app at 127.0.0.1 in /etc/hosts.
@@ -143,11 +142,4 @@ api.smartdrive.app {
 		header Content-Type application/json
 		respond `{"error":"not found"}` 404
 	}
-}
-
-# gRPC passthrough, model QueryService, exposed for external clients
-# (e.g. mobile). Upstream is a plaintext gRPC server, hence h2c.
-api.smartdrive.app:50052 {
-	tls internal
-	reverse_proxy h2c://query-service:50052
 }
