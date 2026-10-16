@@ -202,7 +202,7 @@ services:
       timeout: 10s
       retries: 20
 
-  # ---- shared dependency: postgres (identical copy in auth/payment compose files) ----
+  # ---- shared dependency: postgres (identical copy in auth-service's compose file) ----
   postgres:
     image: postgres:18-alpine
     environment:
