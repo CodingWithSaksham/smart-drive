@@ -41,7 +41,7 @@ cd services/face-recognition && uv run ruff check . && uv run ruff format --chec
 
 # tools and git hooks
 go install golang.org/x/tools/cmd/goimports@latest
-pip install pre-commit ruff pytest pytest-xdist pytest-timeout
+pip install pre-commit ruff pytest pytest-xdist
 pre-commit install && pre-commit install --hook-type pre-push
 ```
 
