@@ -196,15 +196,41 @@ async def test_the_window_grows_when_it_is_full_and_every_row_is_inside(
     This is the loop's whole reason for existing. A full window inside the
     tolerance means there may be more matches past it, and the next probe asks
     for ``GROWTH`` times as many rows — one window at a fixed size would be the
-    systematic truncation the design note rules out.
+    systematic truncation the design note rules out. Both windows' rows are in
+    the answer: the second window is not the answer, it is more of it.
     """
-    repository.answer(*_inside(START_K))
+    first = _inside(START_K)
+    repository.answer(*first)
     repository.answer(("evt-a", "photo-a", 0.20))
 
     found = await scan_faces(session, _vector(), settings=settings)
 
     assert [call.k for call in repository.calls] == [START_K, START_K * GROWTH]
-    assert found == [("evt-a", "photo-a", 0.20)]
+    assert set(found) == {*first, ("evt-a", "photo-a", 0.20)}
+    assert found[-1] == ("evt-a", "photo-a", 0.20)  # ordered, so the worse match is last
+
+
+async def test_a_row_a_wider_window_omits_is_still_in_the_answer(
+    session: Any, settings: Config, repository: StubRepository
+) -> None:
+    """Each window's rows are merged into the answer, so a wider window cannot lose a photograph.
+
+    An HNSW top-``k`` is approximate and is not monotone in ``k``: a row the
+    narrow window returned can be missing from the wider one, and the exit
+    condition is read from that wider window, so an answer rebuilt from it would
+    lose a photograph the scan had already found while still reporting itself
+    complete. The photograph the second window omits here is exactly that row.
+    """
+    first = _inside(START_K)
+    omitted = first[-1]
+    repository.answer(*first)
+    repository.answer(*first[:-1])  # the wider window, short of k, missing the last row
+
+    found = await scan_faces(session, _vector(), settings=settings)
+
+    assert [call.k for call in repository.calls] == [START_K, START_K * GROWTH]
+    assert omitted in found
+    assert len(found) == START_K  # every photograph, including the one only window one returned
 
 
 async def test_the_ceiling_returns_what_it_has_and_warns_rather_than_stopping_quietly(

@@ -2,11 +2,18 @@
 
 The database is real because most of what this stage does is the database's: the
 order the rows arrive in, the distances it compares against the tolerance, and
-the plan the probe is served by are all decided in SQL, and a stub that answered
-them would be answering its own question. What is left for this module is what
-the scan itself decides — that the window grows until the answer is provably
-complete, that a photograph's faces collapse to one entry at its best distance,
-and that a scan stopped by its own ceiling still says so.
+the identity the rows are admitted under are all decided in SQL, and a stub that
+answered them would be answering its own question. What is left for this module
+is what the scan itself decides — that the window grows until the answer is
+provably complete, that a photograph's faces collapse to one entry at its best
+distance, and that a scan stopped by its own ceiling still says so.
+
+**The plan the probe is served by is deliberately not asserted here**, and the
+paragraph on the query's shape in ``indexer/retroactive.py`` records why: the
+fixture is small enough that a sequential scan and a sort are genuinely the
+cheaper plan at the windows this scan issues, so an assertion on it would pin a
+plan the scan never asks for and would flip on a machine with different planner
+settings.
 
 **The identity comes from one object, and that is the whole design.** The rows
 are written under a settings object's identity triple and the scan queries with
@@ -14,7 +21,7 @@ the same object's fields, so the two cannot be written separately and drift —
 the idiom ``test_matcher_integration.py`` arrived at the hard way, copied here
 rather than re-learned.
 
-**Three scenarios are deliberately large** — three thousand photographs, built in
+**Two scenarios are deliberately large** — three thousand photographs, built in
 one statement rather than through the writer, because that is the size at which
 the growing window is a claim rather than a restatement of it. The first window
 is ``START_K`` = 1000, so a single ``LIMIT`` returns a third of the fixture: the
@@ -34,20 +41,19 @@ is the service's own defaults — and the module still passes under an exported
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import numpy as np
 import pytest
 from conftest import build_schema_from_scratch
-from sqlalchemy import event, insert, text
+from sqlalchemy import insert, text
 
 from config import Config, config
 from database.models import EventFace
-from database.repositories import nearest_event_faces, replace_event_faces
+from database.repositories import replace_event_faces
 from database.session import create_engine, create_session_factory
 from indexer import retroactive
 from indexer.retroactive import START_K, scan_faces
@@ -68,15 +74,6 @@ EMBEDDING_DIM = 128
 # and nearer, the impostors at 0.60 and farther — so no assertion here turns on
 # which side of a boundary a rounding landed.
 _TOLERANCE = 0.35
-
-# The window the plan is read at. Small on purpose: as the window approaches the
-# size of the table the planner legitimately stops using the index and sorts a
-# sequential scan instead (measured on this fixture: an index scan at k = 5, 25
-# and 100, a seq scan and sort at k = 500 and 1000), and the growing loop does
-# ask for those larger windows. What this pins is the window the scan *starts*
-# at — the shape the design note measured, and the shape every typical
-# registration is answered by.
-_SMALL_K = 5
 
 # The recall the scan must keep against brute force, as a number rather than as
 # equality: an HNSW index cannot promise an exact top-k, so a handful of
@@ -207,9 +204,10 @@ async def _store_photographs(
     from the same settings object. What the scan reads back is identical either
     way.
 
-    ``ANALYZE`` follows the insert because the planner decides on statistics: a
-    table it believes is tiny is planned for a different shape, which is how a
-    plan assertion fails for a reason that has nothing to do with the query.
+    ``ANALYZE`` follows the insert because the planner decides on statistics, and
+    the shape it picks for a window decides whether that window is exact: a table
+    it still believes is tiny is planned as though the limit selected everything,
+    which is a property of the fixture's age rather than of the scan.
 
     Returns the photographs' ids, in the order the distances were given, and the
     vectors that were stored — the brute-force ground truth a recall assertion
@@ -236,58 +234,6 @@ async def _store_photographs(
     await session.execute(text("ANALYZE event_faces"))
     await session.commit()
     return photo_ids, vectors
-
-
-def _plan_nodes(plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every node of a ``FORMAT JSON`` plan, the outermost first."""
-    nodes: list[dict[str, Any]] = []
-    pending = [plan[0]["Plan"]]
-    while pending:
-        node = pending.pop(0)
-        nodes.append(node)
-        pending.extend(node.get("Plans", []))
-    return nodes
-
-
-async def _the_planners_plan_for_the_probe(
-    session: AsyncSession, engine: AsyncEngine, settings: Config, *, k: int
-) -> list[dict[str, Any]]:
-    """``EXPLAIN (FORMAT JSON)`` for the statement the probe itself runs, at window ``k``.
-
-    The statement is captured as it is executed rather than rebuilt here: a copy
-    of the query in a test would be a second definition of it, and the plan of
-    the copy would say nothing about the plan of the probe. ``after_cursor_execute``
-    hands over the statement and its parameters — the query vector is one of
-    them, so nothing is inlined — and both go back to the driver unchanged, which
-    makes this the same query the scan sends, planned.
-    """
-    captured: list[tuple[str, Any]] = []
-
-    def _capture(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool):
-        captured.append((statement, parameters))
-
-    event.listen(engine.sync_engine, "after_cursor_execute", _capture)
-    try:
-        await nearest_event_faces(
-            session,
-            _QUERY,
-            model_name=settings.face_model_name,
-            model_version=settings.face_model_version,
-            preprocessing_version=settings.recorded_preprocessing_version,
-            k=k,
-        )
-    finally:
-        event.remove(engine.sync_engine, "after_cursor_execute", _capture)
-
-    # One statement: the probe is a single query, and a second one here would
-    # mean this is planning something other than what it claims to.
-    ((statement, parameters),) = captured
-    async with engine.connect() as connection:
-        explained = await connection.exec_driver_sql(
-            f"EXPLAIN (FORMAT JSON) {statement}", parameters
-        )
-        plan = explained.scalar_one()
-    return json.loads(plan) if isinstance(plan, str) else plan
 
 
 # ── What the scan returns ─────────────────────────────────────────────────────
@@ -440,37 +386,3 @@ async def test_the_ceiling_returns_what_it_has_and_logs_it(
     assert record.levelno == logging.WARNING
     assert "incomplete" in record.getMessage()
     assert str(START_K) in record.getMessage()
-
-
-# ── The plan the probe is served by ───────────────────────────────────────────
-
-
-async def test_the_probes_statement_is_served_by_the_hnsw_index(
-    session: AsyncSession, engine: AsyncEngine, settings: Config
-) -> None:
-    """The plan for the query the probe runs is an index scan, and the assertion is not vacuous.
-
-    This is the design note's one-off measurement turned into a standing
-    guarantee. The probe orders by a distance the HNSW index provides and limits
-    the result, which is the only shape pgvector serves from that index: a range
-    predicate on the embedding plans as a sequential scan and no setting changes
-    that, so the loop's completeness rests on every window being an indexed
-    top-``k`` query. A ``Sort`` node in the plan is the failure mode that matters
-    — it means the planner is ordering rows it scanned rather than reading them
-    in order — so its absence is asserted as well as the index's presence.
-
-    The plan is read at a small window, deliberately: on this fixture the
-    planner stops choosing the index somewhere between 100 and 500 rows, and the
-    loop does ask for windows that large. What must hold is that the window the
-    scan starts from is indexed, which is the one every typical registration is
-    answered by.
-    """
-    await _store_photographs(session, _spread(0.05, 0.34, 3000), settings=settings)
-
-    plan = await _the_planners_plan_for_the_probe(session, engine, settings, k=_SMALL_K)
-    nodes = _plan_nodes(plan)
-
-    indexes = [node["Index Name"] for node in nodes if node["Node Type"] == "Index Scan"]
-    assert indexes == ["ix_event_faces_hnsw"], f"the query was not served by the index: {plan}"
-    sorts = [node for node in nodes if node["Node Type"] == "Sort"]
-    assert not sorts, f"the planner sorted a scan instead of reading the index: {plan}"

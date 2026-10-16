@@ -23,6 +23,15 @@ missing:
   row past this window is farther still, and everything the tolerance admits is
   inside the window already.
 
+**Each window's rows are merged into the answer, not replaced by them.** The
+photograph-to-distance map accumulates, because an HNSW top-``k`` is approximate
+and not monotone in ``k``: a wider window can omit a row a narrower one returned,
+and the exit condition is read from that wider window too — so an answer rebuilt
+from the last window could drop a photograph the scan had already found while
+still reporting itself complete. A union cannot invent a match either, because
+every distance pgvector returns is exact and only the candidate set is
+approximate.
+
 The tolerance is applied here, in Python, to rows the database did not filter: a
 range predicate on the embedding (``embedding <=> :query <= tolerance``) is
 measured to plan as a Seq Scan on this table and no setting changes that
@@ -30,8 +39,25 @@ measured to plan as a Seq Scan on this table and no setting changes that
 ``event_id``: every event is wanted at once and grouped downstream (§3), and
 asking album by album would lose the events the user had forgotten. Nothing here
 sets ``hnsw.iterative_scan`` either — it matters only once the identity triple
-post-filters, which is after the first model upgrade (§5) — so the walk and the
+post-filters, which is after the first model upgrade (§5), and the *short-window*
+exit in :func:`scan_faces` is exactly what it protects — so the walk and the
 filter stay as measured.
+
+**The query is written as an indexed top-``k``, and nothing here asserts the
+plan.** The ordering and the limit are the whole of what makes pgvector's HNSW
+index usable — it serves top-``k`` queries and no range predicate (§2) — and the
+tests that keep the shape honest are the probe's own: deleting the ordering or
+the limit from ``nearest_event_faces`` fails its ordering and ``k`` cases in
+``tests/integration/test_repositories.py``, measured when it was written. Which
+plan the planner then picks *for* that shape is a cost decision about the table
+in front of it rather than a property of this code, and it is not assertable
+here: on the few-thousand-row fixture the integration suite builds, a Seq Scan
+with a sort is genuinely the cheaper plan at every window this scan issues
+(measured on 3,000 rows: an index scan at ``k`` = 5, 25 and 100, a seq scan with
+a sort at ``k`` = 500 and above), while the regime where the index wins at the
+windows the loop really asks for is the design note's 20,000-row measurement. A
+plan assertion on the smaller fixture would certify a window the scan cannot
+issue and would flip on a machine whose planner settings differ.
 
 **A photograph is one entry, at its best distance.** The probe answers per face,
 so a photograph with three faces that resemble the same user contributes three
@@ -68,7 +94,7 @@ from typing import TYPE_CHECKING
 from database.repositories import nearest_event_faces
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     import numpy as np
     from numpy.typing import NDArray
@@ -120,6 +146,7 @@ async def scan_faces(
     """
     tolerance = settings.retroactive_max_distance
     k = START_K
+    closest: dict[tuple[str, str], float] = {}
     while True:
         rows = await nearest_event_faces(
             session,
@@ -129,10 +156,24 @@ async def scan_faces(
             preprocessing_version=settings.recorded_preprocessing_version,
             k=k,
         )
-        found = _closest_per_photograph(row for row in rows if row[2] <= tolerance)
+        _keep_the_closest(closest, rows, tolerance=tolerance)
+        # Two ways a window can prove the answer complete. The second is the
+        # k-th distance being past the tolerance: the rows are ordered, so
+        # everything the tolerance admits is inside this window already. The
+        # first — fewer rows than the window asked for — reads as "the table has
+        # no more rows to give", and that reading holds only while the identity
+        # triple admits every row: pgvector applies it *after* the HNSW walk, so
+        # once a model or preprocessing change leaves rows of other triples in
+        # the table, a window can come back short with matches still outside it
+        # and this exit would return an incomplete answer *without* the warning
+        # the ceiling raises. ``hnsw.iterative_scan`` is what makes the exit
+        # trustworthy again and is deliberately not enabled yet
+        # (``docs/retroactive-matching.md`` §5); the first model upgrade has to
+        # enable it before this exit can be relied on.
         if len(rows) < k or (rows and rows[-1][2] > tolerance):
-            return found
+            return _ordered_answer(closest)
         if k >= settings.retroactive_max_probes:
+            found = _ordered_answer(closest)
             logger.warning(
                 "the retroactive scan stopped at its ceiling "
                 "(retroactive_max_probes=%d) with k=%d and %d photographs in hand: the "
@@ -150,10 +191,13 @@ async def scan_faces(
         k *= GROWTH
 
 
-def _closest_per_photograph(
+def _keep_the_closest(
+    closest: dict[tuple[str, str], float],
     rows: Iterable[tuple[str, str, float]],
-) -> list[tuple[str, str, float]]:
-    """One row per ``(event_id, photo_id)``, at the smallest distance seen for it.
+    *,
+    tolerance: float,
+) -> None:
+    """Merge one window's rows into ``closest``, keeping each photograph's smallest distance.
 
     The probe reports a row per stored face, and a photograph with several faces
     that resemble the user therefore arrives several times. Kept as they are,
@@ -161,19 +205,37 @@ def _closest_per_photograph(
     distance of its own; the smallest is the one that says how well the user is
     matched, so it is the one kept.
 
-    The ordering mirrors ``indexer/matching.py``'s collapse across a photo's
-    faces: by distance first and by the identifiers after it, so two photographs
-    at the same distance still have one order and the result does not depend on
-    the order the rows arrived in. ``0.0`` is a distance like any other — the
-    only falsy one — so the comparison is against ``None`` rather than against
-    truth, and a perfect match cannot be replaced by a worse one.
+    Merging into the accumulated map rather than rebuilding the answer from each
+    window is what makes the answer a union across windows, and it matters
+    because an HNSW top-``k`` is approximate and not monotone in ``k``: a wider
+    window can omit a row a narrower one returned, so an answer rebuilt from the
+    last window could lose a photograph the scan had already found — while the
+    exit condition, read from that same window, still called the answer complete.
+    A union cannot invent a match either: every distance pgvector returns is
+    exact, and only the candidate set is approximate.
+
+    ``0.0`` is a distance like any other — the only falsy one — so the comparison
+    is against ``None`` rather than against truth, and a perfect match cannot be
+    replaced by a worse face.
     """
-    closest: dict[tuple[str, str], float] = {}
     for event_id, photo_id, distance in rows:
+        if distance > tolerance:
+            continue
         photograph = (event_id, photo_id)
         current = closest.get(photograph)
         if current is None or distance < current:
             closest[photograph] = distance
+
+
+def _ordered_answer(closest: Mapping[tuple[str, str], float]) -> list[tuple[str, str, float]]:
+    """The accumulated minimums as the answer, ordered from the best distance.
+
+    The ordering mirrors ``indexer/matching.py``'s collapse across a photo's
+    faces: by distance first and by the identifiers after it, so two photographs
+    at the same distance still have one order. Ordering the finished answer once,
+    rather than each window's rows as they arrive, keeps it a function of the
+    evidence rather than of which window produced a row.
+    """
     return [
         (event_id, photo_id, distance)
         for (event_id, photo_id), distance in sorted(closest.items(), key=_rank)
