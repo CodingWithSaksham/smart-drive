@@ -1062,9 +1062,10 @@ async def test_the_deployment_can_reach_its_own_results_queue(
         if not delivered:
             visible, invisible = await queue_depth(client, results_queue)
             pytest.skip(
-                f"a consumer is attached to the deployment's results queue ({results_queue}): "
-                f"the probe was taken before this test could read it back, so a visible "
-                f"result was not observed (visible={visible}, invisible={invisible})"
+                f"the configured results queue ({results_queue}) did not give the probe back "
+                f"within {_RESULTS_READBACK_SECONDS:.0f}s, so a visible result was not "
+                f"observed — what a consumer takes and what a queue still holding an earlier "
+                f"receive both look like from here (visible={visible}, invisible={invisible})"
             )
 
         published = parse_results_queue_message(delivered[0]["Body"])
