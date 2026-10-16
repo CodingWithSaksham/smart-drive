@@ -25,7 +25,12 @@ rather than re-learned.
 one statement rather than through the writer, because that is the size at which
 the growing window is a claim rather than a restatement of it. The first window
 is ``START_K`` = 1000, so a single ``LIMIT`` returns a third of the fixture: the
-scenario exists to fail the day the loop is replaced by one query.
+scenario exists to fail the day the loop is replaced by one query. Two more
+scenarios sit on the index path with the sequential scan forced off, and their
+fixtures are sized to the *settings* the walk runs under: a thousand faces for
+the window ``ef_search`` alone satisfies, and four thousand for the one it
+cannot, so that the probe's two settings are each held by a scenario that fails
+when it alone is removed.
 
 The recall scenario is stated as a floor rather than as equality. An HNSW index
 is approximate by construction and does not promise an exact top-``k``, so what
@@ -368,6 +373,46 @@ async def test_a_window_far_wider_than_ef_search_comes_back_with_every_row(
     assert len(found) > _EF_SEARCH_DEFAULT
     assert len(found) == 1000
     assert {photo_id for _, photo_id, _ in found} == set(photo_ids)
+
+
+async def test_a_window_wider_than_ef_search_is_filled_by_the_iterative_walk(
+    session: AsyncSession, settings: Config
+) -> None:
+    """A window past ``ef_search``'s own maximum needs ``iterative_scan``, not a bigger ``ef_search``.
+
+    ``hnsw.ef_search`` is validated to 1..1000, so a window wider than that
+    cannot be reached by raising it: the walk has to *continue* past the
+    candidate queue it fills, which is what ``hnsw.iterative_scan`` does and what
+    this test exists to hold. The scenario above asks for a 1,000-row window
+    against a 1,000-row fixture, which is exactly the case ``ef_search`` alone
+    satisfies — the two settings are exercised jointly there and either could be
+    deleted without it noticing. Here four thousand faces sit inside the
+    tolerance, the first window is full of matches, and the loop's second window
+    asks for all four thousand: measured with ``iterative_scan`` removed and
+    ``ef_search`` kept, that window comes back with the 1,000 candidates
+    ``ef_search`` holds, the loop reads the short window as an exhausted table,
+    and the scan returns a quarter of the fixture.
+
+    The share asserted is a floor and not the whole fixture, for the reason the
+    recall scenario states: an HNSW top-``k`` is approximate, and on the index
+    path the walk can stop short of a window it *could* have filled — measured
+    on this fixture, 3,991 rows of the 4,000 with the probe's settings, and the
+    same 3,991 with the walk's tuple budget and memory both raised far past
+    anything this table needs, and again with the window asked for at four times
+    the fixture. So the nine rows are the graph's own construction rather than a
+    budget, and what a floor separates here is that from the mutation's 1,000.
+    """
+    photo_ids, _ = await _store_photographs(session, _spread(0.05, 0.34, 4000), settings=settings)
+    assert len(photo_ids) > START_K, "ef_search alone can serve every window this fixture needs"
+    await session.execute(text("SET LOCAL enable_seqscan = off"))
+
+    found = await scan_faces(session, _QUERY, settings=settings)
+
+    recovered = {photo_id for _, photo_id, _ in found} & set(photo_ids)
+    assert len(recovered) >= _RECALL_FLOOR * len(photo_ids), (
+        f"the walk filled {len(recovered)} of {len(photo_ids)} faces it could have served, "
+        f"which is what a window left to ef_search alone looks like"
+    )
 
 
 # ── The window grows until the answer is complete ─────────────────────────────
