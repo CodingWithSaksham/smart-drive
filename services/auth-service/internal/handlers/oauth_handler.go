@@ -1,8 +1,6 @@
 package handlers
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"net/url"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
@@ -52,14 +50,21 @@ func NewOAuthHandler(authService interfaces.AuthServiceInterface, oauthService *
 /*
 GoogleAuth initiates the Google OAuth 2.0 authorization flow.
 
-GET /api/v1/auth/oauth/google
+GET /api/auth/v1/oauth/google
 
 Returns:
 
 	303: Redirect to Google's authorization page with CSRF state cookie set.
 */
 func (h *OAuthHandler) GoogleAuth(c fiber.Ctx) error {
-	state := generateState()
+	// Google echoes this back and the callback only proceeds when the echo
+	// matches the cookie. A state that came from a failed or short read is a
+	// CSRF control that is not there, so the flow stops here instead of
+	// continuing with a weaker one.
+	state, err := utils.GenerateSecureToken()
+	if err != nil {
+		return c.Redirect().To(h.cfg.App.FrontendURL + "/auth/error?reason=oauth_failed")
+	}
 
 	c.Cookie(&fiber.Cookie{
 		Name:     "oauth_state",
@@ -77,10 +82,10 @@ func (h *OAuthHandler) GoogleAuth(c fiber.Ctx) error {
 /*
 GoogleCallback handles the redirect from Google after user authorization.
 
-GET /api/v1/auth/oauth/google/callback?code=...&state=...
+GET /api/auth/v1/oauth/google/callback?code=...&state=...
 
 On success the frontend is handed a short-lived, single-use code which it trades
-for tokens via POST /api/v1/auth/oauth/exchange. Tokens are never placed in the
+for tokens via POST /api/auth/v1/oauth/exchange. Tokens are never placed in the
 URL, so they cannot leak through browser history, Referer headers, or access
 logs.
 
@@ -146,7 +151,7 @@ only for the browser that holds the binding cookie it was issued with.
 The frontend must send credentials on this request (fetch with
 credentials:"include"), or the binding cookie will not accompany it.
 
-POST /api/v1/auth/oauth/exchange
+POST /api/auth/v1/oauth/exchange
 Body: {"code":"..."}
 
 Returns:
@@ -177,10 +182,4 @@ func (h *OAuthHandler) GoogleExchange(c fiber.Ctx) error {
 	})
 
 	return utils.SuccessResponse(c, fiber.StatusOK, authResp)
-}
-
-func generateState() string {
-	b := make([]byte, 32)
-	rand.Read(b)
-	return base64.URLEncoding.EncodeToString(b)
 }

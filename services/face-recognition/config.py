@@ -165,8 +165,33 @@ class Config(BaseSettings):
     # unbounded bitmap.
     max_image_pixels: int = Field(default=50_000_000, gt=0)
 
-    # Auth. There is no issuer setting: auth-service never sets an `iss` claim,
-    # so one could never be validated against.
+    # Auth.
+    #
+    # The audience is the one claim the two services have to agree on. auth-service
+    # mints `aud` from its own `JWT_AUDIENCE` into every token it signs — that
+    # environment variable and the default below are two halves of a single value —
+    # and a token naming any other audience is refused, as is one naming none at
+    # all: an audience is passed to the verifier, which is what makes the claim
+    # required rather than merely read. A deployment that overrides `JWT_AUDIENCE`
+    # on auth-service sets this to the same value. **Access tokens signed before
+    # both halves deploy are rejected**, and the last of them is gone once
+    # auth-service's `ACCESS_TOKEN_EXPIRY` (15 minutes by default) has elapsed
+    # since the deploy. That bound is the whole transition here because this
+    # service verifies access tokens only: a refresh token is refused outright
+    # whatever it carries (`auth/jwks.py`), so its far longer lifetime bounds
+    # nothing on this side.
+    #
+    # The empty string is refused, because the two services read a set-but-empty
+    # `JWT_AUDIENCE` in opposite directions and the difference is every request
+    # this service answers. auth-service's `getEnv` treats it as unset and keeps
+    # stamping its default — its `.env.example` documents `JWT_AUDIENCE=` as
+    # safe — while `pydantic-settings` reads the variable as the empty string
+    # (`env_ignore_empty` defaults to false). An audience of `""` matches no
+    # token, so the deployment would answer 401 to every authenticated request
+    # with nothing failing at boot. Refused here instead, where it is read.
+    jwt_audience: str = Field(default="smartdrive", min_length=1)
+    # There is no issuer setting: auth-service stamps an `iss`, and nothing here
+    # pins an issuer to check it against.
     jwks_url: AnyHttpUrl
     auth_enabled: bool = True  # dev-only bypass; disable at your own risk
 

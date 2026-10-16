@@ -1,24 +1,21 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/app"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/database"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/middleware"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
-
-	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/logger"
-	"github.com/gofiber/fiber/v3/middleware/recover"
 )
 
+// main opens what the process owns, hands it to the app's constructor, and
+// serves what that returns until a signal arrives. The app itself — middleware,
+// probes, routes — is assembled in internal/app, where the test suites can
+// reach it; nothing about the shape of the service is decided here.
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
@@ -44,69 +41,21 @@ func main() {
 	defer redisClient.Close()
 	log.Println("Connected to Redis")
 
-	userRepo := repository.NewUserRepository(db)
-	tokenRepo := repository.NewTokenRepository(db)
-
-	jwtService, err := service.NewJWTService(cfg)
-	if err != nil {
-		log.Fatalf("Failed to initialize JWT service: %v", err)
-	}
-	log.Println("JWT service initialized")
-
-	emailService := service.NewEmailService(cfg)
-	oauthService := service.NewOAuthService(cfg)
-	authService := service.NewAuthService(userRepo, tokenRepo, jwtService, emailService, oauthService, redisClient)
-
-	authHandler := handlers.NewAuthHandler(authService, handlers.NewRedisUserCache(redisClient), cfg.JWT.AccessTokenExpiry)
-	oauthHandler := handlers.NewOAuthHandler(authService, oauthService, cfg)
-	jwksHandler := handlers.NewJWKSHandler(jwtService)
-	healthHandler := handlers.NewHealthHandler(db, redisClient)
-
-	authMiddleware := middleware.NewAuthMiddleware(jwtService, userRepo)
-	rateLimiter := middleware.NewRateLimiter(redisClient)
-
-	app := fiber.New(fiber.Config{
-		AppName:      "Auth Microservice",
-		ErrorHandler: customErrorHandler,
+	server, err := app.New(cfg, app.Deps{
+		DB:      db,
+		Redis:   redisClient,
+		Emailer: service.NewEmailService(cfg),
 	})
-
-	app.Use(recover.New())
-	app.Use(logger.New(logger.Config{
-		Format: "[${time}] ${status} - ${method} ${path} (${latency})\n",
-	}))
-	app.Use(middleware.ConfigureCORS(cfg))
-
-	app.Get("/health", healthHandler.Check)
-	app.Get("/.well-known/jwks.json", jwksHandler.GetJWKS)
-	app.Get("/jwks", jwksHandler.GetJWKS)
-
-	api := app.Group("/api/v1")
-
-	auth := api.Group("/auth")
-	auth.Use(rateLimiter.AuthLimit())
-
-	auth.Post("/register", authHandler.Register)
-	auth.Post("/verify-otp", authHandler.VerifyOTP)
-	auth.Post("/resend-otp", authHandler.ResendOTP)
-	auth.Post("/login", authHandler.Login)
-	auth.Post("/refresh", authHandler.RefreshToken)
-	auth.Post("/logout", authHandler.Logout)
-
-	auth.Get("/me", authMiddleware.RequireAuth(), authHandler.GetMe)
-
-	oauth := api.Group("/auth/oauth")
-	oauth.Use(rateLimiter.AuthLimit())
-
-	oauth.Get("/google", oauthHandler.GoogleAuth)
-	oauth.Get("/google/callback", oauthHandler.GoogleCallback)
-	oauth.Post("/exchange", oauthHandler.GoogleExchange)
+	if err != nil {
+		log.Fatalf("Failed to initialize the app: %v", err)
+	}
 
 	port := cfg.Server.Port
 	log.Printf("Server starting on port %s", port)
 	log.Printf("Environment: %s", cfg.Server.Env)
 
 	go func() {
-		if err := app.Listen(":" + port); err != nil {
+		if err := server.Listen(":" + port); err != nil {
 			log.Fatalf("Server failed to start: %v", err)
 		}
 	}()
@@ -116,24 +65,9 @@ func main() {
 	<-quit
 
 	log.Println("Shutting down server...")
-	if err := app.Shutdown(); err != nil {
+	if err := server.Shutdown(); err != nil {
 		log.Fatalf("Server shutdown failed: %v", err)
 	}
 
 	log.Println("Server stopped gracefully")
-}
-
-func customErrorHandler(c fiber.Ctx, err error) error {
-	code := fiber.StatusInternalServerError
-	message := "Internal Server Error"
-
-	if e, ok := err.(*fiber.Error); ok {
-		code = e.Code
-		message = e.Message
-	}
-
-	return c.Status(code).JSON(fiber.Map{
-		"error":   fmt.Sprintf("%d", code),
-		"message": message,
-	})
 }

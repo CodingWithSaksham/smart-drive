@@ -7,6 +7,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ErrTokenNotFound is returned when no matching refresh token exists.
@@ -63,7 +64,14 @@ func (r *TokenRepository) FindByTokenHash(tokenHash string) (*models.RefreshToke
 }
 
 /*
-Revoke marks the token with the given hash as revoked.
+Revoke marks the token with the given hash as revoked and reports whose it was.
+
+The owner is read back from the row the update matched, in the same statement,
+and not from the token text: a caller that has to parse the token to find out
+who it belonged to cannot report an owner for the tokens its validator refuses —
+an older format, an expired one — which are exactly the sessions a logout still
+has to clean up after. A row that matched is a row with a user on it, so the
+zero UUID is the no-row case.
 
 Args:
 
@@ -71,20 +79,23 @@ Args:
 
 Returns:
 
+	uuid.UUID: Owner of the revoked token, or uuid.Nil when no row was updated.
 	error: ErrTokenNotFound when no rows are updated, wrapped db error otherwise.
 */
-func (r *TokenRepository) Revoke(tokenHash string) error {
-	result := r.db.Model(&models.RefreshToken{}).
-		Where("token_hash = ? AND revoked = ?", tokenHash, false).
-		Update("revoked", true)
+func (r *TokenRepository) Revoke(tokenHash string) (uuid.UUID, error) {
+	var token models.RefreshToken
 
-	if result.Error != nil {
-		return fmt.Errorf("failed to revoke token: %w", result.Error)
+	err := r.db.Model(&token).
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "user_id"}}}).
+		Where("token_hash = ? AND revoked = ?", tokenHash, false).
+		Update("revoked", true).Error
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("failed to revoke token: %w", err)
 	}
-	if result.RowsAffected == 0 {
-		return ErrTokenNotFound
+	if token.UserID == uuid.Nil {
+		return uuid.Nil, ErrTokenNotFound
 	}
-	return nil
+	return token.UserID, nil
 }
 
 /*

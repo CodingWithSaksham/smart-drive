@@ -69,7 +69,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         try:
             token = _bearer_token(request)
-            claims = await verify_access_token(token, request.app.state.jwks)
+            claims = await verify_access_token(
+                token, request.app.state.jwks, audience=config.jwt_audience
+            )
         except UnauthorizedException as exc:
             return JSONResponse(
                 status_code=exc.status_code,

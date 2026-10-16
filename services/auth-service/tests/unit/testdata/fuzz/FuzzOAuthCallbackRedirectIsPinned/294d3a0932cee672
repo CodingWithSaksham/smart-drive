@@ -1,0 +1,4 @@
+go test fuzz v1
+string("http://evil.test/auth/callback")
+string("http://evil.test")
+string("http://evil.test")

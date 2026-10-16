@@ -147,7 +147,9 @@ def _token(
     """An access token shaped like the ones auth-service issues, signed with pyjwt.
 
     The user id goes in ``sub`` — the only claim this service reads an identity
-    from, and the one a request cannot override.
+    from, and the one a request cannot override. ``aud`` is required beside it:
+    ``config.jwt_audience`` is the value this deployment checks, and a token
+    carrying anything else — or nothing — is refused before ``sub`` is read.
     """
     now = int(time.time())
     claims: dict[str, Any] = {
@@ -157,6 +159,7 @@ def _token(
         "iat": now,
         "exp": now + expires_in,
         "jti": "tok-1",
+        "aud": [config.jwt_audience],
     }
     if type_ is not None:
         claims["type"] = type_

@@ -1,0 +1,4 @@
+go test fuzz v1
+string("%2F%2Fevil.test")
+string("%2F%2Fevil.test")
+string("%2F%2Fevil.test")
