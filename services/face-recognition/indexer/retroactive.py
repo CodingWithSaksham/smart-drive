@@ -23,6 +23,13 @@ missing:
   row past this window is farther still, and everything the tolerance admits is
   inside the window already.
 
+The first of those has a second cause the loop cannot see: pgvector's HNSW walk
+stops when its own resource budget is spent, which looks exactly like an
+exhausted table from here, so a short window whose farthest row is still inside
+the tolerance is logged as a warning rather than returned quietly — the
+measurements behind that, and why the exit itself is kept, are in
+:func:`scan_faces`.
+
 **Each window's rows are merged into the answer, not replaced by them.** The
 photograph-to-distance map accumulates, because an HNSW top-``k`` is approximate
 and not monotone in ``k``: a wider window can omit a row a narrower one returned,
@@ -37,11 +44,13 @@ range predicate on the embedding (``embedding <=> :query <= tolerance``) is
 measured to plan as a Seq Scan on this table and no setting changes that
 (``docs/retroactive-matching.md`` §2). The query is likewise not scoped by
 ``event_id``: every event is wanted at once and grouped downstream (§3), and
-asking album by album would lose the events the user had forgotten. Nothing here
-sets ``hnsw.iterative_scan`` either — it matters only once the identity triple
-post-filters, which is after the first model upgrade (§5), and the *short-window*
-exit in :func:`scan_faces` is exactly what it protects — so the walk and the
-filter stay as measured.
+asking album by album would lose the events the user had forgotten. The walk's
+own budgets are the probe's rather than this stage's: ``nearest_event_faces``
+sets ``hnsw.ef_search``, ``hnsw.iterative_scan`` and the scan's two resource
+settings, transaction-locally, for the window it is asked for, because a window
+of ``k`` is otherwise filled to the walk's default budget rather than to ``k``
+(``database/repositories.py`` measures both) — and this stage's reading of a
+short window depends on that being true.
 
 **The query is written as an indexed top-``k``, and nothing here asserts the
 plan.** The ordering and the limit are the whole of what makes pgvector's HNSW
@@ -140,6 +149,25 @@ async def scan_faces(
     decides who matches whom. The preprocessing version among them is the derived
     ``Config.recorded_preprocessing_version``, which is what ingest recorded.
 
+    **A short window still ends the scan, and it is warned about when the
+    reading is ambiguous.** Fewer rows than ``k`` is this loop's proof that the
+    table holds no more faces of this identity, and the proof is good enough to
+    stop on: growing to the ceiling instead would spend a further probe on every
+    registration, the common one that resolves in a single window included, to
+    re-learn that a table of fifty photographs holds fifty. So the exit stays.
+    What it may not be is *silent*, because the same short window is what
+    pgvector's HNSW walk returns when its own resource budget stops it early —
+    the walk reports rows, not how far it looked — and with that budget raised
+    (``nearest_event_faces``) the two causes are indistinguishable from inside
+    the loop: a window short of ``k`` whose farthest row is still inside the
+    tolerance is either a table holding no more faces of this identity or a walk
+    that stopped before reaching them, and only the first of those makes the
+    answer complete. That combination is logged as a warning naming both; a
+    window whose farthest row is past the tolerance proves the same completeness
+    a second way and is not ambiguous at all. A table that genuinely holds fewer
+    than ``k`` faces of this identity with every one of them a match warns too,
+    which is the cheap side of that trade.
+
     An empty answer is legitimate — a user in no stored photograph — and so is an
     answer the ceiling cut short, which is warned about rather than raised: the
     photographs that were found are still worth publishing, and the warning is
@@ -166,20 +194,39 @@ async def scan_faces(
             k=k,
         )
         _keep_the_closest(closest, rows, tolerance=tolerance)
-        # Two ways a window can prove the answer complete. The second is the
-        # k-th distance being past the tolerance: the rows are ordered, so
-        # everything the tolerance admits is inside this window already. The
-        # first — fewer rows than the window asked for — reads as "the table has
-        # no more rows to give", and that reading holds only while the identity
-        # triple admits every row: pgvector applies it *after* the HNSW walk, so
-        # once a model or preprocessing change leaves rows of other triples in
-        # the table, a window can come back short with matches still outside it
-        # and this exit would return an incomplete answer *without* the warning
-        # the ceiling raises. ``hnsw.iterative_scan`` is what makes the exit
-        # trustworthy again and is deliberately not enabled yet
-        # (``docs/retroactive-matching.md`` §5); the first model upgrade has to
-        # enable it before this exit can be relied on.
-        if len(rows) < k or (rows and rows[-1][2] > tolerance):
+        # Fewer rows than the window asked for reads as "the table has no more
+        # rows to give", and it is the one exit that can be taken for the wrong
+        # reason: pgvector's HNSW walk stops when its own resource budget —
+        # ``hnsw.max_scan_tuples``, bounded by ``hnsw.scan_mem_multiplier``
+        # times ``work_mem``, both set by the probe — is spent, and a walk that
+        # stopped early is indistinguishable from an exhausted table: the query
+        # reports rows, not how far it looked. What tells the two apart is the
+        # farthest row in hand: past the tolerance, the ordering proves by itself
+        # that nothing inside was missed; still inside the tolerance, the short window
+        # is the *only* reason this loop stopped, and the answer may be short.
+        # That case is logged, and it is logged here rather than raised because
+        # the photographs in hand are still worth publishing.
+        if len(rows) < k:
+            if rows and rows[-1][2] <= tolerance:
+                logger.warning(
+                    "the retroactive scan stopped on a window shorter than the %d it asked "
+                    "for (%d rows came back) whose farthest row is at distance %r, still "
+                    "inside the tolerance %r: that is either a table holding no more faces "
+                    "of this identity or a walk pgvector's scan stopped early once its own "
+                    "budget (hnsw.max_scan_tuples, hnsw.scan_mem_multiplier) was spent by "
+                    "tuples the identity filter then discarded, and the two cannot be told "
+                    "apart from here — so this answer is complete only if the table really "
+                    "holds no more of them",
+                    k,
+                    len(rows),
+                    rows[-1][2],
+                    tolerance,
+                )
+            return _ordered_answer(closest)
+        # The other exit proves completeness on its own: the rows are ordered, so
+        # a k-th distance past the tolerance means every row the tolerance admits
+        # is inside this window already.
+        if rows[-1][2] > tolerance:
             return _ordered_answer(closest)
         if k >= ceiling:
             found = _ordered_answer(closest)

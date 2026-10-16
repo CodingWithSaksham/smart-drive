@@ -233,6 +233,52 @@ async def test_a_row_a_wider_window_omits_is_still_in_the_answer(
     assert len(found) == START_K  # every photograph, including the one only window one returned
 
 
+async def test_a_short_window_whose_rows_all_match_is_warned_about(
+    session: Any, settings: Config, repository: StubRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A window short of ``k`` with its farthest row still inside the tolerance says so.
+
+    Fewer rows than the window asked for is the scan's evidence that the table
+    holds no more faces of this identity — and it is also what pgvector's walk
+    returns when its own resource budget stops it early, which the scan cannot
+    tell apart from exhaustion: the walk reports rows, not how far it looked.
+    When every row in hand is a match, the short window is the only reason the
+    loop stopped, so the answer may be missing photographs and the log has to say
+    so. The rows come back regardless.
+    """
+    rows = [("evt-1", "photo-1", 0.10), ("evt-2", "photo-2", 0.20)]
+    repository.answer(*rows)
+
+    with caplog.at_level(logging.WARNING):
+        found = await scan_faces(session, _vector(), settings=settings)
+
+    assert found == rows
+    (record,) = [r for r in caplog.records if r.name == retroactive.__name__]
+    assert record.levelno == logging.WARNING
+    assert str(START_K) in record.getMessage()
+    assert "max_scan_tuples" in record.getMessage()
+
+
+async def test_a_short_window_whose_farthest_row_is_past_the_tolerance_stays_quiet(
+    session: Any, settings: Config, repository: StubRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A short window that ends past the tolerance is not ambiguous, so nothing is logged.
+
+    The loop stops for a reason the answer does not turn on: rows past this
+    window are farther still, so nothing inside the tolerance can be missing
+    whatever stopped the walk. Warning there would fire for every user who
+    matches part of a small album — the noise that makes a real warning
+    unreadable.
+    """
+    repository.answer(("evt-1", "photo-1", 0.10), ("evt-2", "photo-2", 0.99))
+
+    with caplog.at_level(logging.WARNING):
+        found = await scan_faces(session, _vector(), settings=settings)
+
+    assert found == [("evt-1", "photo-1", 0.10)]
+    assert [r for r in caplog.records if r.name == retroactive.__name__] == []
+
+
 async def test_the_ceiling_returns_what_it_has_and_warns_rather_than_stopping_quietly(
     session: Any, repository: StubRepository, caplog: pytest.LogCaptureFixture
 ) -> None:
