@@ -313,30 +313,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 	// mid-handler when the pool is closed fails that delivery for a reason the
 	// shutdown invented, and the message comes back.
 	app.startLoop(func(ctx context.Context) {
-		handle := func(ctx context.Context, message contract.Message, _ queue.Delivery) error {
-			// Bounded per message. The database calls underneath run on the
-			// process context otherwise, and this loop is the only place they do:
-			// the request path has the timeout middleware and the sweeper has its
-			// own pass bound.
-			applyCtx, cancelApply := context.WithTimeout(ctx, applyTimeout)
-			defer cancelApply()
-
-			if message.Result != nil {
-				return eventService.ApplyResult(applyCtx, *message.Result)
-			}
-
-			// A presence, which nothing applies yet: the applier is a task of its
-			// own and this arm is the seam it will land in.
-			//
-			// The failure is transient rather than permanent, and that is the point
-			// of it. A permanent refusal is acknowledged, and acknowledging deletes
-			// the message — so a match this service could still store would be lost
-			// silently. Transient leaves it on the queue, where redrive owns what
-			// happens next and an operator can watch them accumulate until the
-			// applier exists to drain them. Refusing here is deliberate, not a
-			// stand-in for one.
-			return errors.New("app: a presence message has no applier yet")
-		}
+		handle := ResultsHandler(eventService)
 		if err := queues.ConsumeResults(ctx, handle); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("queue: the results consumer stopped: %v", err)
 		}
@@ -352,6 +329,53 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 	app.trackLoop(eventService.StartReconciler(app.loopCtx))
 
 	return app, nil
+}
+
+// ResultsHandler builds the consumer's handler: it turns one message off the
+// results queue into the call that applies it.
+//
+// It is a function of its own rather than a closure in the middle of New because
+// what it decides is not decoration. The queue hands it whichever of the queue's
+// two types a body declared, and the arm that message reaches decides what
+// "applied" means for it — and, just as much, what a failure to apply it means,
+// since a permanent refusal is acknowledged and acknowledging deletes the
+// message. The service's own tests call ApplyResult and ApplyPresence directly
+// and the queue's drive a double of this function, so this switch is the one
+// place that routing lives and no test could reach it while it was a closure:
+// both properties were guarded by a comment, and a comment cannot fail.
+//
+// The deadline is per message, and it is created here rather than around the
+// loop so that one message that has stopped making progress fails its own
+// delivery — and so is redelivered — instead of stopping the consumer for the
+// life of the process with one of the pool's connections pinned behind it.
+func ResultsHandler(eventService *service.EventService) queue.ResultHandler {
+	return func(ctx context.Context, message contract.Message, _ queue.Delivery) error {
+		applyCtx, cancelApply := context.WithTimeout(ctx, applyTimeout)
+		defer cancelApply()
+
+		switch {
+		// A presence answers the scan's probe rather than a job: it names the
+		// photo itself, and what it adds is one match for a user who registered
+		// after that photo was processed. It claims nothing and moves nothing.
+		case message.Presence != nil:
+			return eventService.ApplyPresence(applyCtx, *message.Presence)
+
+		// A result answers a job: it is applied against the photo its key names,
+		// through the ledger that decides staleness and the lifecycle that moves
+		// the row.
+		case message.Result != nil:
+			return eventService.ApplyResult(applyCtx, *message.Result)
+
+		// Neither arm is set, which contract.DecodeMessage never produces: a
+		// message that names no type is refused by the decoder rather than
+		// delivered. Returning nil here would acknowledge a message nothing
+		// applied, so the arm is an error — transient, like any failure this
+		// service cannot attribute, which leaves the message where redrive can
+		// collect it rather than deleting it.
+		default:
+			return errors.New("app: a message off the results queue carries neither a result nor a presence")
+		}
+	}
 }
 
 // NewRouter builds the middleware chain and the route table over handlers that
