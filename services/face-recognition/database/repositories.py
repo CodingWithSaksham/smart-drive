@@ -15,6 +15,12 @@ requested triple, that is :class:`IncompatibleVectorError` rather than an empty
 answer — "the data is incompatible" and "nobody has registered yet" must not be
 the same event.
 
+``registered_user`` is the other kind of question about that table: not "who
+resembles this" but "who is this". It hands back the named user's row — the
+vector and the identity triple that produced it — because a scan for a
+registration that arrived after an event needs both, and ``None`` when nobody is
+registered under the id, which is an answer rather than a failure.
+
 ``replace_event_faces`` is the module's other writer of a vector, and it writes
 the ones no index holds: one row per face detected in an event photograph, kept
 so a user who registers after the event is matched against photographs the
@@ -191,6 +197,32 @@ async def replace_event_faces(
             )
         )
     await session.commit()
+
+
+async def registered_user(session: AsyncSession, user_id: UUID) -> UserFaceEmbedding | None:
+    """``user_id``'s registration row, or ``None`` if nobody is registered under it.
+
+    The read a scan for a late registration starts with, and it hands back the
+    whole row rather than only its vector for :func:`existing_job`'s reason: the
+    caller has two questions and not one. The vector is what the scan compares
+    against the stored event faces, and the identity triple beside it is what
+    says those comparisons *mean* something — a vector is only comparable with
+    one from the same pipeline, and a scan that ranked across two would return
+    numbers rather than distances. Nothing is persisted and nothing is committed:
+    this is a read.
+
+    ``None`` is an answer rather than a failure — a registration can be replaced
+    or removed between the API writing a scan request and the worker reading it —
+    and what such a request deserves is the caller's decision. Nor does a table
+    full of other identities make this an
+    :class:`IncompatibleVectorError`, unlike :func:`nearest_users`: that function
+    refuses because an empty gallery and an incompatible one must not look alike
+    to a *match*, while this one answers about a single named user and knows which
+    of the two it is looking at.
+    """
+    return await session.scalar(
+        select(UserFaceEmbedding).where(UserFaceEmbedding.user_id == user_id)
+    )
 
 
 async def nearest_users(

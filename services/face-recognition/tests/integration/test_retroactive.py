@@ -37,26 +37,53 @@ recall fails here instead of silently dropping photographs.
 ``docker-compose.test.yml`` and pins no ``FACE_*`` setting, so the identity here
 is the service's own defaults — and the module still passes under an exported
 ``FACE_DETECTION_MODEL`` or ``NUM_JITTERS``, because both sides move together.
+
+**The last test in this module runs the worker rather than the scan**, and it is
+the only one that needs a queue or a child process. Everything above calls
+``scan_faces`` in this process; what no in-process call can reach is the path
+*around* it — a ``scan_request`` read off the job queue by the real dispatcher,
+branched before the ledger, answered with a presence this process can parse back
+out of LocalStack, and acknowledged only once that presence had left. So the last
+section spawns ``python worker.py`` the way ``test_worker_e2e.py`` does, with
+this module's fixtures for its surroundings: the schema it was built against, the
+tolerance object the photographs were written under, and the two queues it uses
+and deletes.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
-from typing import TYPE_CHECKING
-from uuid import uuid4
+import os
+import signal
+import socket
+import sys
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from uuid import UUID, uuid4
 
+import aiobotocore.session
 import numpy as np
 import pytest
-from conftest import build_schema_from_scratch
-from sqlalchemy import insert, text
+from conftest import build_schema_from_scratch, create_queue, drain_queue, queue_depth
+from sqlalchemy import func, insert, select, text
 
 from config import Config, config
-from database.models import EventFace
-from database.repositories import replace_event_faces
+from database.models import EventFace, UserFaceEmbedding
+from database.repositories import replace_event_faces, upsert_embedding
 from database.session import create_engine, create_session_factory
 from indexer import retroactive
 from indexer.retroactive import START_K, scan_faces
+from schemas.messages import (
+    SCHEMA_VERSION,
+    PresenceMessage,
+    ScanRequestMessage,
+    parse_results_queue_message,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -386,3 +413,340 @@ async def test_the_ceiling_returns_what_it_has_and_logs_it(
     assert record.levelno == logging.WARNING
     assert "incomplete" in record.getMessage()
     assert str(START_K) in record.getMessage()
+
+
+# ── The worker runs the scan, end to end ──────────────────────────────────────
+
+SERVICE_ROOT = Path(__file__).resolve().parents[2]
+
+# LocalStack's endpoint, in the shape every integration module that owns a queue
+# uses it. The credentials are sentinels: LocalStack accepts anything, and
+# reading the developer's real ones would make this suite depend on their shell.
+_ENDPOINT = "http://localhost:4566"
+_AWS_KWARGS = {
+    "region_name": "us-east-1",
+    "endpoint_url": _ENDPOINT,
+    "aws_access_key_id": "test",
+    "aws_secret_access_key": "test",
+}
+
+# The visibility window the queue and the child are both given. It has to
+# outlast the scan by a margin, or the message could be redelivered while the
+# worker is still inside its first delivery — and nothing in this test waits for
+# the window to expire, so its length costs nothing.
+_VISIBILITY_SECONDS = 60
+
+# Bounds on waiting, generous for the reason ``test_worker_e2e.py``'s are: they
+# exist to fail work that has stopped happening rather than to measure the
+# machine. The child loads dlib before its first poll — ~1.5 s on the machine
+# this was written on — and the scan itself is one indexed query.
+_WORKER_TIMEOUT = 45.0
+_QUEUE_TIMEOUT = 45.0
+_QUEUE_POLL_SECONDS = 0.05
+
+
+@dataclass(frozen=True)
+class Queues:
+    """The job queue and the results queue one test's worker is pointed at."""
+
+    jobs: str
+    results: str
+
+
+@pytest.fixture
+async def sqs() -> AsyncIterator[Any]:
+    """LocalStack's SQS client, made and closed inside the test's own event loop.
+
+    No S3 client: a scan fetches no object. The photographs' bytes were decoded
+    once, at ingest, and what this path reads is the vectors that survived —
+    which is the whole reason the feature exists.
+    """
+    session = aiobotocore.session.get_session()
+    async with session.create_client("sqs", **_AWS_KWARGS) as client:
+        yield client
+
+
+@pytest.fixture
+async def queues(sqs: Any) -> AsyncIterator[Queues]:
+    """A job queue and a results queue, created for this test alone and deleted after.
+
+    Unique names and a teardown delete, because LocalStack's volume outlives a
+    run: a queue left behind with a different visibility timeout would make this
+    suite depend on what a previous one configured.
+    """
+    name = f"retroactive-{uuid4().hex[:12]}"
+    created = Queues(
+        jobs=await create_queue(
+            sqs, name, attributes={"VisibilityTimeout": str(_VISIBILITY_SECONDS)}
+        ),
+        results=await create_queue(sqs, f"{name}-results"),
+    )
+    yield created
+    for url in (created.jobs, created.results):
+        await sqs.delete_queue(QueueUrl=url)
+
+
+@dataclass
+class Worker:
+    """A ``python worker.py`` this test started, and the log it wrote."""
+
+    process: asyncio.subprocess.Process
+    log_path: Path
+
+    def stop(self) -> None:
+        """Ask the process to stop, the way a supervisor does."""
+        self.process.send_signal(signal.SIGTERM)
+
+    async def wait(self, *, timeout: float = _WORKER_TIMEOUT) -> int:
+        """The process's exit code, or a failure naming what it logged instead."""
+        try:
+            return await asyncio.wait_for(self.process.wait(), timeout)
+        except TimeoutError:
+            pytest.fail(f"the worker did not exit within {timeout:.0f}s\n{self.log()}")
+
+    def log(self) -> str:
+        """Everything the process wrote, stderr included, oldest first."""
+        return self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+
+
+def _free_port() -> int:
+    """A port nothing is bound to, asked of the kernel.
+
+    Handed to the child as its metrics port, whose deployment default is 9100:
+    two runs of this suite on one host — a developer's beside CI's — both spawn
+    this worker, and the second to bind logs a CRITICAL and serves no metrics. A
+    port that will not bind does not stop the worker, so the loser of the race is
+    tolerated rather than a failure; this is how the race is avoided.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("", 0))
+        return int(probe.getsockname()[1])
+
+
+def _worker_env(queues: Queues, settings: Config) -> dict[str, str]:
+    """The child's environment: this test's queues, LocalStack, and the identity both sides share.
+
+    Built from this process's own environment, so everything ``tests/conftest.py``
+    pinned — the DSN, the endpoint, the allow-list — is what the child runs with,
+    and overridden only where this test owns the value. The two overrides drawn
+    from ``settings`` are the discipline this module's identity paragraph states:
+    the registration, the stored faces and the scanning worker read one object, so
+    an ambient ``NUM_JITTERS`` or tolerance in the developer's shell cannot put
+    the child's triple out of step with the rows — which would turn this test into
+    a test of the guard rather than of the scan.
+    """
+    return {
+        **os.environ,
+        "SQS_JOB_QUEUE_URL": queues.jobs,
+        "SQS_RESULTS_QUEUE_URL": queues.results,
+        "SQS_ENDPOINT_URL": _ENDPOINT,
+        "SQS_REGION": "us-east-1",
+        # A short poll: this suite has nothing to gain from a 20-second long poll,
+        # and a stop request is only noticed between polls.
+        "SQS_WAIT_TIME_SECONDS": "1",
+        "SQS_VISIBILITY_TIMEOUT_SECONDS": str(_VISIBILITY_SECONDS),
+        # SQS credentials come from botocore's standard chain — the configuration
+        # carries an endpoint and a region and no key pair.
+        "AWS_ACCESS_KEY_ID": "test",
+        "AWS_SECRET_ACCESS_KEY": "test",
+        "AWS_DEFAULT_REGION": "us-east-1",
+        "RETROACTIVE_MAX_DISTANCE": str(settings.retroactive_max_distance),
+        "NUM_JITTERS": str(settings.num_jitters),
+        "WORKER_METRICS_PORT": str(_free_port()),
+        "PYTHONUNBUFFERED": "1",
+    }
+
+
+@asynccontextmanager
+async def _worker_process(
+    queues: Queues, tmp_path: Path, settings: Config
+) -> AsyncIterator[Worker]:
+    """``python worker.py`` in the service directory, configured by its environment.
+
+    The child ``test_worker_e2e.py`` runs, and the reasoning there applies here
+    unchanged: a log file rather than a pipe (nothing drains a pipe here, and a
+    child that wrote more than the buffer holds would block instead of exiting),
+    an unconditional teardown so a failing test leaves no worker polling behind
+    it, and every collaborator the real one — the environment is what points it
+    at this test's queues.
+    """
+    log_path = tmp_path / "scan-worker.log"
+    handle = log_path.open("wb")
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "worker.py",
+        cwd=SERVICE_ROOT,
+        env=_worker_env(queues, settings),
+        stdout=handle,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        yield Worker(process=process, log_path=log_path)
+    finally:
+        if process.returncode is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(process.wait(), timeout=15.0)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+        handle.close()
+
+
+# ── Driving the worker ────────────────────────────────────────────────────────
+
+
+async def _register(session: AsyncSession, user_id: UUID, settings: Config) -> None:
+    """Register ``user_id`` with the query vector, the way the API's signup writes one.
+
+    ``upsert_embedding`` is the app's own write — the flow in ``api/signup.py``
+    calls it with exactly these three identity arguments and nothing else — and
+    the HTTP path around it is ``test_signup.py``'s subject. What a scan needs
+    from a registration is the row: a vector and the triple it was produced
+    under, both read from one settings object so they cannot drift apart.
+    """
+    await upsert_embedding(
+        session,
+        user_id,
+        _QUERY,
+        model_name=settings.face_model_name,
+        model_version=settings.face_model_version,
+        preprocessing_version=settings.recorded_preprocessing_version,
+    )
+
+
+async def _counts(session: AsyncSession) -> tuple[int, int]:
+    """``(registered users, stored faces)`` — the two tables a scan only reads."""
+    users = await session.scalar(select(func.count()).select_from(UserFaceEmbedding))
+    faces = await session.scalar(select(func.count()).select_from(EventFace))
+    return int(users or 0), int(faces or 0)
+
+
+async def _send(sqs: Any, queue: str, body: str) -> None:
+    """Put ``body`` on ``queue``, as the API's producer will."""
+    await sqs.send_message(QueueUrl=queue, MessageBody=body)
+
+
+async def _await_presence(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT) -> Any | None:
+    """The next message to appear on ``queue``, or ``None`` if none does.
+
+    Polling rather than one receive, because the child takes seconds to load the
+    model before its first poll. The read hides what it returns for the queue's
+    own visibility window, which is what lets the read after it mean "and nothing
+    else arrived": every other presence of this request is published before the
+    acknowledgement, and the acknowledgement is waited for before that read.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        delivered = await drain_queue(sqs, queue)
+        if delivered:
+            return delivered[0]
+        await asyncio.sleep(_QUEUE_POLL_SECONDS)
+    return None
+
+
+async def _await_acknowledged(sqs: Any, queue: str, *, timeout: float = _QUEUE_TIMEOUT) -> None:
+    """Wait until the worker has finished with the scan request and deleted it.
+
+    The queue's two counts separate the three states a message can be in —
+    waiting, received and not acknowledged, gone — so ``(0, 0)`` is the worker
+    saying that this request is done: every presence published, the delete
+    after the last of them. It is the point the reads around it can be asserted
+    at instead of raced against.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await queue_depth(sqs, queue) == (0, 0):
+            return
+        await asyncio.sleep(_QUEUE_POLL_SECONDS)
+    pytest.fail(f"the worker did not acknowledge the scan request within {timeout:.0f}s")
+
+
+async def _presence_for(sqs: Any, queues: Queues, worker: Worker) -> PresenceMessage:
+    """The one presence the worker owes the request in flight, read through the contract."""
+    delivered = await _await_presence(sqs, queues.results)
+    assert delivered is not None, f"no presence reached the results queue\n{worker.log()}"
+    message = parse_results_queue_message(delivered["Body"])
+    assert isinstance(message, PresenceMessage), f"a scan published a {type(message).__name__}"
+    return message
+
+
+def _finding(presence: PresenceMessage) -> tuple[str, str, UUID]:
+    """The photograph and the user a presence names — the pair a replay has to repeat."""
+    return presence.event_id, presence.photo_id, presence.user_id
+
+
+# ── The end-to-end path ───────────────────────────────────────────────────────
+
+
+async def test_the_worker_scans_for_a_new_user_and_replaying_the_request_is_the_same_finding(
+    sqs: Any,
+    queues: Queues,
+    session: AsyncSession,
+    settings: Config,
+    tmp_path: Path,
+) -> None:
+    """From a stored event face to a presence, through the message, the process and the queue.
+
+    The path this covers is the one no in-process call can: the API's
+    ``scan_request`` read off the job queue by the real dispatcher, branched
+    before the ledger (a request with no ``job_key`` never reaches
+    ``processed_jobs``), answered by the real scan over PostgreSQL's vectors, and
+    turned into a presence this test reads back out of LocalStack through
+    ``schemas.messages`` — the reader a peer would use.
+
+    Three rows carry the meaning. The registered user's vector *is* the first
+    photograph's stored face, so the match distance is near zero rather than
+    merely inside the tolerance: a worker that scanned the wrong vector, or a
+    different identity, could still land under a loose tolerance and would fail
+    on the distance. The second photograph's face is past the tolerance, so a
+    scan that returned everything would publish it and fail the count. And the
+    third row is the registration itself, written by the app's own repository
+    call under the settings the child is handed.
+
+    **The replay is the second half.** The same body is delivered again — which
+    is what a redelivery after a failed delete is, and what a re-run of the
+    request amounts to — and the same single finding comes back: the same event,
+    the same photograph, the same user, at the same distance, and no second
+    presence for it. That is the idempotence this service can show, because a
+    scan writes nothing here: it re-publishes the same row, and the upsert that
+    makes a repeated presence one match is Events'. The row counts before and
+    after prove the half that *is* this service's — two scans, one photo, one
+    registration, nothing added.
+    """
+    user_id = uuid4()
+    event_id, photo_id = str(uuid4()), str(uuid4())
+    await _store_photograph(session, photo_id, [_IDENTICAL], event_id=event_id, settings=settings)
+    await _store_photograph(session, str(uuid4()), [_OPPOSITE], settings=settings)
+    await _register(session, user_id, settings)
+    before = await _counts(session)
+
+    request = ScanRequestMessage(
+        message_type="scan_request",
+        schema_version=SCHEMA_VERSION,
+        user_id=user_id,
+        requested_at=int(time.time()),
+    ).model_dump_json()
+
+    async with _worker_process(queues, tmp_path, settings) as worker:
+        await _send(sqs, queues.jobs, request)
+        first = await _presence_for(sqs, queues, worker)
+        await _await_acknowledged(sqs, queues.jobs)
+        assert await drain_queue(sqs, queues.results) == [], "one request publishes one presence"
+        assert await queue_depth(sqs, queues.jobs) == (0, 0), worker.log()
+
+        await _send(sqs, queues.jobs, request)
+        second = await _presence_for(sqs, queues, worker)
+        await _await_acknowledged(sqs, queues.jobs)
+        assert await drain_queue(sqs, queues.results) == [], "and the replay publishes one"
+
+        worker.stop()
+        assert await worker.wait() == 0, worker.log()
+
+    assert _finding(first) == (event_id, photo_id, user_id)
+    assert first.distance < 0.05, f"the same face should be a near-exact hit: {first.distance}"
+    assert _finding(second) == _finding(first)
+    assert second.distance == pytest.approx(first.distance)
+    assert await _counts(session) == before, "a scan reads both tables and writes neither"
+    assert await drain_queue(sqs, queues.jobs) == []

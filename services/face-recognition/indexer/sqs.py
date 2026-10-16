@@ -19,6 +19,23 @@ and the photograph's faces must be durable whether or not that delivery comes
 back. That write is the vectors' one destination and the only place they are
 kept: they are counted in the records around it and never written to one.
 
+**The job queue carries a second type, and it names a user rather than a photo.**
+A user who registers after an event asks for the photographs taken before they
+did, and the API enqueues a ``scan_request`` for this worker to pick up. It has no
+``job_key`` — there is no job to record as done — so it must never reach the
+ledger, which is keyed by exactly that string: the branch in
+:meth:`JobConsumer._process` is what keeps a registration out of
+``processed_jobs``, and :meth:`JobConsumer._scan` is the whole of what happens to
+one. The scan itself is ``indexer/retroactive.py``'s and the message it publishes
+is ``indexer/presence.py``'s; what this module adds is the discipline it already
+applies to a job's result — one presence per photograph the scan found, and the
+acknowledgement only after the last of them is on the queue. A request whose user
+is gone, or whose stored vector belongs to another pipeline, is acknowledged
+without a scan, because no redelivery can change either of those. A publish that
+fails is a redelivery of the whole scan, which is safe: a presence is upserted
+onto its own row downstream, so a second delivery corrects a distance rather than
+adding a match.
+
 **The acknowledgement rule is the one that matters: never delete before
 publishing.** A deleted message is a photo nobody will ever be told about, so the
 result reaches the queue first and the delete follows it. The window between the
@@ -157,15 +174,23 @@ from database.repositories import (
     existing_job,
     mark_job_completed,
     mark_job_failed,
+    registered_user,
     replace_event_faces,
 )
 from indexer.inference import InferenceError
 from indexer.matching import match_faces
 from indexer.pipeline import PipelineError, detect_faces
+from indexer.presence import publish_presence
 from indexer.results import publish_result
+from indexer.retroactive import scan_faces
 from observability import STAGE_FIELD, bounded
 from s3.storage import StorageError
-from schemas.messages import ContractError, JobMessage, parse_job_message
+from schemas.messages import (
+    ContractError,
+    JobMessage,
+    ScanRequestMessage,
+    parse_job_queue_message,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -559,13 +584,15 @@ class JobConsumer:
             return
 
         try:
-            job = parse_job_message(body)
+            parsed = parse_job_queue_message(body)
             # The contract bounds no field, so the one bound this deployment has
             # to state itself is checked here, where a contract violation is
             # refused: a key past the ledger's bound would otherwise be
             # discovered by the database, inside the claim, as a
-            # ``database_error`` that repeats on every delivery.
-            _require_storable_job_key(job.job_key)
+            # ``database_error`` that repeats on every delivery. A scan request
+            # has no key to bound — it is not a job and never reaches the claim.
+            if isinstance(parsed, JobMessage):
+                _require_storable_job_key(parsed.job_key)
         except ContractError as exc:
             # The contract's own failures carry bounded text by construction —
             # a field name, a version-shaped echo — and the key bound's carries
@@ -582,6 +609,19 @@ class JobConsumer:
             )
             await self._note_if_last_delivery(message, exc.code)
             return
+
+        if isinstance(parsed, ScanRequestMessage):
+            # A scan request names a user rather than a photo and carries no
+            # ``job_key``, so the ledger — keyed by exactly that string — must
+            # never see it. This branch is the whole of that rule, and it is
+            # before the claim rather than around it: there is no key to claim.
+            async with self._session_factory() as session:
+                await self._scan(session, message, parsed)
+            return
+
+        # The dispatcher's other type was answered above, so what is left is the
+        # job the rest of this module is about.
+        job = parsed
 
         # Everything the job goes on to write — this module's own stage records
         # and anything a stage logs underneath it — is stamped with the three
@@ -609,6 +649,97 @@ class JobConsumer:
                     await self._settle_duplicate(session, message, job)
                     return
                 await self._run(session, message, job)
+
+    async def _scan(
+        self,
+        session: AsyncSession,
+        message: Mapping[str, Any],
+        request: ScanRequestMessage,
+    ) -> None:
+        """Run the scan a registration asked for, and acknowledge only once it has been published.
+
+        Four steps, and the order of the last two is the whole guarantee. The
+        registration is read (:func:`~database.repositories.registered_user`),
+        the stored event faces are scanned
+        (:func:`~indexer.retroactive.scan_faces`), one presence is published per
+        photograph the scan found (``indexer/presence.py``), and the message is
+        deleted only after the last of them reached the queue. A publish failure
+        is therefore a redelivery rather than a silence: the message comes back,
+        the whole scan runs again, and each presence is upserted onto its own row
+        downstream — correcting a distance rather than adding a match.
+
+        Two outcomes are answers rather than errors, and both are acknowledged
+        for the same reason: no redelivery can change either of them.
+
+        * **The user is not registered.** The registration can be replaced or
+          removed between the API writing this request and the worker reading it,
+          and what is left is a request about nobody. Acknowledged, logged, and
+          not left to spend the redrive policy's deliveries on a user who is
+          gone — and not counted as a refusal either, because nothing about the
+          message is wrong.
+        * **The user's vector is from another pipeline.** The row records the
+          identity triple that produced it; the scan searches the faces written
+          under the deployment's own. When the two differ the vector is not
+          comparable with those faces, so every distance the scan would return is
+          a number between two pipelines — and a *false* presence is worse than a
+          missed one, because Events attaches it to a real photograph and a
+          presence cannot be withdrawn. The scan is therefore not run at all, and
+          the skip is logged with the user it was for; registering again is the
+          path back (``docs/model-upgrade.md`` §8). The window this can happen in
+          is a deployment that lands between a registration and its scan.
+
+        Nothing here counts: the consumer's counters are the *job* path's
+        outcomes — results published, duplicates acknowledged — and a presence is
+        deliberately not a result (``schemas.messages``). A scan's messages are
+        received like any other, and a failure of theirs is retried or carried to
+        the DLQ by the rules that already exist.
+        """
+        user = await registered_user(session, request.user_id)
+        if user is None:
+            logger.info(
+                "A scan request named a user who is not registered (user_id=%s): acknowledged",
+                request.user_id,
+            )
+            await self._delete(message)
+            return
+
+        recorded = (user.model_name, user.model_version, user.preprocessing_version)
+        deployed = (
+            self._settings.face_model_name,
+            self._settings.face_model_version,
+            self._settings.recorded_preprocessing_version,
+        )
+        if recorded != deployed:
+            logger.warning(
+                "A scan request's user was registered under another pipeline (user_id=%s, "
+                "recorded=%s/%s/%s, deployed=%s/%s/%s): the scan is skipped rather than "
+                "ranking vectors from two pipelines against each other",
+                request.user_id,
+                *recorded,
+                *deployed,
+            )
+            await self._delete(message)
+            return
+
+        found = await scan_faces(session, user.embedding, settings=self._settings)
+        # One publisher for the scan rather than one per presence: the object
+        # exists to keep the ``MessageId`` a *result* was sent with, and nothing
+        # records one for a presence.
+        publisher = self._new_publisher()
+        for event_id, photo_id, distance in found:
+            await publish_presence(
+                publisher=publisher,
+                event_id=event_id,
+                photo_id=photo_id,
+                user_id=request.user_id,
+                distance=distance,
+            )
+        logger.info(
+            "A scan finished (user_id=%s, photographs=%d): one presence published for each",
+            request.user_id,
+            len(found),
+        )
+        await self._delete(message)
 
     async def _settle_duplicate(
         self, session: AsyncSession, message: Mapping[str, Any], job: JobMessage
