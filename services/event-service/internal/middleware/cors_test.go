@@ -3,6 +3,7 @@ package middleware_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +65,42 @@ func TestPreflightIsAnsweredWithoutAToken(t *testing.T) {
 	}
 	if got := resp.Header.Get("Access-Control-Allow-Headers"); got == "" {
 		t.Error("the preflight was answered with no Access-Control-Allow-Headers, so Authorization is not allowed")
+	}
+}
+
+// TestTheRequestIDIsExposedToTheBrowser pins that X-Request-Id survives the
+// browser's own filtering.
+//
+// The service sends the id on every response — requestid.New() is registered in
+// app.go, and router_test.go reads it back — and it is the only handle a user
+// has to quote for a failure an operator would otherwise have to find by
+// timestamp. A cross-origin response with no Access-Control-Expose-Headers
+// entry is still sent, but the browser hides the header from the SPA: it reads
+// null, and the id is lost at exactly the moment it was needed.
+//
+// The app here is bare rather than corsApp() because this is about what the CORS
+// middleware advertises, not about ordering behind the verifier.
+func TestTheRequestIDIsExposedToTheBrowser(t *testing.T) {
+	app := fiber.New()
+	app.Use(middleware.ConfigureCORS(frontendOrigin))
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderXRequestID, "0123456789abcdef")
+		return c.SendStatus(fiber.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Origin", frontendOrigin)
+
+	resp, err := app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+
+	exposed := strings.ToLower(resp.Header.Get("Access-Control-Expose-Headers"))
+	if !strings.Contains(exposed, "x-request-id") {
+		t.Errorf("Access-Control-Expose-Headers = %q does not expose X-Request-Id, "+
+			"so a browser cannot read the id the service sends on every response", exposed)
 	}
 }
 
