@@ -168,11 +168,12 @@ function AdminHome() {
       {jobs.map((job, k) => {
         const done = job.items.filter((i) => i.state === "done").length;
         const failed = job.items.filter((i) => i.state === "failed").length;
+        const skipped = job.items.filter((i) => i.state === "skipped").length;
         return (
           <section key={k}>
             <h2>Uploading to {job.eventName}</h2>
-            <progress max={job.items.length} value={done + failed} aria-label={`Upload progress for ${job.eventName}`} />
-            <p>{done} of {job.items.length} done · {failed} failed</p>
+            <progress max={job.items.length} value={done + failed + skipped} aria-label={`Upload progress for ${job.eventName}`} />
+            <p>{done} of {job.items.length} done · {failed} failed{skipped > 0 && ` · ${skipped} already uploaded`}</p>
             <div className="tablewrap">
               <table>
                 <thead><tr><th>File</th><th>Status</th><th>Detail</th></tr></thead>
@@ -187,7 +188,7 @@ function AdminHome() {
                   {job.items.map((it) => (
                     <tr key={it.id}>
                       <td>{it.name}</td>
-                      <td className={it.state === "failed" ? "fail" : undefined}>{it.state}</td>
+                      <td className={it.state === "failed" ? "fail" : undefined}>{it.state === "skipped" ? "Already uploaded" : it.state}</td>
                       <td className="fail">{it.error}</td>
                     </tr>
                   ))}

@@ -1,11 +1,12 @@
 import { ApiError, api } from "../lib/api";
 import { ACCEPTED_TYPES, MAX_UPLOAD_BATCH } from "../lib/limits";
 
-export type UploadState = "queued" | "uploading" | "done" | "failed";
+export type UploadState = "queued" | "uploading" | "done" | "skipped" | "failed";
 export type UploadItem = { id: number; name: string; state: UploadState; error?: string };
 
 type Presigned = { url: string; method: string; headers: Record<string, string> };
-type Target = { photo_id: string; upload: Presigned; thumbnail?: Presigned };
+// A duplicate has no upload: event-service already holds that content.
+type Target = { photo_id: string; upload?: Presigned; thumbnail?: Presigned; duplicate?: boolean };
 
 export function chunk<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
@@ -28,6 +29,12 @@ export async function runPool<T>(items: T[], limit: number, work: (item: T) => P
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+// Standard base64 of the SHA-256, the spelling event-service requires.
+export async function sha256Base64(file: Blob): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()));
+  return btoa(String.fromCharCode(...digest));
 }
 
 export const isAccepted = (f: File) => ACCEPTED_TYPES.includes(f.type);
@@ -64,19 +71,43 @@ export async function uploadPhotos(
   for (const batch of chunk(entries, MAX_UPLOAD_BATCH)) {
     try {
       const thumbs = new Map<number, Blob | null>();
-      await runPool(batch, concurrency, async (e) => void thumbs.set(e.index, await thumbnail(e.file)));
-
-      const res = await api<{ uploads: Target[] }>(`/api/events/v1/${eventId}/uploads`, {
-        method: "POST",
-        body: JSON.stringify({
-          photos: batch.map((e) => ({
-            size_bytes: e.file.size,
-            ...(thumbs.get(e.index) ? { thumbnail_size_bytes: thumbs.get(e.index)!.size } : {}),
-          })),
-        }),
+      const hashes = new Map<number, string>();
+      await runPool(batch, concurrency, async (e) => {
+        thumbs.set(e.index, await thumbnail(e.file));
+        hashes.set(e.index, await sha256Base64(e.file));
       });
 
-      await runPool(batch.map((e, i) => ({ ...e, target: res.uploads[i]! })), concurrency, async ({ file, index, target }) => {
+      // Identical files in one selection are requested once; the repeats are skipped.
+      const first = new Map<string, number>();
+      const unique: typeof batch = [];
+      const repeats: number[] = [];
+      for (const e of batch) {
+        const h = hashes.get(e.index);
+        if (!h) throw new Error("Couldn't read the file to check for duplicates.");
+        if (first.has(h)) repeats.push(e.index);
+        else {
+          first.set(h, e.index);
+          unique.push(e);
+        }
+      }
+
+      const request = () =>
+        api<{ uploads: Target[] }>(`/api/events/v1/${eventId}/uploads`, {
+          method: "POST",
+          body: JSON.stringify({
+            photos: unique.map((e) => ({
+              size_bytes: e.file.size,
+              sha256: hashes.get(e.index),
+              ...(thumbs.get(e.index) ? { thumbnail_size_bytes: thumbs.get(e.index)!.size } : {}),
+            })),
+          }),
+        });
+      // 409 upload_conflict: another request stored the same content first; asking again returns its row.
+      const res = await request().catch((e) => (e instanceof ApiError && e.status === 409 ? request() : Promise.reject(e)));
+      for (const index of repeats) onUpdate(index, { state: "skipped" });
+
+      await runPool(unique.map((e, i) => ({ ...e, target: res.uploads[i]! })), concurrency, async ({ file, index, target }) => {
+        if (target.duplicate || !target.upload) return onUpdate(index, { state: "skipped" });
         onUpdate(index, { state: "uploading" });
         try {
           await put(target.upload, file);

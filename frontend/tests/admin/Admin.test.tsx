@@ -6,6 +6,7 @@ import { Admin } from "../../src/admin/Admin";
 type Call = { url: string; method: string };
 const realFetch = globalThis.fetch;
 let calls: Call[] = [];
+let uploads: unknown = [{ photo_id: "p0", upload: { url: "https://store/0", method: "PUT", headers: {} } }];
 let events: { id: string; name: string; photo_count: number; created_at: string }[] = [];
 
 const json = (body: unknown, status = 200) =>
@@ -17,13 +18,14 @@ function serve(url: string, method: string): Response {
   if (url === "/api/events/v1/" && method === "POST") return json({ id: "e1", name: "Pro Night", photo_count: 0, created_at: "" });
   if (url.endsWith("/cover")) return json({ message: "not found" }, 404);
   if (url.endsWith("/uploads"))
-    return json({ uploads: [{ photo_id: "p0", upload: { url: "https://store/0", method: "PUT", headers: {} } }] });
+    return json({ uploads });
   return new Response(null, { status: 204 });
 }
 
 beforeEach(() => {
   calls = [];
   events = [];
+  uploads = [{ photo_id: "p0", upload: { url: "https://store/0", method: "PUT", headers: {} } }];
   history.replaceState(null, "", "/admin");
   globalThis.fetch = mock(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const c = { url: String(input), method: init.method ?? "GET" };
@@ -85,4 +87,17 @@ test("delete needs a second, in-page confirmation", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
   fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
   await waitFor(() => expect(calls).toContainEqual({ url: "/api/events/v1/e9", method: "DELETE" }));
+});
+
+test("a skipped file shows as Already uploaded and is counted apart from failures", async () => {
+  signIn();
+  uploads = [{ photo_id: "p0", duplicate: true, status: "completed" }];
+  render(<Admin />);
+  fireEvent.change(screen.getByLabelText("Event name"), { target: { value: "Pro Night" } });
+  fireEvent.change(screen.getByLabelText(/^Photos/), { target: { files: [jpg("a.jpg")] } });
+  fireEvent.click(screen.getByRole("button", { name: "Create event and upload" }));
+
+  await screen.findByText("0 of 1 done · 0 failed · 1 already uploaded");
+  expect(screen.getAllByRole("row")[1]!.textContent).toBe("a.jpgAlready uploaded");
+  expect(calls.some((c) => c.url.endsWith("/complete"))).toBe(false);
 });

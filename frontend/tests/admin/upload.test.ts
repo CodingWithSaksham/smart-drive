@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { UNSUPPORTED, chunk, runPool, uploadCover, uploadPhotos, type UploadItem } from "../../src/admin/upload";
+import { UNSUPPORTED, chunk, runPool, sha256Base64, uploadCover, uploadPhotos, type UploadItem } from "../../src/admin/upload";
 
 test("chunk splits into batches of at most n", () => {
   expect(chunk([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
@@ -57,7 +57,8 @@ const target = (n: number, thumb = false) => ({
   upload: { url: `https://store/${n}`, method: "PUT", headers: {} },
   ...(thumb ? { thumbnail: { url: `https://store/t${n}`, method: "PUT", headers: {} } } : {}),
 });
-const jpg = (name: string) => new File(["abcd"], name, { type: "image/jpeg" });
+const ABCD = "iNQmb9TmM40TuEX88olXnSCciXgjuSF9o+Fhk28DFYk="; // sha256("abcd"), base64
+const jpg = (name: string, content = "abcd") => new File([content], name, { type: "image/jpeg" });
 
 async function run(files: File[]) {
   const states = new Map<number, Partial<UploadItem>>();
@@ -83,7 +84,7 @@ test("uploadPhotos: a failed PUT marks only that file failed", async () => {
     if (c.url === "https://store/1") return new Response("", { status: 500 });
     return new Response(null, { status: 204 });
   });
-  const states = await run([jpg("a.jpg"), jpg("b.jpg")]);
+  const states = await run([jpg("a.jpg"), jpg("b.jpg", "zzzz")]);
   expect(states.get(0)?.state).toBe("done");
   expect(states.get(1)).toEqual({ state: "failed", error: "storage rejected the upload (500)" });
 });
@@ -99,7 +100,7 @@ test("uploadPhotos: sends a thumbnail when the browser can make one", async () =
     c.url.endsWith("/uploads") ? json({ uploads: [target(0, true)] }) : new Response(null, { status: 204 }),
   );
   const states = await run([jpg("a.jpg")]);
-  expect(calls[0]!.body).toEqual({ photos: [{ size_bytes: 4, thumbnail_size_bytes: 5 }] });
+  expect(calls[0]!.body).toEqual({ photos: [{ size_bytes: 4, sha256: ABCD, thumbnail_size_bytes: 5 }] });
   expect(calls.map((c) => c.url)).toContain("https://store/t0");
   expect(states.get(0)?.state).toBe("done");
 });
@@ -111,7 +112,7 @@ test("uploadPhotos: skips the thumbnail when the browser can't make one", async 
     c.url.endsWith("/uploads") ? json({ uploads: [target(0)] }) : new Response(null, { status: 204 }),
   );
   const states = await run([jpg("a.jpg")]);
-  expect(calls[0]!.body).toEqual({ photos: [{ size_bytes: 4 }] });
+  expect(calls[0]!.body).toEqual({ photos: [{ size_bytes: 4, sha256: ABCD }] });
   expect(states.get(0)?.state).toBe("done");
 });
 
@@ -138,4 +139,70 @@ test("uploadCover: rejects an unsupported format without touching the network", 
   const calls = mockFetch(() => json({}));
   await expect(uploadCover("e1", new File(["x"], "c.heic", { type: "image/heic" }))).rejects.toThrow(UNSUPPORTED);
   expect(calls.length).toBe(0);
+});
+
+test("sha256Base64 matches the known vector for \"abc\"", async () => {
+  expect(await sha256Base64(new Blob(["abc"]))).toBe("ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+});
+
+const ZZZZ = "LWzNNK1682MVntS74YwOQ8aB9gaHfZ/8lrYiAHINcpE="; // sha256("zzzz"), base64
+
+test("uploadPhotos: sends each photo's sha256", async () => {
+  g.createImageBitmap = undefined;
+  const calls = mockFetch((c) =>
+    c.url.endsWith("/uploads") ? json({ uploads: [target(0), target(1)] }) : new Response(null, { status: 204 }),
+  );
+  await run([jpg("a.jpg"), jpg("b.jpg", "zzzz")]);
+  expect(calls[0]!.body).toEqual({ photos: [{ size_bytes: 4, sha256: ABCD }, { size_bytes: 4, sha256: ZZZZ }] });
+});
+
+test("uploadPhotos: identical files in one selection are requested once, the repeat is skipped", async () => {
+  g.createImageBitmap = undefined;
+  const calls = mockFetch((c) =>
+    c.url.endsWith("/uploads") ? json({ uploads: [target(0), target(1)] }) : new Response(null, { status: 204 }),
+  );
+  const states = await run([jpg("a.jpg"), jpg("copy.jpg"), jpg("b.jpg", "zzzz")]);
+  expect((calls[0]!.body as { photos: unknown[] }).photos.length).toBe(2);
+  expect(states.get(1)?.state).toBe("skipped");
+  // responses stay aligned with the collapsed request: file 2 gets the second target
+  expect(calls.map((c) => c.url)).toContain("/api/events/v1/e1/photos/p1/complete");
+  expect(states.get(0)?.state).toBe("done");
+  expect(states.get(2)?.state).toBe("done");
+});
+
+test("uploadPhotos: a duplicate response is skipped with no PUT and no /complete", async () => {
+  g.createImageBitmap = undefined;
+  const calls = mockFetch((c) =>
+    c.url.endsWith("/uploads")
+      ? json({ uploads: [{ photo_id: "p0", duplicate: true, status: "completed" }, target(1)] })
+      : new Response(null, { status: 204 }),
+  );
+  const states = await run([jpg("a.jpg"), jpg("b.jpg", "zzzz")]);
+  expect(states.get(0)?.state).toBe("skipped");
+  expect(states.get(1)?.state).toBe("done");
+  expect(calls.some((c) => c.url === "https://store/0" || c.url.includes("/photos/p0/"))).toBe(false);
+});
+
+test("uploadPhotos: a 409 on the uploads request is retried once", async () => {
+  g.createImageBitmap = undefined;
+  let tries = 0;
+  const calls = mockFetch((c) => {
+    if (!c.url.endsWith("/uploads")) return new Response(null, { status: 204 });
+    return ++tries === 1 ? json({ code: "upload_conflict" }, 409) : json({ uploads: [target(0)] });
+  });
+  const states = await run([jpg("a.jpg")]);
+  expect(calls.filter((c) => c.url.endsWith("/uploads")).length).toBe(2);
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadPhotos: a second 409 fails every file in the batch", async () => {
+  g.createImageBitmap = undefined;
+  const calls = mockFetch(() => json({ code: "upload_conflict" }, 409));
+  const states = await run([jpg("a.jpg"), jpg("copy.jpg"), jpg("b.jpg", "zzzz")]);
+  expect(calls.length).toBe(2);
+  expect([...states.values()].map((s) => [s.state, s.error])).toEqual([
+    ["failed", "upload_conflict"],
+    ["failed", "upload_conflict"],
+    ["failed", "upload_conflict"],
+  ]);
 });
