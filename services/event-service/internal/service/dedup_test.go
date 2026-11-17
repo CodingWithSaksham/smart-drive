@@ -76,6 +76,10 @@ func TestUploadsRequireAValidHash(t *testing.T) {
 		// Without strict decoding two spellings of one digest would pass as two
 		// hashes and slip past the unique index.
 		"a non-canonical spelling": hashOf("a")[:42] + "B=",
+		// The decoder skips CR and LF, so these decode to 32 bytes but are
+		// not the canonical string and would overflow varchar(44).
+		"a trailing newline":  hashOf("a") + "\n",
+		"an embedded newline": hashOf("a")[:20] + "\r\n" + hashOf("a")[20:],
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newDedupFixture(t)

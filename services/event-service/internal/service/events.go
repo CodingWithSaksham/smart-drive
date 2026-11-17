@@ -498,7 +498,10 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 		// unique index. The hash is also refused when empty before any lookup,
 		// because "" would match every row that predates the column.
 		digest, err := base64.StdEncoding.Strict().DecodeString(request.SHA256)
-		if err != nil || len(digest) != sha256.Size || seen[request.SHA256] {
+		// The decoder still skips CR and LF, so the round trip is what proves the
+		// string is the canonical spelling and fits the column.
+		if err != nil || len(digest) != sha256.Size ||
+			request.SHA256 != base64.StdEncoding.EncodeToString(digest) || seen[request.SHA256] {
 			return nil, ErrInvalidBatch
 		}
 		seen[request.SHA256] = true
