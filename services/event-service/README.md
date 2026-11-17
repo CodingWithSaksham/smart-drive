@@ -165,10 +165,15 @@ to start without them: `DATABASE_URL`, `JWKS_URL`, `B2_BUCKET`,
 
 ### Schema
 
-`AutoMigrate` in `internal/database/postgres.go` **is** the schema history — there are no migration
-files. It cannot rename a column or drop a table, so a database created by an earlier revision is not
-migrated by starting the service. `ROADMAP.md` has the reset and what a database with real data would
-need.
+The schema history is the goose SQL files in `migrations/`, embedded in the binary and applied on
+boot by `database.Migrate` (called from `NewPostgresDB`) under a Postgres session advisory lock, so
+replicas starting together take turns. Each change is the next numbered file,
+`000NN_<snake_name>.sql`, with `-- +goose Up` and `-- +goose Down` sections.
+
+`00001_baseline.sql` is what `AutoMigrate` used to build, written with `IF NOT EXISTS` throughout, so
+a database `AutoMigrate` created adopts it without change. The GORM tags on the models still have to
+agree with the files: `TestTheModelsMatchTheMigrations` runs `AutoMigrate` over a migrated schema and
+fails on any `CREATE` or `ALTER` it would issue.
 
 ## Tests
 
@@ -176,11 +181,13 @@ need.
 cd services/event-service && go test ./... -race -count=1 -p 1
 ```
 
-`-p 1` runs one package at a time, and with `DATABASE_URL` set it is not optional: `cmd/api`,
-`tests/integration` and `tests/smoke` all open that database and all `AutoMigrate` it, so two packages
-starting together race on the same `CREATE` and the loser dies on `pg_type_typname_nsp_index` —
-intermittently, which is worse than slow. Without `DATABASE_URL` the integration and smoke tests skip
-and the flag only costs time.
+`-p 1` runs one package at a time, and with `DATABASE_URL` set keep it: `cmd/api`,
+`tests/integration` and `tests/smoke` all open and migrate that one database. The advisory lock now
+serialises the migrations themselves, but the suite has only been verified with the flag. Without
+`DATABASE_URL` the integration and smoke tests skip and the flag only costs time.
+
+The migration tests in `tests/integration/migrate_test.go` each build a throwaway schema of their own
+and drop it after, never `public`: the compose test profile points at the dev `smartdrive` database.
 
 The compose test profile carries the flag itself. `make test-go SERVICE=event-service` runs the same
 suite on the host without it and offers no way to add one, so with `DATABASE_URL` set use the command
