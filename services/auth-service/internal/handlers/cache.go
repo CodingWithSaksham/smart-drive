@@ -24,3 +24,7 @@ func (r *RedisUserCache) Set(ctx context.Context, key string, val []byte, ttl ti
 func (r *RedisUserCache) Get(ctx context.Context, key string) ([]byte, error) {
 	return r.client.Get(ctx, key).Bytes()
 }
+
+func (r *RedisUserCache) Del(ctx context.Context, key string) error {
+	return r.client.Del(ctx, key).Err()
+}

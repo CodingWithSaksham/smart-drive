@@ -47,9 +47,10 @@ type UserLookup interface {
 }
 
 // UserCache is a minimal key-value store for user profile caching.
-// The handler uses only Set and Get — keeping the interface
+// The handler uses only Set, Get, and Del — keeping the interface
 // narrow makes it trivially mockable in tests without a real Redis server.
 type UserCache interface {
 	Set(ctx context.Context, key string, val []byte, ttl time.Duration) error
 	Get(ctx context.Context, key string) ([]byte, error)
+	Del(ctx context.Context, key string) error
 }

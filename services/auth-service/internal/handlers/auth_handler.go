@@ -11,6 +11,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
 )
 
 const userCachePrefix = "user_profile:"
@@ -64,6 +65,14 @@ func (h *AuthHandler) getCachedUser(ctx context.Context, userID string) *models.
 	return &user
 }
 
+// evictUser removes the cached profile for userID. Silently ignores errors.
+func (h *AuthHandler) evictUser(ctx context.Context, userID string) {
+	if h.cache == nil {
+		return
+	}
+	_ = h.cache.Del(ctx, userCachePrefix+userID)
+}
+
 // internalError answers an error this service cannot put at the caller's door:
 // a store that did not answer, a token that could not be minted, a hash that
 // could not be computed.
@@ -78,6 +87,7 @@ func (h *AuthHandler) getCachedUser(ctx context.Context, userID string) *models.
 func internalError(c fiber.Ctx) error {
 	return utils.InternalError(c, "Internal Server Error")
 }
+
 /*
 Register handles new user sign-up (email + password). Sends an OTP for verification.
 
@@ -282,7 +292,7 @@ func (h *AuthHandler) RefreshToken(c fiber.Ctx) error {
 }
 
 /*
-Logout revokes the supplied refresh token.
+Logout revokes the supplied refresh token and evicts the user's cached profile.
 
 POST /api/auth/v1/logout
 Body: {"refresh_token":"..."}
@@ -304,12 +314,15 @@ func (h *AuthHandler) Logout(c fiber.Ctx) error {
 	// token has expired must still be able to log out and revoke its session —
 	// so Locals carries no identity on this route. The refresh token the body
 	// carries is the only one, and Logout reads the owner back out of it.
-	_, err := h.authService.Logout(c.Context(), req.RefreshToken)
+	userID, err := h.authService.Logout(c.Context(), req.RefreshToken)
 	if err != nil {
 		if errors.Is(err, service.ErrRefreshTokenAlreadyRevoked) {
 			return utils.UnauthorizedError(c, "refresh token already revoked")
 		}
 		return internalError(c)
+	}
+	if userID != uuid.Nil {
+		h.evictUser(c.Context(), userID.String())
 	}
 
 	return utils.SuccessResponse(c, fiber.StatusOK, fiber.Map{

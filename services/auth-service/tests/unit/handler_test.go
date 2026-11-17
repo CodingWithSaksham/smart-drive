@@ -93,6 +93,10 @@ func (m *MockUserCache) Get(_ context.Context, key string) ([]byte, error) {
 	return b, args.Error(1)
 }
 
+func (m *MockUserCache) Del(_ context.Context, key string) error {
+	return m.Called(key).Error(0)
+}
+
 var _ interfaces.UserCache = (*MockUserCache)(nil)
 
 type MockJWKSProvider struct {
@@ -191,6 +195,7 @@ func noopCache(t *testing.T) *MockUserCache {
 	c.Test(t)
 	c.On("Set", mock.Anything, mock.Anything, mock.Anything).Maybe().Return(nil)
 	c.On("Get", mock.Anything).Maybe().Return(nil, errors.New("not found"))
+	c.On("Del", mock.Anything).Maybe().Return(nil)
 	return c
 }
 
