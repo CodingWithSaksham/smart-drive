@@ -11,7 +11,7 @@ independent and can ship in any order.
 | # | Work | Size | Blocked on |
 |---|------|------|------------|
 | 1 | Event cover routes + `cover_url` | medium, backend + a small frontend change | nothing |
-| 2 | Retry a PUT after the link expired | small, frontend only | nothing |
+| 2 | Retry a PUT after the link expired | small, frontend only | nothing for the elapsed-time trigger; the status trigger is an optimisation that needs spike step 5 |
 | 3 | Storage-verified hash (option B) | small code, gated by a spike | real B2 credentials |
 
 ---
@@ -143,20 +143,37 @@ new route is needed. What is missing is the frontend noticing the failure and as
 
 ### Change (frontend only, `frontend/src/admin/upload.ts`)
 
-- `put()` throws an error carrying the HTTP status (a small `StorageError extends Error` with
-  `status`), instead of a bare message.
+- **The trigger must not depend on reading the status.** The PUT is a cross-origin `fetch`. If B2's
+  expired-link error response carries no `Access-Control-Allow-Origin`, the browser hides it and
+  `fetch` rejects with a bare `TypeError` (no status), so a status-only check would never fire.
+  Nobody has tested B2 yet, so the design assumes the status may be invisible and uses two
+  triggers:
+  1. **Primary, status-free: elapsed time.** Record `linksIssuedAt` (a `performance.now()` value)
+     when the targets come back from `/uploads`. The server's TTL is 15 min, and the client does not
+     learn it from the API, so keep a constant in `lib/limits.ts` equal to the default
+     `UploadURLTTL` (or have `/uploads` return `expires_in_seconds` and read it, preferred, a
+     one-field backend addition). A PUT that fails for **any** reason (a rejected `fetch`, 401,
+     403) while `elapsed >= TTL - margin` (margin 60 s) counts as an expiry and is relinked.
+  2. **Secondary, status: 403, and 401 if spike step 5 shows B2 uses it.** It covers a link that
+     expired earlier than the client's clock says (clock skew, a long-suspended tab). Only add it
+     once step 5 records that the status is readable from the browser. Until then it is harmless but
+     may never fire.
+- `put()` throws a `StorageError extends Error` with `status?: number` (undefined when `fetch`
+  rejected), instead of a bare message.
 - Keep each file's `sha256` from the hashing step (the same map the batch request is built from).
-- In the per-file worker: if the PUT of the original **or** the thumbnail fails with 403 (and 401,
-  pending the spike's finding on what B2 answers), call `relink(file)` once.
+- In the per-file worker: if the PUT of the original **or** the thumbnail fails and either trigger
+  holds, call `relink(file)` once.
   1. `POST /api/events/v1/:id/uploads` with one entry `{size_bytes, sha256, thumbnail_size_bytes?}`.
      It needs the thumbnail size, or the thumbnail would be skipped.
   2. If the answer is `duplicate: true`, another tab or an earlier run finished it. Mark the item
      `skipped` ("Already uploaded") and stop.
   3. Otherwise PUT the original and the thumbnail to the new targets, then `/complete` with the
      returned `photo_id` (the same id as before).
-- **At most one relink per file.** A second 403 fails the item with the storage message. A 403 that
-  is a real signature or CORS problem must not loop.
-- 5xx and network errors stay the user's retry (the existing "failed" state), not an automatic one.
+- **At most one relink per file.** A second failure fails the item with the storage message. A real
+  signature or CORS problem must not loop. Relinking resets `linksIssuedAt`, and the one-relink cap
+  stays.
+- 5xx, and network errors **before** the TTL window, stay the user's retry (the existing "failed"
+  state), not an automatic one.
 - **A hash-less re-issue route is not needed.** The hash is on the client for the whole session. A
   page reload loses the `File` objects anyway, and re-selecting the files goes through the normal
   dedup path, which already re-links pending rows. Do not add `POST /uploads/:photoID/link`.
@@ -175,9 +192,14 @@ new route is needed. What is missing is the frontend noticing the failure and as
 
 ### Tests (`frontend/tests`, bun test, mock `fetch`)
 
-- A PUT that answers 403 once, then 200: one extra `/uploads` call with a single `sha256` entry,
-  the second PUT uses the new URL, `/complete` uses the returned `photo_id`, final state `done`.
-- Two 403s in a row: state `failed`, exactly one relink call.
+- Status-free trigger (the primary one): a fake clock past `TTL - margin` and a PUT whose `fetch`
+  rejects with a `TypeError` (no status), then 200 on the retry: one extra `/uploads` call with a
+  single `sha256` entry, the second PUT uses the new URL, `/complete` uses the returned
+  `photo_id`, final state `done`.
+- The same rejected `fetch` **inside** the window (clock early): no relink, state `failed`.
+- Status trigger: a PUT that answers 403 once, then 200: relinked as above (add the 401 case only if
+  spike step 5 says B2 uses it).
+- Two failures in a row after expiry: state `failed`, exactly one relink call.
 - The relink answers `duplicate: true`: state `skipped`, no PUT.
 - A 403 on the thumbnail PUT only: relinked, and the thumbnail size is in the relink request.
 - A 500 on the PUT: no relink call.
@@ -233,8 +255,12 @@ catches SDK-side problems cheaply). Use a throwaway key and a 1 MB file.
    - If it does, set `o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired` on
      the s3 client (the constant exists in the installed `aws-sdk-go-v2 v1.47.3`) and re-run the
      whole existing storage test suite, because `DeleteObjects` still needs a checksum.
-5. **What B2 answers for an expired link** (also needed by section 2): wait out a 1-minute TTL, then
-   PUT. Record the status, 403 or 401.
+5. **What a browser sees for an expired link** (feeds section 2's status trigger): presign with a
+   short TTL, wait it out, then PUT with a `fetch` **from the frontend origin**, not curl. Record
+   (a) the status B2 answers, 403 or 401 (curl can also show it), and (b) whether the browser can
+   read it, that is, whether the error response carries `Access-Control-Allow-Origin`. If `fetch`
+   throws a bare `TypeError`, the status is unobservable and section 2 stays on its elapsed-time
+   trigger alone. Nobody has run this against B2 yet.
 
 **Known risk.** Backblaze's guide "Use the AWS SDK for Go with Backblaze B2"
 (`backblaze.com/docs/cloud-storage-use-the-aws-sdk-for-go-with-backblaze-b2`) listed
@@ -253,8 +279,9 @@ unknown until step 2 passes. Record the result and the date in the doc or in `RE
   `X-Amz-Checksum-Sha256` to replay, and nothing in the handler or the frontend `put()` has to
   change. Validate: the value must be 44 chars of base64 that decode to 32 bytes, else return an
   error. The service has already checked this.
-- `RequestUploads` passes `request.SHA256` for the original photo, both on a new row and on a
-  relink.
+- `RequestUploads` signs the checksum into the original photo's link when the row is new and the
+  setting is on, **or when the existing row has `ChecksumSigned == true`, whatever the setting says**
+  (the relink case below).
 - **Dropping the `/complete` download.** The download in `CompleteUpload` may be skipped only for a
   row whose link was signed with the checksum. Add `checksum_signed boolean NOT NULL DEFAULT false`
   to `photos` (migration `00004`). Set it on **row creation** only, true when the presign carried
@@ -264,8 +291,16 @@ unknown until step 2 passes. Record the result and the date in the doc or in `RE
   - `CompleteUpload`: `if photo.ContentSHA256 != "" && !photo.ChecksumSigned { rehash }`. Keep the
     `Stat`, size and prefix checks as they are.
 - Roll out behind a setting (`UPLOAD_CHECKSUM_SIGNING`, default off) so it can be turned off if a
-  B2 change breaks browser uploads. When off, rows are created with the flag false and `/complete`
-  re-hashes, exactly as today.
+  B2 change breaks browser uploads. **The setting gates new rows only.** When off, new rows are
+  created with the flag false and `/complete` re-hashes them, exactly as today. A relink of an
+  existing row signs the checksum **iff `photo.ChecksumSigned` is true**, regardless of the setting.
+  If the setting gated relinks, turning it off would re-issue an unsigned link for a row still
+  marked `checksum_signed = true`, and `/complete` would skip the re-hash and accept unverified
+  bytes, exactly when the escape hatch is used. The cost is that a flag-true row's relink may still
+  hit a B2 problem with the header after the setting is off. If that happens, reset the pending rows
+  with a one-off `UPDATE photos SET checksum_signed = false WHERE status = 'pending'`, which is safe
+  because unflagged rows are re-hashed at `/complete`. Do it only after the setting is off, so no
+  new link is issued in between.
 
 ### Edge cases
 
@@ -286,8 +321,11 @@ unknown until step 2 passes. Record the result and the date in the doc or in `RE
   checksum or SDK-algorithm header is signed. Without a checksum, none is present. A malformed
   checksum is an error.
 - Service unit tests: `FakeBlobs` records the checksum for the original and `""` for the
-  thumbnail, on a new row and on a relink. With the flag on, a new row has `ChecksumSigned`. A
-  relink of a flag-false row stays false.
+  thumbnail, on a new row and on a relink. With the setting on, a new row has `ChecksumSigned`. A
+  relink of a flag-false row stays unsigned and flag-false under both settings (the flag is set at
+  creation only).
+- **Setting off, flag-true row, relink: the relinked link is still signed** (the fake records the
+  checksum) and the row stays flag-true. A flag-false row is relinked unsigned even with the setting on.
 - `CompleteUpload`: a flag-true row does not read the object body (assert the fake's read counter is
   zero) and a flag-false row still re-hashes and still rejects `hash_mismatch`.
 - Smoke (`tests/smoke`, skip when the endpoint is absent): spike steps 1 and 2 as an automated test
@@ -297,11 +335,10 @@ unknown until step 2 passes. Record the result and the date in the doc or in `RE
 
 ---
 
-## Open questions for the builder
+## Decided, and still open
 
-- What does B2 answer for an expired presigned PUT (403 or 401)? Spike step 5 settles section 2's
-  status list.
-- Does the user want the cover to be one of the event's photos (a "make cover" action that copies
-  an existing object) rather than a separate upload? The request assumes a separate upload.
-  Copying would need a `CopyObject` in `Blobs` and has to respect the face-pipeline rule that
-  photos only show to people they contain.
+- **Decided:** a cover is a **separate upload** through the two routes above, not a pick of an
+  existing photo. No `CopyObject` in `Blobs` is needed.
+- **Open (spike step 5):** what B2 answers for an expired presigned PUT (403 or 401), and whether a
+  browser can read it. Section 2 works without the answer, because its primary trigger is elapsed
+  time.
