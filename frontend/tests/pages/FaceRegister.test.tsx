@@ -72,3 +72,11 @@ test("signed out shows a sign-in link and no file input", () => {
   expect(screen.getByRole("link", { name: /sign in/i }).getAttribute("href")).toBe("/#signin");
   expect(document.querySelector('input[type="file"]')).toBeNull();
 });
+
+test("the file input stays keyboard-reachable: not hidden, and found by its label", () => {
+  render(<FaceRegister />);
+  const input = screen.getByLabelText("Take or choose a photo") as HTMLInputElement;
+  expect(input.type).toBe("file");
+  expect(input.hidden).toBe(false);
+  expect(input.hasAttribute("hidden")).toBe(false);
+});

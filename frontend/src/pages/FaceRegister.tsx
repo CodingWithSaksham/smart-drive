@@ -69,9 +69,9 @@ export function FaceRegister() {
       <h1>Your face</h1>
       <p className="muted">Add a photo of yourself so we can find you in event photos.</p>
       <ul>{TIPS.map((t) => <li key={t}>{t}</li>)}</ul>
-      <label className="glass-btn">
+      <label className="glass-btn file-pick">
         {file ? "Choose another photo" : "Take or choose a photo"}
-        <input type="file" accept="image/jpeg,image/png" capture="user" onChange={pick} hidden />
+        <input type="file" accept="image/jpeg,image/png" capture="user" onChange={pick} />
       </label>
       {file && preview && <img className="face-preview" src={preview} alt="Preview of your photo" />}
       {file && <button className="glass-btn" onClick={submit} disabled={busy}>{busy ? "Registering…" : "Register my face"}</button>}
