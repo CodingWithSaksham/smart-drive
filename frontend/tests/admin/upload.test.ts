@@ -170,6 +170,28 @@ test("uploadPhotos: identical files in one selection are requested once, the rep
   expect(states.get(2)?.state).toBe("done");
 });
 
+test("uploadPhotos: a repeat takes its representative's failure, not an Already uploaded", async () => {
+  g.createImageBitmap = undefined;
+  mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return json({ uploads: [target(0)] });
+    if (c.url === "https://store/0") return new Response("", { status: 500 });
+    return new Response(null, { status: 204 });
+  });
+  const states = await run([jpg("a.jpg"), jpg("copy.jpg")]);
+  expect(states.get(0)).toEqual({ state: "failed", error: "storage rejected the upload (500)" });
+  expect(states.get(1)).toEqual({ state: "failed", error: "storage rejected the upload (500)" });
+});
+
+test("uploadPhotos: a repeat is not skipped until its representative is done", async () => {
+  g.createImageBitmap = undefined;
+  const events: string[] = [];
+  mockFetch((c) =>
+    c.url.endsWith("/uploads") ? json({ uploads: [target(0)] }) : new Response(null, { status: 204 }),
+  );
+  await uploadPhotos("e1", [jpg("a.jpg"), jpg("copy.jpg")], (i, p) => events.push(`${i}:${p.state}`));
+  expect(events.indexOf("1:skipped")).toBeGreaterThan(events.indexOf("0:done"));
+});
+
 test("uploadPhotos: a duplicate response is skipped with no PUT and no /complete", async () => {
   g.createImageBitmap = undefined;
   const calls = mockFetch((c) =>

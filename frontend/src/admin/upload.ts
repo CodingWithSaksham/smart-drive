@@ -77,14 +77,14 @@ export async function uploadPhotos(
         hashes.set(e.index, await sha256Base64(e.file));
       });
 
-      // Identical files in one selection are requested once; the repeats are skipped.
+      // Identical files in one selection are requested once; each repeat takes its first copy's outcome.
       const first = new Map<string, number>();
       const unique: typeof batch = [];
-      const repeats: number[] = [];
+      const repeats: { index: number; of: number }[] = [];
       for (const e of batch) {
         const h = hashes.get(e.index);
         if (!h) throw new Error("Couldn't read the file to check for duplicates.");
-        if (first.has(h)) repeats.push(e.index);
+        if (first.has(h)) repeats.push({ index: e.index, of: first.get(h)! });
         else {
           first.set(h, e.index);
           unique.push(e);
@@ -104,7 +104,7 @@ export async function uploadPhotos(
         });
       // 409 upload_conflict: another request stored the same content first; asking again returns its row.
       const res = await request().catch((e) => (e instanceof ApiError && e.status === 409 ? request() : Promise.reject(e)));
-      for (const index of repeats) onUpdate(index, { state: "skipped" });
+      const failures = new Map<number, string>();
 
       await runPool(unique.map((e, i) => ({ ...e, target: res.uploads[i]! })), concurrency, async ({ file, index, target }) => {
         if (target.duplicate || !target.upload) return onUpdate(index, { state: "skipped" });
@@ -116,9 +116,15 @@ export async function uploadPhotos(
           await api(`/api/events/v1/${eventId}/photos/${target.photo_id}/complete`, { method: "POST" });
           onUpdate(index, { state: "done" });
         } catch (e) {
+          failures.set(index, (e as Error).message);
           onUpdate(index, { state: "failed", error: (e as Error).message });
         }
       });
+      // Only now: a repeat is "already uploaded" only if its first copy got there.
+      for (const { index, of } of repeats) {
+        const error = failures.get(of);
+        onUpdate(index, error === undefined ? { state: "skipped" } : { state: "failed", error });
+      }
     } catch (e) {
       // The batch request itself failed (403 for a non-admin, 413, network): fail every file in it.
       for (const { index } of batch) onUpdate(index, { state: "failed", error: (e as Error).message });
