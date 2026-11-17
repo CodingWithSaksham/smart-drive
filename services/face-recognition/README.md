@@ -249,13 +249,12 @@ volume — named that rather than the generic `pgdata`, which
 the next run from an empty database, and the migration has to run again.
 
 The API publishes no host port. Through Caddy — `caddy/Caddyfile`, run by the
-repository's root `docker-compose.yml`, which proxies `/api/faces/*` here — with
-`api.smartdrive.app` pointed at `127.0.0.1` in `/etc/hosts` as that file
-describes; the `--resolve` below does the same for one request:
+repository's root `docker-compose.yml`, which proxies `/api/faces/*` here. Dev
+serves `https://localhost` (Caddy's local CA, hence `-k`):
 
 ```bash
-curl -sk --resolve api.smartdrive.app:443:127.0.0.1 https://api.smartdrive.app/api/faces/healthz
-curl -sk --resolve api.smartdrive.app:443:127.0.0.1 https://api.smartdrive.app/api/faces/ready
+curl -sk https://localhost/api/faces/healthz
+curl -sk https://localhost/api/faces/ready
 ```
 
 `/api/faces/metrics` answers `404` at the edge on purpose: the exposition is

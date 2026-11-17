@@ -33,13 +33,14 @@ Pre-commit runs ruff (lint+fix+format), commitizen, pytest unit-only (`-n 2`), a
 
 ## Architecture
 
-Polyglot monorepo: **Go 1.26 microservices** (`services/auth-service`, `services/event-service` — each its own module) + **Python services** (`services/face-recognition`, face registration and event-photo matching — requires-python ≥3.11). The Caddyfile routes `/api/model/*` to `model-gateway:8000`, which no service in this repository provides yet — those requests answer 502.
+Polyglot monorepo: **Go 1.26 microservices** (`services/auth-service`, `services/event-service` — each its own module) + **Python services** (`services/face-recognition`, face registration and event-photo matching — requires-python ≥3.11).
 
 ### Request flow
 
-Clients → **Caddy** (`caddy/Caddyfile`, host `api.smartdrive.app`, `tls internal`) → services by path prefix:
+Clients → **Caddy** (`caddy/Caddyfile`, site address `{$SITE_ADDRESS:localhost}` — dev is https://localhost, a deploy is `<ip>.sslip.io` until a domain exists) → services by path prefix:
 
-- `/api/auth/*` → auth-service:8081 · `/api/events/*` → event-service:8084 · `/api/model/*` → model-gateway:8000 · `/api/faces/*` → face-recognition's API (`api:8000`, two processes from one image)
+- `/api/auth/*` → auth-service:8081 · `/api/events/*` → event-service:8084 · `/api/faces/*` (incl. `/me` and `/register`) → face-recognition's API (`api:8000`, two processes from one image)
+- Unknown `/api/*` → JSON 404 (there is no `/api/model/*`); every non-API path → `frontend:3000`
 
 ### Go services
 

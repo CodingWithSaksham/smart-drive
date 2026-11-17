@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 # the tests assert containment rather than equality, so that the next task can
 # extend this set without editing them, and a path added by mistake therefore
 # leaves every test green. What limits the damage is the route behind it — the
-# only route under `/faces` takes `CurrentUserIdDep` and refuses an empty id on
+# every route under `/faces` takes `CurrentUserIdDep` and refuses an empty id on
 # its own — so a path whose handler carries no user dependency of its own must
 # not be listed here. `/metrics` passes that test on its own terms: what it
 # renders is aggregate counters, and its labels are a closed vocabulary of
