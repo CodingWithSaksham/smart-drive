@@ -30,7 +30,7 @@ import (
 // `public` would wipe a developer's data to prove a migration works. A fresh
 // schema on the search_path is an empty database as far as goose and GORM can
 // tell — both resolve unqualified names through current_schema() — and it takes
-// goose_db_version with it when it is dropped. The other tests in this package
+// its goose version table with it when it is dropped. The other tests in this package
 // keep the `public` schema TestMain migrated, untouched.
 func emptySchema(t *testing.T) *sql.DB {
 	t.Helper()
@@ -109,7 +109,7 @@ func TestMigrateBuildsTheSchemaFromScratch(t *testing.T) {
 
 	// The latest version is read from the files rather than written down here,
 	// so the next migration does not have to edit this test to stay honest.
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS, goose.WithTableName(database.MigrationsTable))
 	if err != nil {
 		t.Fatalf("list the migrations: %v", err)
 	}
@@ -120,11 +120,11 @@ func TestMigrateBuildsTheSchemaFromScratch(t *testing.T) {
 	want := sources[len(sources)-1].Version
 
 	var got int64
-	if err := db.QueryRowContext(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&got); err != nil {
-		t.Fatalf("read goose_db_version: %v", err)
+	if err := db.QueryRowContext(ctx, "SELECT max(version_id) FROM "+database.MigrationsTable+" WHERE is_applied").Scan(&got); err != nil {
+		t.Fatalf("read %s: %v", database.MigrationsTable, err)
 	}
 	if got != want {
-		t.Errorf("goose_db_version is at %d, want the latest migration %d", got, want)
+		t.Errorf("%s is at %d, want the latest migration %d", database.MigrationsTable, got, want)
 	}
 }
 
@@ -142,7 +142,7 @@ func TestMigrateIsANoOpOnASecondRun(t *testing.T) {
 
 // TestMigrateAdoptsADatabaseAutoMigrateBuilt is how every database that exists
 // today upgrades: its tables were built by AutoMigrate and it has no
-// goose_db_version, so the baseline runs over tables that are already there.
+// goose version table, so the baseline runs over tables that are already there.
 func TestMigrateAdoptsADatabaseAutoMigrateBuilt(t *testing.T) {
 	db := emptySchema(t)
 	ctx := migrateCtx(t)
@@ -253,5 +253,61 @@ func TestThePhotoHashIndexIsPartialAndPerEvent(t *testing.T) {
 		if !strings.Contains(normal, part) {
 			t.Errorf("index definition %q is missing %q", normal, part)
 		}
+	}
+}
+
+// TestMigrate00002UpgradesADatabaseHoldingPhotos is the upgrade every deployed
+// database takes: photos already exist, none has a hash, and the new column and
+// unique index have to land over them.
+func TestMigrate00002UpgradesADatabaseHoldingPhotos(t *testing.T) {
+	db := emptySchema(t)
+	ctx := migrateCtx(t)
+
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS, goose.WithTableName(database.MigrationsTable))
+	if err != nil {
+		t.Fatalf("load migrations: %v", err)
+	}
+	if _, err := provider.UpTo(ctx, 1); err != nil {
+		t.Fatalf("UpTo(1) error = %v, want nil", err)
+	}
+
+	eventID := uuid.NewString()
+	if _, err := db.ExecContext(ctx,
+		"INSERT INTO events (id, owner_id, name) VALUES ($1, $2, 'upgrade')", eventID, uuid.NewString()); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	for range 2 {
+		if _, err := db.ExecContext(ctx,
+			"INSERT INTO photos (id, event_id, bucket, object_key) VALUES ($1, $2, 'b', $3)",
+			uuid.NewString(), eventID, uuid.NewString()); err != nil {
+			t.Fatalf("insert pre-upgrade photo: %v", err)
+		}
+	}
+
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("Up() over existing photos error = %v, want nil", err)
+	}
+
+	var rows, blank, noBatch int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*), count(*) FILTER (WHERE content_sha256 = ''), count(*) FILTER (WHERE batch_id IS NULL) FROM photos").
+		Scan(&rows, &blank, &noBatch); err != nil {
+		t.Fatalf("read photos: %v", err)
+	}
+	if rows != 2 || blank != 2 || noBatch != 2 {
+		t.Fatalf("photos = %d, with empty hash = %d, without batch = %d; want 2, 2, 2", rows, blank, noBatch)
+	}
+
+	insertHashed := func() error {
+		_, err := db.ExecContext(ctx,
+			"INSERT INTO photos (id, event_id, bucket, object_key, content_sha256) VALUES ($1, $2, 'b', $3, 'hash')",
+			uuid.NewString(), eventID, uuid.NewString())
+		return err
+	}
+	if err := insertHashed(); err != nil {
+		t.Fatalf("insert a hashed photo: %v", err)
+	}
+	if err := insertHashed(); err == nil {
+		t.Fatal("a second live photo with the same (event, hash) was accepted, want the unique index to refuse it")
 	}
 }
