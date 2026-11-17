@@ -1,5 +1,6 @@
 import "./styles/theme.css";
 import { AuthCallback, AuthError } from "./pages/AuthCallback";
+import { FaceRegister } from "./pages/FaceRegister";
 import { EventPhotos } from "./pages/EventPhotos";
 import { Events } from "./pages/Events";
 import { Landing } from "./pages/Landing";
@@ -17,6 +18,7 @@ export function App() {
       {path === "/" ? <Landing />
         : path === "/events" ? <Events />
         : event ? <EventPhotos key={event[1]} id={event[1]!} /> /* key: fresh state per event */
+        : path === "/face" ? <FaceRegister />
         : path === "/auth/callback" ? <AuthCallback />
         : path === "/auth/error" ? <AuthError />
         : <NotFound />}

@@ -5,7 +5,8 @@ import emblem from "../assets/ti-logo.png";
 
 export function Navbar({ path }: { path: string }) {
   const [open, setOpen] = useState(false);
-  const user = getSession()?.user;
+  const session = getSession();
+  const user = session?.user;
   const name = (user?.display_name ?? user?.name ?? user?.email ?? "").split(/[ @]/)[0];
   const active = (p: string) => path === p || (p !== "/" && path.startsWith(p));
   const current = (p: string) => ({ className: active(p) ? "active" : "", "aria-current": active(p) ? ("page" as const) : undefined });
@@ -24,6 +25,7 @@ export function Navbar({ path }: { path: string }) {
       <div id="navbar-links" className={`navbar-links${open ? " open" : ""}`} onClick={() => setOpen(false)}>
         <Link {...current("/")} to="/">Home</Link>
         <Link {...current("/events")} to="/events">Events</Link>
+        {session && <Link {...current("/face")} to="/face">Your face</Link>}
         {user ? (
           <Link className="pill" to="/events">{name || "Account"}</Link>
         ) : (

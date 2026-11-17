@@ -47,14 +47,15 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
   const headers = new Headers(init.headers);
   const token = getSession()?.access_token;
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  // A FormData body needs the browser's own multipart Content-Type (it carries the boundary).
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   const res = await fetch(path, { ...init, headers });
   if (res.status === 401 && retry && (await refresh())) return api<T>(path, init, false);
   if (res.status === 401) setSession(null);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, body.message ?? body.error ?? res.statusText);
+    throw new ApiError(res.status, body.message ?? body.error ?? body.code ?? res.statusText);
   }
   return res.status === 204 ? (undefined as T) : res.json();
 }
@@ -81,3 +82,11 @@ export const listEvents = () => api<{ events: EventItem[]; total: number }>("/ap
 export const getEvent = (id: string) => api<EventItem>(`/api/events/v1/${id}`);
 export const listMyPhotos = (id: string) =>
   api<{ photos: Photo[]; total: number }>(`/api/events/v1/${id}/photos?mine=true&limit=200`);
+
+// Face-recognition API. getMyFace rejects with a 404 ApiError until a face is registered.
+export const getMyFace = () => api<unknown>("/api/faces/me");
+export const registerFace = (file: File) => {
+  const body = new FormData();
+  body.set("image", file);
+  return api<unknown>("/api/faces/register", { method: "POST", body });
+};

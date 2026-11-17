@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { exchangeCode } from "../lib/api";
+import { ApiError, exchangeCode, getMyFace } from "../lib/api";
 import { Link, navigate } from "../lib/nav";
 
 const REASONS: Record<string, string> = {
@@ -17,15 +17,17 @@ export function AuthCallback() {
     const code = new URLSearchParams(location.search).get("code");
     if (!code) return setError(REASONS.no_code!);
     exchangeCode(code)
-      .then(() => {
+      .then(async () => {
         let to = "/events";
         try {
           to = sessionStorage.getItem(RETURN_KEY) ?? to;
           sessionStorage.removeItem(RETURN_KEY);
         } catch {}
         // Admin is a separate bundle, so leave the SPA with a full page load.
-        if (to.startsWith("/admin")) location.replace(to);
-        else navigate(to);
+        if (to.startsWith("/admin")) return location.replace(to);
+        // Only a definite 404 sends a new user to register; any other failure must not block sign-in.
+        const unregistered = await getMyFace().then(() => false, (e) => e instanceof ApiError && e.status === 404);
+        navigate(unregistered ? "/face" : to);
       })
       .catch((e: Error) => setError(e.message));
   }, []);

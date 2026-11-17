@@ -35,3 +35,13 @@ test("signed in: shows the user's first name instead of Sign in", () => {
   expect(screen.getByRole("link", { name: "Ada" })).toBeTruthy();
   expect(screen.queryByRole("link", { name: "Sign in" })).toBeNull();
 });
+
+test("signed in: links to /face; signed out: no such link", () => {
+  localStorage.setItem("sat.session", JSON.stringify({ access_token: "a", refresh_token: "r" }));
+  const { unmount } = render(<Navbar path="/" />);
+  expect(screen.getByRole("link", { name: "Your face" }).getAttribute("href")).toBe("/face");
+  unmount();
+  localStorage.clear();
+  render(<Navbar path="/" />);
+  expect(screen.queryByRole("link", { name: "Your face" })).toBeNull();
+});

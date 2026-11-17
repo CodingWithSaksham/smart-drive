@@ -53,3 +53,6 @@ dialog a, dialog button { color: var(--gold); font: 18px var(--serif); backgroun
   .photos { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .photos button { border-radius: 10px; }
 }
+
+/* face registration preview */
+.face-preview { display: block; width: min(280px, 100%); aspect-ratio: 1; margin-top: 24px; object-fit: cover; border-radius: 999px; border: 1px solid rgba(255, 215, 158, 0.25); }
