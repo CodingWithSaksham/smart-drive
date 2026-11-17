@@ -73,9 +73,11 @@ export async function exchangeCode(code: string): Promise<Session> {
 
 export const GOOGLE_SIGN_IN = "/api/auth/v1/oauth/google";
 
-export type EventItem = { id: string; name: string; photo_count: number; created_at: string };
+// cover_url: not sent by event-service yet; Events shows a placeholder until it is.
+export type EventItem = { id: string; name: string; photo_count: number; created_at: string; cover_url?: string };
 export type Photo = { id: string; status: string; url: string; thumbnail_url?: string; failure_code?: string };
 
 export const listEvents = () => api<{ events: EventItem[]; total: number }>("/api/events/v1/?limit=100");
+export const getEvent = (id: string) => api<EventItem>(`/api/events/v1/${id}`);
 export const listMyPhotos = (id: string) =>
   api<{ photos: Photo[]; total: number }>(`/api/events/v1/${id}/photos?mine=true&limit=200`);

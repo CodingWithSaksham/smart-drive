@@ -1,5 +1,5 @@
-import { api } from "../api";
-import { ACCEPTED_TYPES, MAX_UPLOAD_BATCH } from "../limits";
+import { ApiError, api } from "../lib/api";
+import { ACCEPTED_TYPES, MAX_UPLOAD_BATCH } from "../lib/limits";
 
 export type UploadState = "queued" | "uploading" | "done" | "failed";
 export type UploadItem = { id: number; name: string; state: UploadState; error?: string };
@@ -31,6 +31,7 @@ export async function runPool<T>(items: T[], limit: number, work: (item: T) => P
 }
 
 export const isAccepted = (f: File) => ACCEPTED_TYPES.includes(f.type);
+export const UNSUPPORTED = "Unsupported format. Convert HEIC, AVIF, TIFF or BMP to JPEG first.";
 
 // A downscaled copy keeps the photo grid from downloading full-size images.
 async function thumbnail(file: File): Promise<Blob | null> {
@@ -91,5 +92,22 @@ export async function uploadPhotos(
       // The batch request itself failed (403 for a non-admin, 413, network): fail every file in it.
       for (const { index } of batch) onUpdate(index, { state: "failed", error: (e as Error).message });
     }
+  }
+}
+
+// Same direct-to-storage flow for the event's cover. Throws on failure.
+export async function uploadCover(eventId: string, file: File) {
+  if (!isAccepted(file)) throw new Error(UNSUPPORTED);
+  try {
+    const { upload } = await api<{ upload: Presigned }>(`/api/events/v1/${eventId}/cover`, {
+      method: "POST",
+      body: JSON.stringify({ size_bytes: file.size }),
+    });
+    await put(upload, file);
+    await api(`/api/events/v1/${eventId}/cover/complete`, { method: "POST" });
+  } catch (e) {
+    // The cover routes may not be deployed yet; the server then answers 404/405.
+    if (e instanceof ApiError && (e.status === 404 || e.status === 405)) throw new Error("Cover upload isn't available yet.");
+    throw e;
   }
 }

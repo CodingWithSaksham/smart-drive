@@ -1,13 +1,14 @@
 import { useState } from "react";
-import { getSession } from "./api";
-import { Link } from "./nav";
-import emblem from "./assets/ti-logo.png";
+import { getSession } from "../lib/api";
+import { Link } from "../lib/nav";
+import emblem from "../assets/ti-logo.png";
 
 export function Navbar({ path }: { path: string }) {
   const [open, setOpen] = useState(false);
   const user = getSession()?.user;
   const name = (user?.display_name ?? user?.name ?? user?.email ?? "").split(/[ @]/)[0];
-  const cls = (p: string) => (path === p || (p !== "/" && path.startsWith(p)) ? "active" : "");
+  const active = (p: string) => path === p || (p !== "/" && path.startsWith(p));
+  const current = (p: string) => ({ className: active(p) ? "active" : "", "aria-current": active(p) ? ("page" as const) : undefined });
 
   return (
     <nav className="navbar" aria-label="Primary" onKeyDown={(e) => e.key === "Escape" && setOpen(false)}>
@@ -17,12 +18,12 @@ export function Navbar({ path }: { path: string }) {
       <Link className="navbar-logo" to="/" aria-label="Home">
         <img src={emblem} alt="" />
       </Link>
-      <button className="navbar-toggle" aria-label="Menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button className="navbar-toggle" aria-label="Menu" aria-expanded={open} aria-controls="navbar-links" onClick={() => setOpen(!open)}>
         {open ? "✕" : "☰"}
       </button>
-      <div className={`navbar-links${open ? " open" : ""}`} onClick={() => setOpen(false)}>
-        <Link className={cls("/")} to="/">Home</Link>
-        <Link className={cls("/events")} to="/events">Events</Link>
+      <div id="navbar-links" className={`navbar-links${open ? " open" : ""}`} onClick={() => setOpen(false)}>
+        <Link {...current("/")} to="/">Home</Link>
+        <Link {...current("/events")} to="/events">Events</Link>
         {user ? (
           <Link className="pill" to="/events">{name || "Account"}</Link>
         ) : (

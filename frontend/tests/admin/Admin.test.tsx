@@ -1,0 +1,88 @@
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { setSession } from "../../src/lib/api";
+import { Admin } from "../../src/admin/Admin";
+
+type Call = { url: string; method: string };
+const realFetch = globalThis.fetch;
+let calls: Call[] = [];
+let events: { id: string; name: string; photo_count: number; created_at: string }[] = [];
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+// A tiny fake of event-service plus storage. The cover route is not deployed (404).
+function serve(url: string, method: string): Response {
+  if (url.startsWith("/api/events/v1/?")) return json({ events, total: events.length });
+  if (url === "/api/events/v1/" && method === "POST") return json({ id: "e1", name: "Pro Night", photo_count: 0, created_at: "" });
+  if (url.endsWith("/cover")) return json({ message: "not found" }, 404);
+  if (url.endsWith("/uploads"))
+    return json({ uploads: [{ photo_id: "p0", upload: { url: "https://store/0", method: "PUT", headers: {} } }] });
+  return new Response(null, { status: 204 });
+}
+
+beforeEach(() => {
+  calls = [];
+  events = [];
+  history.replaceState(null, "", "/admin");
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const c = { url: String(input), method: init.method ?? "GET" };
+    calls.push(c);
+    return serve(c.url, c.method);
+  }) as unknown as typeof fetch;
+});
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+const signIn = () => setSession({ access_token: "a", refresh_token: "r" });
+const jpg = (name: string) => new File(["abcd"], name, { type: "image/jpeg" });
+
+test("signed out, it offers Google sign-in", () => {
+  render(<Admin />);
+  expect(screen.getByRole("button", { name: "Sign in with Google" })).toBeTruthy();
+});
+
+test("unknown admin paths show page not found", () => {
+  history.replaceState(null, "", "/admin/nope");
+  render(<Admin />);
+  expect(screen.getByRole("heading", { name: "Page not found" })).toBeTruthy();
+  expect(screen.getByRole("link").getAttribute("href")).toBe("/admin");
+});
+
+test("creating without a name shows an error and sends nothing", async () => {
+  signIn();
+  render(<Admin />);
+  fireEvent.change(screen.getByLabelText(/^Photos/), { target: { files: [jpg("a.jpg")] } });
+  fireEvent.click(screen.getByRole("button", { name: "Create event and upload" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Enter an event name.");
+  expect(calls.some((c) => c.method === "POST")).toBe(false);
+});
+
+test("a failed cover upload doesn't stop the photo uploads", async () => {
+  signIn();
+  render(<Admin />);
+  fireEvent.change(screen.getByLabelText("Event name"), { target: { value: "Pro Night" } });
+  fireEvent.change(screen.getByLabelText(/^Cover photo/), { target: { files: [jpg("cover.jpg")] } });
+  fireEvent.change(screen.getByLabelText(/^Photos/), { target: { files: [jpg("a.jpg")] } });
+  fireEvent.click(screen.getByRole("button", { name: "Create event and upload" }));
+
+  await screen.findByText("1 of 1 done · 0 failed");
+  const rows = screen.getAllByRole("row").map((r) => r.textContent);
+  expect(rows[1]).toBe("cover.jpg (cover)failedCover upload isn't available yet.");
+  expect(rows[2]).toBe("a.jpgdone");
+  expect(calls.map((c) => c.url)).toContain("/api/events/v1/e1/photos/p0/complete");
+});
+
+test("delete needs a second, in-page confirmation", async () => {
+  signIn();
+  events = [{ id: "e9", name: "Old Night", photo_count: 3, created_at: "" }];
+  render(<Admin />);
+  fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+  await waitFor(() => expect(calls).toContainEqual({ url: "/api/events/v1/e9", method: "DELETE" }));
+});

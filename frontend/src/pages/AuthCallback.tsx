@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { exchangeCode } from "./api";
-import { Link, navigate } from "./nav";
+import { exchangeCode } from "../lib/api";
+import { Link, navigate } from "../lib/nav";
 
 const REASONS: Record<string, string> = {
   invalid_state: "The sign-in session expired. Start again.",

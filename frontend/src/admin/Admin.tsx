@@ -1,19 +1,39 @@
-import { useEffect, useState, type DragEvent } from "react";
-import { ApiError, GOOGLE_SIGN_IN, api, getSession, listEvents, setSession, type EventItem } from "../api";
-import { RETURN_KEY } from "../AuthCallback";
-import { ACCEPTED_TYPES } from "../limits";
-import { isAccepted, uploadPhotos, type UploadItem } from "./upload";
+import { useEffect, useState, type ChangeEvent, type DragEvent } from "react";
+import { ApiError, GOOGLE_SIGN_IN, api, getSession, listEvents, setSession, type EventItem } from "../lib/api";
+import { RETURN_KEY } from "../pages/AuthCallback";
+import { ACCEPTED_TYPES } from "../lib/limits";
+import { UNSUPPORTED, isAccepted, uploadCover, uploadPhotos, type UploadItem } from "./upload";
 
-type Job = { eventName: string; items: UploadItem[] };
+type CoverRow = { name: string; state: "uploading" | "cover set" | "failed"; error?: string };
+type Job = { eventName: string; cover?: CoverRow; items: UploadItem[] };
+type Listed = EventItem & { cover_url?: string };
+
+const accept = ACCEPTED_TYPES.join(",");
 
 export function Admin() {
+  if (location.pathname.replace(/\/+$/, "") !== "/admin") {
+    return (
+      <main>
+        <h1>Page not found</h1>
+        <p><a href="/admin">Back to events admin</a></p>
+      </main>
+    );
+  }
+  return <AdminHome />;
+}
+
+function AdminHome() {
   const [signedIn, setSignedIn] = useState(!!getSession());
-  const [events, setEvents] = useState<EventItem[]>([]);
+  const [events, setEvents] = useState<Listed[]>([]);
   const [name, setName] = useState("");
+  const [cover, setCover] = useState<File | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [coverNote, setCoverNote] = useState<Record<string, string>>({});
+  const [formKey, setFormKey] = useState(0); // remounts the file inputs to clear them
 
   const reload = () =>
     listEvents()
@@ -33,7 +53,7 @@ export function Admin() {
       location.href = GOOGLE_SIGN_IN;
     };
     return (
-      <main style={page}>
+      <main>
         <h1>Events admin</h1>
         <button onClick={start}>Sign in with Google</button>
       </main>
@@ -58,22 +78,32 @@ export function Admin() {
       const ev = await api<EventItem>("/api/events/v1/", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
       const items: UploadItem[] = [
         ...accepted.map((f, id) => ({ id, name: f.name, state: "queued" as const })),
-        ...rejected.map((f, i) => ({
-          id: accepted.length + i, name: f.name, state: "failed" as const,
-          error: "Unsupported format. Convert HEIC, AVIF, TIFF or BMP to JPEG first.",
-        })),
+        ...rejected.map((f, i) => ({ id: accepted.length + i, name: f.name, state: "failed" as const, error: UNSUPPORTED })),
       ];
       const jobIndex = jobs.length;
-      setJobs((j) => [...j, { eventName: ev.name, items }]);
+      const coverFile = cover;
+      const patchJob = (fn: (job: Job) => Job) => setJobs((all) => all.map((job, k) => (k === jobIndex ? fn(job) : job)));
+      setJobs((j) => [...j, { eventName: ev.name, items, cover: coverFile ? { name: coverFile.name, state: "uploading" } : undefined }]);
       setName("");
+      setCover(null);
       setFiles([]);
+      setFormKey((k) => k + 1);
       void reload();
       // Not awaited: uploads continue while the admin creates another event.
-      void uploadPhotos(ev.id, accepted, (i, patch) =>
-        setJobs((all) =>
-          all.map((job, k) => k === jobIndex ? { ...job, items: job.items.map((it) => (it.id === i ? { ...it, ...patch } : it)) } : job),
-        ),
-      ).then(reload);
+      void (async () => {
+        if (coverFile) {
+          // Caught here so a cover failure never stops the photos.
+          const row = await uploadCover(ev.id, coverFile).then(
+            () => ({ state: "cover set" as const }),
+            (e: Error) => ({ state: "failed" as const, error: e.message }),
+          );
+          patchJob((job) => ({ ...job, cover: { name: coverFile.name, ...row } }));
+        }
+        await uploadPhotos(ev.id, accepted, (i, patch) =>
+          patchJob((job) => ({ ...job, items: job.items.map((it) => (it.id === i ? { ...it, ...patch } : it)) })),
+        );
+        void reload();
+      })();
     } catch (e) {
       const err = e as ApiError;
       setError(err.status === 403 ? "Your account isn't an admin, so it can't create events." : err.status === 409 ? "An event with that name already exists." : err.message);
@@ -82,8 +112,23 @@ export function Admin() {
     }
   };
 
-  const remove = async (ev: EventItem) => {
-    if (!confirm(`Delete "${ev.name}" and all its photos?`)) return;
+  const setEventCover = async (ev: Listed, e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // lets the same file be picked again after a failure
+    if (!file) return;
+    const note = (text: string) => setCoverNote((n) => ({ ...n, [ev.id]: text }));
+    note("Uploading cover…");
+    try {
+      await uploadCover(ev.id, file);
+      note("Cover set");
+      void reload();
+    } catch (err) {
+      note(`Cover failed: ${(err as Error).message}`);
+    }
+  };
+
+  const remove = async (ev: Listed) => {
+    setConfirming(null);
     try {
       await api(`/api/events/v1/${ev.id}`, { method: "DELETE" });
       void reload();
@@ -93,43 +138,65 @@ export function Admin() {
   };
 
   return (
-    <main style={page}>
-      <header style={{ display: "flex", justifyContent: "space-between" }}>
+    <main>
+      <header>
         <h1>Events admin</h1>
         <button onClick={() => { setSession(null); setSignedIn(false); }}>Sign out</button>
       </header>
 
-      <section>
+      <section key={formKey}>
         <h2>Add event</h2>
         <label>
-          Event name <input value={name} onChange={(e) => setName(e.target.value)} maxLength={200} />
+          Event name
+          <input type="text" value={name} onChange={(e) => setName(e.target.value)} maxLength={200} />
         </label>
-        <div onDrop={onDrop} onDragOver={(e) => e.preventDefault()} style={{ border: "2px dashed #888", padding: 24, margin: "12px 0" }}>
-          <p>Drop photos here, or choose files. Accepted: JPEG, PNG, WebP, GIF.</p>
-          <input type="file" multiple accept={ACCEPTED_TYPES.join(",")} onChange={(e) => e.target.files && addFiles(e.target.files)} />
+        <label>
+          Cover photo (optional)
+          <input type="file" accept={accept} onChange={(e) => setCover(e.target.files?.[0] ?? null)} />
+        </label>
+        <div className="drop" onDrop={onDrop} onDragOver={(e) => e.preventDefault()}>
+          <label>
+            Photos — drop them here, or choose files. Accepted: JPEG, PNG, WebP, GIF. Convert HEIC to JPEG first.
+            <input type="file" multiple accept={accept} onChange={(e) => e.target.files && addFiles(e.target.files)} />
+          </label>
           <p>{files.length} selected</p>
         </div>
         <button onClick={create} disabled={busy}>{busy ? "Creating…" : "Create event and upload"}</button>
-        {error && <p role="alert" style={{ color: "#b00020" }}>{error}</p>}
+        {error && <p role="alert" className="fail">{error}</p>}
       </section>
 
-      {jobs.map((job, k) => (
-        <section key={k}>
-          <h2>Uploading to {job.eventName}</h2>
-          <p>{job.items.filter((i) => i.state === "done").length} of {job.items.length} done</p>
-          <table>
-            <tbody>
-              {job.items.map((it) => (
-                <tr key={it.id}>
-                  <td>{it.name}</td>
-                  <td>{it.state}</td>
-                  <td style={{ color: "#b00020" }}>{it.error}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      ))}
+      {jobs.map((job, k) => {
+        const done = job.items.filter((i) => i.state === "done").length;
+        const failed = job.items.filter((i) => i.state === "failed").length;
+        return (
+          <section key={k}>
+            <h2>Uploading to {job.eventName}</h2>
+            <progress max={job.items.length} value={done + failed} aria-label={`Upload progress for ${job.eventName}`} />
+            <p>{done} of {job.items.length} done · {failed} failed</p>
+            <div className="tablewrap">
+              <table>
+                <thead><tr><th>File</th><th>Status</th><th>Detail</th></tr></thead>
+                <tbody>
+                  {job.cover && (
+                    <tr>
+                      <td>{job.cover.name} (cover)</td>
+                      <td className={job.cover.state === "failed" ? "fail" : undefined}>{job.cover.state}</td>
+                      <td className="fail">{job.cover.error}</td>
+                    </tr>
+                  )}
+                  {job.items.map((it) => (
+                    <tr key={it.id}>
+                      <td>{it.name}</td>
+                      <td className={it.state === "failed" ? "fail" : undefined}>{it.state}</td>
+                      <td className="fail">{it.error}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        );
+      })}
 
       <section>
         <h2>Events</h2>
@@ -137,7 +204,21 @@ export function Admin() {
         <ul>
           {events.map((ev) => (
             <li key={ev.id}>
-              {ev.name} ({ev.photo_count} photos) <button onClick={() => remove(ev)}>Delete</button>
+              {ev.cover_url ? <img src={ev.cover_url} alt="" /> : <span className="nocover">none</span>}
+              <span className="evname">{ev.name} ({ev.photo_count} photos)</span>
+              <label className="inline">
+                Set cover
+                <input type="file" accept={accept} aria-label={`Set cover for ${ev.name}`} disabled={coverNote[ev.id] === "Uploading cover…"} onChange={(e) => setEventCover(ev, e)} />
+              </label>
+              {coverNote[ev.id] && <span role="status">{coverNote[ev.id]}</span>}
+              {confirming === ev.id ? (
+                <>
+                  <button onClick={() => remove(ev)}>Confirm delete</button>
+                  <button onClick={() => setConfirming(null)}>Cancel</button>
+                </>
+              ) : (
+                <button onClick={() => setConfirming(ev.id)}>Delete</button>
+              )}
             </li>
           ))}
         </ul>
@@ -145,5 +226,3 @@ export function Admin() {
     </main>
   );
 }
-
-const page = { maxWidth: 800, margin: "0 auto", padding: 24, fontFamily: "system-ui, sans-serif", lineHeight: 1.5 } as const;

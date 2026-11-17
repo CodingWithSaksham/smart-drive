@@ -1,13 +1,14 @@
-import "./theme.css";
-import { AuthCallback, AuthError } from "./AuthCallback";
-import { EventPhotos } from "./EventPhotos";
-import { Events } from "./Events";
-import { Landing } from "./Landing";
-import { Navbar } from "./Navbar";
-import { usePath } from "./nav";
+import "./styles/theme.css";
+import { AuthCallback, AuthError } from "./pages/AuthCallback";
+import { EventPhotos } from "./pages/EventPhotos";
+import { Events } from "./pages/Events";
+import { Landing } from "./pages/Landing";
+import { Navbar } from "./components/Navbar";
+import { NotFound } from "./pages/NotFound";
+import { usePath } from "./lib/nav";
 
 export function App() {
-  const path = usePath();
+  const path = usePath().replace(/(.)\/+$/, "$1"); // "/events/" routes like "/events"
   const event = path.match(/^\/events\/([^/]+)$/);
 
   return (
@@ -15,10 +16,10 @@ export function App() {
       <Navbar path={path} />
       {path === "/" ? <Landing />
         : path === "/events" ? <Events />
-        : event ? <EventPhotos id={event[1]!} />
+        : event ? <EventPhotos key={event[1]} id={event[1]!} /> /* key: fresh state per event */
         : path === "/auth/callback" ? <AuthCallback />
         : path === "/auth/error" ? <AuthError />
-        : <main className="page"><h1>Page not found</h1></main>}
+        : <NotFound />}
     </>
   );
 }
