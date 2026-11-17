@@ -13,6 +13,8 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -288,6 +290,46 @@ func (s *Store) ReadPrefix(ctx context.Context, bucket, objectKey string, n int)
 	}
 
 	return prefix, nil
+}
+
+/*
+SHA256 returns the standard base64 SHA-256 of the whole object. The body is
+streamed through the hash, never held in memory, so a photo at the size limit
+costs a download and not an allocation.
+
+Args:
+
+	ctx (context.Context): Context for the request; it bounds the whole download
+	bucket (string): Bucket holding the object
+	objectKey (string): Key of the object to hash
+
+Returns:
+
+	string: Base64 of the 32 byte digest
+	error: ErrObjectNotFound if the object is gone, otherwise the request error
+*/
+func (s *Store) SHA256(ctx context.Context, bucket, objectKey string) (string, error) {
+	if objectKey == "" {
+		return "", errors.New("sha256: object key is required")
+	}
+
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(objectKey),
+	})
+	if err != nil {
+		return "", wrapError("sha256", objectKey, err)
+	}
+	defer func() { _ = out.Body.Close() }()
+
+	hash := sha256.New()
+	// A body cut short is an error from Copy, which must not be mistaken for the
+	// digest of a shorter object.
+	if _, err := io.Copy(hash, out.Body); err != nil {
+		return "", wrapError("sha256", objectKey, err)
+	}
+
+	return base64.StdEncoding.EncodeToString(hash.Sum(nil)), nil
 }
 
 /*

@@ -66,7 +66,9 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
   index on `(event_id, content_sha256)` that ignores failed rows, so the same bytes can be retried
   after a failure. `RequestUploads` looks the batch's hashes up once: a pending row is re-linked
   with fresh URLs, a row past the upload is reported as a duplicate, and an insert that loses a race
-  to the index is a 409. The hash is the client's claim; nothing re-hashes the stored object yet.
+  to the index is a 409. The hash is the client's claim until `/complete`, which streams the stored
+  object through SHA-256 and fails the photo as `hash_mismatch` if the bytes differ, so a stored hash
+  is always the real one.
 
 ## Outside this service
 

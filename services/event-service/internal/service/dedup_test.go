@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/testutil"
 
@@ -245,5 +246,148 @@ func TestARacingInsertIsAConflict(t *testing.T) {
 	_, err := fixture.request(hashOf("a"))
 	if !errors.Is(err, service.ErrUploadConflict) {
 		t.Fatalf("err = %v, want ErrUploadConflict", err)
+	}
+}
+
+func TestARelinkedPendingPhotoStillGetsItsThumbnailUpload(t *testing.T) {
+	fixture := newDedupFixture(t)
+	existing := fixture.hold(models.Photo{
+		ContentSHA256: hashOf("a"), Status: models.PhotoStatusPending, Bucket: "test-bucket",
+	})
+
+	batch, err := fixture.svc.RequestUploads(context.Background(), fixture.eventID,
+		[]service.UploadRequest{{SizeBytes: 1024, ThumbnailBytes: 64, SHA256: hashOf("a")}})
+	if err != nil {
+		t.Fatalf("RequestUploads: %v", err)
+	}
+
+	target := batch.Uploads[0]
+	if want := objectkey.Thumbnail(fixture.eventID, existing.ID); target.ThumbnailKey != want || target.Thumbnail == nil {
+		t.Errorf("thumbnail = %q (%v), want an upload at %q", target.ThumbnailKey, target.Thumbnail, want)
+	}
+}
+
+func TestAHashLookupFailureIsNotABadBatch(t *testing.T) {
+	fixture := newDedupFixture(t)
+	lookupErr := errors.New("database is down")
+	fixture.photos.HashesErr = lookupErr
+
+	_, err := fixture.request(hashOf("a"))
+	// A 422 would blame the client for the server's outage.
+	if !errors.Is(err, lookupErr) || errors.Is(err, service.ErrInvalidBatch) {
+		t.Fatalf("err = %v, want the lookup failure itself", err)
+	}
+}
+
+// pendingPhoto holds a pending photo that declares a hash, which is what
+// /complete verifies the stored bytes against.
+//
+// It is the fake's single Photo rather than a row of the table because that is
+// the one its status transitions act on.
+func (f *dedupFixture) pendingPhoto(declared string) models.Photo {
+	photo := models.Photo{
+		ID: uuid.New(), EventID: f.eventID, ContentSHA256: declared,
+		Status: models.PhotoStatusPending, Bucket: "test-bucket",
+	}
+	photo.ObjectKey = objectkey.Original(f.eventID, photo.ID, objectkey.DefaultExtension)
+	f.photos.Photo = &photo
+	return photo
+}
+
+func (f *dedupFixture) complete(photo models.Photo) (*models.Photo, error) {
+	return f.svc.CompleteUpload(context.Background(), f.eventID, photo.ID)
+}
+
+func TestCompleteRejectsBytesThatDoNotMatchTheHash(t *testing.T) {
+	fixture := newDedupFixture(t)
+	photo := fixture.pendingPhoto(hashOf("declared"))
+	fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+	fixture.blobs.Hash = hashOf("something else")
+
+	_, err := fixture.complete(photo)
+
+	rejection, ok := errors.AsType[*service.UploadRejection](err)
+	if !errors.Is(err, service.ErrUploadRejected) || !ok || rejection.Reason != "hash_mismatch" {
+		t.Fatalf("err = %v, want ErrUploadRejected with reason hash_mismatch", err)
+	}
+	if got := fixture.photos.Failed[photo.ID]; got != "hash_mismatch" {
+		t.Errorf("failure code = %q, want hash_mismatch", got)
+	}
+	if len(fixture.blobs.Deleted) == 0 {
+		t.Error("the mismatched object was left in the bucket")
+	}
+}
+
+func TestCompleteAcceptsMatchingBytes(t *testing.T) {
+	fixture := newDedupFixture(t)
+	photo := fixture.pendingPhoto(hashOf("declared"))
+	fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+	fixture.blobs.Hash = hashOf("declared")
+
+	if _, err := fixture.complete(photo); err != nil {
+		t.Fatalf("CompleteUpload: %v", err)
+	}
+	if got := fixture.photos.Photo.Status; got != models.PhotoStatusQueued {
+		t.Errorf("status = %s, want queued", got)
+	}
+	if !fixture.blobs.HashHadDeadline {
+		t.Error("the whole-object read ran without a deadline")
+	}
+}
+
+func TestCompleteSkipsTheHashForLegacyPhotos(t *testing.T) {
+	fixture := newDedupFixture(t)
+	photo := fixture.pendingPhoto("")
+	fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+
+	if _, err := fixture.complete(photo); err != nil {
+		t.Fatalf("CompleteUpload: %v", err)
+	}
+	if fixture.blobs.HashCalls != 0 {
+		t.Errorf("a photo with no declared hash was hashed %d times", fixture.blobs.HashCalls)
+	}
+}
+
+func TestCompleteHashesOnlyAfterTheCheapChecks(t *testing.T) {
+	tests := map[string]struct {
+		size   int64
+		prefix []byte
+		reason string
+	}{
+		"too large":          {size: 1<<20 + 1, prefix: pngHead, reason: "too_large"},
+		"unsupported format": {size: 1024, prefix: []byte("PK\x03\x04 not an image"), reason: "unsupported_format"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			fixture := newDedupFixture(t)
+			photo := fixture.pendingPhoto(hashOf("declared"))
+			fixture.blobs.StatSize, fixture.blobs.Prefix = tt.size, tt.prefix
+
+			_, err := fixture.complete(photo)
+
+			rejection, ok := errors.AsType[*service.UploadRejection](err)
+			if !ok || rejection.Reason != tt.reason {
+				t.Fatalf("err = %v, want a %s rejection", err, tt.reason)
+			}
+			if fixture.blobs.HashCalls != 0 {
+				t.Errorf("a photo refused as %s was still hashed", tt.reason)
+			}
+		})
+	}
+}
+
+func TestCompleteReportsAHashReadFailureAsAServerError(t *testing.T) {
+	fixture := newDedupFixture(t)
+	photo := fixture.pendingPhoto(hashOf("declared"))
+	fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+	fixture.blobs.HashErr = errors.New("the store stalled")
+
+	_, err := fixture.complete(photo)
+	if err == nil || errors.Is(err, service.ErrUploadRejected) {
+		t.Fatalf("err = %v, want a plain failure: a store outage is not the client's bytes", err)
+	}
+	// Still pending, so the client can confirm again.
+	if got := fixture.photos.Photo.Status; got != models.PhotoStatusPending {
+		t.Errorf("status = %s, want pending", got)
 	}
 }

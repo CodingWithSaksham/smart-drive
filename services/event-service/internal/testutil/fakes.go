@@ -752,6 +752,13 @@ type FakeBlobs struct {
 	PrefixOnCall func(call int, key string) ([]byte, bool)
 	PrefixCalls  int
 
+	// Hash is what SHA256 reports for every object. HashCalls counts the reads
+	// so a test can prove the whole-object download was never paid for.
+	Hash            string
+	HashErr         error
+	HashCalls       int
+	HashHadDeadline bool
+
 	PresignedSizes []int64
 	Deleted        []string
 	DeletedFrom    map[string][]string
@@ -814,6 +821,12 @@ func (f *FakeBlobs) ReadPrefix(_ context.Context, _, key string, _ int) ([]byte,
 		}
 	}
 	return f.Prefix, f.PrefixErr
+}
+
+func (f *FakeBlobs) SHA256(ctx context.Context, _, _ string) (string, error) {
+	_, f.HashHadDeadline = ctx.Deadline()
+	f.HashCalls++
+	return f.Hash, f.HashErr
 }
 
 func (f *FakeBlobs) Delete(_ context.Context, _, objectKey string) error {

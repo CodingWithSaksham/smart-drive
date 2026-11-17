@@ -42,6 +42,9 @@ const (
 	// the upload gate refused.
 	reasonTooLarge          = "too_large"
 	reasonUnsupportedFormat = "unsupported_format"
+	// reasonHashMismatch is bytes that are not the ones the client declared a
+	// hash for. The stored hash is what dedup trusts, so it has to be true.
+	reasonHashMismatch = "hash_mismatch"
 	// reasonNotUploaded is the object the client confirmed is not in storage.
 	reasonNotUploaded = "not_uploaded"
 	// reasonObjectMissing is a photo whose object has gone since it was
@@ -58,6 +61,12 @@ const (
 	// call rather than the request, or enough of them exhaust the database pool
 	// behind the handlers and the service stops answering anything at all.
 	storageTimeout = 15 * time.Second
+
+	// hashTimeout bounds the one call that downloads a whole object. Sized for
+	// the default MAX_IMAGE_SIZE_MB of 20 at about 1 MB/s, which storageTimeout
+	// is not. It sits under requestTimeout's 30s, which is the real ceiling:
+	// raising the size limit means raising both.
+	hashTimeout = 25 * time.Second
 )
 
 // Caller is the authenticated user a request acts as: the id from the token, and
@@ -651,6 +660,24 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		log.Printf("complete upload: photo %s holds %s, which the pipeline does not carry",
 			photo.ID, http.DetectContentType(prefix))
 		return nil, s.rejectUpload(ctx, photo, reasonUnsupportedFormat)
+	}
+
+	// Last of the checks on the object itself because it is the only one that
+	// reads every byte. A photo with no declared hash predates the column and has
+	// nothing to be checked against. Failing the photo, rather than leaving it
+	// pending, is what keeps the stored hash true: a client that sent other bytes
+	// than it declared must ask again, and a failed row leaves the unique index.
+	if photo.ContentSHA256 != "" {
+		hashCtx, cancelHash := context.WithTimeout(ctx, hashTimeout)
+		actual, err := s.blobs.SHA256(hashCtx, photo.Bucket, photo.ObjectKey)
+		cancelHash()
+		if err != nil {
+			return nil, fmt.Errorf("hash object %q: %w", photo.ObjectKey, err)
+		}
+		if actual != photo.ContentSHA256 {
+			log.Printf("complete upload: photo %s holds bytes that do not match its declared hash", photo.ID)
+			return nil, s.rejectUpload(ctx, photo, reasonHashMismatch)
+		}
 	}
 
 	// Looked for before the status moves, so a failure here leaves the photo

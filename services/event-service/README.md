@@ -124,6 +124,10 @@ that does not count failed photos. A hash the event already holds is therefore n
   no `upload` — there is nothing to send;
 - previously `failed`: treated as new.
 
+`/complete` re-hashes the stored object and answers **422** `upload_rejected` with reason
+`hash_mismatch` if it is not the declared one; the photo is failed and its objects deleted, and
+re-requesting the same file gets a fresh row.
+
 If two requests store the same content at once, the loser is answered **409** `upload_conflict`;
 ask again and the first one's row is what comes back.
 

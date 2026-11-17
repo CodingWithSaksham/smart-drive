@@ -393,6 +393,41 @@ func TestReadPrefixNotFound(t *testing.T) {
 	}
 }
 
+func TestSHA256HashesTheWholeObject(t *testing.T) {
+	store, server := newStoreWithServer(t, fakeS3Objects(testKey, []byte("abc")))
+
+	got, err := store.SHA256(context.Background(), testBucket, testKey)
+	if err != nil {
+		t.Fatalf("SHA256: %v", err)
+	}
+
+	if want := "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="; got != want {
+		t.Fatalf("SHA256 = %q, want %q", got, want)
+	}
+	// The whole object, not a prefix: a ranged read would hash the head and
+	// accept any tail.
+	if got := server.lastRange(); got != "" {
+		t.Fatalf("SHA256 sent Range %q, want a full read", got)
+	}
+}
+
+func TestSHA256NotFound(t *testing.T) {
+	store, _ := newStoreWithServer(t, nil)
+
+	_, err := store.SHA256(context.Background(), testBucket, "events/evt-1/missing.jpg")
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("SHA256 of a missing object error = %v, want ErrObjectNotFound", err)
+	}
+}
+
+func TestSHA256RejectsAnEmptyKey(t *testing.T) {
+	store, _ := newStoreWithServer(t, nil)
+
+	if _, err := store.SHA256(context.Background(), testBucket, ""); err == nil {
+		t.Fatal("SHA256 with no key succeeded")
+	}
+}
+
 func TestDelete(t *testing.T) {
 	store, server := newStoreWithServer(t, fakeS3Objects(testKey, []byte("junk")))
 

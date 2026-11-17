@@ -191,6 +191,10 @@ type Blobs interface {
 	// ReadPrefix returns at most n leading bytes, so a format check does not
 	// pay for the whole photo.
 	ReadPrefix(ctx context.Context, bucket, objectKey string, n int) ([]byte, error)
+	// SHA256 streams the whole object through a hash and returns the standard
+	// base64 digest, the form a client declares. It reads every byte, so a caller
+	// runs it after the checks that are cheaper.
+	SHA256(ctx context.Context, bucket, objectKey string) (string, error)
 	// Delete removes an object, and DeleteMany removes a batch of them in one
 	// request per thousand rather than one per object.
 	Delete(ctx context.Context, bucket, objectKey string) error
