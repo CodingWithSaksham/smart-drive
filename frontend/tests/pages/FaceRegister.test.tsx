@@ -80,3 +80,18 @@ test("the file input stays keyboard-reachable: not hidden, and found by its labe
   expect(input.hidden).toBe(false);
   expect(input.hasAttribute("hidden")).toBe(false);
 });
+
+test("the file input is disabled while a registration is in flight", async () => {
+  let release!: () => void;
+  globalThis.fetch = mock(
+    () => new Promise<Response>((resolve) => (release = () => resolve(Response.json({ code: "no_face_detected" }, { status: 422 })))),
+  ) as unknown as typeof fetch;
+  render(<FaceRegister />);
+  pick();
+  submit();
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  await waitFor(() => expect(input.disabled).toBe(true));
+  release();
+  await screen.findByRole("alert");
+  expect(input.disabled).toBe(false); // a failed attempt lets the user pick again
+});
