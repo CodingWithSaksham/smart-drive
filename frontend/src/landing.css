@@ -1,0 +1,41 @@
+/* ---- landing hero ---- */
+.hero {
+  position: relative; min-height: 100vh; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  align-items: center; overflow: hidden; isolation: isolate;
+  background: radial-gradient(120% 90% at 85% 10%, var(--navy-2) 0%, var(--navy) 60%);
+}
+.hero-copy { padding: 120px 0 120px max(28px, 6vw); }
+.hero-emblem { width: clamp(90px, 9vw, 130px); height: auto; margin-bottom: 18px; display: block; }
+.hero h1 {
+  margin: 0; font: 900 clamp(34px, 4.6vw, 68px)/1.08 var(--display); letter-spacing: -0.01em;
+  color: var(--cream); text-wrap: balance;
+}
+.hero-sub { margin: 24px 0 0; max-width: 34ch; font-size: clamp(18px, 1.5vw, 22px); color: var(--paper); opacity: 0.85; }
+/* gallery rows: 0.8 opacity, alternating direction */
+.gallery { display: flex; flex-direction: column; gap: 16px; padding: 24px 0; height: 100vh; justify-content: center; opacity: 0.8;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 14%, #000 100%);
+  mask-image: linear-gradient(to right, transparent, #000 14%, #000 100%); }
+.gallery-row { overflow: hidden; }
+.gallery-track { display: flex; gap: 16px; width: max-content; animation: slide 60s linear infinite; }
+.gallery-row:nth-child(even) .gallery-track { animation-direction: reverse; }
+.gallery-row:nth-child(2) .gallery-track { animation-duration: 75s; }
+.gallery-row:nth-child(3) .gallery-track { animation-duration: 55s; }
+.gallery-track img { height: clamp(110px, 17vh, 170px); width: auto; aspect-ratio: 16 / 10; object-fit: cover; border-radius: 999px; display: block; }
+/* rows scroll left to right: the track starts shifted left and moves to 0 */
+@keyframes slide { from { transform: translateX(-50%); } to { transform: translateX(0); } }
+@media (prefers-reduced-motion: reduce) { .gallery-track { animation: none; } html { scroll-behavior: auto; } }
+@media (max-width: 860px) {
+  .hero { grid-template-columns: 1fr; }
+  .hero-copy { padding: 110px 28px 24px; }
+  .gallery { height: auto; padding: 8px 0 56px; -webkit-mask-image: none; mask-image: none; }
+}
+
+.scroll-cue { position: absolute; left: max(28px, 6vw); bottom: 32px; font-size: 14px; letter-spacing: 0.15em; text-transform: uppercase; color: var(--paper); opacity: 0.7; text-decoration: none; }
+
+/* ---- sign-in section on paper ---- */
+.signin { background: var(--paper); color: var(--ink); text-align: center; padding: 20vh 28px 22vh; border-radius: max(120px, 12vw) max(120px, 12vw) 0 0; margin-top: -1px; }
+.signin h2 { margin: 0 auto; max-width: 18ch; font: 900 clamp(28px, 4vw, 52px)/1.1 var(--display); color: var(--ink); text-wrap: balance; }
+.signin p { margin: 18px auto 0; max-width: 44ch; }
+.signin .glass-btn { background: var(--navy); color: var(--cream); border-color: var(--navy); }
+.signin .glass-btn:hover { background: var(--ink); }
+

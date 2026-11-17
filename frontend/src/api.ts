@@ -1,0 +1,81 @@
+// Same-origin API client. Caddy serves the frontend and /api/* from one origin,
+// which the OAuth cookies (SameSite=Lax) require.
+export type Session = { access_token: string; refresh_token: string; user?: { email?: string; name?: string; display_name?: string } };
+
+const KEY = "sat.session";
+
+export function getSession(): Session | null {
+  try {
+    return JSON.parse(localStorage.getItem(KEY) ?? "null");
+  } catch {
+    return null;
+  }
+}
+export function setSession(s: Session | null) {
+  try {
+    if (s) localStorage.setItem(KEY, JSON.stringify(s));
+    else localStorage.removeItem(KEY);
+  } catch {
+    /* storage blocked: the session lasts until reload */
+  }
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+let refreshing: Promise<boolean> | null = null;
+function refresh(): Promise<boolean> {
+  refreshing ??= (async () => {
+    const s = getSession();
+    if (!s?.refresh_token) return false;
+    const r = await fetch("/api/auth/v1/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: s.refresh_token }),
+    });
+    if (!r.ok) return false;
+    setSession({ ...s, ...(await r.json()) });
+    return true;
+  })().finally(() => (refreshing = null));
+  return refreshing;
+}
+
+export async function api<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
+  const headers = new Headers(init.headers);
+  const token = getSession()?.access_token;
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+
+  const res = await fetch(path, { ...init, headers });
+  if (res.status === 401 && retry && (await refresh())) return api<T>(path, init, false);
+  if (res.status === 401) setSession(null);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, body.message ?? body.error ?? res.statusText);
+  }
+  return res.status === 204 ? (undefined as T) : res.json();
+}
+
+export async function exchangeCode(code: string): Promise<Session> {
+  const r = await fetch("/api/auth/v1/oauth/exchange", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+  if (!r.ok) throw new ApiError(r.status, "Sign-in link expired. Try again.");
+  const s: Session = await r.json();
+  setSession(s);
+  return s;
+}
+
+export const GOOGLE_SIGN_IN = "/api/auth/v1/oauth/google";
+
+export type EventItem = { id: string; name: string; photo_count: number; created_at: string };
+export type Photo = { id: string; status: string; url: string; thumbnail_url?: string; failure_code?: string };
+
+export const listEvents = () => api<{ events: EventItem[]; total: number }>("/api/events/v1/?limit=100");
+export const listMyPhotos = (id: string) =>
+  api<{ photos: Photo[]; total: number }>(`/api/events/v1/${id}/photos?mine=true&limit=200`);
