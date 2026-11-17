@@ -58,7 +58,10 @@ GET /v1/ and GET /v1/:eventID           each Event gains
   with a `Down` that drops both. Existing rows read as "no cover". The migration-vs-GORM guard test
   (AutoMigrate after the migrations issues no DDL) must stay green, so the model tags must match the
   column types exactly.
-- `internal/models/event.go`: `CoverBucket`, `CoverKey` (`json:"-"`) and
+- `internal/models/event.go`: `CoverBucket` and `CoverKey`, each
+  `json:"-" gorm:"type:text;not null;default:''"` so they match the migration's
+  `text NOT NULL DEFAULT ''` columns exactly (`TestTheModelsMatchTheMigrations` stays green only if
+  type, nullability and default all agree), and
   `CoverURL string` with `json:"cover_url,omitempty" gorm:"-"`. Use `gorm:"-"`, not `->`. See the
   `PhotoCount` comment for why `->` is wrong here.
 - `internal/objectkey/objectkey.go`: `Cover(eventID) = events/<event_id>/cover.jpg`. Derived, never
