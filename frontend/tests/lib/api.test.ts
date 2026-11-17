@@ -1,10 +1,64 @@
-import { afterEach, expect, mock, test } from "bun:test";
-import { ApiError, api, getMyFace, registerFace } from "../../src/lib/api";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { api, ApiError, getMyFace, getSession, registerFace, setSession } from "../../src/lib/api";
 
 const realFetch = globalThis.fetch;
+let fetchMock: ReturnType<typeof mock>;
+const respond = (...responses: Response[]) => {
+  fetchMock = mock(async () => responses.shift() ?? new Response(null, { status: 500 }));
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+};
+const auth = (call: number) => new Headers(fetchMock.mock.calls[call]![1]?.headers).get("Authorization");
+
+beforeEach(() => setSession({ access_token: "old", refresh_token: "r1" }));
 afterEach(() => {
   globalThis.fetch = realFetch;
 });
+
+test("sends the access token as a Bearer header", async () => {
+  respond(Response.json({ ok: true }));
+  expect(await api<{ ok: boolean }>("/api/x")).toEqual({ ok: true });
+  expect(auth(0)).toBe("Bearer old");
+});
+
+test("a 401 refreshes once and retries with the new token", async () => {
+  respond(
+    new Response(null, { status: 401 }),
+    Response.json({ access_token: "new", refresh_token: "r2" }),
+    Response.json({ ok: true }),
+  );
+  expect(await api<{ ok: boolean }>("/api/x")).toEqual({ ok: true });
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  const [url, init] = fetchMock.mock.calls[1]!;
+  expect(url).toBe("/api/auth/v1/refresh");
+  expect(init.method).toBe("POST");
+  expect(JSON.parse(init.body)).toEqual({ refresh_token: "r1" });
+  expect(auth(2)).toBe("Bearer new");
+  expect(getSession()?.refresh_token).toBe("r2");
+});
+
+test("a failed refresh clears the session", async () => {
+  respond(new Response(null, { status: 401 }), new Response(null, { status: 401 }));
+  const err = (await api("/api/x").catch((e) => e)) as ApiError;
+  expect(err).toBeInstanceOf(ApiError);
+  expect(err.status).toBe(401);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(getSession()).toBeNull();
+});
+
+test("a 204 resolves to undefined", async () => {
+  respond(new Response(null, { status: 204 }));
+  expect(await api("/api/x", { method: "DELETE" })).toBeUndefined();
+});
+
+test("the error body's message surfaces in ApiError", async () => {
+  respond(Response.json({ error: "conflict", message: "Event name taken" }, { status: 409 }));
+  const err = (await api("/api/x").catch((e) => e)) as ApiError;
+  expect(err).toBeInstanceOf(ApiError);
+  expect(err.status).toBe(409);
+  expect(err.message).toBe("Event name taken");
+});
+
+// --- FormData bodies, error codes, face API ---
 
 // Returns the recorded [url, init] pairs.
 function serve(res: () => Response) {
