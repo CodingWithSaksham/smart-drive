@@ -72,22 +72,7 @@ func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, event
 // AddMatch records one match a retroactive scan found, leaving every other row
 // of the photo alone.
 func (r *PhotoFaceRepository) AddMatch(ctx context.Context, photoID, eventID uuid.UUID, match models.Match) error {
-	now := time.Now()
-	row := models.PhotoFace{
-		ID:        uuid.New(),
-		PhotoID:   photoID,
-		EventID:   eventID,
-		UserID:    match.UserID,
-		Distance:  match.Distance,
-		Source:    "presence",
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-
-	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "photo_id"}, {Name: "user_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distance", "updated_at"}),
-	}).Create(&row).Error
+	return upsertMatches(r.db.WithContext(ctx), photoID, eventID, []Match{match}, "presence")
 }
 
 // rankAndDedupeMatches keeps one sighting per user — the best distance the
@@ -136,12 +121,16 @@ func rankAndDedupeMatches(matches []Match) []Match {
 //
 // An empty list is a real answer — the peer saying the photo matched nobody —
 // and Create refuses an empty slice, so it returns before touching the database.
-func upsertMatches(tx *gorm.DB, photoID, eventID uuid.UUID, matches []Match) error {
+func upsertMatches(tx *gorm.DB, photoID, eventID uuid.UUID, matches []Match, source ...string) error {
 	if len(matches) == 0 {
 		return nil
 	}
 
 	now := time.Now()
+	matchSource := "result"
+	if len(source) > 0 {
+		matchSource = source[0]
+	}
 	rows := make([]models.PhotoFace, 0, len(matches))
 	for _, match := range matches {
 		rows = append(rows, models.PhotoFace{
@@ -150,6 +139,7 @@ func upsertMatches(tx *gorm.DB, photoID, eventID uuid.UUID, matches []Match) err
 			EventID:   eventID,
 			UserID:    match.UserID,
 			Distance:  match.Distance,
+			Source:    matchSource,
 			CreatedAt: now,
 			UpdatedAt: now,
 		})

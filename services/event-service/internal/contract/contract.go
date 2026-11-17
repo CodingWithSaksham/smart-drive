@@ -383,7 +383,8 @@ func (m Message) PhotoID() uuid.UUID {
 // and a single decoder would have to ask which one it was before it could read
 // anything. Each decoder answers that for itself instead: it reads the type the
 // body declares, and a body that declares anything but a job is refused rather
-// than read with the wrong rules.
+// than read with the wrong rules. If the type is absent, the shared correlation
+// fields are checked first so both decoders report the same malformed field.
 func DecodeJob(body []byte) (Job, error) {
 	obj, err := object(body)
 	if err != nil {
@@ -392,8 +393,11 @@ func DecodeJob(body []byte) (Job, error) {
 	if err = checkVersion(obj); err != nil {
 		return Job{}, err
 	}
-	if err = checkMessageType(obj, MessageTypeJob); err != nil {
-		return Job{}, err
+	_, hasMessageType := obj["message_type"]
+	if hasMessageType {
+		if err = checkMessageType(obj, MessageTypeJob); err != nil {
+			return Job{}, err
+		}
 	}
 	if err = only(obj, jobFields...); err != nil {
 		return Job{}, err
@@ -404,6 +408,11 @@ func DecodeJob(body []byte) (Job, error) {
 	job.SchemaVersion = SchemaVersion
 	if job.JobKey, job.EventID, job.PhotoID, err = correlate(obj); err != nil {
 		return Job{}, err
+	}
+	if !hasMessageType {
+		if err = checkMessageType(obj, MessageTypeJob); err != nil {
+			return Job{}, err
+		}
 	}
 	if job.Bucket, err = field[string](obj, "bucket"); err != nil {
 		return Job{}, err
@@ -425,9 +434,11 @@ func DecodeJob(body []byte) (Job, error) {
 
 // DecodeResult reads one queue body as a result message.
 //
-// The type is read first here exactly as it is in DecodeJob: the results queue
-// carries a second type, and a body that declares one this decoder does not own
-// is refused by name rather than read as a result missing its job.
+// The type is read before the message fields: the results queue carries a
+// second type, and a body that declares one this decoder does not own is
+// refused by name rather than read as a result missing its job. If the type is
+// absent, the shared correlation fields are checked first so both decoders
+// report the same malformed field.
 func DecodeResult(body []byte) (Result, error) {
 	obj, err := object(body)
 	if err != nil {
@@ -436,8 +447,11 @@ func DecodeResult(body []byte) (Result, error) {
 	if err = checkVersion(obj); err != nil {
 		return Result{}, err
 	}
-	if err = checkMessageType(obj, MessageTypeResult); err != nil {
-		return Result{}, err
+	_, hasMessageType := obj["message_type"]
+	if hasMessageType {
+		if err = checkMessageType(obj, MessageTypeResult); err != nil {
+			return Result{}, err
+		}
 	}
 	if err = only(obj, resultFields...); err != nil {
 		return Result{}, err
@@ -448,6 +462,11 @@ func DecodeResult(body []byte) (Result, error) {
 	result.SchemaVersion = SchemaVersion
 	if result.JobKey, result.EventID, result.PhotoID, err = correlate(obj); err != nil {
 		return Result{}, err
+	}
+	if !hasMessageType {
+		if err = checkMessageType(obj, MessageTypeResult); err != nil {
+			return Result{}, err
+		}
 	}
 	if result.Status, err = field[string](obj, "status"); err != nil {
 		return Result{}, err

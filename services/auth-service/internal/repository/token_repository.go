@@ -97,3 +97,24 @@ func (r *TokenRepository) Revoke(tokenHash string) (uuid.UUID, error) {
 	}
 	return token.UserID, nil
 }
+
+// RevokeAllForUser marks every active refresh token belonging to the user as
+// revoked.
+func (r *TokenRepository) RevokeAllForUser(userID uuid.UUID) error {
+	err := r.db.Model(&models.RefreshToken{}).
+		Where("user_id = ? AND revoked = ?", userID, false).
+		Update("revoked", true).Error
+	if err != nil {
+		return fmt.Errorf("failed to revoke all tokens for user: %w", err)
+	}
+	return nil
+}
+
+// DeleteExpired removes all tokens whose expiry has passed.
+func (r *TokenRepository) DeleteExpired() (int64, error) {
+	result := r.db.Where("expires_at < NOW()").Delete(&models.RefreshToken{})
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to delete expired tokens: %w", result.Error)
+	}
+	return result.RowsAffected, nil
+}
