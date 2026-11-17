@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -94,7 +95,7 @@ func TestAServiceWithoutABatchBoundGetsTheDefault(t *testing.T) {
 	uploadable := func(count int) []service.UploadRequest {
 		requests := make([]service.UploadRequest, count)
 		for i := range requests {
-			requests[i] = service.UploadRequest{SizeBytes: 1024}
+			requests[i] = service.UploadRequest{SizeBytes: 1024, SHA256: hashOf(fmt.Sprint(i))}
 		}
 		return requests
 	}

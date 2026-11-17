@@ -30,19 +30,19 @@ func TestUploadBatchOffersAThumbnailWhenAsked(t *testing.T) {
 	}{
 		{
 			name:          "a declared thumbnail size gets a second upload",
-			body:          `{"photos":[{"size_bytes":524288,"thumbnail_size_bytes":81920}]}`,
+			body:          `{"photos":[{"size_bytes":524288,"sha256":"ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs=","thumbnail_size_bytes":81920}]}`,
 			wantThumbnail: true,
 		},
 		{
 			// Optional rather than required: a client that has not downscaled
 			// anything still gets its original through.
 			name:          "no thumbnail size gets only the original",
-			body:          `{"photos":[{"size_bytes":524288}]}`,
+			body:          `{"photos":[{"size_bytes":524288,"sha256":"ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="}]}`,
 			wantThumbnail: false,
 		},
 		{
 			name:          "an explicit zero is the same as omitting it",
-			body:          `{"photos":[{"size_bytes":524288,"thumbnail_size_bytes":0}]}`,
+			body:          `{"photos":[{"size_bytes":524288,"sha256":"ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs=","thumbnail_size_bytes":0}]}`,
 			wantThumbnail: false,
 		},
 	}

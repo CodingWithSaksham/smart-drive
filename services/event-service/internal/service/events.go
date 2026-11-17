@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -110,9 +112,13 @@ var (
 	// integer.
 	ErrInvalidPage = errors.New("invalid page")
 	// ErrInvalidBatch reports a batch a client cannot be given URLs for: no
-	// photos, more than the maximum, or a declared size that could never be
-	// accepted.
+	// photos, more than the maximum, a declared size that could never be
+	// accepted, or a content hash that is missing, malformed or repeated.
 	ErrInvalidBatch = errors.New("invalid upload batch")
+	// ErrUploadConflict reports that another request stored the same content
+	// first: the unique index on (event, hash) refused the insert. The client's
+	// answer is to ask again, which then sees that row.
+	ErrUploadConflict = errors.New("an upload with that content was stored concurrently")
 	// ErrUploadRejected reports an object that failed the upload gate: too
 	// large, or not an accepted image format.
 	ErrUploadRejected = errors.New("upload rejected")
@@ -392,16 +398,20 @@ func (s *EventService) Get(ctx context.Context, id uuid.UUID, caller Caller) (*m
 // the URL — there is no policy document to carry a range, so the client has to
 // say what it will send before it is given somewhere to send it. A thumbnail is
 // optional, and zero means the client is not sending one.
+//
+// SHA256 is the standard base64 of the SHA-256 of the original's bytes. It is
+// what a duplicate is recognised by, so it is required.
 type UploadRequest struct {
 	SizeBytes      int64
 	ThumbnailBytes int64
+	SHA256         string
 }
 
 // UploadBatch is one batch of presigned uploads.
 //
-// The batch id is not stored: it labels the response so a client can match a
-// completion to the batch that asked for it, and the photo ids inside it are
-// what the rest of the API addresses.
+// The batch id is stored on every row the batch creates, and labels the response
+// so a client can match a completion to the batch that asked for it. Uploads is
+// index-aligned with the request that asked for it.
 type UploadBatch struct {
 	BatchID uuid.UUID      `json:"batch_id"`
 	EventID uuid.UUID      `json:"event_id"`
@@ -409,10 +419,16 @@ type UploadBatch struct {
 }
 
 // UploadTarget is one photo a batch expects, and where to put it.
+//
+// A duplicate has no upload: the content is already stored, so there is nothing
+// to send. It names the existing photo and the state that photo has reached.
 type UploadTarget struct {
 	PhotoID   uuid.UUID                   `json:"photo_id"`
-	ObjectKey string                      `json:"object_key"`
-	Upload    *interfaces.PresignedUpload `json:"upload"`
+	ObjectKey string                      `json:"object_key,omitempty"`
+	Upload    *interfaces.PresignedUpload `json:"upload,omitempty"`
+
+	Duplicate bool               `json:"duplicate,omitempty"`
+	Status    models.PhotoStatus `json:"status,omitempty"`
 
 	// ThumbnailKey and Thumbnail are present only when the client declared a
 	// thumbnail size. The key is derived here for the same reason the original's
@@ -425,6 +441,11 @@ type UploadTarget struct {
 // RequestUploads creates one pending photo per declared size and returns a
 // presigned upload for each, so the browser can send the bytes straight to
 // storage.
+//
+// A photo whose content hash the event already holds is not created again: one
+// still pending is handed fresh URLs for its existing row, and one past the
+// upload is reported as a duplicate with nothing to send. A failed photo does
+// not count — the unique index excludes it, so the same bytes may be retried.
 //
 // Adding to an event is an administrator's, which the route established before
 // this was reached.
@@ -452,6 +473,8 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 	if len(sizes) < 1 || len(sizes) > s.settings.MaxBatchSize {
 		return nil, ErrInvalidBatch
 	}
+	hashes := make([]string, 0, len(sizes))
+	seen := make(map[string]bool, len(sizes))
 	for _, request := range sizes {
 		if request.SizeBytes <= 0 || request.SizeBytes > s.settings.MaxUploadBytes {
 			return nil, ErrInvalidBatch
@@ -461,6 +484,27 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 		if request.ThumbnailBytes < 0 || request.ThumbnailBytes > s.settings.MaxUploadBytes {
 			return nil, ErrInvalidBatch
 		}
+		// Strict, so a digest has one spelling: a lenient decoder would let two
+		// strings for the same bytes pass as two photos and meet only at the
+		// unique index. The hash is also refused when empty before any lookup,
+		// because "" would match every row that predates the column.
+		digest, err := base64.StdEncoding.Strict().DecodeString(request.SHA256)
+		if err != nil || len(digest) != sha256.Size || seen[request.SHA256] {
+			return nil, ErrInvalidBatch
+		}
+		seen[request.SHA256] = true
+		hashes = append(hashes, request.SHA256)
+	}
+
+	// One lookup for the whole batch. Keyed by hash because the repository
+	// answers in no particular order.
+	found, err := s.photos.FindByHashes(ctx, eventID, hashes)
+	if err != nil {
+		return nil, err
+	}
+	stored := make(map[string]models.Photo, len(found))
+	for _, photo := range found {
+		stored[photo.ContentSHA256] = photo
 	}
 
 	// Presigning comes first, and the batch is only written once every URL has
@@ -473,28 +517,45 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 		Uploads: make([]UploadTarget, 0, len(sizes)),
 	}
 
-	photos := make([]models.Photo, 0, len(sizes))
-	for range sizes {
-		photoID := uuid.New()
-		photos = append(photos, models.Photo{
-			ID:      photoID,
-			EventID: eventID,
-			Bucket:  s.settings.Bucket,
-			// The key is built from ids, never from anything the client sent:
-			// a caller-supplied name is what lets one upload overwrite another.
-			ObjectKey: objectkey.Original(eventID, photoID, objectkey.DefaultExtension),
-			// Set now rather than when the job is published. A result is
-			// correlated by this key, and a fast peer can answer before the
-			// publish that would have written it returns — the result would find
-			// no row, be refused as permanently unappliable, and be deleted.
-			JobKey: contract.JobKey(eventID, photoID),
-			Status: models.PhotoStatusPending,
-		})
-	}
+	var created []models.Photo
+	for _, request := range sizes {
+		photo, exists := stored[request.SHA256]
+		switch {
+		case exists && photo.Status != models.PhotoStatusPending:
+			// Already past the upload: the bytes are in storage and the client
+			// has nothing to send. Reported in place so the response stays
+			// aligned with the request.
+			batch.Uploads = append(batch.Uploads, UploadTarget{
+				PhotoID: photo.ID, Duplicate: true, Status: photo.Status,
+			})
+			continue
 
-	for i, photo := range photos {
+		case !exists:
+			photoID := uuid.New()
+			photo = models.Photo{
+				ID:      photoID,
+				EventID: eventID,
+				Bucket:  s.settings.Bucket,
+				// The key is built from ids, never from anything the client sent:
+				// a caller-supplied name is what lets one upload overwrite another.
+				ObjectKey: objectkey.Original(eventID, photoID, objectkey.DefaultExtension),
+				// Set now rather than when the job is published. A result is
+				// correlated by this key, and a fast peer can answer before the
+				// publish that would have written it returns — the result would find
+				// no row, be refused as permanently unappliable, and be deleted.
+				JobKey:        contract.JobKey(eventID, photoID),
+				ContentSHA256: request.SHA256,
+				BatchID:       &batch.BatchID,
+				Status:        models.PhotoStatusPending,
+			}
+			created = append(created, photo)
+		}
+		// Otherwise the hash is a pending row — a batch whose PUT never landed or
+		// was never confirmed. It is handed fresh URLs for its own row rather
+		// than a second row, which the unique index would refuse.
+
 		presignCtx, cancelPresign := storageCtx(ctx)
-		upload, err := s.blobs.PresignUpload(presignCtx, photo.Bucket, photo.ObjectKey, sizes[i].SizeBytes)
+		upload, err := s.blobs.PresignUpload(presignCtx, photo.Bucket, photo.ObjectKey, request.SizeBytes)
 		cancelPresign()
 		if err != nil {
 			return nil, err
@@ -506,10 +567,10 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 			Upload:    upload,
 		}
 
-		if sizes[i].ThumbnailBytes > 0 {
+		if request.ThumbnailBytes > 0 {
 			thumbnailKey := objectkey.Thumbnail(eventID, photo.ID)
 			thumbnailCtx, cancelThumbnail := storageCtx(ctx)
-			thumbnail, err := s.blobs.PresignUpload(thumbnailCtx, photo.Bucket, thumbnailKey, sizes[i].ThumbnailBytes)
+			thumbnail, err := s.blobs.PresignUpload(thumbnailCtx, photo.Bucket, thumbnailKey, request.ThumbnailBytes)
 			cancelThumbnail()
 			if err != nil {
 				return nil, err
@@ -524,9 +585,15 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 	// One statement for the whole batch, and the last thing that happens: a
 	// half-created batch would hand out URLs for rows that do not exist, and a
 	// batch created for URLs that were never signed is a set of rows nothing
-	// can ever confirm.
-	if err := s.photos.CreateBatch(ctx, photos); err != nil {
-		return nil, err
+	// can ever confirm. A batch of nothing but duplicates and re-links inserts
+	// nothing, and an empty insert is an error.
+	if len(created) > 0 {
+		if err := s.photos.CreateBatch(ctx, created); err != nil {
+			if errors.Is(err, gorm.ErrDuplicatedKey) {
+				return nil, ErrUploadConflict
+			}
+			return nil, err
+		}
 	}
 
 	return batch, nil

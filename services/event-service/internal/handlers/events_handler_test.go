@@ -287,7 +287,7 @@ func TestRequestUploads(t *testing.T) {
 	}{
 		{
 			name:        "an administrator gets one presigned upload per declared size",
-			body:        `{"photos":[{"size_bytes":1024},{"size_bytes":524288}]}`,
+			body:        `{"photos":[{"size_bytes":1024,"sha256":"ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="},{"size_bytes":524288,"sha256":"PiPoFgA5WUoziU9lZOGxNIu9egCI1CxKy3PurtWcAJ0="}]}`,
 			wantStatus:  fiber.StatusCreated,
 			wantUploads: 2,
 			wantSizes:   []int64{1024, 524288},
@@ -298,7 +298,7 @@ func TestRequestUploads(t *testing.T) {
 			// 403 and not the 404 a service-side refusal would have produced.
 			name:       "an ordinary user cannot add photos",
 			asUser:     true,
-			body:       `{"photos":[{"size_bytes":1024}]}`,
+			body:       `{"photos":[{"size_bytes":1024,"sha256":"ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="}]}`,
 			wantStatus: fiber.StatusForbidden,
 			wantCode:   "forbidden",
 		},
@@ -412,6 +412,83 @@ func TestRequestUploads(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The hash is the client's claim about the bytes it is about to send, so it has
+// to survive the trip from the body to the row the service writes.
+func TestRequestUploadsCarriesTheHashToTheService(t *testing.T) {
+	const hash = "ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="
+	eventID := uuid.New()
+	fixture := newEventsFixture(t, callerID.String())
+	fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+
+	response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads",
+		`{"photos":[{"size_bytes":1024,"sha256":"`+hash+`"}]}`)
+	if response.StatusCode != fiber.StatusCreated {
+		t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusCreated)
+	}
+
+	if len(fixture.photos.Batches) != 1 || fixture.photos.Batches[0][0].ContentSHA256 != hash {
+		t.Fatalf("batches = %+v, want one row carrying %q", fixture.photos.Batches, hash)
+	}
+}
+
+func TestRequestUploadsMapsDuplicatesAndConflicts(t *testing.T) {
+	const hash = "ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="
+	eventID := uuid.New()
+	body := `{"photos":[{"size_bytes":1024,"sha256":"` + hash + `"}]}`
+
+	t.Run("a hash already stored is reported in place, not refused", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+		existing := models.Photo{
+			ID: uuid.New(), EventID: eventID, ContentSHA256: hash, Status: models.PhotoStatusCompleted,
+		}
+		fixture.photos.Photos = map[uuid.UUID]models.Photo{existing.ID: existing}
+
+		response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads", body)
+		if response.StatusCode != fiber.StatusCreated {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusCreated)
+		}
+
+		var batch map[string]any
+		decodeResponse(t, response, &batch)
+		target := batch["uploads"].([]any)[0].(map[string]any)
+		if target["photo_id"] != existing.ID.String() || target["duplicate"] != true || target["status"] != "completed" {
+			t.Errorf("target = %v, want a completed duplicate of %s", target, existing.ID)
+		}
+		if _, present := target["upload"]; present {
+			t.Errorf("a duplicate carries an upload: %v", target)
+		}
+	})
+
+	t.Run("a racing insert is a 409 upload_conflict", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+		fixture.photos.BatchErr = gorm.ErrDuplicatedKey
+
+		response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads", body)
+		if response.StatusCode != fiber.StatusConflict {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusConflict)
+		}
+		if code := errorBody(t, response).Error; code != "upload_conflict" {
+			t.Errorf("error code = %q, want upload_conflict", code)
+		}
+	})
+
+	t.Run("a missing hash is a 400 that names sha256", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+
+		response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads",
+			`{"photos":[{"size_bytes":1024}]}`)
+		if response.StatusCode != fiber.StatusBadRequest {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusBadRequest)
+		}
+		if message := errorBody(t, response).Message; !strings.Contains(message, "sha256") {
+			t.Errorf("message = %q, want it to mention sha256", message)
+		}
+	})
 }
 
 func TestCompleteUpload(t *testing.T) {

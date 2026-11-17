@@ -99,8 +99,8 @@ costs the platform its only authorization boundary.
 ```jsonc
 // POST /api/events/v1/{eventID}/uploads
 {"photos": [
-  {"size_bytes": 5242880},
-  {"size_bytes": 4194304, "thumbnail_size_bytes": 81920}
+  {"size_bytes": 5242880, "sha256": "<base64 SHA-256 of the file>"},
+  {"size_bytes": 4194304, "sha256": "<...>", "thumbnail_size_bytes": 81920}
 ]}
 ```
 
@@ -109,9 +109,23 @@ not support browser uploads to a presigned POST, and a PUT carries no policy doc
 length is signed into the URL instead — it is the only bound enforced before the bytes land. The size
 is checked again against the object that actually arrives.
 
-The response carries one `{photo_id, object_key, upload:{url, method, headers}}` per photo — plus a
-`thumbnail` and `thumbnail_key` for any photo that declared a thumbnail size. Send the bytes with
-exactly that method and those headers; they are part of the signature.
+The response is `{batch_id, event_id, uploads}`, and `uploads` is index-aligned with the request. A
+new photo gets `{photo_id, object_key, upload:{url, method, headers}}` — plus a `thumbnail` and
+`thumbnail_key` if it declared a thumbnail size. Send the bytes with exactly that method and those
+headers; they are part of the signature.
+
+**`sha256` is required**: the standard base64 of the SHA-256 of the original's bytes (32 bytes, one
+spelling), distinct within the batch. The event keeps one photo per hash, enforced by a unique index
+that does not count failed photos. A hash the event already holds is therefore not created again:
+
+- still `pending` (a batch whose upload never landed): the same shape as a new photo, with the
+  **existing** `photo_id` and fresh upload URLs;
+- already `uploaded`, `queued` or `completed`: `{photo_id, "duplicate": true, "status": "..."}` with
+  no `upload` — there is nothing to send;
+- previously `failed`: treated as new.
+
+If two requests store the same content at once, the loser is answered **409** `upload_conflict`;
+ask again and the first one's row is what comes back.
 
 `thumbnail_size_bytes` is optional and is the client's call: it already holds a decoded image after
 converting a HEIC, so a downscaled copy is nearly free to produce there and it is what keeps a grid

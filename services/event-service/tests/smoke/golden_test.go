@@ -2,6 +2,8 @@ package smoke_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -112,7 +114,8 @@ func TestAPhotoTravelsTheWholeWay(t *testing.T) {
 	// 2. One presigned upload, declaring the exact size of what will be sent —
 	// the length is signed into the URL, so a mismatch is refused by the object
 	// store rather than by this service.
-	body := fmt.Sprintf(`{"photos":[{"size_bytes":%d}]}`, len(png))
+	digest := sha256.Sum256(png)
+	body := fmt.Sprintf(`{"photos":[{"size_bytes":%d,"sha256":%q}]}`, len(png), base64.StdEncoding.EncodeToString(digest[:]))
 	requested := s.do(t, s.asAdmin(t, http.MethodPost, fmt.Sprintf("/v1/%s/uploads", event.ID), smokeUser, body))
 	batch := decodeInto[uploadBatch](t, requested, fiber.StatusCreated)
 

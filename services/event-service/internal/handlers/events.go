@@ -69,6 +69,9 @@ type requestedUpload struct {
 	// a grid view from downloading full-size photos — but it is not required,
 	// and a client that omits it gets URLs for the original alone.
 	ThumbnailBytes int64 `json:"thumbnail_size_bytes,omitempty"`
+	// SHA256 is the base64 SHA-256 of the original, which is how the service
+	// recognises a photo the event already holds.
+	SHA256 string `json:"sha256"`
 }
 
 // eventListResponse is the body of GET /.
@@ -212,6 +215,7 @@ func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
 		sizes = append(sizes, service.UploadRequest{
 			SizeBytes:      photo.SizeBytes,
 			ThumbnailBytes: photo.ThumbnailBytes,
+			SHA256:         photo.SHA256,
 		})
 	}
 
@@ -457,7 +461,7 @@ func mapServiceError(c fiber.Ctx, err error) error {
 		return utils.ValidationError(c, "limit and offset must be non-negative integers")
 
 	case errors.Is(err, service.ErrInvalidBatch):
-		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size, and the batch must not be empty or larger than the maximum batch")
+		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size and a distinct base64 sha256 of 32 bytes, and the batch must not be empty or larger than the maximum batch")
 
 	// The row is in a state that refuses the move — a photo whose upload was
 	// rejected, say, or one deleted while the request was in flight. A retried
@@ -465,6 +469,9 @@ func mapServiceError(c fiber.Ctx, err error) error {
 	// already has, because the state it reached is the one the caller wanted.
 	case errors.Is(err, interfaces.ErrIllegalTransition):
 		return utils.ConflictError(c, "illegal_transition", "the photo is not in a state that allows this")
+
+	case errors.Is(err, service.ErrUploadConflict):
+		return utils.ConflictError(c, "upload_conflict", "another upload of the same content was stored first; request the upload again")
 
 	case errors.Is(err, service.ErrEventExists):
 		return utils.ConflictError(c, "event_exists", "an event with that name already exists")
