@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -313,8 +314,11 @@ func TestCompleteRejectsBytesThatDoNotMatchTheHash(t *testing.T) {
 	if got := fixture.photos.Failed[photo.ID]; got != "hash_mismatch" {
 		t.Errorf("failure code = %q, want hash_mismatch", got)
 	}
-	if len(fixture.blobs.Deleted) == 0 {
-		t.Error("the mismatched object was left in the bucket")
+	// The thumbnail's key is derived, so only a delete aimed at it removes it.
+	for _, key := range []string{photo.ObjectKey, objectkey.Thumbnail(photo.EventID, photo.ID)} {
+		if !slices.Contains(fixture.blobs.Deleted, key) {
+			t.Errorf("%q was left in the bucket; deleted = %v", key, fixture.blobs.Deleted)
+		}
 	}
 }
 
@@ -389,5 +393,36 @@ func TestCompleteReportsAHashReadFailureAsAServerError(t *testing.T) {
 	// Still pending, so the client can confirm again.
 	if got := fixture.photos.Photo.Status; got != models.PhotoStatusPending {
 		t.Errorf("status = %s, want pending", got)
+	}
+}
+
+func TestARetriedCompleteDoesNotRehashAConfirmedPhoto(t *testing.T) {
+	for _, state := range []models.PhotoStatus{models.PhotoStatusUploaded, models.PhotoStatusQueued} {
+		t.Run(string(state), func(t *testing.T) {
+			fixture := newDedupFixture(t)
+			photo := fixture.pendingPhoto(hashOf("declared"))
+			fixture.photos.Photo.Status = state
+			fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+			// Bytes that changed after the first confirmation, for instance
+			// through a presigned PUT used again. Rejecting would delete objects a
+			// peer may be reading.
+			fixture.blobs.Hash = hashOf("overwritten")
+
+			if _, err := fixture.complete(photo); err != nil {
+				t.Fatalf("CompleteUpload retry: %v", err)
+			}
+			if fixture.blobs.HashCalls != 0 {
+				t.Errorf("a %s photo was re-hashed %d times", state, fixture.blobs.HashCalls)
+			}
+			if len(fixture.blobs.Deleted) != 0 {
+				t.Errorf("a retry deleted %v", fixture.blobs.Deleted)
+			}
+			// An uploaded photo may legitimately go on to queued, as the retry of a
+			// confirmation that stopped before its job was published; failed is
+			// the one outcome this guards against.
+			if got := fixture.photos.Photo.Status; got == models.PhotoStatusFailed {
+				t.Errorf("a retry failed a photo that was %s", state)
+			}
+		})
 	}
 }

@@ -664,10 +664,13 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 
 	// Last of the checks on the object itself because it is the only one that
 	// reads every byte. A photo with no declared hash predates the column and has
-	// nothing to be checked against. Failing the photo, rather than leaving it
+	// nothing to be checked against. Only a pending photo is verified: a retry of
+	// a confirmation that already succeeded was verified then, and re-hashing it
+	// would cost another download and, if the bytes were since overwritten, delete
+	// objects a peer may be reading. Failing the photo, rather than leaving it
 	// pending, is what keeps the stored hash true: a client that sent other bytes
 	// than it declared must ask again, and a failed row leaves the unique index.
-	if photo.ContentSHA256 != "" {
+	if photo.Status == models.PhotoStatusPending && photo.ContentSHA256 != "" {
 		hashCtx, cancelHash := context.WithTimeout(ctx, hashTimeout)
 		actual, err := s.blobs.SHA256(hashCtx, photo.Bucket, photo.ObjectKey)
 		cancelHash()
