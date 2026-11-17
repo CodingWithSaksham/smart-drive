@@ -58,6 +58,13 @@ test("the error body's message surfaces in ApiError", async () => {
   expect(err.message).toBe("Event name taken");
 });
 
+test("api: a non-JSON error with an empty statusText (HTTP/2) still has a message", async () => {
+  respond(new Response("<html>Bad Gateway</html>", { status: 502, statusText: "" }));
+  const err = (await api("/api/x").catch((e) => e)) as ApiError;
+  expect(err.status).toBe(502);
+  expect(err.message).toBe("Request failed (502)");
+});
+
 // --- FormData bodies, error codes, face API ---
 
 // Returns the recorded [url, init] pairs.

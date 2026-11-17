@@ -25,8 +25,12 @@ export function AuthCallback() {
         } catch {}
         // Admin is a separate bundle, so leave the SPA with a full page load.
         if (to.startsWith("/admin")) return location.replace(to);
-        // Only a definite 404 sends a new user to register; any other failure must not block sign-in.
-        const unregistered = await getMyFace().then(() => false, (e) => e instanceof ApiError && e.status === 404);
+        // Only the service's own "not_registered" 404 sends a new user to register: a bare 404 can be an
+        // unknown route, and any other failure must not block sign-in. (api() surfaces the body's code as the message.)
+        const unregistered = await getMyFace().then(
+          () => false,
+          (e) => e instanceof ApiError && e.status === 404 && e.message === "not_registered",
+        );
         navigate(unregistered ? "/face" : to);
       })
       .catch((e: Error) => setError(e.message));

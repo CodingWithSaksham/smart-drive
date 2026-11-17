@@ -55,7 +55,7 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
   if (res.status === 401) setSession(null);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, body.message ?? body.error ?? body.code ?? res.statusText);
+    throw new ApiError(res.status, body.message ?? body.error ?? body.code ?? `Request failed (${res.status})`);
   }
   return res.status === 204 ? (undefined as T) : res.json();
 }

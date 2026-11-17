@@ -26,6 +26,12 @@ test("no face on file: lands on /face", async () => {
   await waitFor(() => expect(location.pathname).toBe("/face"));
 });
 
+test("a framework 404 (unknown route) is not 'no face': lands on /events", async () => {
+  serve(() => Response.json({ detail: "Not Found" }, { status: 404 }));
+  render(<AuthCallback />);
+  await waitFor(() => expect(location.pathname).toBe("/events"));
+});
+
 test("face on file: lands on /events", async () => {
   serve(() => Response.json({ registered: true }));
   render(<AuthCallback />);
