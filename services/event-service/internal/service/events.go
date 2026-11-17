@@ -647,7 +647,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		return nil, fmt.Errorf("stat object %q: %w", photo.ObjectKey, err)
 	}
 	if size > s.settings.MaxUploadBytes {
-		return nil, s.rejectUpload(ctx, photo, reasonTooLarge)
+		return s.rejectUpload(ctx, photo, reasonTooLarge)
 	}
 
 	// A ranged read of the head, not a download: the gate is here to refuse a
@@ -662,7 +662,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 	if !acceptedImage(prefix) {
 		log.Printf("complete upload: photo %s holds %s, which the pipeline does not carry",
 			photo.ID, http.DetectContentType(prefix))
-		return nil, s.rejectUpload(ctx, photo, reasonUnsupportedFormat)
+		return s.rejectUpload(ctx, photo, reasonUnsupportedFormat)
 	}
 
 	// Last of the checks on the object itself because it is the only one that
@@ -682,7 +682,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		}
 		if actual != photo.ContentSHA256 {
 			log.Printf("complete upload: photo %s holds bytes that do not match its declared hash", photo.ID)
-			return nil, s.rejectUpload(ctx, photo, reasonHashMismatch)
+			return s.rejectUpload(ctx, photo, reasonHashMismatch)
 		}
 	}
 
@@ -898,7 +898,33 @@ func thumbnailPresent(ctx context.Context, blobs interfaces.Blobs, bucket, key s
 // The delete is what keeps a rejected upload from leaving an orphan: the row
 // still points at its key, so bytes nothing will ever process would otherwise
 // stay in the bucket, invisible to the API and paid for forever.
-func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, reason string) error {
+//
+// The row is claimed first, with a pending -> failed update, and the objects are
+// only deleted by the caller that won it. Deleting first let a slow rejection
+// remove the objects of a concurrent confirmation that had already verified and
+// published them, and then fail the row that confirmation had moved on. A caller
+// that lost the claim answers from the row as it now is, the way the idempotent
+// branch of a retried confirmation does.
+func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, reason string) (*models.Photo, error) {
+	claimed, err := s.photos.FailPending(ctx, photo.ID, reason)
+	if err != nil {
+		// The client is told the truth — the upload was refused — even when the
+		// row cannot be marked. The alternative, a 500, would hide a rejection
+		// the bytes actually earned. Nothing is deleted: without the claim there
+		// is no proof the objects are still this rejection's to remove, and the
+		// row stays pending for the reconciler.
+		log.Printf("complete upload: mark photo %s failed: %v", photo.ID, err)
+		return nil, &UploadRejection{Reason: reason}
+	}
+	if !claimed {
+		current, readErr := s.photos.FindByID(ctx, photo.ID)
+		if readErr != nil || current.Status == models.PhotoStatusFailed {
+			return nil, &UploadRejection{Reason: reason}
+		}
+		// A peer confirmed these bytes first, so they are its to keep.
+		return current, nil
+	}
+
 	// Both objects. The client PUT the thumbnail as well as the original, and
 	// the thumbnail's key is derived rather than stored, so this is the only
 	// place that knows to remove it — the row never recorded it, and nothing
@@ -906,7 +932,6 @@ func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, re
 	for _, key := range []string{photo.ObjectKey, objectkey.Thumbnail(photo.EventID, photo.ID)} {
 		deleteCtx, cancelDelete := storageCtx(ctx)
 		if err := s.blobs.Delete(deleteCtx, photo.Bucket, key); err != nil {
-			cancelDelete()
 			// Best effort. The upload is refused either way, and failing the
 			// request here would leave the object behind anyway — it only turns
 			// a clear rejection into a 500 the client can do nothing with.
@@ -914,14 +939,8 @@ func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, re
 		}
 		cancelDelete()
 	}
-	if err := s.photos.MarkFailed(ctx, photo.ID, reason); err != nil {
-		// The client is told the truth — the upload was refused — even when the
-		// row cannot be marked. The alternative, a 500, would hide a rejection
-		// the bytes actually earned, and the reconciler sweeps the row regardless.
-		log.Printf("complete upload: mark photo %s failed: %v", photo.ID, err)
-	}
 
-	return &UploadRejection{Reason: reason}
+	return nil, &UploadRejection{Reason: reason}
 }
 
 // PhotoView is one photo as the API reports it.

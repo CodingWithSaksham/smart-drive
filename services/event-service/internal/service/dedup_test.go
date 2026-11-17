@@ -430,3 +430,59 @@ func TestARetriedCompleteDoesNotRehashAConfirmedPhoto(t *testing.T) {
 		})
 	}
 }
+
+// racingBlobs lets a peer's confirmation land while this one is hashing: the
+// row moves to `to` before the mismatching digest comes back, which is the
+// window between the read that saw it pending and the rejection.
+type racingBlobs struct {
+	*testutil.FakeBlobs
+	photo *models.Photo
+	to    models.PhotoStatus
+}
+
+func (b racingBlobs) SHA256(ctx context.Context, bucket, key string) (string, error) {
+	b.photo.Status = b.to
+	return b.FakeBlobs.SHA256(ctx, bucket, key)
+}
+
+func TestARejectionThatLostTheRaceDeletesNothing(t *testing.T) {
+	for _, peer := range []models.PhotoStatus{models.PhotoStatusUploaded, models.PhotoStatusFailed} {
+		t.Run(string(peer), func(t *testing.T) {
+			fixture := newDedupFixture(t)
+			photo := fixture.pendingPhoto(hashOf("declared"))
+			fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+			fixture.blobs.Hash = hashOf("something else")
+			svc, err := service.NewEventService(
+				&testutil.FakeEvents{Event: &models.Event{ID: fixture.eventID}},
+				fixture.photos, &testutil.FakeFaces{}, &testutil.FakeResults{},
+				racingBlobs{FakeBlobs: fixture.blobs, photo: fixture.photos.Photo, to: peer},
+				&testutil.FakeJobs{}, testutil.EventsSettings(),
+			)
+			if err != nil {
+				t.Fatalf("NewEventService: %v", err)
+			}
+
+			got, err := svc.CompleteUpload(context.Background(), fixture.eventID, photo.ID)
+
+			// The peer's objects are the ones that verified, so they must survive.
+			if len(fixture.blobs.Deleted) != 0 {
+				t.Errorf("a rejection that lost the race deleted %v", fixture.blobs.Deleted)
+			}
+			if _, failed := fixture.photos.Failed[photo.ID]; failed {
+				t.Errorf("a row that was no longer pending was marked failed")
+			}
+			if peer == models.PhotoStatusFailed {
+				if !errors.Is(err, service.ErrUploadRejected) {
+					t.Errorf("err = %v, want ErrUploadRejected", err)
+				}
+				return
+			}
+			if err != nil || got.Status != peer {
+				t.Errorf("got (%v, %v), want the peer's %s row and no error", got, err, peer)
+			}
+			if fixture.photos.Photo.Status != peer {
+				t.Errorf("status = %s, want it left %s", fixture.photos.Photo.Status, peer)
+			}
+		})
+	}
+}

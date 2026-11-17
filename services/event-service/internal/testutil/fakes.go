@@ -729,6 +729,18 @@ func (f *FakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) er
 	})
 }
 
+// FailPending mirrors the guarded UPDATE: a row that is not pending is left
+// alone and reported as not claimed.
+func (f *FakePhotos) FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error) {
+	if f.MarkErr != nil {
+		return false, f.MarkErr
+	}
+	if f.Photo != nil && f.Photo.ID == id && f.Photo.Status != models.PhotoStatusPending {
+		return false, nil
+	}
+	return true, f.MarkFailed(ctx, id, code)
+}
+
 type FakeBlobs struct {
 	StatSize   int64
 	StatErr    error

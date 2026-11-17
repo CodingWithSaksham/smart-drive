@@ -1108,3 +1108,30 @@ func TestFindByHashesSkipsFailedAndOtherEvents(t *testing.T) {
 		t.Errorf("FindByHashes(nil) = %v, %v, want nil, nil", none, err)
 	}
 }
+
+func TestPhotoRepositoryFailPendingClaimsOnlyAPendingRow(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	pending := f.photo(t, models.PhotoStatusPending, 1)[0]
+	uploaded := f.photo(t, models.PhotoStatusUploaded, 1)[0]
+
+	claimed, err := f.photos.FailPending(ctx, pending.ID, "hash_mismatch")
+	if err != nil || !claimed {
+		t.Fatalf("FailPending(pending) = %v, %v, want true, nil", claimed, err)
+	}
+	got, err := f.photos.FindByID(ctx, pending.ID)
+	if err != nil || got.Status != models.PhotoStatusFailed || got.FailureCode != "hash_mismatch" {
+		t.Errorf("claimed row = %+v, %v, want failed with hash_mismatch", got, err)
+	}
+
+	// A peer's confirmation got there first: the row must not be touched, and
+	// the caller must be told so it leaves the peer's objects alone.
+	claimed, err = f.photos.FailPending(ctx, uploaded.ID, "hash_mismatch")
+	if err != nil || claimed {
+		t.Fatalf("FailPending(uploaded) = %v, %v, want false, nil", claimed, err)
+	}
+	got, err = f.photos.FindByID(ctx, uploaded.ID)
+	if err != nil || got.Status != models.PhotoStatusUploaded || got.FailureCode != "" {
+		t.Errorf("unclaimed row = %+v, %v, want it left uploaded", got, err)
+	}
+}

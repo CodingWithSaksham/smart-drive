@@ -197,6 +197,26 @@ func (r *PhotoRepository) MarkFailed(ctx context.Context, id uuid.UUID, code str
 	})
 }
 
+/*
+FailPending is MarkFailed for a rejection: it only fails a row that is still
+pending, and reports whether it did.
+
+The caller deletes the row's objects when this returns true. A row that has
+moved on means a concurrent confirmation verified those objects, so the guard
+is what keeps a stale rejection from deleting them.
+*/
+func (r *PhotoRepository) FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("id = ? AND status = ?", id, models.PhotoStatusPending).
+		Updates(map[string]any{
+			"status":       models.PhotoStatusFailed,
+			"completed_at": time.Now(),
+			"failure_code": code,
+		})
+	return result.RowsAffected > 0, result.Error
+}
+
 // mark moves a photo to `to`, refusing unless the row is in one of the states
 // the transition table allows it to come from.
 //

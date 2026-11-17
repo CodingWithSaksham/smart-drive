@@ -120,6 +120,10 @@ type PhotoRepository interface {
 	MarkQueued(ctx context.Context, id uuid.UUID) error
 	MarkCompleted(ctx context.Context, id uuid.UUID, facesDetected int) error
 	MarkFailed(ctx context.Context, id uuid.UUID, code string) error
+	// FailPending fails a photo only while it is still pending and reports
+	// whether it did. A rejection claims the row with it before deleting
+	// objects, so a peer's confirmation that got there first keeps its objects.
+	FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error)
 }
 
 // PhotoFaceRepository stores the matches a result reported.
