@@ -228,6 +228,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	blobs, err := storage.New(bootCtx, storage.Settings{
 		Endpoint:        cfg.B2EndpointURL,
+		PublicEndpoint:  cfg.B2PublicEndpointURL,
 		Region:          cfg.B2Region,
 		AccessKeyID:     cfg.B2AccessKeyID,
 		SecretAccessKey: cfg.B2SecretAccessKey,

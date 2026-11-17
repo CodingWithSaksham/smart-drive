@@ -22,6 +22,7 @@ var envVars = []string{
 	"JWKS_REFRESH_INTERVAL",
 	"FRONTEND_URL",
 	"B2_ENDPOINT_URL",
+	"B2_PUBLIC_ENDPOINT_URL",
 	"B2_REGION",
 	"B2_BUCKET",
 	"B2_ACCESS_KEY_ID",
@@ -85,6 +86,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"JWKSURL", cfg.JWKSURL, requiredEnv["JWKS_URL"]},
 		{"JWKSRefreshInterval", cfg.JWKSRefreshInterval, 15 * time.Minute},
 		{"FrontendURL", cfg.FrontendURL, "http://localhost:5173"},
+		{"B2PublicEndpointURL", cfg.B2PublicEndpointURL, ""},
 	}
 
 	for _, check := range checks {
@@ -107,6 +109,7 @@ func TestLoadOverrides(t *testing.T) {
 		"FRONTEND_URL":           "https://smartdrive.app",
 		"B2_BUCKET":              "smartdrive-event-photos",
 		"B2_ENDPOINT_URL":        "https://s3.us-west-004.backblazeb2.com",
+		"B2_PUBLIC_ENDPOINT_URL": "http://localhost:4566",
 		"B2_REGION":              "us-west-004",
 		"MAX_IMAGE_SIZE_MB":      "50",
 		"UPLOAD_URL_TTL":         "5m",
@@ -141,6 +144,7 @@ func TestLoadOverrides(t *testing.T) {
 		{"FrontendURL", cfg.FrontendURL, "https://smartdrive.app"},
 		{"B2Bucket", cfg.B2Bucket, "smartdrive-event-photos"},
 		{"B2EndpointURL", cfg.B2EndpointURL, "https://s3.us-west-004.backblazeb2.com"},
+		{"B2PublicEndpointURL", cfg.B2PublicEndpointURL, "http://localhost:4566"},
 		{"B2Region", cfg.B2Region, "us-west-004"},
 		{"MaxImageSizeMB", cfg.MaxImageSizeMB, 50},
 		{"UploadURLTTL", cfg.UploadURLTTL, 5 * time.Minute},

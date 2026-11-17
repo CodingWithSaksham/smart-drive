@@ -281,6 +281,47 @@ func TestPresignUploadReturnsAPutWithASignedLength(t *testing.T) {
 	}
 }
 
+func TestPresignUsesThePublicEndpointWhenSet(t *testing.T) {
+	const publicEndpoint = "http://localhost:4566"
+
+	for _, tc := range []struct {
+		name, public, wantPrefix string
+	}{
+		{"public endpoint set", publicEndpoint, publicEndpoint + "/"},
+		{"public endpoint empty", "", testEndpoint + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := New(context.Background(), Settings{
+				Endpoint:       testEndpoint,
+				PublicEndpoint: tc.public,
+				Region:         testRegion,
+				AccessKeyID:    "test-access-key", SecretAccessKey: "test-secret-key",
+				UploadURLTTL:   15 * time.Minute,
+				MaxUploadBytes: 10 << 20,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024)
+			if err != nil {
+				t.Fatalf("PresignUpload: %v", err)
+			}
+			if !strings.HasPrefix(upload.URL, tc.wantPrefix) {
+				t.Errorf("upload URL = %q, want prefix %q", upload.URL, tc.wantPrefix)
+			}
+
+			download, err := store.PresignDownload(context.Background(), testBucket, testKey, time.Minute)
+			if err != nil {
+				t.Fatalf("PresignDownload: %v", err)
+			}
+			if !strings.HasPrefix(download, tc.wantPrefix) {
+				t.Errorf("download URL = %q, want prefix %q", download, tc.wantPrefix)
+			}
+		})
+	}
+}
+
 func TestPresignUploadRefusesALengthAboveTheLimit(t *testing.T) {
 	store := newTestStore(t, testEndpoint)
 

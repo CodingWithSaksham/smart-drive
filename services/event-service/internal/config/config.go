@@ -56,11 +56,15 @@ type Config struct {
 	// Object storage. S3-compatible, so the same settings reach Backblaze B2 in
 	// production and LocalStack locally; the names mirror the face-recognition
 	// service's so one deployment describes both.
-	B2EndpointURL     string
-	B2Region          string
-	B2Bucket          string
-	B2AccessKeyID     string
-	B2SecretAccessKey string
+	B2EndpointURL string
+	// B2PublicEndpointURL, when set, is the endpoint presigned URLs are signed
+	// for instead of B2EndpointURL — development only, where the browser cannot
+	// resolve the compose-internal host. Empty in production.
+	B2PublicEndpointURL string
+	B2Region            string
+	B2Bucket            string
+	B2AccessKeyID       string
+	B2SecretAccessKey   string
 	// MaxImageSizeMB bounds a single upload. It is handed to the storage service
 	// as a presign policy condition, so the size check happens before the bytes
 	// land rather than after.
@@ -133,14 +137,15 @@ func Load() (*Config, error) {
 		JWKSRefreshInterval: refreshInterval,
 		FrontendURL:         getEnv("FRONTEND_URL", "http://localhost:5173"),
 
-		B2EndpointURL:     getEnv("B2_ENDPOINT_URL", ""),
-		B2Region:          getEnv("B2_REGION", "us-east-1"),
-		B2Bucket:          getEnv("B2_BUCKET", ""),
-		B2AccessKeyID:     getEnv("B2_ACCESS_KEY_ID", ""),
-		B2SecretAccessKey: getEnv("B2_SECRET_ACCESS_KEY", ""),
-		MaxImageSizeMB:    maxImageSizeMB,
-		UploadURLTTL:      uploadTTL,
-		MaxUploadBatch:    maxUploadBatch,
+		B2EndpointURL:       getEnv("B2_ENDPOINT_URL", ""),
+		B2PublicEndpointURL: getEnv("B2_PUBLIC_ENDPOINT_URL", ""),
+		B2Region:            getEnv("B2_REGION", "us-east-1"),
+		B2Bucket:            getEnv("B2_BUCKET", ""),
+		B2AccessKeyID:       getEnv("B2_ACCESS_KEY_ID", ""),
+		B2SecretAccessKey:   getEnv("B2_SECRET_ACCESS_KEY", ""),
+		MaxImageSizeMB:      maxImageSizeMB,
+		UploadURLTTL:        uploadTTL,
+		MaxUploadBatch:      maxUploadBatch,
 
 		SQSJobQueueURL:       getEnv("SQS_JOB_QUEUE_URL", ""),
 		SQSResultsQueueURL:   getEnv("SQS_RESULTS_QUEUE_URL", ""),

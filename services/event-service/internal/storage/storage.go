@@ -41,7 +41,11 @@ var ErrObjectNotFound = interfaces.ErrObjectNotFound
 // environment so the package stays testable and the config layer stays the only
 // place that reads env vars.
 type Settings struct {
-	Endpoint        string // B2_ENDPOINT_URL; empty means the AWS default chain
+	Endpoint string // B2_ENDPOINT_URL; empty means the AWS default chain
+	// PublicEndpoint is B2_PUBLIC_ENDPOINT_URL: the host presigned URLs are
+	// signed for when the browser cannot reach Endpoint (development, where
+	// Endpoint is a compose-internal name). Empty means presign with Endpoint.
+	PublicEndpoint  string
 	Region          string // B2_REGION
 	AccessKeyID     string // empty means the SDK credential chain (LocalStack/tests)
 	SecretAccessKey string
@@ -110,9 +114,21 @@ func New(ctx context.Context, settings Settings) (*Store, error) {
 		}
 	})
 
+	// The host is part of the signature, so the URL has to be signed for the
+	// host the browser will send it to; rewriting it afterwards would break it.
+	var presignOptions []func(*s3.PresignOptions)
+	if settings.PublicEndpoint != "" {
+		presignOptions = append(presignOptions, func(o *s3.PresignOptions) {
+			o.ClientOptions = append(o.ClientOptions, func(c *s3.Options) {
+				c.BaseEndpoint = aws.String(settings.PublicEndpoint)
+				c.UsePathStyle = true
+			})
+		})
+	}
+
 	return &Store{
 		client:         client,
-		presign:        s3.NewPresignClient(client),
+		presign:        s3.NewPresignClient(client, presignOptions...),
 		uploadURLTTL:   settings.UploadURLTTL,
 		maxUploadBytes: settings.MaxUploadBytes,
 	}, nil

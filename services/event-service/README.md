@@ -181,6 +181,11 @@ Copy `.env.example` to `.env` for the full variable list. Five are required and 
 to start without them: `DATABASE_URL`, `JWKS_URL`, `B2_BUCKET`,
 `SQS_JOB_QUEUE_URL` and `SQS_RESULTS_QUEUE_URL`.
 
+`B2_PUBLIC_ENDPOINT_URL` is optional and for development: presigned upload and download URLs are
+signed for it instead of `B2_ENDPOINT_URL`, because the browser sends them and cannot resolve
+LocalStack's compose-internal name (compose sets it to `http://localhost:4566`). Leave it empty in
+production.
+
 ### Schema
 
 The schema history is the goose SQL files in `migrations/`, embedded in the binary and applied on
