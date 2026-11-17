@@ -2,7 +2,7 @@
 #
 # SmartDrive — Caddy reverse proxy (replaces nginx/nginx.conf)
 #
-# Topology: Client -> Caddy (:80/:443/:50052) -> upstream services (Docker DNS)
+# Topology: Client -> Caddy (:80/:443) -> upstream services (Docker DNS)
 #
 # Routes (prefix stripped, as nginx did via `rewrite ^/api/X/(.*) /$1`):
 #   /api/auth/       -> auth-service:8081
@@ -11,28 +11,26 @@
 #   /api/events/     -> event-service:8084   (prefix stripped; the service serves
 #                                             its API under /v1, so an event answers
 #                                             at /api/events/v1/{eventID})
-#   /api/model/      -> model-gateway:8000
 #   /api/faces/      -> api:8000             (services/face-recognition; Caddy
 #                                             runs in the same compose project,
 #                                             so `api` is that service's name)
-#   /ws/             -> event-service:8084   (websockets upgrade automatically)
-#   :50052 (gRPC)    -> query-service:50052  (h2c passthrough)
+#   everything else  -> frontend:3000        (same origin as the API, which the
+#                                             OAuth cookies need)
 #
-# Dev TLS: `tls internal` generates a self-signed cert on first start —
-# no cert files needed. Point api.smartdrive.app at 127.0.0.1 in /etc/hosts.
+# The site address comes from SITE_ADDRESS. With no domain yet, dev is
+# https://localhost (Caddy's local CA) and a deploy is `<server-ip>.sslip.io`,
+# for which Caddy gets a Let's Encrypt certificate on its own — no `tls` line.
 
-{
-	# Future: remove `tls internal` and set `email` here for Let's Encrypt.
-}
-
-api.smartdrive.app {
-	tls internal
-
+{$SITE_ADDRESS:localhost} {
 	encode gzip
+
+	# HSTS only on a public name: a browser that cached it for localhost would
+	# refuse plain http on every local port afterwards.
+	@public not host localhost
+	header @public Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
 
 	# Security headers (nginx equivalents)
 	header {
-		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
 		X-Content-Type-Options    "nosniff"
 		X-Frame-Options           "DENY"
 		Referrer-Policy           "strict-origin-when-cross-origin"
@@ -76,29 +74,8 @@ api.smartdrive.app {
 	}
 
 	# Event service
-	handle /api/events/*/images {
-		request_body {
-			max_size 500MB
-		}
-		uri strip_prefix /api/events
-		reverse_proxy event-service:8084
-	}
-
 	handle_path /api/events/* {
 		reverse_proxy event-service:8084
-	}
-
-	# CV service
-	handle /api/model/faces/register {
-		request_body {
-			max_size 20MB
-		}
-		uri strip_prefix /api/model
-		reverse_proxy model-gateway:8000
-	}
-
-	handle_path /api/model/* {
-		reverse_proxy model-gateway:8000
 	}
 
 	# Face-recognition service (services/face-recognition). Registration lives
@@ -134,20 +111,25 @@ api.smartdrive.app {
 		respond `{"error":"not found"}` 404
 	}
 
+	# The caller's own face record: lives under the service's /faces prefix like
+	# register, so only /api is stripped.
+	handle /api/faces/me {
+		uri strip_prefix /api
+		reverse_proxy api:8000
+	}
+
 	handle_path /api/faces/* {
 		reverse_proxy api:8000
 	}
 
-	# Catch-all: 404 for unmapped paths
-	handle {
+	# Unmapped API paths answer JSON; everything else is the frontend, which
+	# renders its own 404 page.
+	handle /api/* {
 		header Content-Type application/json
 		respond `{"error":"not found"}` 404
 	}
-}
 
-# gRPC passthrough, model QueryService, exposed for external clients
-# (e.g. mobile). Upstream is a plaintext gRPC server, hence h2c.
-api.smartdrive.app:50052 {
-	tls internal
-	reverse_proxy h2c://query-service:50052
+	handle {
+		reverse_proxy frontend:3000
+	}
 }

@@ -69,6 +69,10 @@ POST /v1/:eventID/cover/complete   RequireAdmin
 
 ## 2. Serve the frontend through Caddy, on the same origin
 
+**Done.** `caddy/Caddyfile` proxies the catch-all to `frontend:3000` and takes its site address
+from `SITE_ADDRESS` (`localhost` in dev, `<server-ip>.sslip.io` with no domain);
+`caddy/routes_test.sh` checks the routes. The text below is the original request.
+
 **Why.** The OAuth exchange (`/api/auth/v1/oauth/exchange`), the refresh call and every `/api/*`
 call in `frontend/src/api.ts` use relative URLs and rely on cookies, so the app and the API must
 share one origin.
