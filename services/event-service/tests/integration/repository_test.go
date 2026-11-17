@@ -996,3 +996,115 @@ func TestPhotoFaceRepositoryReplacesRatherThanAppends(t *testing.T) {
 		}
 	})
 }
+
+// ---- photo content hash ----
+
+// hashed inserts one photo carrying a content hash into the fixture's event.
+func (f *fixture) hashed(t *testing.T, eventID uuid.UUID, hash string, status models.PhotoStatus) (models.Photo, error) {
+	t.Helper()
+
+	id := uuid.New()
+	batch := uuid.New()
+	photo := models.Photo{
+		ID:            id,
+		EventID:       eventID,
+		Bucket:        "photo-bucket",
+		ObjectKey:     "events/" + eventID.String() + "/" + id.String() + ".jpg",
+		Status:        status,
+		ContentSHA256: hash,
+		BatchID:       &batch,
+	}
+	return photo, f.photos.CreateBatch(context.Background(), []models.Photo{photo})
+}
+
+// otherEvent is a second event, removed with everything it owns.
+func (f *fixture) otherEvent(t *testing.T) uuid.UUID {
+	t.Helper()
+
+	event := models.Event{ID: uuid.New(), OwnerID: f.owner, Name: "repo-test-" + uuid.New().String()}
+	if err := f.db.Create(&event).Error; err != nil {
+		t.Fatalf("create the second event: %v", err)
+	}
+	t.Cleanup(func() { f.db.Exec("DELETE FROM events WHERE id = ?", event.ID) })
+	return event.ID
+}
+
+func TestPhotoHashIsUniquePerEvent(t *testing.T) {
+	f := newFixture(t)
+
+	if _, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	_, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending)
+	if !errors.Is(err, gorm.ErrDuplicatedKey) {
+		t.Fatalf("second insert error = %v, want gorm.ErrDuplicatedKey", err)
+	}
+}
+
+func TestPhotoHashMayRepeatAcrossEvents(t *testing.T) {
+	f := newFixture(t)
+
+	if _, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("insert in the first event: %v", err)
+	}
+	if _, err := f.hashed(t, f.otherEvent(t), "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("insert in the second event: %v", err)
+	}
+}
+
+func TestLegacyPhotosWithoutAHashDoNotCollide(t *testing.T) {
+	f := newFixture(t)
+
+	for range 2 {
+		if _, err := f.hashed(t, f.event.ID, "", models.PhotoStatusPending); err != nil {
+			t.Fatalf("insert without a hash: %v", err)
+		}
+	}
+}
+
+func TestAFailedPhotoReleasesItsHash(t *testing.T) {
+	f := newFixture(t)
+
+	first, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending)
+	if err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	if err := f.photos.MarkFailed(context.Background(), first.ID, "boom"); err != nil {
+		t.Fatalf("MarkFailed: %v", err)
+	}
+	if _, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("re-insert after failure: %v", err)
+	}
+}
+
+func TestFindByHashesSkipsFailedAndOtherEvents(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	kept, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending)
+	if err != nil {
+		t.Fatalf("seed h1: %v", err)
+	}
+	if _, err := f.hashed(t, f.event.ID, "h2", models.PhotoStatusFailed); err != nil {
+		t.Fatalf("seed h2: %v", err)
+	}
+	if _, err := f.hashed(t, f.otherEvent(t), "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("seed h1 elsewhere: %v", err)
+	}
+
+	got, err := f.photos.FindByHashes(ctx, f.event.ID, []string{"h1", "h2"})
+	if err != nil {
+		t.Fatalf("FindByHashes: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != kept.ID {
+		t.Fatalf("FindByHashes = %+v, want only the pending h1 row %s", got, kept.ID)
+	}
+	if got[0].ContentSHA256 != "h1" || got[0].BatchID == nil || *got[0].BatchID != *kept.BatchID {
+		t.Errorf("hash and batch id not read back: %+v", got[0])
+	}
+
+	none, err := f.photos.FindByHashes(ctx, f.event.ID, nil)
+	if err != nil || none != nil {
+		t.Errorf("FindByHashes(nil) = %v, %v, want nil, nil", none, err)
+	}
+}

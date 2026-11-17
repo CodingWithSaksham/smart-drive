@@ -228,3 +228,30 @@ func TestConcurrentMigrateCallsDoNotRace(t *testing.T) {
 		}
 	}
 }
+
+// TestThePhotoHashIndexIsPartialAndPerEvent covers what the drift guard cannot:
+// it compares indexes by name, so a wrong column list or a lost WHERE would
+// pass it. The dedupe contract is exactly this definition.
+func TestThePhotoHashIndexIsPartialAndPerEvent(t *testing.T) {
+	db := emptySchema(t)
+	ctx := migrateCtx(t)
+
+	if err := database.Migrate(ctx, db); err != nil {
+		t.Fatalf("Migrate() error = %v, want nil", err)
+	}
+
+	var def string
+	err := db.QueryRowContext(ctx,
+		"SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_photos_event_sha256'").Scan(&def)
+	if err != nil {
+		t.Fatalf("read the index definition: %v", err)
+	}
+
+	// Postgres normalises the predicate (casts, parentheses), so match the parts.
+	normal := strings.Join(strings.Fields(def), " ")
+	for _, part := range []string{"CREATE UNIQUE INDEX", "(event_id, content_sha256)", "content_sha256)::text <> ''::text", "(status)::text <> 'failed'::text"} {
+		if !strings.Contains(normal, part) {
+			t.Errorf("index definition %q is missing %q", normal, part)
+		}
+	}
+}

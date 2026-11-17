@@ -90,6 +90,10 @@ type PhotoRepository interface {
 	CreateBatch(ctx context.Context, photos []models.Photo) error
 	FindByID(ctx context.Context, id uuid.UUID) (*models.Photo, error)
 	FindByJobKey(ctx context.Context, jobKey string) (*models.Photo, error)
+	// FindByHashes returns the event's non-failed photos whose content hash is
+	// in hashes — the ones a failed photo's hash release does not count. Empty
+	// input answers nil without a query.
+	FindByHashes(ctx context.Context, eventID uuid.UUID, hashes []string) ([]models.Photo, error)
 
 	// ListByEvent narrows to one user's photos when userID is set.
 	ListByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID, limit, offset int) ([]models.Photo, error)

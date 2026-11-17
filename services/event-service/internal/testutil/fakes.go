@@ -346,7 +346,9 @@ func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interface
 type FakePhotos struct {
 	BatchErr error
 	FindErr  error
-	Photo    *models.Photo
+	// HashesErr fails FindByHashes.
+	HashesErr error
+	Photo     *models.Photo
 	// Photos is the table this fake answers a lookup from, keyed the way the
 	// real one is: by id, with the job key a column on the row. Photo is the row
 	// a test that holds exactly one writes, and it is resolved under its own id
@@ -487,6 +489,40 @@ func (f *FakePhotos) FindByJobKey(_ context.Context, jobKey string) (*models.Pho
 		return nil, interfaces.ErrPhotoNotFound
 	}
 	return &photo, nil
+}
+
+func (f *FakePhotos) photoID() uuid.UUID {
+	if f.Photo == nil {
+		return uuid.Nil
+	}
+	return f.Photo.ID
+}
+
+// FindByHashes applies the filter the real query does, over every row the fake
+// holds: the event, the hash set, and not failed.
+func (f *FakePhotos) FindByHashes(_ context.Context, eventID uuid.UUID, hashes []string) ([]models.Photo, error) {
+	// Empty input is answered before the injected error, as the repository
+	// answers it before touching the database.
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	if f.HashesErr != nil {
+		return nil, f.HashesErr
+	}
+	rows := make([]models.Photo, 0, len(f.Photos)+1)
+	for _, photo := range f.Photos {
+		rows = append(rows, photo)
+	}
+	if _, dup := f.Photos[f.photoID()]; f.Photo != nil && !dup {
+		rows = append(rows, *f.Photo)
+	}
+	var found []models.Photo
+	for _, photo := range rows {
+		if photo.EventID == eventID && photo.Status != models.PhotoStatusFailed && slices.Contains(hashes, photo.ContentSHA256) {
+			found = append(found, photo)
+		}
+	}
+	return found, nil
 }
 
 // ListByEvent returns the rows a test configured, without applying the event

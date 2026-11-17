@@ -53,6 +53,20 @@ func (r *PhotoRepository) FindByJobKey(ctx context.Context, jobKey string) (*mod
 	return &photo, nil
 }
 
+// FindByHashes returns the event's photos that already hold one of the hashes.
+// Failed photos are left out to match the unique index, which lets a failed
+// photo's hash be uploaded again.
+func (r *PhotoRepository) FindByHashes(ctx context.Context, eventID uuid.UUID, hashes []string) ([]models.Photo, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	var photos []models.Photo
+	err := r.db.WithContext(ctx).
+		Where("event_id = ? AND content_sha256 IN ? AND status <> ?", eventID, hashes, models.PhotoStatusFailed).
+		Find(&photos).Error
+	return photos, err
+}
+
 // ListByEvent returns an event's photos.
 //
 // When userID is set the result narrows to the photos that user appears in,
