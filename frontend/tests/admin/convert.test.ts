@@ -202,3 +202,39 @@ test("the deadline timer is cleared on a reply, an error reply, a crash and clos
   await stuck.catch(() => {});
   expect(deadlines.map((d) => d.cleared)).toEqual([true, true, true, true]);
 });
+
+test("formatFor ignores a name that only matches an inherited property", () => {
+  expect(formatFor("a.constructor")).toBeUndefined();
+  expect(formatFor("a.tostring")).toBeUndefined();
+});
+
+test("a dispatch that throws rejects the file and clears its deadline", async () => {
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const realPost = FakeWorker.prototype.postMessage;
+  const armed: unknown[] = [];
+  const cleared: unknown[] = [];
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    const id = realSet(fn, ms);
+    if (ms === CONVERT_TIMEOUT_MS) armed.push(id);
+    return id;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: Parameters<typeof realClear>[0]) => {
+    cleared.push(id);
+    realClear(id);
+  }) as typeof clearTimeout;
+  FakeWorker.prototype.postMessage = () => {
+    throw new Error("could not clone");
+  };
+  try {
+    const converter = createConverter();
+    await expect(converter.convert(new File(["x"], "a.heic"))).rejects.toThrow("could not clone");
+    expect(armed).toHaveLength(1);
+    expect(cleared).toContain(armed[0]);
+    converter.close();
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+    FakeWorker.prototype.postMessage = realPost;
+  }
+});

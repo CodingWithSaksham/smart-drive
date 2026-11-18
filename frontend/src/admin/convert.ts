@@ -10,8 +10,10 @@ const FORMATS: Record<string, string> = {
 };
 
 // The format is passed rather than sniffed because RAW files look like TIFF to auto-detection.
-export const formatFor = (name: string): string | undefined =>
-  name.includes(".") ? FORMATS[name.slice(name.lastIndexOf(".") + 1).toLowerCase()] : undefined;
+export const formatFor = (name: string): string | undefined => {
+  const extension = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+  return Object.hasOwn(FORMATS, extension) ? FORMATS[extension] : undefined;
+};
 
 // Bun's bundler leaves `new Worker(new URL(...))` alone, so src/index.ts builds the worker and serves it here.
 const WORKER_URL = "/admin/convert.worker.js";
@@ -57,7 +59,12 @@ export function createConverter(): Converter {
         drop(); // a crashed worker is not reused; the next file gets a fresh one
         reject(new Error("The image converter stopped unexpectedly."));
       };
-      w.postMessage({ bytes, format }, [bytes]);
+      try {
+        w.postMessage({ bytes, format }, [bytes]);
+      } catch (e) {
+        clearTimeout(timer); // left armed, it would later kill the worker of whichever file is running then
+        reject(e as Error);
+      }
     });
 
   return {
