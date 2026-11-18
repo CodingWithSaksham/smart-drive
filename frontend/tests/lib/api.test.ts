@@ -58,28 +58,35 @@ test("a 401 for the current session still clears it, even after a refresh and a 
   expect(getSession()).toBeNull();
 });
 
-test("a stale 401 keeps the refreshed session and retries with the refreshed token", async () => {
+// A token carrying the login it belongs to; `n` tells one refresh of that login from the next.
+const jwt = (sub: string, n = 0) => `h.${btoa(JSON.stringify({ sub, n })).replace(/=+$/, "")}.s`;
+
+test("a stale 401 retries on the current token after any number of refreshes of the same login", async () => {
+  setSession({ access_token: jwt("u1", 1), refresh_token: "r1" });
   let release!: (r: Response) => void;
+  let refreshes = 0;
   const seen: { url: string; auth: string | null }[] = [];
   globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     seen.push({ url, auth: new Headers(init?.headers).get("Authorization") });
-    if (url === "/api/auth/v1/refresh") return Response.json({ access_token: "new", refresh_token: "r2" });
+    if (url === "/api/auth/v1/refresh") return Response.json({ access_token: jwt("u1", 1 + ++refreshes), refresh_token: `r${refreshes + 1}` });
     const tries = seen.filter((c) => c.url === url).length;
     if (url === "/api/older" && tries === 1) return new Promise<Response>((r) => (release = r));
-    if (url === "/api/newer" && tries === 1) return new Response(null, { status: 401 });
+    if (url !== "/api/older" && tries === 1) return new Response(null, { status: 401 });
     return Response.json({ ok: true });
   }) as unknown as typeof fetch;
-  const older = api<{ ok: boolean }>("/api/older"); // sent with "old"
-  await api("/api/newer"); // refreshes to "new" while the older request is in flight
+  const older = api<{ ok: boolean }>("/api/older");
+  await api("/api/second");
+  await api("/api/third");
   release(new Response(null, { status: 401 }));
   expect(await older).toEqual({ ok: true });
-  expect(getSession()).toEqual({ access_token: "new", refresh_token: "r2" });
-  expect(seen.filter((c) => c.url === "/api/auth/v1/refresh")).toHaveLength(1); // a second refresh would rotate "new" away
-  expect(seen.at(-1)).toEqual({ url: "/api/older", auth: "Bearer new" });
+  expect(refreshes).toBe(2); // a third refresh would rotate the current token away
+  expect(seen.at(-1)).toEqual({ url: "/api/older", auth: `Bearer ${jwt("u1", 3)}` });
+  expect(getSession()?.access_token).toBe(jwt("u1", 3));
 });
 
 test("a stale 401 is never replayed under a different login", async () => {
+  setSession({ access_token: jwt("u1"), refresh_token: "r1" });
   let release!: (r: Response) => void;
   const calls: string[] = [];
   globalThis.fetch = mock(async (input: RequestInfo | URL) => {
@@ -87,11 +94,43 @@ test("a stale 401 is never replayed under a different login", async () => {
     return new Promise<Response>((r) => (release = r));
   }) as unknown as typeof fetch;
   const older = api("/api/x", { method: "DELETE" }).catch((e) => e); // sent by the first account
-  setSession({ access_token: "other-account", refresh_token: "r9" });
+  setSession({ access_token: jwt("u2"), refresh_token: "r9" });
   release(new Response(null, { status: 401 }));
   expect(((await older) as ApiError).status).toBe(401);
   expect(calls).toEqual(["/api/x"]);
-  expect(getSession()?.access_token).toBe("other-account");
+  expect(getSession()?.access_token).toBe(jwt("u2"));
+});
+
+test("signing out during a refresh doesn't bring the session back", async () => {
+  setSession({ access_token: jwt("u1"), refresh_token: "r1" });
+  let finish!: (r: Response) => void;
+  const calls: string[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url);
+    return url === "/api/auth/v1/refresh" ? new Promise<Response>((r) => (finish = r)) : new Response(null, { status: 401 });
+  }) as unknown as typeof fetch;
+  const request = api("/api/x").catch((e) => e);
+  while (!finish) await Promise.resolve();
+  setSession(null);
+  finish(Response.json({ access_token: jwt("u1", 2), refresh_token: "r2" }));
+  expect(((await request) as ApiError).status).toBe(401);
+  expect(getSession()).toBeNull();
+  expect(calls.filter((c) => c === "/api/x")).toHaveLength(1);
+});
+
+test("a refresh that finishes after another account signed in leaves that account alone", async () => {
+  setSession({ access_token: jwt("u1"), refresh_token: "r1" });
+  let finish!: (r: Response) => void;
+  globalThis.fetch = mock(async (input: RequestInfo | URL) =>
+    String(input) === "/api/auth/v1/refresh" ? new Promise<Response>((r) => (finish = r)) : new Response(null, { status: 401 }),
+  ) as unknown as typeof fetch;
+  const request = api("/api/x").catch((e) => e);
+  while (!finish) await Promise.resolve();
+  setSession({ access_token: jwt("u2"), refresh_token: "r9" });
+  finish(Response.json({ access_token: jwt("u1", 2), refresh_token: "r2" }));
+  await request;
+  expect(getSession()).toEqual({ access_token: jwt("u2"), refresh_token: "r9" });
 });
 
 test("a 204 resolves to undefined", async () => {

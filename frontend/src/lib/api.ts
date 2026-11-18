@@ -3,8 +3,6 @@
 export type Session = { access_token: string; refresh_token: string; user?: { email?: string; name?: string; display_name?: string } };
 
 const KEY = "sat.session";
-// The access token the latest refresh replaced: only a request sent with it may be replayed on the new one.
-let replaced: string | undefined;
 
 export function getSession(): Session | null {
   try {
@@ -14,7 +12,6 @@ export function getSession(): Session | null {
   }
 }
 export function setSession(s: Session | null) {
-  replaced = undefined;
   try {
     if (s) localStorage.setItem(KEY, JSON.stringify(s));
     else localStorage.removeItem(KEY);
@@ -29,6 +26,16 @@ export class ApiError extends Error {
   }
 }
 
+// The login a token belongs to. Read only to decide whether a request may be replayed: the server verifies tokens.
+function subject(token?: string): string | undefined {
+  try {
+    return JSON.parse(atob(token!.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))).sub;
+  } catch {
+    return undefined;
+  }
+}
+const sameLogin = (a?: string, b?: string) => !!subject(a) && subject(a) === subject(b);
+
 let refreshing: Promise<boolean> | null = null;
 function refresh(): Promise<boolean> {
   refreshing ??= (async () => {
@@ -40,8 +47,11 @@ function refresh(): Promise<boolean> {
       body: JSON.stringify({ refresh_token: s.refresh_token }),
     });
     if (!r.ok) return false;
-    setSession({ ...s, ...(await r.json()) });
-    replaced = s.access_token;
+    const fresh = await r.json();
+    const current = getSession()?.access_token;
+    // Signed out or replaced while this ran: its answer must not overwrite what is there now.
+    if (current !== s.access_token) return sameLogin(s.access_token, current);
+    setSession({ ...s, ...fresh });
     return true;
   })().finally(() => (refreshing = null));
   return refreshing;
@@ -57,9 +67,9 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   const res = await fetch(path, { ...init, headers });
-  // Superseded by a refresh: retry on it rather than refresh (and rotate) it away. Any other newer session
-  // is a different login, and this request must not run under it.
-  if (res.status === 401 && retry && (superseded() ? !!token && token === replaced : await refresh())) return api<T>(path, init, false);
+  // Superseded within the same login: retry on the current token rather than refresh (and rotate) it away.
+  // A different login's session must never run this request.
+  if (res.status === 401 && retry && (superseded() ? sameLogin(token, getSession()?.access_token) : await refresh())) return api<T>(path, init, false);
   if (res.status === 401 && !superseded()) setSession(null);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
