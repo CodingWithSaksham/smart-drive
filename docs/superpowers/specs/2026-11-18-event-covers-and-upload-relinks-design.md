@@ -69,6 +69,7 @@ CREATE TABLE cover_objects (
     bucket text NOT NULL,
     object_key text NOT NULL,
     delete_after timestamptz NOT NULL,
+    retry_after timestamptz, -- added by 00006: when a failed delete may be tried again
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_cover_objects_delete_after ON cover_objects (delete_after);
@@ -91,15 +92,17 @@ them. A presign that fails leaves a row with no object, and the sweep removes it
    upload removes the row as it promotes it. If the upload is now live, return the event. Otherwise answer
    `not_uploaded`, which also answers another event's upload.
 3. `Stat`. Missing object: `not_uploaded`, with the row untouched so the same link can be retried.
-4. Too large or not an accepted image: set this row's `delete_after` to `now()` and return the rejection.
-   The current cover is untouched and nothing is deleted inline.
+4. Too large or not an accepted image: give the row a new id and return the rejection. The upload can
+   then never be confirmed, and the row keeps its `delete_after` because the link can still write the
+   object until then. The current cover is untouched and nothing is deleted inline.
 5. Valid: `PromoteCover`, described below.
 6. Sign and return the event.
 
 **`PromoteCover`** is one transaction. It locks the event row, so the last completion to commit wins. A
 completion of the upload that is already live is a no-op. It then locks the upload's row and, with the
 lock held, checks that it is unexpired. It sets the two cover columns, deletes the upload's row and, if the event had a
-previous cover, inserts a row for the old object that is due now. An expired row answers `not_uploaded`.
+previous cover, inserts a row for the old object that falls due after the link lifetime
+(`UploadURLTTL` plus ten minutes). An expired row answers `not_uploaded`.
 A missing event answers `event_not_found` and leaves the row for the sweep.
 
 **Clocks.** Every expiry is decided by the database. `PromoteCover` reads `clock_timestamp()`, not
@@ -110,16 +113,18 @@ waiting on a lock whose holder wrote nothing.
 **Sweep.** Each reconciler tick reads up to 100 due rows. For each row it takes the row's lock, which
 waits out any promotion still holding it, and re-checks that the row is due. A row found due can never
 be promoted afterwards. It then deletes the object and then the row. A missing object counts as deleted.
-A storage failure keeps the row for the next tick and does not stop the batch. Running twice or on two
+A storage failure keeps the row, sets `retry_after` to 30 minutes from now and does not stop the batch.
+Retried rows queue by `retry_after`, so objects that keep failing cannot fill every batch, and
+`delete_after` never moves, so a failure cannot make an upload confirmable again. Running twice or on two
 instances is harmless, because keys are never reused.
 
 As a safety guard, the sweep never deletes an object that is some event's live `cover_key`. It removes
 only the stale row, since replacing the cover or deleting the event is what removes that object.
 
 **Delete event.** The live cover goes with the event's other objects. `Delete` returns it from the
-`DELETE` statement itself, so a completion that commits just before the delete is not missed. Pending
-rows stay, and the sweep removes their objects after their links expire, which also covers a PUT that
-lands after the event was deleted.
+`DELETE` statement itself, so a completion that commits just before the delete is not missed. The same
+statement adds a row for that cover, due after the link lifetime. Pending rows stay, and the sweep removes
+their objects after their links expire, which also covers a PUT that lands after the event was deleted.
 
 ### Edge cases
 
@@ -132,14 +137,10 @@ lands after the event was deleted.
 
 ### Known limits
 
-- **A still-valid link can write its object again after the sweep removed it.** This applies to a
-  rejected upload, a replaced cover, or the live cover of a deleted event, for what is left of the link's
-  `UploadURLTTL`. It takes an admin re-sending the same declared bytes, and it leaves one object with no
-  row, which nothing removes. It can never touch a live cover.
 - **The bucket's CORS rule must allow the `x-amz-checksum-sha256` request header**, even with
   `UPLOAD_CHECKSUM_SIGNING` off, or every browser cover upload fails at the preflight.
-- **100 rows that can never be deleted would stall the sweep**, because the oldest due rows are read
-  first and a failed row stays due.
+- **A replaced cover stays in storage for up to the link lifetime**, 25 minutes by default, so a link that
+  is still valid cannot write it back after the sweep.
 
 ### Tests (stdlib `testing`, fakes in `internal/testutil`, no testify)
 

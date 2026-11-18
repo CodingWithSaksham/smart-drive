@@ -464,6 +464,13 @@ func (s *EventService) signCover(ctx context.Context, event *models.Event) error
 // that started just before the link expired has finished before the sweep looks.
 const coverUploadGrace = 10 * time.Minute
 
+// coverLinkLifetime is how long after being signed a cover's upload link can still
+// put an object in storage. A row kept this long outlives every link signed before
+// the row was written.
+func (s *EventService) coverLinkLifetime() time.Duration {
+	return s.settings.UploadURLTTL + coverUploadGrace
+}
+
 // CoverUpload is where a client sends a cover, and the id that confirms it.
 type CoverUpload struct {
 	UploadID uuid.UUID                   `json:"upload_id"`
@@ -490,7 +497,7 @@ func (s *EventService) RequestCover(ctx context.Context, eventID uuid.UUID, size
 	uploadID := uuid.New()
 	key := objectkey.Cover(eventID, uploadID)
 	row := models.CoverObject{ID: uploadID, EventID: eventID, Bucket: s.settings.Bucket, ObjectKey: key}
-	if err := s.events.CreateCoverUpload(ctx, row, s.settings.UploadURLTTL+coverUploadGrace); err != nil {
+	if err := s.events.CreateCoverUpload(ctx, row, s.coverLinkLifetime()); err != nil {
 		return nil, err
 	}
 
@@ -567,7 +574,7 @@ func (s *EventService) CompleteCover(ctx context.Context, eventID, uploadID uuid
 		return nil, s.refuseCover(ctx, upload, reasonUnsupportedFormat)
 	}
 
-	if err := s.events.PromoteCover(ctx, eventID, uploadID); err != nil {
+	if err := s.events.PromoteCover(ctx, eventID, uploadID, s.coverLinkLifetime()); err != nil {
 		if errors.Is(err, interfaces.ErrCoverUploadNotFound) {
 			return nil, &UploadRejection{Reason: reasonNotUploaded}
 		}
@@ -587,7 +594,7 @@ func (s *EventService) CompleteCover(ctx context.Context, eventID, uploadID uuid
 // refuseCover makes a refused upload's row due. A row that cannot be marked falls
 // due by itself once its link has expired, so the verdict still stands.
 func (s *EventService) refuseCover(ctx context.Context, upload *models.CoverObject, reason string) error {
-	if err := s.events.ExpireCoverUpload(ctx, upload.EventID, upload.ID); err != nil {
+	if err := s.events.RefuseCoverUpload(ctx, upload.EventID, upload.ID); err != nil {
 		log.Printf("complete cover: mark rejected upload %s due: %v", upload.ID, err)
 	}
 	return &UploadRejection{Reason: reason}
@@ -1285,7 +1292,7 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID uuid.UUID) error
 		return err
 	}
 
-	cover, err := s.events.Delete(ctx, eventID)
+	cover, err := s.events.Delete(ctx, eventID, s.coverLinkLifetime())
 	if err != nil {
 		return err
 	}

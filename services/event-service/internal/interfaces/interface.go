@@ -85,7 +85,9 @@ type EventRepository interface {
 
 	// Delete removes the event and returns the cover it held at that moment, which
 	// an earlier read could not promise: a completion can commit between the two.
-	Delete(ctx context.Context, id uuid.UUID) (ObjectRef, error)
+	// That cover also gets a cleanup row due after retention, because its upload
+	// link can write the object again until then.
+	Delete(ctx context.Context, id uuid.UUID, retention time.Duration) (ObjectRef, error)
 
 	// CreateCoverUpload records a pending upload that falls due ttl from now by the
 	// database clock.
@@ -93,16 +95,21 @@ type EventRepository interface {
 	// FindCoverUpload returns this event's unexpired upload, or
 	// ErrCoverUploadNotFound.
 	FindCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) (*models.CoverObject, error)
-	// ExpireCoverUpload makes this event's upload due now.
-	ExpireCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) error
+	// RefuseCoverUpload stops this event's upload from ever being confirmed. Its row
+	// keeps its deadline, because the upload's link can still write the object.
+	RefuseCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) error
 	// PromoteCover makes the upload the event's cover and schedules the previous
-	// cover for deletion, in one transaction. Promoting the live cover again is a
-	// no-op. It answers ErrEventNotFound, or ErrCoverUploadNotFound for an upload
-	// that is gone or expired.
-	PromoteCover(ctx context.Context, eventID, uploadID uuid.UUID) error
-	// ListDueCoverObjects returns up to limit rows whose delete_after has passed,
-	// oldest first.
+	// cover for deletion after retention, in one transaction. Promoting the live
+	// cover again is a no-op. It answers ErrEventNotFound, or ErrCoverUploadNotFound
+	// for an upload that is gone or expired.
+	PromoteCover(ctx context.Context, eventID, uploadID uuid.UUID, retention time.Duration) error
+	// ListDueCoverObjects returns up to limit rows the sweep may act on: those past
+	// delete_after and not held back by a failed delete. A retried row queues by its
+	// retry time, so failures cannot keep newer rows from being reached.
 	ListDueCoverObjects(ctx context.Context, limit int) ([]models.CoverObject, error)
+	// DeferCoverObject holds a row back from the sweep for delay. delete_after is
+	// left alone.
+	DeferCoverObject(ctx context.Context, id uuid.UUID, delay time.Duration) error
 	// CheckDueCoverObject waits for any promotion holding the row, then reports
 	// whether the row is still due and whether its key is some event's live cover.
 	// A row found due stays due, so it can no longer be promoted.

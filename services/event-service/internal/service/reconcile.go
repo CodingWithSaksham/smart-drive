@@ -36,6 +36,10 @@ const (
 	// work — a full batch against a healthy database — because it is a backstop
 	// against a hang, not a budget for the pass.
 	reconcilePassTimeout = 2 * time.Minute
+
+	// coverSweepRetryDelay is how long a cover object whose delete failed waits
+	// before the sweep tries it again.
+	coverSweepRetryDelay = 30 * time.Minute
 )
 
 // StartReconciler sweeps until ctx is cancelled, and returns a join handle: a
@@ -191,7 +195,7 @@ func (s *EventService) ReconcileOnce(ctx context.Context) (int, error) {
 }
 
 // SweepCoverObjects removes one bounded batch of cover objects that are due, and
-// reports how many it removed. One object's failure keeps its row for the next tick
+// reports how many it removed. One object's failure holds its row back for a while
 // and does not stop the rest. Keys are never reused, so two instances sweeping the
 // same row delete the same dead object twice, which is harmless.
 func (s *EventService) SweepCoverObjects(ctx context.Context) (int, error) {
@@ -221,7 +225,7 @@ func (s *EventService) SweepCoverObjects(ctx context.Context) (int, error) {
 }
 
 // sweepCoverObject removes one object and then its row, so a failed delete leaves
-// the row to try again.
+// the row to try again once its delay has passed.
 func (s *EventService) sweepCoverObject(ctx context.Context, row models.CoverObject) (bool, error) {
 	due, live, err := s.events.CheckDueCoverObject(ctx, row.ID)
 	if err != nil || !due {
@@ -238,6 +242,9 @@ func (s *EventService) sweepCoverObject(ctx context.Context, row models.CoverObj
 	err = s.blobs.Delete(deleteCtx, row.Bucket, row.ObjectKey)
 	cancelDelete()
 	if err != nil && !errors.Is(err, interfaces.ErrObjectNotFound) {
+		if deferErr := s.events.DeferCoverObject(ctx, row.ID, coverSweepRetryDelay); deferErr != nil {
+			log.Printf("reconcile: cover object %s could not be held back: %v", row.ID, deferErr)
+		}
 		return false, fmt.Errorf("delete object %q: %w", row.ObjectKey, err)
 	}
 

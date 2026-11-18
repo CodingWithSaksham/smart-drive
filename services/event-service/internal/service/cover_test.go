@@ -378,9 +378,32 @@ func TestCompleteCoverSchedulesTheCoverItReplaced(t *testing.T) {
 	}
 	for _, row := range f.events.CoverObjects {
 		// From the bucket the old cover was stored in, which is not the configured one.
-		if row.Bucket != "older-bucket" || row.ObjectKey != f.liveKey || row.DeleteAfter.After(time.Now()) {
+		if row.Bucket != "older-bucket" || row.ObjectKey != f.liveKey {
 			t.Errorf("old cover's row = %+v", row)
 		}
+	}
+}
+
+// The replaced cover's link was signed before this completion, so once the link's
+// lifetime has passed nothing can write the object back after the sweep removes it.
+func TestAReplacedCoverIsKeptUntilItsUploadLinkHasExpired(t *testing.T) {
+	f := newCoverFixture(t).withCover()
+	uploadID, _ := f.pending()
+
+	if _, err := f.svc.CompleteCover(context.Background(), f.eventID, uploadID); err != nil {
+		t.Fatalf("CompleteCover: %v", err)
+	}
+
+	for _, row := range f.events.CoverObjects {
+		if row.DeleteAfter.Before(time.Now().Add(f.settings.UploadURLTTL)) {
+			t.Errorf("the old cover falls due at %v, before a link signed just now expires", row.DeleteAfter)
+		}
+	}
+	if _, err := f.svc.SweepCoverObjects(context.Background()); err != nil {
+		t.Fatalf("SweepCoverObjects: %v", err)
+	}
+	if len(f.blobs.Deleted) != 0 || len(f.events.CoverObjects) != 1 {
+		t.Errorf("deleted %v and left rows %+v, want the old cover kept", f.blobs.Deleted, f.events.CoverObjects)
 	}
 }
 
@@ -591,7 +614,7 @@ func TestCompleteCoverOfAMissingObjectLeavesTheLinkRetryable(t *testing.T) {
 	}
 }
 
-func TestARejectedUploadKeepsTheCoverAndMarksOnlyItsOwnRowDue(t *testing.T) {
+func TestARejectedUploadKeepsTheCoverAndItsCleanupDeadline(t *testing.T) {
 	tests := []struct {
 		name   string
 		spoil  func(*testutil.FakeBlobs)
@@ -612,7 +635,8 @@ func TestARejectedUploadKeepsTheCoverAndMarksOnlyItsOwnRowDue(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			f := newCoverFixture(t).withCover()
-			uploadID, _ := f.pending()
+			uploadID, key := f.pending()
+			deadline := f.events.CoverObjects[uploadID].DeleteAfter
 			otherID, _ := f.pending()
 			other := f.events.CoverObjects[otherID]
 			test.spoil(f.blobs)
@@ -621,12 +645,12 @@ func TestARejectedUploadKeepsTheCoverAndMarksOnlyItsOwnRowDue(t *testing.T) {
 
 			wantRejection(t, err, test.reason)
 			f.wantLiveCoverUntouched(t)
-			row, held := f.events.CoverObjects[uploadID]
-			if !held {
-				t.Fatal("the rejected upload's row is gone, so nothing would remove its object")
-			}
-			if row.DeleteAfter.After(time.Now()) {
-				t.Errorf("the rejected upload's row is not due: %+v", row)
+			// Its link can still write the object, so the row stays until the link is dead.
+			kept := slices.DeleteFunc(slices.Collect(maps.Values(f.events.CoverObjects)), func(row models.CoverObject) bool {
+				return row.ObjectKey != key
+			})
+			if len(kept) != 1 || !kept[0].DeleteAfter.Equal(deadline) {
+				t.Fatalf("rows for the rejected object = %+v, want one due at %v", kept, deadline)
 			}
 			if got := f.events.CoverObjects[otherID]; !reflect.DeepEqual(got, other) {
 				t.Errorf("another upload's row changed: %+v, want %+v", got, other)
@@ -636,6 +660,21 @@ func TestARejectedUploadKeepsTheCoverAndMarksOnlyItsOwnRowDue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Bytes that pass on a later look must not turn a refused upload into the cover.
+func TestARejectedUploadCanNeverBeConfirmed(t *testing.T) {
+	f := newCoverFixture(t).withCover()
+	uploadID, _ := f.pending()
+	f.blobs.Prefix = zipHead
+	_, err := f.svc.CompleteCover(context.Background(), f.eventID, uploadID)
+	wantRejection(t, err, "unsupported_format")
+
+	f.blobs.Prefix = pngHead
+	_, err = f.svc.CompleteCover(context.Background(), f.eventID, uploadID)
+
+	wantRejection(t, err, "not_uploaded")
+	f.wantLiveCoverUntouched(t)
 }
 
 // The verdict is still the admin's to hear when the row cannot be marked, and the
@@ -782,12 +821,81 @@ func TestSweepKeepsTheRowOfAFailedDeleteAndCarriesOn(t *testing.T) {
 		t.Error("one failure stopped the rest of the batch")
 	}
 
+}
+
+func TestSweepRetriesAFailedDeleteOnlyAfterItsDelay(t *testing.T) {
+	f := newCoverFixture(t)
+	const key = "events/x/covers/failed.jpg"
+	id := f.due(f.settings.Bucket, key)
+	deadline := f.events.CoverObjects[id].DeleteAfter
+	f.blobs.DeleteErrOnKey = map[string]error{key: errors.New("storage is unreachable")}
+	if _, err := f.svc.SweepCoverObjects(context.Background()); err != nil {
+		t.Fatalf("SweepCoverObjects: %v", err)
+	}
 	f.blobs.DeleteErrOnKey = nil
+
 	if _, err := f.svc.SweepCoverObjects(context.Background()); err != nil {
 		t.Fatalf("the next tick: %v", err)
 	}
-	if _, held := f.events.CoverObjects[failedID]; held {
-		t.Error("the next tick did not finish the row")
+	row, held := f.events.CoverObjects[id]
+	if !held {
+		t.Fatal("the next tick retried a delete that was told to wait")
+	}
+	if row.RetryAfter == nil || !row.RetryAfter.After(time.Now()) {
+		t.Errorf("retry_after = %v, want a time in the future", row.RetryAfter)
+	}
+	if !row.DeleteAfter.Equal(deadline) {
+		t.Errorf("delete_after moved to %v, want %v", row.DeleteAfter, deadline)
+	}
+
+	passed := time.Now().Add(-time.Second)
+	row.RetryAfter = &passed
+	f.events.PutCoverObject(row)
+	if _, err := f.svc.SweepCoverObjects(context.Background()); err != nil {
+		t.Fatalf("the tick after the delay: %v", err)
+	}
+	if _, held := f.events.CoverObjects[id]; held {
+		t.Error("the delete was not retried after its delay")
+	}
+}
+
+// A whole batch of objects that cannot be deleted must not hide the row behind it.
+func TestAFullBatchOfFailedDeletesDoesNotBlockTheRowsBehindIt(t *testing.T) {
+	f := newCoverFixture(t)
+	f.blobs.DeleteErrOnKey = map[string]error{}
+	for i := range 100 {
+		key := fmt.Sprintf("events/x/covers/stuck-%d.jpg", i)
+		f.blobs.DeleteErrOnKey[key] = errors.New("storage is unreachable")
+		f.events.PutCoverObject(models.CoverObject{
+			ID: uuid.New(), EventID: f.eventID, Bucket: f.settings.Bucket, ObjectKey: key, DeleteAfter: time.Now().Add(-time.Hour),
+		})
+	}
+	healthy := f.due(f.settings.Bucket, "events/x/covers/healthy.jpg")
+
+	for range 2 {
+		if _, err := f.svc.SweepCoverObjects(context.Background()); err != nil {
+			t.Fatalf("SweepCoverObjects: %v", err)
+		}
+	}
+
+	if _, held := f.events.CoverObjects[healthy]; held {
+		t.Error("the row behind the failed batch was never reached")
+	}
+}
+
+func TestSweepCarriesOnWhenAFailedDeleteCannotBeHeldBack(t *testing.T) {
+	f := newCoverFixture(t)
+	f.due(f.settings.Bucket, "events/x/covers/failed.jpg")
+	otherID := f.due(f.settings.Bucket, "events/x/covers/other.jpg")
+	f.blobs.DeleteErrOnKey = map[string]error{"events/x/covers/failed.jpg": errors.New("storage is unreachable")}
+	f.events.DeferErr = errors.New("connection refused")
+
+	if _, err := f.svc.SweepCoverObjects(context.Background()); err != nil {
+		t.Fatalf("SweepCoverObjects: %v", err)
+	}
+
+	if _, held := f.events.CoverObjects[otherID]; held {
+		t.Error("a failed hold stopped the rest of the batch")
 	}
 }
 
@@ -999,6 +1107,30 @@ func TestDeleteEventWithNoCoverOrPhotosDeletesNoObjects(t *testing.T) {
 
 	if len(f.blobs.Deleted) != 0 {
 		t.Errorf("deleted %v, want nothing", f.blobs.Deleted)
+	}
+	if len(f.events.CoverObjects) != 0 {
+		t.Errorf("rows = %+v, want none for an event with no cover", f.events.CoverObjects)
+	}
+}
+
+// The cover's link can write the object again after the inline delete.
+func TestDeleteEventKeepsTrackOfTheCoverUntilItsUploadLinkHasExpired(t *testing.T) {
+	f := newCoverFixture(t).withCover()
+
+	if err := f.svc.DeleteEvent(context.Background(), f.eventID); err != nil {
+		t.Fatalf("DeleteEvent: %v", err)
+	}
+
+	if len(f.events.CoverObjects) != 1 {
+		t.Fatalf("rows = %+v, want one for the deleted event's cover", f.events.CoverObjects)
+	}
+	for _, row := range f.events.CoverObjects {
+		if row.Bucket != "older-bucket" || row.ObjectKey != f.liveKey {
+			t.Errorf("row = %+v, want the cover the event held", row)
+		}
+		if row.DeleteAfter.Before(time.Now().Add(f.settings.UploadURLTTL)) {
+			t.Errorf("the cover falls due at %v, before a link signed just now expires", row.DeleteAfter)
+		}
 	}
 }
 

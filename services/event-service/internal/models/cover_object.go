@@ -18,7 +18,9 @@ type CoverObject struct {
 	ObjectKey string    `gorm:"type:text;not null"`
 	// DeleteAfter is when the sweep may remove the object, by the database clock.
 	DeleteAfter time.Time `gorm:"type:timestamptz;not null;index:idx_cover_objects_delete_after"`
-	CreatedAt   time.Time `gorm:"type:timestamptz;not null;default:now()"`
+	// RetryAfter holds a failed delete back from the sweep until then.
+	RetryAfter *time.Time `gorm:"type:timestamptz"`
+	CreatedAt  time.Time  `gorm:"type:timestamptz;not null;default:now()"`
 }
 
 func (CoverObject) TableName() string { return "cover_objects" }

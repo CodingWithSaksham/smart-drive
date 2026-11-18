@@ -135,14 +135,22 @@ func (r *EventRepository) Count(ctx context.Context, query string, visibleTo *uu
 // Delete removes the event and returns the cover it held as it went. Photos and
 // their face rows go with it through the ON DELETE CASCADE declared on the
 // association; the objects in storage do not, and are removed by the cleanup the
-// caller schedules.
-func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID) (interfaces.ObjectRef, error) {
+// caller schedules. The same statement schedules the cover for the sweep, because
+// its upload link can write the object again after that cleanup.
+func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID, retention time.Duration) (interfaces.ObjectRef, error) {
 	var cover struct {
 		CoverBucket string
 		CoverKey    string
 	}
 	result := r.db.WithContext(ctx).
-		Raw("DELETE FROM events WHERE id = ? RETURNING cover_bucket, cover_key", id).
+		Raw(`WITH gone AS (
+				DELETE FROM events WHERE id = ? RETURNING id, cover_bucket, cover_key
+			), scheduled AS (
+				INSERT INTO cover_objects (id, event_id, bucket, object_key, delete_after)
+				SELECT ?::uuid, id, cover_bucket, cover_key, now() + make_interval(secs => ?)
+				FROM gone WHERE cover_key <> ''
+			)
+			SELECT cover_bucket, cover_key FROM gone`, id, uuid.New(), retention.Seconds()).
 		Scan(&cover)
 	if result.Error != nil {
 		return interfaces.ObjectRef{}, result.Error
@@ -178,12 +186,14 @@ func (r *EventRepository) FindCoverUpload(ctx context.Context, eventID, uploadID
 	return &upload, nil
 }
 
-// ExpireCoverUpload makes this event's upload due now. It never moves a row later.
-func (r *EventRepository) ExpireCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) error {
-	return r.db.WithContext(ctx).
-		Model(&models.CoverObject{}).
-		Where("id = ? AND event_id = ? AND delete_after > now()", uploadID, eventID).
-		Update("delete_after", gorm.Expr("now()")).Error
+// RefuseCoverUpload gives the row a new id, which no client holds, so the upload can
+// never be confirmed. The row stays until its deadline because the upload's link can
+// write the object until then.
+func (r *EventRepository) RefuseCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) error {
+	return r.db.WithContext(ctx).Exec(
+		"UPDATE cover_objects SET id = ? WHERE id = ? AND event_id = ? AND delete_after > now()",
+		uuid.New(), uploadID, eventID,
+	).Error
 }
 
 // PromoteCover makes the upload the event's cover. The event's row lock orders
@@ -192,7 +202,7 @@ func (r *EventRepository) ExpireCoverUpload(ctx context.Context, eventID, upload
 //
 // Expiry is read from clock_timestamp(), not now(): now() is when this transaction
 // began, and it may have waited on the lock past the moment the sweep took the row.
-func (r *EventRepository) PromoteCover(ctx context.Context, eventID, uploadID uuid.UUID) error {
+func (r *EventRepository) PromoteCover(ctx context.Context, eventID, uploadID uuid.UUID, retention time.Duration) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var event models.Event
 		err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -246,21 +256,30 @@ func (r *EventRepository) PromoteCover(ctx context.Context, eventID, uploadID uu
 		}
 		return tx.Exec(
 			`INSERT INTO cover_objects (id, event_id, bucket, object_key, delete_after)
-			 VALUES (?, ?, ?, ?, now())`,
-			uuid.New(), eventID, event.CoverBucket, event.CoverKey,
+			 VALUES (?, ?, ?, ?, now() + make_interval(secs => ?))`,
+			uuid.New(), eventID, event.CoverBucket, event.CoverKey, retention.Seconds(),
 		).Error
 	})
 }
 
-// ListDueCoverObjects returns the oldest rows the sweep may act on.
+// ListDueCoverObjects returns the rows the sweep may act on. A retried row queues by
+// its retry time, so rows that keep failing cannot fill every batch.
 func (r *EventRepository) ListDueCoverObjects(ctx context.Context, limit int) ([]models.CoverObject, error) {
 	due := make([]models.CoverObject, 0, limit)
 	err := r.db.WithContext(ctx).
-		Where("delete_after <= now()").
-		Order("delete_after, id").
+		Where("delete_after <= now() AND (retry_after IS NULL OR retry_after <= now())").
+		Order("COALESCE(retry_after, delete_after), id").
 		Limit(limit).
 		Find(&due).Error
 	return due, err
+}
+
+// DeferCoverObject holds the row back from the sweep for delay.
+func (r *EventRepository) DeferCoverObject(ctx context.Context, id uuid.UUID, delay time.Duration) error {
+	return r.db.WithContext(ctx).
+		Model(&models.CoverObject{}).
+		Where("id = ?", id).
+		Update("retry_after", gorm.Expr("now() + make_interval(secs => ?)", delay.Seconds())).Error
 }
 
 // CheckDueCoverObject takes the row's lock, so it waits for a promotion that read

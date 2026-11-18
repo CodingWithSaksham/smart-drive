@@ -223,7 +223,9 @@ type FakeEvents struct {
 	// PromoteErr fails the promotion. Promotions records those that committed.
 	CoverRowErr error
 	PromoteErr  error
-	Promotions  []uuid.UUID
+	// DeferErr fails holding a row back after a failed delete.
+	DeferErr   error
+	Promotions []uuid.UUID
 	// OnListDue runs at the start of each sweep, on the sweeper's goroutine.
 	OnListDue func()
 	// OnFindCoverUpload runs before an upload is looked up, which is how a test
@@ -346,7 +348,7 @@ func (f *FakeEvents) Count(_ context.Context, query string, visibleTo *uuid.UUID
 	return f.Total, nil
 }
 
-func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) (interfaces.ObjectRef, error) {
+func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID, retention time.Duration) (interfaces.ObjectRef, error) {
 	f.DeletedIDs = append(f.DeletedIDs, id)
 	if f.DeleteErr != nil {
 		return interfaces.ObjectRef{}, f.DeleteErr
@@ -358,6 +360,12 @@ func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) (interfaces.ObjectR
 	delete(f.Events, id)
 	if f.Event != nil && f.Event.ID == id {
 		f.Event = nil
+	}
+	if event.CoverKey != "" {
+		f.PutCoverObject(models.CoverObject{
+			ID: uuid.New(), EventID: id, Bucket: event.CoverBucket, ObjectKey: event.CoverKey,
+			DeleteAfter: time.Now().Add(retention),
+		})
 	}
 	return interfaces.ObjectRef{Bucket: event.CoverBucket, Key: event.CoverKey}, nil
 }
@@ -403,19 +411,20 @@ func (f *FakeEvents) FindCoverUpload(_ context.Context, eventID, uploadID uuid.U
 	return &row, nil
 }
 
-func (f *FakeEvents) ExpireCoverUpload(_ context.Context, eventID, uploadID uuid.UUID) error {
+func (f *FakeEvents) RefuseCoverUpload(_ context.Context, eventID, uploadID uuid.UUID) error {
 	if f.CoverRowErr != nil {
 		return f.CoverRowErr
 	}
 	if row, held := f.pendingCover(eventID, uploadID); held {
-		row.DeleteAfter = time.Now()
+		delete(f.CoverObjects, uploadID)
+		row.ID = uuid.New()
 		f.PutCoverObject(row)
 	}
 	return nil
 }
 
 // PromoteCover restates the repository's transaction, in the same order.
-func (f *FakeEvents) PromoteCover(_ context.Context, eventID, uploadID uuid.UUID) error {
+func (f *FakeEvents) PromoteCover(_ context.Context, eventID, uploadID uuid.UUID, retention time.Duration) error {
 	if f.PromoteErr != nil {
 		return f.PromoteErr
 	}
@@ -442,7 +451,8 @@ func (f *FakeEvents) PromoteCover(_ context.Context, eventID, uploadID uuid.UUID
 	delete(f.CoverObjects, uploadID)
 	if previousKey != "" {
 		f.PutCoverObject(models.CoverObject{
-			ID: uuid.New(), EventID: eventID, Bucket: previousBucket, ObjectKey: previousKey, DeleteAfter: time.Now(),
+			ID: uuid.New(), EventID: eventID, Bucket: previousBucket, ObjectKey: previousKey,
+			DeleteAfter: time.Now().Add(retention),
 		})
 	}
 	f.Promotions = append(f.Promotions, uploadID)
@@ -459,12 +469,31 @@ func (f *FakeEvents) ListDueCoverObjects(_ context.Context, limit int) ([]models
 	}
 	due := make([]models.CoverObject, 0, len(f.CoverObjects))
 	for _, row := range f.CoverObjects {
-		if !row.DeleteAfter.After(time.Now()) {
+		heldBack := row.RetryAfter != nil && row.RetryAfter.After(time.Now())
+		if !row.DeleteAfter.After(time.Now()) && !heldBack {
 			due = append(due, row)
 		}
 	}
-	slices.SortFunc(due, func(a, b models.CoverObject) int { return a.DeleteAfter.Compare(b.DeleteAfter) })
+	queuedAt := func(row models.CoverObject) time.Time {
+		if row.RetryAfter != nil {
+			return *row.RetryAfter
+		}
+		return row.DeleteAfter
+	}
+	slices.SortFunc(due, func(a, b models.CoverObject) int { return queuedAt(a).Compare(queuedAt(b)) })
 	return due[:min(limit, len(due))], nil
+}
+
+func (f *FakeEvents) DeferCoverObject(_ context.Context, id uuid.UUID, delay time.Duration) error {
+	if f.DeferErr != nil {
+		return f.DeferErr
+	}
+	if row, held := f.CoverObjects[id]; held {
+		retry := time.Now().Add(delay)
+		row.RetryAfter = &retry
+		f.PutCoverObject(row)
+	}
+	return nil
 }
 
 func (f *FakeEvents) CheckDueCoverObject(_ context.Context, id uuid.UUID) (bool, bool, error) {

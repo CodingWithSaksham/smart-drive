@@ -196,12 +196,12 @@ A cover passes the same gate as a photo, and a refusal is **422** `upload_reject
 omit the field otherwise. Anyone who can see the event can see its cover, whoever is in the picture.
 
 `cover_objects` names every cover object no event is serving. The reconciler removes up to 100 due
-objects per tick: replaced covers and rejected uploads straight away, and abandoned uploads ten minutes
-after their link expires. Deleting an event deletes its live cover, and the sweep removes any uploads
-still pending.
+objects per tick. Replaced covers, rejected uploads and abandoned uploads all fall due ten minutes after
+their upload link can last have been used, so a link that is still valid cannot write an object back
+after it is gone. Deleting an event deletes its live cover at once and keeps a row for it until then. A
+delete that fails is retried 30 minutes later, behind the rows that have not failed.
 
-Two limits remain. A link that is still valid can write its own object again after the sweep removed it,
-which leaves one unreferenced object until someone removes it by hand. And the bucket's CORS rule must
+One limit remains: the bucket's CORS rule must
 allow `x-amz-checksum-sha256`, or browser cover uploads fail at the preflight.
 
 ### Polling for progress

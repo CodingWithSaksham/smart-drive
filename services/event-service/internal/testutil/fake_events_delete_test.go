@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -15,7 +16,7 @@ import (
 func TestFakeEventsDeleteAnswersNotFoundForAnUnknownEvent(t *testing.T) {
 	fake := &testutil.FakeEvents{}
 
-	if _, err := fake.Delete(context.Background(), uuid.New()); !errors.Is(err, interfaces.ErrEventNotFound) {
+	if _, err := fake.Delete(context.Background(), uuid.New(), time.Hour); !errors.Is(err, interfaces.ErrEventNotFound) {
 		t.Fatalf("err = %v, want ErrEventNotFound", err)
 	}
 }
@@ -33,7 +34,7 @@ func TestFakeEventsDeleteForgetsTheEventAndKeepsItsCoverRows(t *testing.T) {
 			pending := models.CoverObject{ID: uuid.New(), EventID: event.ID}
 			fake.PutCoverObject(pending)
 
-			cover, err := fake.Delete(ctx, event.ID)
+			cover, err := fake.Delete(ctx, event.ID, time.Hour)
 			if err != nil {
 				t.Fatalf("Delete: %v", err)
 			}
@@ -55,7 +56,7 @@ func TestFakeEventsDeleteErrorChangesNothing(t *testing.T) {
 	failure := errors.New("delete failed")
 	fake := &testutil.FakeEvents{Event: &event, DeleteErr: failure}
 
-	if _, err := fake.Delete(context.Background(), event.ID); !errors.Is(err, failure) {
+	if _, err := fake.Delete(context.Background(), event.ID, time.Hour); !errors.Is(err, failure) {
 		t.Fatalf("err = %v, want the configured failure", err)
 	}
 	if _, err := fake.FindByID(context.Background(), event.ID, nil); err != nil {

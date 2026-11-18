@@ -293,34 +293,43 @@ func TestFindCoverUploadAnswersOnlyThisEventsUnexpiredRow(t *testing.T) {
 	}
 }
 
-func TestExpireCoverUploadMarksOnlyItsOwnRow(t *testing.T) {
+func TestRefuseCoverUploadEndsTheUploadAndKeepsItsDeadline(t *testing.T) {
 	f := newFixture(t)
 	f.cleanCoverRows(t)
 	ctx := context.Background()
-	rejected, _ := f.upload(t)
+	refused, key := f.upload(t)
 	other, _ := f.upload(t)
-
-	if err := f.events.ExpireCoverUpload(ctx, uuid.New(), rejected); err != nil {
-		t.Fatalf("ExpireCoverUpload for another event: %v", err)
-	}
-	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, rejected); err != nil {
-		t.Fatalf("another event's call expired the row: %v", err)
+	var before models.CoverObject
+	if err := f.db.Take(&before, "id = ?", refused).Error; err != nil {
+		t.Fatalf("read the row: %v", err)
 	}
 
-	if err := f.events.ExpireCoverUpload(ctx, f.event.ID, rejected); err != nil {
-		t.Fatalf("ExpireCoverUpload: %v", err)
+	if err := f.events.RefuseCoverUpload(ctx, uuid.New(), refused); err != nil {
+		t.Fatalf("RefuseCoverUpload for another event: %v", err)
+	}
+	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, refused); err != nil {
+		t.Fatalf("another event's call refused the upload: %v", err)
 	}
 
-	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, rejected); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
-		t.Errorf("the rejected row: err = %v, want ErrCoverUploadNotFound", err)
+	if err := f.events.RefuseCoverUpload(ctx, f.event.ID, refused); err != nil {
+		t.Fatalf("RefuseCoverUpload: %v", err)
 	}
-	// Still there, because the sweep needs the row to find the object.
-	due, live, err := f.events.CheckDueCoverObject(ctx, rejected)
-	if err != nil || !due || live {
-		t.Errorf("the rejected row = (due %v, live %v, %v), want it kept and due", due, live, err)
+
+	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, refused); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Errorf("the refused upload: err = %v, want ErrCoverUploadNotFound", err)
+	}
+	if err := f.events.PromoteCover(ctx, f.event.ID, refused, time.Hour); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Errorf("promoting the refused upload: err = %v, want ErrCoverUploadNotFound", err)
+	}
+	var after models.CoverObject
+	if err := f.db.Take(&after, "object_key = ?", key).Error; err != nil {
+		t.Fatalf("the sweep needs a row to find the object: %v", err)
+	}
+	if !after.DeleteAfter.Equal(before.DeleteAfter) {
+		t.Errorf("delete_after moved from %v to %v", before.DeleteAfter, after.DeleteAfter)
 	}
 	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, other); err != nil {
-		t.Errorf("another upload was expired with it: %v", err)
+		t.Errorf("another upload was refused with it: %v", err)
 	}
 }
 
@@ -332,7 +341,7 @@ func TestPromoteCoverSchedulesTheOldCoverAndRemovesTheUploadRow(t *testing.T) {
 	f.setCover(t, "older-bucket", oldKey)
 	id, key := f.upload(t)
 
-	if err := f.events.PromoteCover(ctx, f.event.ID, id); err != nil {
+	if err := f.events.PromoteCover(ctx, f.event.ID, id, time.Hour); err != nil {
 		t.Fatalf("PromoteCover: %v", err)
 	}
 
@@ -346,12 +355,13 @@ func TestPromoteCoverSchedulesTheOldCoverAndRemovesTheUploadRow(t *testing.T) {
 	if rows[0].ID == id || rows[0].Bucket != "older-bucket" || rows[0].ObjectKey != oldKey {
 		t.Errorf("old cover's row = %+v", rows[0])
 	}
-	due, err := f.events.ListDueCoverObjects(ctx, 100)
-	if err != nil {
-		t.Fatalf("ListDueCoverObjects: %v", err)
+	var seconds float64
+	if err := f.db.Raw("SELECT extract(epoch FROM delete_after - now()) FROM cover_objects WHERE id = ?", rows[0].ID).
+		Scan(&seconds).Error; err != nil {
+		t.Fatalf("read delete_after: %v", err)
 	}
-	if !slices.ContainsFunc(due, func(row models.CoverObject) bool { return row.ID == rows[0].ID }) {
-		t.Errorf("the old cover's row is not due: %+v", rows[0])
+	if seconds < 3590 || seconds > 3600 {
+		t.Errorf("the old cover falls due in %.0fs, want the hour it was given", seconds)
 	}
 }
 
@@ -360,7 +370,7 @@ func TestPromoteCoverOfAFirstCoverSchedulesNothing(t *testing.T) {
 	f.cleanCoverRows(t)
 	id, key := f.upload(t)
 
-	if err := f.events.PromoteCover(context.Background(), f.event.ID, id); err != nil {
+	if err := f.events.PromoteCover(context.Background(), f.event.ID, id, time.Hour); err != nil {
 		t.Fatalf("PromoteCover: %v", err)
 	}
 
@@ -380,7 +390,7 @@ func TestPromoteCoverAgainChangesNothing(t *testing.T) {
 	id, key := f.upload(t)
 
 	for range 2 {
-		if err := f.events.PromoteCover(ctx, f.event.ID, id); err != nil {
+		if err := f.events.PromoteCover(ctx, f.event.ID, id, time.Hour); err != nil {
 			t.Fatalf("PromoteCover: %v", err)
 		}
 	}
@@ -403,7 +413,7 @@ func TestAnExpiredRowCannotBePromoted(t *testing.T) {
 		t.Fatalf("expire the row: %v", err)
 	}
 
-	err := f.events.PromoteCover(context.Background(), f.event.ID, id)
+	err := f.events.PromoteCover(context.Background(), f.event.ID, id, time.Hour)
 
 	if !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
 		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
@@ -432,7 +442,7 @@ func TestAPromotionThatOutwaitsTheRowsExpiryIsRefused(t *testing.T) {
 	}
 
 	promoted := make(chan error, 1)
-	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id) }()
+	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id, time.Hour) }()
 	f.waitUntilBlockedBy(t, holder)
 
 	if err := f.db.Exec("UPDATE cover_objects SET delete_after = clock_timestamp() WHERE id = ?", id).Error; err != nil {
@@ -468,7 +478,7 @@ func TestAPromotionQueuedOnTheUploadRowPastItsExpiryIsRefused(t *testing.T) {
 	}
 
 	promoted := make(chan error, 1)
-	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id) }()
+	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id, time.Hour) }()
 	// The promotion has to be queued while the row is live, or this proves nothing.
 	f.waitUntilBlockedWhileLive(t, holder, id)
 
@@ -502,7 +512,7 @@ func TestPromoteCoverRefusesAnotherEventsUpload(t *testing.T) {
 	f.cleanCoverRows(t)
 	id, _ := f.upload(t)
 
-	err := other.events.PromoteCover(context.Background(), other.event.ID, id)
+	err := other.events.PromoteCover(context.Background(), other.event.ID, id, time.Hour)
 
 	if !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
 		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
@@ -517,11 +527,11 @@ func TestPromoteCoverOfADeletedEventLeavesTheRowForTheSweep(t *testing.T) {
 	f.cleanCoverRows(t)
 	ctx := context.Background()
 	id, _ := f.upload(t)
-	if _, err := f.events.Delete(ctx, f.event.ID); err != nil {
+	if _, err := f.events.Delete(ctx, f.event.ID, time.Hour); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	err := f.events.PromoteCover(ctx, f.event.ID, id)
+	err := f.events.PromoteCover(ctx, f.event.ID, id, time.Hour)
 
 	if !errors.Is(err, interfaces.ErrEventNotFound) {
 		t.Fatalf("err = %v, want ErrEventNotFound", err)
@@ -550,7 +560,7 @@ func TestConcurrentCompletionsLeaveOneLiveCoverAndScheduleTheRest(t *testing.T) 
 	failures := make([]error, racers)
 	var wg sync.WaitGroup
 	for i := range racers {
-		wg.Go(func() { failures[i] = f.events.PromoteCover(ctx, f.event.ID, ids[i]) })
+		wg.Go(func() { failures[i] = f.events.PromoteCover(ctx, f.event.ID, ids[i], time.Hour) })
 	}
 	wg.Wait()
 
@@ -601,7 +611,7 @@ func TestConcurrentCompletionsOfOneUploadPromoteItOnce(t *testing.T) {
 	failures := make([]error, racers)
 	var wg sync.WaitGroup
 	for i := range racers {
-		wg.Go(func() { failures[i] = f.events.PromoteCover(ctx, f.event.ID, id) })
+		wg.Go(func() { failures[i] = f.events.PromoteCover(ctx, f.event.ID, id, time.Hour) })
 	}
 	wg.Wait()
 
@@ -626,7 +636,7 @@ func TestCoverRowsSurviveTheirEventsDelete(t *testing.T) {
 	f.setCover(t, "older-bucket", liveKey)
 	id, key := f.upload(t)
 
-	cover, err := f.events.Delete(ctx, f.event.ID)
+	cover, err := f.events.Delete(ctx, f.event.ID, time.Hour)
 	if err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -635,8 +645,86 @@ func TestCoverRowsSurviveTheirEventsDelete(t *testing.T) {
 		t.Errorf("Delete returned cover %+v, want the one the row held", cover)
 	}
 	rows := f.coverRows(t)
-	if len(rows) != 1 || rows[0].ID != id || rows[0].ObjectKey != key {
-		t.Errorf("rows = %+v, want the pending upload's", rows)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v, want the pending upload's and the deleted cover's", rows)
+	}
+	if !slices.ContainsFunc(rows, func(row models.CoverObject) bool { return row.ID == id && row.ObjectKey == key }) {
+		t.Errorf("rows = %+v, want the pending upload's kept", rows)
+	}
+	var seconds float64
+	if err := f.db.Raw("SELECT extract(epoch FROM delete_after - now()) FROM cover_objects WHERE object_key = ? AND bucket = ?", liveKey, "older-bucket").
+		Scan(&seconds).Error; err != nil {
+		t.Fatalf("read delete_after: %v", err)
+	}
+	if seconds < 3590 || seconds > 3600 {
+		t.Errorf("the deleted cover falls due in %.0fs, want the hour it was given", seconds)
+	}
+}
+
+func TestDeleteOfAnEventWithNoCoverSchedulesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+
+	if _, err := f.events.Delete(context.Background(), f.event.ID, time.Hour); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if rows := f.coverRows(t); len(rows) != 0 {
+		t.Errorf("rows = %+v, want none", rows)
+	}
+}
+
+func TestADeferredRowLeavesTheSweepUntilItsRetryAndThenQueuesBehindOthers(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	failed, _ := f.upload(t)
+	waiting, _ := f.upload(t)
+	if err := f.db.Exec("UPDATE cover_objects SET delete_after = now() - interval '3 hours' WHERE id = ?", failed).Error; err != nil {
+		t.Fatalf("age the failed row: %v", err)
+	}
+	if err := f.db.Exec("UPDATE cover_objects SET delete_after = now() - interval '1 hour' WHERE id = ?", waiting).Error; err != nil {
+		t.Fatalf("age the waiting row: %v", err)
+	}
+	var before models.CoverObject
+	if err := f.db.Take(&before, "id = ?", failed).Error; err != nil {
+		t.Fatalf("read the row: %v", err)
+	}
+
+	if err := f.events.DeferCoverObject(ctx, failed, time.Hour); err != nil {
+		t.Fatalf("DeferCoverObject: %v", err)
+	}
+
+	listed := func() []uuid.UUID {
+		t.Helper()
+		due, err := f.events.ListDueCoverObjects(ctx, 100)
+		if err != nil {
+			t.Fatalf("ListDueCoverObjects: %v", err)
+		}
+		ids := make([]uuid.UUID, 0, len(due))
+		for _, row := range due {
+			if row.EventID == f.event.ID {
+				ids = append(ids, row.ID)
+			}
+		}
+		return ids
+	}
+	if got := listed(); !slices.Equal(got, []uuid.UUID{waiting}) {
+		t.Errorf("due while held back = %v, want only %v", got, waiting)
+	}
+	var after models.CoverObject
+	if err := f.db.Take(&after, "id = ?", failed).Error; err != nil {
+		t.Fatalf("read the row: %v", err)
+	}
+	if !after.DeleteAfter.Equal(before.DeleteAfter) {
+		t.Errorf("delete_after moved from %v to %v", before.DeleteAfter, after.DeleteAfter)
+	}
+
+	if err := f.db.Exec("UPDATE cover_objects SET retry_after = now() - interval '1 minute' WHERE id = ?", failed).Error; err != nil {
+		t.Fatalf("let the delay pass: %v", err)
+	}
+	if got := listed(); !slices.Equal(got, []uuid.UUID{waiting, failed}) {
+		t.Errorf("due after the delay = %v, want the retried row behind %v", got, waiting)
 	}
 }
 
