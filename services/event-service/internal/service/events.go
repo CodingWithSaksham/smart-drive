@@ -803,6 +803,19 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		return nil, ErrPhotoNotFound
 	}
 
+	// Every check of the stored object below belongs to a pending photo (or a
+	// failed one, whose refusal still has to stand). A photo already confirmed
+	// was verified then, and the object may have been overwritten since: failing
+	// or deleting it now would take away bytes a peer may be reading. So a retry
+	// reads nothing from storage and answers the row as it is — except that an
+	// `uploaded` photo is one whose publish failed, which still wants its job.
+	switch photo.Status {
+	case models.PhotoStatusUploaded:
+		return s.publishUploaded(ctx, photo)
+	case models.PhotoStatusQueued, models.PhotoStatusCompleted:
+		return photo, nil
+	}
+
 	// The size check that sees what actually landed. The presign signed the
 	// length the client declared; this is the object that exists, so a client
 	// that lied about it is caught here rather than downstream.
@@ -841,10 +854,9 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 
 	// Last of the checks on the object itself because it is the only one that
 	// reads every byte. A photo with no declared hash predates the column and has
-	// nothing to be checked against. Only a pending photo is verified: a retry of
-	// a confirmation that already succeeded was verified then, and re-hashing it
-	// would cost another download and, if the bytes were since overwritten, delete
-	// objects a peer may be reading. Failing the photo, rather than leaving it
+	// nothing to be checked against. Only a pending photo is verified: a photo
+	// confirmed already was verified then (see the switch above), and a failed one
+	// is not worth another download. Failing the photo, rather than leaving it
 	// pending, is what keeps the stored hash true: a client that sent other bytes
 	// than it declared must ask again, and a failed row leaves the unique index.
 	// A row flagged ChecksumSigned is skipped: storage checked the digest at the PUT.
@@ -879,12 +891,10 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 	// that record this key and this is the only check either of them makes.
 	//
 	// Doing it on one path only — which is what this did — left the other free
-	// to record whatever bytes happened to be at the key when it ran. The retry
-	// below is reachable by anyone holding a presigned PUT they have not used
-	// yet: confirm with no thumbnail present, let that succeed, then PUT
-	// whatever they like at the derived key and send the same confirmation
-	// again. `MarkUploaded` refuses the second attempt, the retry path finds an
-	// unrecorded thumbnail, and the bytes are stored unexamined.
+	// to record whatever bytes happened to be at the key when it ran. The
+	// lost-race path below is reachable by two confirmations in flight at once:
+	// one wins `MarkUploaded`, the other finds the row already moved and finishes
+	// off the thumbnail, so the bytes would be stored unexamined.
 	//
 	// The object is not re-read between this and either write, so the two paths
 	// cannot disagree about what was checked. The window between them is the one
@@ -921,10 +931,10 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		}
 
 		// The row has already moved past what this transition requires, which
-		// for a confirmation means it already succeeded — the client is retrying
-		// a request whose response it lost, and that retry is the one it is most
-		// likely to make. Answering a conflict would report a failure for work
-		// that is done, and no later call could re-confirm it.
+		// for a confirmation means a concurrent one already succeeded, having
+		// moved the row after this request read it pending. Answering a conflict
+		// would report a failure for work that is done, and no later call could
+		// re-confirm it.
 		current, readErr := s.photos.FindByID(ctx, photo.ID)
 		if readErr != nil {
 			return nil, err
@@ -961,6 +971,12 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 	// patches here are what the response falls back to if that read fails.
 	photo.Status = models.PhotoStatusUploaded
 
+	return s.publishUploaded(ctx, photo)
+}
+
+// publishUploaded publishes the job of an `uploaded` photo and records it as
+// queued. It is the end of a first confirmation and the whole of a retry.
+func (s *EventService) publishUploaded(ctx context.Context, photo *models.Photo) (*models.Photo, error) {
 	// The job is published only now: the object exists and the row is committed,
 	// so a message on the queue always names something that can be fetched. It is
 	// built by the same helper the reconciler uses, so the message a sweep
@@ -1091,7 +1107,8 @@ func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, re
 		// row cannot be marked. The alternative, a 500, would hide a rejection
 		// the bytes actually earned. Nothing is deleted: without the claim there
 		// is no proof the objects are still this rejection's to remove, and the
-		// row stays pending for the reconciler.
+		// row stays pending: the reconciler does not sweep pending photos, so it
+		// is a retried /complete that re-rejects it.
 		log.Printf("complete upload: mark photo %s failed: %v", photo.ID, err)
 		return nil, &UploadRejection{Reason: reason}
 	}

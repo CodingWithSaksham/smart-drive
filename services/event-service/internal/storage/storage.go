@@ -1,8 +1,8 @@
 // Package storage talks to the S3-compatible object store that holds event
 // photos — Backblaze B2 in production, LocalStack in development.
 //
-// Uploads never pass through this service: the browser POSTs the bytes straight
-// to a presigned form, and this package only hands out the signature, reads an
+// Uploads never pass through this service: the browser PUTs the bytes straight
+// to a presigned URL, and this package only hands out the signature, reads an
 // object's head, and deletes. A separate face-recognition service reads the
 // same bucket, so the job contract carries a bare bucket name and a bare object
 // key — never a URL and never credentials.
@@ -135,7 +135,7 @@ func New(ctx context.Context, settings Settings) (*Store, error) {
 }
 
 /*
-PresignUpload returns a presigned POST the browser uploads to directly.
+PresignUpload returns a presigned PUT the browser uploads to directly.
 
 The size is signed into the request, so the storage service itself refuses a
 body of any other length — that is the only bound that applies before the bytes

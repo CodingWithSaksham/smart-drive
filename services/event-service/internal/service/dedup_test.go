@@ -498,6 +498,105 @@ func TestARetriedCompleteDoesNotRehashAConfirmedPhoto(t *testing.T) {
 	}
 }
 
+// Every check of the stored object belongs to a pending photo. A retry on one
+// that is already confirmed answers the row as it is: an object overwritten
+// since, or gone, must not fail or delete what a peer may be reading.
+func TestARetriedCompleteReadsNoStorageForAConfirmedPhoto(t *testing.T) {
+	objects := map[string]func(*testutil.FakeBlobs){
+		"overwritten with a non-image": func(b *testutil.FakeBlobs) { b.StatSize, b.Prefix = 1024, []byte("PK\x03\x04 not an image") },
+		"grown past the limit":         func(b *testutil.FakeBlobs) { b.StatSize, b.Prefix = 1<<20+1, pngHead },
+		"gone":                         func(b *testutil.FakeBlobs) { b.StatErr = interfaces.ErrObjectNotFound },
+		"storage down":                 func(b *testutil.FakeBlobs) { b.StatErr = errors.New("the store stalled") },
+	}
+	for _, state := range []models.PhotoStatus{models.PhotoStatusUploaded, models.PhotoStatusQueued, models.PhotoStatusCompleted} {
+		for name, change := range objects {
+			t.Run(string(state)+" "+name, func(t *testing.T) {
+				fixture := newDedupFixture(t)
+				photo := fixture.pendingPhoto(hashOf("declared"))
+				fixture.photos.Photo.Status = state
+				change(fixture.blobs)
+
+				got, err := fixture.complete(photo)
+				if err != nil {
+					t.Fatalf("CompleteUpload retry: %v", err)
+				}
+				if got.ID != photo.ID {
+					t.Errorf("returned photo %s, want %s", got.ID, photo.ID)
+				}
+				if fixture.blobs.StatCalls+fixture.blobs.PrefixCalls+fixture.blobs.HashCalls != 0 {
+					t.Errorf("a %s photo cost %d stats, %d reads, %d hashes", state,
+						fixture.blobs.StatCalls, fixture.blobs.PrefixCalls, fixture.blobs.HashCalls)
+				}
+				if len(fixture.blobs.Deleted) != 0 || len(fixture.photos.Failed) != 0 {
+					t.Errorf("a retry deleted %v and failed %v", fixture.blobs.Deleted, fixture.photos.Failed)
+				}
+			})
+		}
+	}
+}
+
+// An `uploaded` photo is one whose publish failed, so its retry is the one retry
+// that still has work to do: it publishes the job, with no storage read.
+func TestARetriedCompletePublishesTheJobOfAnUploadedPhoto(t *testing.T) {
+	fixture := newDedupFixture(t)
+	photo := fixture.pendingPhoto(hashOf("declared"))
+	fixture.photos.Photo.Status = models.PhotoStatusUploaded
+	jobs := &testutil.FakeJobs{}
+	svc, err := service.NewEventService(
+		&testutil.FakeEvents{Event: &models.Event{ID: fixture.eventID, Name: "Convocation"}},
+		fixture.photos, &testutil.FakeFaces{}, &testutil.FakeResults{}, fixture.blobs, jobs,
+		testutil.EventsSettings(),
+	)
+	if err != nil {
+		t.Fatalf("NewEventService: %v", err)
+	}
+	fixture.svc = svc
+
+	got, err := fixture.complete(photo)
+	if err != nil {
+		t.Fatalf("CompleteUpload retry: %v", err)
+	}
+	if len(jobs.Published) != 1 || jobs.Published[0].PhotoID != photo.ID {
+		t.Errorf("published %v, want one job for photo %s", jobs.Published, photo.ID)
+	}
+	if got.Status != models.PhotoStatusQueued {
+		t.Errorf("status = %s, want queued", got.Status)
+	}
+	if fixture.blobs.StatCalls != 0 {
+		t.Errorf("the retry statted the object %d times", fixture.blobs.StatCalls)
+	}
+}
+
+// A retry of a queued or completed photo has nothing left to do, so it must not
+// publish a second job.
+func TestARetriedCompletePublishesNothingForAQueuedOrCompletedPhoto(t *testing.T) {
+	for _, state := range []models.PhotoStatus{models.PhotoStatusQueued, models.PhotoStatusCompleted} {
+		t.Run(string(state), func(t *testing.T) {
+			fixture := newDedupFixture(t)
+			photo := fixture.pendingPhoto(hashOf("declared"))
+			fixture.photos.Photo.Status = state
+			jobs := &testutil.FakeJobs{}
+			svc, err := service.NewEventService(
+				&testutil.FakeEvents{Event: &models.Event{ID: fixture.eventID, Name: "Convocation"}},
+				fixture.photos, &testutil.FakeFaces{}, &testutil.FakeResults{}, fixture.blobs, jobs,
+				testutil.EventsSettings(),
+			)
+			if err != nil {
+				t.Fatalf("NewEventService: %v", err)
+			}
+			fixture.svc = svc
+
+			got, err := fixture.complete(photo)
+			if err != nil {
+				t.Fatalf("CompleteUpload retry: %v", err)
+			}
+			if got.Status != state || len(jobs.Published) != 0 {
+				t.Errorf("status = %s, published = %v, want the row unchanged and no job", got.Status, jobs.Published)
+			}
+		})
+	}
+}
+
 // racingBlobs lets a peer's confirmation land while this one is hashing: the
 // row moves to `to` before the mismatching digest comes back, which is the
 // window between the read that saw it pending and the rejection.

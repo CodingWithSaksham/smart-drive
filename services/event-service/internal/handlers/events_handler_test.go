@@ -889,21 +889,21 @@ func TestCompleteUpload(t *testing.T) {
 	}
 }
 
-// TestTheRetryPathSniffsAThumbnailBeforeRecordingIt covers the second of the two
-// places a confirmation writes a thumbnail key.
+// TestTheLostRacePathSniffsAThumbnailBeforeRecordingIt covers the second of the
+// two places a confirmation writes a thumbnail key.
 //
-// The retry is reachable by anyone still holding a presigned PUT they have not
-// used: confirm with no thumbnail and let that succeed, then PUT whatever they
-// like at the derived key and send the same confirmation again. `MarkUploaded`
-// refuses the second attempt — the photo is already uploaded — and the retry
-// path then finishes the confirmation off by recording the thumbnail the first
-// attempt did not get to. Read without sniffing it, that is the one format check
-// in the pipeline a client skips by sending the same request twice, and bytes
-// the README says are decided by sniffing end up stored and served.
+// A retry of a confirmed photo never reaches it: the service answers the row it
+// read without touching storage. What does is a confirmation that read the photo
+// pending and then lost the race to a peer's — `MarkUploaded` refuses it, the
+// photo is already uploaded, and this path finishes the confirmation off by
+// recording a thumbnail the peer did not get to. Read without sniffing it, that
+// is the one format check in the pipeline a client skips by sending the same
+// request twice at once, and bytes the README says are decided by sniffing end
+// up stored and served.
 //
 // The passing case is here so the first cannot be satisfied by refusing every
-// thumbnail the retry path is offered.
-func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
+// thumbnail this path is offered.
+func TestTheLostRacePathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
 	tests := []struct {
 		name         string
 		thumbnail    []byte
@@ -920,12 +920,11 @@ func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
 			thumbnailKey := objectkey.Thumbnail(eventID, photoID)
 
 			fixture := newEventsFixture(t, callerID.String())
-			// Already uploaded with nothing recorded against the thumbnail: the
-			// state a client leaves behind when its first confirmation succeeded
-			// and the response never reached it.
+			// Read as pending, with the write refused below as a peer's
+			// confirmation having moved the row first.
 			fixture.photos.Photo = &models.Photo{
 				ID: photoID, EventID: eventID, Bucket: "test-bucket",
-				ObjectKey: objectKey, Status: models.PhotoStatusUploaded,
+				ObjectKey: objectKey, Status: models.PhotoStatusPending,
 			}
 			fixture.photos.UploadErr = interfaces.ErrIllegalTransition
 			fixture.blobs.StatSize = 1024
@@ -943,7 +942,7 @@ func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
 				fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
 
 			if response.StatusCode != fiber.StatusOK {
-				t.Fatalf("status = %d, want %d — a lost response is not a failure the client can act on",
+				t.Fatalf("status = %d, want %d — a lost race is not a failure the client can act on",
 					response.StatusCode, fiber.StatusOK)
 			}
 
