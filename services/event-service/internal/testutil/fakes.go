@@ -809,6 +809,8 @@ type FakeBlobs struct {
 	HashErr         error
 	HashCalls       int
 	HashHadDeadline bool
+	// HashTimeLeft is how long the last SHA256 call had before its deadline.
+	HashTimeLeft time.Duration
 
 	PresignedSizes []int64
 	// PresignedChecksums is the checksum of every upload signed, in signing order,
@@ -883,7 +885,9 @@ func (f *FakeBlobs) ReadPrefix(_ context.Context, _, key string, _ int) ([]byte,
 }
 
 func (f *FakeBlobs) SHA256(ctx context.Context, _, _ string) (string, error) {
-	_, f.HashHadDeadline = ctx.Deadline()
+	deadline, hasDeadline := ctx.Deadline()
+	f.HashHadDeadline = hasDeadline
+	f.HashTimeLeft = time.Until(deadline)
 	f.HashCalls++
 	return f.Hash, f.HashErr
 }

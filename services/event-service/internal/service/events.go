@@ -62,12 +62,26 @@ const (
 	// behind the handlers and the service stops answering anything at all.
 	storageTimeout = 15 * time.Second
 
-	// hashTimeout bounds the one call that downloads a whole object. Sized for
-	// the default MAX_IMAGE_SIZE_MB of 20 at about 1 MB/s, which storageTimeout
-	// is not. It sits under requestTimeout's 30s, which is the real ceiling:
-	// raising the size limit means raising both.
-	hashTimeout = 25 * time.Second
+	// hashTimeoutBase bounds the one call that downloads a whole object, for an
+	// object of hashTimeoutBaseBytes: the default MAX_IMAGE_SIZE_MB of 20 at
+	// about 1 MB/s, which storageTimeout is not. See hashTimeoutFor for how it
+	// scales.
+	hashTimeoutBase      = 25 * time.Second
+	hashTimeoutBaseBytes = 20 << 20
 )
+
+// hashTimeoutFor is the budget for downloading one object of up to maxBytes: the
+// base budget per hashTimeoutBaseBytes, never less than the base, and capped at
+// an hour because the arithmetic must not overflow for an absurd limit.
+//
+// It is derived from the size limit so that raising MAX_IMAGE_SIZE_MB cannot
+// leave a legitimate upload unable to finish hashing. The 30s of
+// middleware.RequestTimeout is still the real ceiling on a request, so a limit
+// past the default also means raising that.
+func hashTimeoutFor(maxBytes int64) time.Duration {
+	scaled := float64(hashTimeoutBase) * float64(maxBytes) / hashTimeoutBaseBytes
+	return max(hashTimeoutBase, time.Duration(min(scaled, float64(time.Hour))))
+}
 
 // Caller is the authenticated user a request acts as: the id from the token, and
 // whether that token carried the administrator role.
@@ -835,7 +849,7 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 	// than it declared must ask again, and a failed row leaves the unique index.
 	// A row flagged ChecksumSigned is skipped: storage checked the digest at the PUT.
 	if photo.Status == models.PhotoStatusPending && photo.ContentSHA256 != "" && !photo.ChecksumSigned {
-		hashCtx, cancelHash := context.WithTimeout(ctx, hashTimeout)
+		hashCtx, cancelHash := context.WithTimeout(ctx, hashTimeoutFor(s.settings.MaxUploadBytes))
 		actual, err := s.blobs.SHA256(hashCtx, photo.Bucket, photo.ObjectKey)
 		cancelHash()
 		if err != nil {

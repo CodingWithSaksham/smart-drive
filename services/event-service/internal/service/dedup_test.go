@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
@@ -340,6 +341,47 @@ func TestCompleteAcceptsMatchingBytes(t *testing.T) {
 	}
 	if !fixture.blobs.HashHadDeadline {
 		t.Error("the whole-object read ran without a deadline")
+	}
+}
+
+// The download budget follows the size limit: 25s for the default 20 MiB, scaled
+// up in proportion above it, and never below 25s.
+func TestTheHashTimeoutScalesWithTheUploadLimit(t *testing.T) {
+	const mib = 1 << 20
+	tests := map[string]struct {
+		maxBytes int64
+		want     time.Duration
+	}{
+		"below the default it keeps the floor": {maxBytes: 1 * mib, want: 25 * time.Second},
+		"the default":                          {maxBytes: 20 * mib, want: 25 * time.Second},
+		"double the default":                   {maxBytes: 40 * mib, want: 50 * time.Second},
+		"a hundred megabytes":                  {maxBytes: 100 * mib, want: 125 * time.Second},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			fixture := newDedupFixture(t)
+			settings := testutil.EventsSettings()
+			settings.MaxUploadBytes = tt.maxBytes
+			svc, err := service.NewEventService(
+				&testutil.FakeEvents{Event: &models.Event{ID: fixture.eventID, Name: "Convocation"}},
+				fixture.photos, &testutil.FakeFaces{}, &testutil.FakeResults{}, fixture.blobs, &testutil.FakeJobs{},
+				settings,
+			)
+			if err != nil {
+				t.Fatalf("NewEventService: %v", err)
+			}
+			fixture.svc = svc
+			photo := fixture.pendingPhoto(hashOf("declared"))
+			fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+			fixture.blobs.Hash = hashOf("declared")
+
+			if _, err := fixture.complete(photo); err != nil {
+				t.Fatalf("CompleteUpload: %v", err)
+			}
+			if got := fixture.blobs.HashTimeLeft; got > tt.want || got < tt.want-5*time.Second {
+				t.Errorf("hash budget = %s, want about %s", got, tt.want)
+			}
+		})
 	}
 }
 
