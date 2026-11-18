@@ -196,6 +196,13 @@ func (c *Config) validate() error {
 		return fmt.Errorf("invalid JWKS_REFRESH_INTERVAL: must be positive")
 	}
 
+	if err := validateEndpoint("B2_ENDPOINT_URL", c.B2EndpointURL); err != nil {
+		return err
+	}
+	if err := validateEndpoint("B2_PUBLIC_ENDPOINT_URL", c.B2PublicEndpointURL); err != nil {
+		return err
+	}
+
 	if c.B2Bucket == "" {
 		return fmt.Errorf("B2_BUCKET is required")
 	}
@@ -252,6 +259,20 @@ func (c *Config) validate() error {
 			minVisibilityTimeout, maxVisibilityTimeout)
 	}
 
+	return nil
+}
+
+// validateEndpoint refuses a set endpoint that is not an absolute http(s) URL
+// with a host. The value is left out of the error, and so is the parser's own
+// message, which quotes it: an endpoint can carry credentials.
+func validateEndpoint(name, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	endpoint, err := url.Parse(raw)
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" {
+		return fmt.Errorf("invalid %s: must be an absolute http or https URL with a host", name)
+	}
 	return nil
 }
 

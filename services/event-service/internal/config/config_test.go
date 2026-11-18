@@ -339,3 +339,48 @@ func TestLoadErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadValidatesTheStorageEndpoints: each endpoint, when set, is handed to
+// the SDK as a base URL, so a malformed one would sign garbage and fail at the
+// first upload. The value is never echoed — an endpoint can carry userinfo.
+func TestLoadValidatesTheStorageEndpoints(t *testing.T) {
+	withRequired := func(extra map[string]string) map[string]string {
+		env := map[string]string{}
+		for key, value := range requiredEnv {
+			env[key] = value
+		}
+		for key, value := range extra {
+			env[key] = value
+		}
+		return env
+	}
+
+	for _, name := range []string{"B2_ENDPOINT_URL", "B2_PUBLIC_ENDPOINT_URL"} {
+		for _, bad := range []string{"localstack:4566", "ftp://s3.example.com", "https://", "/just/a/path", "http://user:hunter2@bad host/"} {
+			t.Run(name+" rejects "+bad, func(t *testing.T) {
+				setEnv(t, withRequired(map[string]string{name: bad}))
+
+				_, err := config.Load()
+				if err == nil {
+					t.Fatalf("Load() accepted %s=%q", name, bad)
+				}
+				if !strings.Contains(err.Error(), name) {
+					t.Errorf("Load() error = %q, want it to name %s", err, name)
+				}
+				if strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), bad) {
+					t.Errorf("Load() error = %q, must not print the value", err)
+				}
+			})
+		}
+
+		for _, good := range []string{"http://localstack:4566", "https://s3.us-west-004.backblazeb2.com"} {
+			t.Run(name+" accepts "+good, func(t *testing.T) {
+				setEnv(t, withRequired(map[string]string{name: good}))
+
+				if _, err := config.Load(); err != nil {
+					t.Errorf("Load() rejected %s=%q: %v", name, good, err)
+				}
+			})
+		}
+	}
+}
