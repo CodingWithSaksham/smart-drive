@@ -40,6 +40,9 @@ const (
 	// coverSweepRetryDelay is how long a cover object whose delete failed waits
 	// before the sweep tries it again.
 	coverSweepRetryDelay = 30 * time.Minute
+	// coverDeferTimeout bounds recording that delay. It has its own budget because
+	// the delete that failed may have used up what was left of the pass.
+	coverDeferTimeout = 5 * time.Second
 )
 
 // StartReconciler sweeps until ctx is cancelled, and returns a join handle: a
@@ -242,7 +245,9 @@ func (s *EventService) sweepCoverObject(ctx context.Context, row models.CoverObj
 	err = s.blobs.Delete(deleteCtx, row.Bucket, row.ObjectKey)
 	cancelDelete()
 	if err != nil && !errors.Is(err, interfaces.ErrObjectNotFound) {
-		if deferErr := s.events.DeferCoverObject(ctx, row.ID, coverSweepRetryDelay); deferErr != nil {
+		deferCtx, cancelDefer := context.WithTimeout(context.WithoutCancel(ctx), coverDeferTimeout)
+		defer cancelDefer()
+		if deferErr := s.events.DeferCoverObject(deferCtx, row.ID, coverSweepRetryDelay); deferErr != nil {
 			log.Printf("reconcile: cover object %s could not be held back: %v", row.ID, deferErr)
 		}
 		return false, fmt.Errorf("delete object %q: %w", row.ObjectKey, err)

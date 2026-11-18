@@ -235,6 +235,30 @@ func holderPID(ctx context.Context, t *testing.T, holder *gorm.DB) int {
 	return pid
 }
 
+// dbNow reads the database's clock as it is now, not as the transaction began.
+func (f *fixture) dbNow(t *testing.T) time.Time {
+	t.Helper()
+
+	var now time.Time
+	if err := f.db.Raw("SELECT clock_timestamp()").Scan(&now).Error; err != nil {
+		t.Fatalf("read the clock: %v", err)
+	}
+	return now
+}
+
+// wantDueBetween checks the deadline of the one row naming key.
+func (f *fixture) wantDueBetween(t *testing.T, key string, earliest, latest time.Time) {
+	t.Helper()
+
+	var row models.CoverObject
+	if err := f.db.Take(&row, "object_key = ?", key).Error; err != nil {
+		t.Fatalf("read the row for %q: %v", key, err)
+	}
+	if row.DeleteAfter.Before(earliest) || row.DeleteAfter.After(latest) {
+		t.Errorf("delete_after = %v, want it between %v and %v", row.DeleteAfter, earliest, latest)
+	}
+}
+
 // lockTestDeadline bounds every wait in the lock tests, so a stalled query fails
 // its test and lets the cleanup release the lock.
 const lockTestDeadline = 10 * time.Second
@@ -341,9 +365,11 @@ func TestPromoteCoverSchedulesTheOldCoverAndRemovesTheUploadRow(t *testing.T) {
 	f.setCover(t, "older-bucket", oldKey)
 	id, key := f.upload(t)
 
+	before := f.dbNow(t)
 	if err := f.events.PromoteCover(ctx, f.event.ID, id, time.Hour); err != nil {
 		t.Fatalf("PromoteCover: %v", err)
 	}
+	after := f.dbNow(t)
 
 	if bucket, live := f.storedCover(t); bucket != "cover-bucket" || live != key {
 		t.Errorf("the row holds (%q, %q), want (cover-bucket, %q)", bucket, live, key)
@@ -355,14 +381,63 @@ func TestPromoteCoverSchedulesTheOldCoverAndRemovesTheUploadRow(t *testing.T) {
 	if rows[0].ID == id || rows[0].Bucket != "older-bucket" || rows[0].ObjectKey != oldKey {
 		t.Errorf("old cover's row = %+v", rows[0])
 	}
-	var seconds float64
-	if err := f.db.Raw("SELECT extract(epoch FROM delete_after - now()) FROM cover_objects WHERE id = ?", rows[0].ID).
-		Scan(&seconds).Error; err != nil {
-		t.Fatalf("read delete_after: %v", err)
+	f.wantDueBetween(t, oldKey, before.Add(time.Hour), after.Add(time.Hour))
+}
+
+// A link can be signed while a promotion queues for the event, so the wait counts
+// from when the promotion won the lock, not from when its transaction began.
+func TestAPromotionThatWaitedForTheEventCountsRetentionFromWinningIt(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	oldKey := objectkey.Cover(f.event.ID, uuid.New())
+	f.setCover(t, "older-bucket", oldKey)
+	id, _ := f.upload(t)
+	holder := f.db.Begin()
+	t.Cleanup(func() { holder.Rollback() })
+	if err := holder.Exec("SELECT id FROM events WHERE id = ? FOR UPDATE", f.event.ID).Error; err != nil {
+		t.Fatalf("hold the event: %v", err)
 	}
-	if seconds < 3590 || seconds > 3600 {
-		t.Errorf("the old cover falls due in %.0fs, want the hour it was given", seconds)
+
+	promoted := make(chan error, 1)
+	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id, time.Hour) }()
+	f.waitUntilBlockedBy(t, holder)
+	released := f.dbNow(t)
+	if err := holder.Commit().Error; err != nil {
+		t.Fatalf("release the event: %v", err)
 	}
+
+	if err := resultOf(t, promoted); err != nil {
+		t.Fatalf("PromoteCover: %v", err)
+	}
+	f.wantDueBetween(t, oldKey, released.Add(time.Hour), f.dbNow(t).Add(time.Hour))
+}
+
+func TestADeleteThatWaitedForTheEventCountsRetentionFromWinningIt(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	liveKey := objectkey.Cover(f.event.ID, uuid.New())
+	f.setCover(t, "older-bucket", liveKey)
+	holder := f.db.Begin()
+	t.Cleanup(func() { holder.Rollback() })
+	if err := holder.Exec("SELECT id FROM events WHERE id = ? FOR UPDATE", f.event.ID).Error; err != nil {
+		t.Fatalf("hold the event: %v", err)
+	}
+
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := f.events.Delete(context.Background(), f.event.ID, time.Hour)
+		deleted <- err
+	}()
+	f.waitUntilBlockedBy(t, holder)
+	released := f.dbNow(t)
+	if err := holder.Commit().Error; err != nil {
+		t.Fatalf("release the event: %v", err)
+	}
+
+	if err := resultOf(t, deleted); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	f.wantDueBetween(t, liveKey, released.Add(time.Hour), f.dbNow(t).Add(time.Hour))
 }
 
 func TestPromoteCoverOfAFirstCoverSchedulesNothing(t *testing.T) {
@@ -636,10 +711,12 @@ func TestCoverRowsSurviveTheirEventsDelete(t *testing.T) {
 	f.setCover(t, "older-bucket", liveKey)
 	id, key := f.upload(t)
 
+	before := f.dbNow(t)
 	cover, err := f.events.Delete(ctx, f.event.ID, time.Hour)
 	if err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
+	after := f.dbNow(t)
 
 	if cover.Bucket != "older-bucket" || cover.Key != liveKey {
 		t.Errorf("Delete returned cover %+v, want the one the row held", cover)
@@ -651,14 +728,7 @@ func TestCoverRowsSurviveTheirEventsDelete(t *testing.T) {
 	if !slices.ContainsFunc(rows, func(row models.CoverObject) bool { return row.ID == id && row.ObjectKey == key }) {
 		t.Errorf("rows = %+v, want the pending upload's kept", rows)
 	}
-	var seconds float64
-	if err := f.db.Raw("SELECT extract(epoch FROM delete_after - now()) FROM cover_objects WHERE object_key = ? AND bucket = ?", liveKey, "older-bucket").
-		Scan(&seconds).Error; err != nil {
-		t.Fatalf("read delete_after: %v", err)
-	}
-	if seconds < 3590 || seconds > 3600 {
-		t.Errorf("the deleted cover falls due in %.0fs, want the hour it was given", seconds)
-	}
+	f.wantDueBetween(t, liveKey, before.Add(time.Hour), after.Add(time.Hour))
 }
 
 func TestDeleteOfAnEventWithNoCoverSchedulesNothing(t *testing.T) {
@@ -691,9 +761,11 @@ func TestADeferredRowLeavesTheSweepUntilItsRetryAndThenQueuesBehindOthers(t *tes
 		t.Fatalf("read the row: %v", err)
 	}
 
+	deferring := f.dbNow(t)
 	if err := f.events.DeferCoverObject(ctx, failed, time.Hour); err != nil {
 		t.Fatalf("DeferCoverObject: %v", err)
 	}
+	deferred := f.dbNow(t)
 
 	listed := func() []uuid.UUID {
 		t.Helper()
@@ -718,6 +790,9 @@ func TestADeferredRowLeavesTheSweepUntilItsRetryAndThenQueuesBehindOthers(t *tes
 	}
 	if !after.DeleteAfter.Equal(before.DeleteAfter) {
 		t.Errorf("delete_after moved from %v to %v", before.DeleteAfter, after.DeleteAfter)
+	}
+	if after.RetryAfter == nil || after.RetryAfter.Before(deferring.Add(time.Hour)) || after.RetryAfter.After(deferred.Add(time.Hour)) {
+		t.Errorf("retry_after = %v, want an hour after %v", after.RetryAfter, deferring)
 	}
 
 	if err := f.db.Exec("UPDATE cover_objects SET retry_after = now() - interval '1 minute' WHERE id = ?", failed).Error; err != nil {

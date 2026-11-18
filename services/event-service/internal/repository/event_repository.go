@@ -147,7 +147,7 @@ func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID, retention ti
 				DELETE FROM events WHERE id = ? RETURNING id, cover_bucket, cover_key
 			), scheduled AS (
 				INSERT INTO cover_objects (id, event_id, bucket, object_key, delete_after)
-				SELECT ?::uuid, id, cover_bucket, cover_key, now() + make_interval(secs => ?)
+				SELECT ?::uuid, id, cover_bucket, cover_key, clock_timestamp() + make_interval(secs => ?)
 				FROM gone WHERE cover_key <> ''
 			)
 			SELECT cover_bucket, cover_key FROM gone`, id, uuid.New(), retention.Seconds()).
@@ -256,7 +256,7 @@ func (r *EventRepository) PromoteCover(ctx context.Context, eventID, uploadID uu
 		}
 		return tx.Exec(
 			`INSERT INTO cover_objects (id, event_id, bucket, object_key, delete_after)
-			 VALUES (?, ?, ?, ?, now() + make_interval(secs => ?))`,
+			 VALUES (?, ?, ?, ?, clock_timestamp() + make_interval(secs => ?))`,
 			uuid.New(), eventID, event.CoverBucket, event.CoverKey, retention.Seconds(),
 		).Error
 	})

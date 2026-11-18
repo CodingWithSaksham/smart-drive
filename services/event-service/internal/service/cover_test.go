@@ -859,6 +859,25 @@ func TestSweepRetriesAFailedDeleteOnlyAfterItsDelay(t *testing.T) {
 	}
 }
 
+// The delete can use up what is left of the pass, and the hold still has to land.
+func TestAFailedDeleteIsHeldBackWhenThePassRunsOutOfTime(t *testing.T) {
+	f := newCoverFixture(t)
+	const key = "events/x/covers/failed.jpg"
+	id := f.due(f.settings.Bucket, key)
+	f.blobs.DeleteErrOnKey = map[string]error{key: context.DeadlineExceeded}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.blobs.OnDelete = cancel
+
+	if _, err := f.svc.SweepCoverObjects(ctx); err != nil {
+		t.Fatalf("SweepCoverObjects: %v", err)
+	}
+
+	if row := f.events.CoverObjects[id]; row.RetryAfter == nil {
+		t.Error("the failed delete was not held back, so the next tick would try it again")
+	}
+}
+
 // A whole batch of objects that cannot be deleted must not hide the row behind it.
 func TestAFullBatchOfFailedDeletesDoesNotBlockTheRowsBehindIt(t *testing.T) {
 	f := newCoverFixture(t)

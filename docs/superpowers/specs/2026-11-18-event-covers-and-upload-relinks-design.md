@@ -139,8 +139,9 @@ their objects after their links expire, which also covers a PUT that lands after
 
 - **The bucket's CORS rule must allow the `x-amz-checksum-sha256` request header**, even with
   `UPLOAD_CHECKSUM_SIGNING` off, or every browser cover upload fails at the preflight.
-- **A replaced cover stays in storage for up to the link lifetime**, 25 minutes by default, so a link that
-  is still valid cannot write it back after the sweep.
+- **A replaced cover waits for the link lifetime before its first cleanup**, 25 minutes by default, so a
+  link that is still valid cannot write it back after the sweep. A failed delete keeps it in storage until
+  the retry 30 minutes later.
 
 ### Tests (stdlib `testing`, fakes in `internal/testutil`, no testify)
 

@@ -484,9 +484,12 @@ func (f *FakeEvents) ListDueCoverObjects(_ context.Context, limit int) ([]models
 	return due[:min(limit, len(due))], nil
 }
 
-func (f *FakeEvents) DeferCoverObject(_ context.Context, id uuid.UUID, delay time.Duration) error {
+func (f *FakeEvents) DeferCoverObject(ctx context.Context, id uuid.UUID, delay time.Duration) error {
 	if f.DeferErr != nil {
 		return f.DeferErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if row, held := f.CoverObjects[id]; held {
 		retry := time.Now().Add(delay)
@@ -946,7 +949,9 @@ type FakeBlobs struct {
 	// DeleteErrOnKey fails the delete of chosen keys, so a test can fail one object
 	// in a sweep without failing the rest.
 	DeleteErrOnKey map[string]error
-	PresignErr     error
+	// OnDelete runs as a single object's delete starts.
+	OnDelete   func()
+	PresignErr error
 
 	StatCalls       int
 	StatHadDeadline bool
@@ -1056,6 +1061,9 @@ func (f *FakeBlobs) SHA256(ctx context.Context, _, _ string) (string, error) {
 }
 
 func (f *FakeBlobs) Delete(_ context.Context, bucket, objectKey string) error {
+	if f.OnDelete != nil {
+		f.OnDelete()
+	}
 	if err := f.DeleteErrOnKey[objectKey]; err != nil {
 		return err
 	}
