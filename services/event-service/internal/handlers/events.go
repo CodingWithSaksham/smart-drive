@@ -137,7 +137,7 @@ func (h *EventHandler) Create(c fiber.Ctx) error {
 }
 
 // List handles GET / — events newest first, one page at a time, narrowed to the
-// ones this caller may see.
+// ones this caller may see and, with q, to those whose name contains it.
 func (h *EventHandler) List(c fiber.Ctx) error {
 	caller, err := callerFrom(c)
 	if err != nil {
@@ -149,7 +149,7 @@ func (h *EventHandler) List(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	events, total, err := h.events.List(c.Context(), caller, page)
+	events, total, err := h.events.List(c.Context(), caller, c.Query("q"), page)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -456,6 +456,9 @@ func mapServiceError(c fiber.Ctx, err error) error {
 
 	case errors.Is(err, service.ErrInvalidName):
 		return utils.ValidationError(c, "name must be a non-empty string of at most 200 bytes and must not contain '/'")
+
+	case errors.Is(err, service.ErrInvalidQuery):
+		return utils.ValidationError(c, "q must be at most 200 bytes")
 
 	case errors.Is(err, service.ErrInvalidPage):
 		return utils.ValidationError(c, "limit and offset must be non-negative integers")

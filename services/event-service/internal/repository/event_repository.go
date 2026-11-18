@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -45,6 +46,19 @@ func filterVisibleTo(query *gorm.DB, visibleTo *uuid.UUID) *gorm.DB {
 		return query
 	}
 	return query.Where(visibleToClause, *visibleTo)
+}
+
+// likeEscaper makes user text literal inside a LIKE pattern; the backslash goes
+// first so the escapes it adds are not themselves escaped.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// filterByName keeps the events whose name contains the text, ignoring case. An
+// empty text leaves the query alone.
+func filterByName(query *gorm.DB, name string) *gorm.DB {
+	if name == "" {
+		return query
+	}
+	return query.Where(`events.name ILIKE ? ESCAPE '\'`, "%"+likeEscaper.Replace(name)+"%")
 }
 
 func (r *EventRepository) Create(ctx context.Context, event *models.Event) error {
@@ -95,13 +109,13 @@ func (r *EventRepository) Exists(ctx context.Context, id uuid.UUID) (bool, error
 
 // List returns events newest first. The limit is required rather than optional
 // so an unbounded table scan cannot be requested by leaving a parameter out.
-func (r *EventRepository) List(ctx context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
+func (r *EventRepository) List(ctx context.Context, query string, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
 	events := make([]models.Event, 0, limit)
-	query := r.db.WithContext(ctx).
+	q := r.db.WithContext(ctx).
 		Model(&models.Event{}).
 		Select(photoCountSelect)
 
-	err := filterVisibleTo(query, visibleTo).
+	err := filterVisibleTo(filterByName(q, query), visibleTo).
 		Order("events.created_at DESC, events.id").
 		Limit(limit).
 		Offset(offset).
@@ -109,10 +123,10 @@ func (r *EventRepository) List(ctx context.Context, limit, offset int, visibleTo
 	return events, err
 }
 
-func (r *EventRepository) Count(ctx context.Context, visibleTo *uuid.UUID) (int64, error) {
+func (r *EventRepository) Count(ctx context.Context, query string, visibleTo *uuid.UUID) (int64, error) {
 	var total int64
-	query := r.db.WithContext(ctx).Model(&models.Event{})
-	err := filterVisibleTo(query, visibleTo).Count(&total).Error
+	q := r.db.WithContext(ctx).Model(&models.Event{})
+	err := filterVisibleTo(filterByName(q, query), visibleTo).Count(&total).Error
 	return total, err
 }
 

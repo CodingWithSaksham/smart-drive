@@ -696,7 +696,7 @@ func TestListingsAnswerAnEmptyPageRatherThanNil(t *testing.T) {
 		{
 			name: "an event listing",
 			list: func() (any, error) {
-				return (&testutil.FakeEvents{}).List(context.Background(), 50, 0, nil)
+				return (&testutil.FakeEvents{}).List(context.Background(), "", 50, 0, nil)
 			},
 		},
 		{

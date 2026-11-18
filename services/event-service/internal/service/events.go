@@ -117,6 +117,9 @@ var (
 	ErrEventExists = errors.New("an event with that name already exists")
 	// ErrInvalidName reports a name that cannot be stored.
 	ErrInvalidName = errors.New("invalid event name")
+	// ErrInvalidQuery reports a search text longer than any name can be, which
+	// could never match anything.
+	ErrInvalidQuery = errors.New("invalid search query")
 	// ErrInvalidPage reports a limit or offset that is not a non-negative
 	// integer.
 	ErrInvalidPage = errors.New("invalid page")
@@ -368,17 +371,25 @@ func (s *EventService) Create(ctx context.Context, ownerID uuid.UUID, name strin
 // an ordinary user sees the events they appear in. The total is filtered with
 // the page, so a client paging through is never promised a page the query would
 // then refuse.
-func (s *EventService) List(ctx context.Context, caller Caller, page Page) ([]models.Event, int64, error) {
+//
+// A non-empty query narrows both to events whose name contains it, on top of
+// visibility rather than instead of it.
+func (s *EventService) List(ctx context.Context, caller Caller, query string, page Page) ([]models.Event, int64, error) {
 	page = page.Normalize(defaultPageSize, maxPageSize)
+
+	query = strings.TrimSpace(query)
+	if len(query) > maxNameBytes {
+		return nil, 0, ErrInvalidQuery
+	}
 
 	visibleTo := caller.visibleTo()
 
-	events, err := s.events.List(ctx, page.Limit, page.Offset, visibleTo)
+	events, err := s.events.List(ctx, query, page.Limit, page.Offset, visibleTo)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	total, err := s.events.Count(ctx, visibleTo)
+	total, err := s.events.Count(ctx, query, visibleTo)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -422,9 +433,12 @@ type UploadRequest struct {
 // so a client can match a completion to the batch that asked for it. Uploads is
 // index-aligned with the request that asked for it.
 type UploadBatch struct {
-	BatchID uuid.UUID      `json:"batch_id"`
-	EventID uuid.UUID      `json:"event_id"`
-	Uploads []UploadTarget `json:"uploads"`
+	BatchID uuid.UUID `json:"batch_id"`
+	EventID uuid.UUID `json:"event_id"`
+	// ExpiresInSeconds is how long the presigned URLs below stay valid, so a
+	// client can tell when to ask again rather than learning from a failure.
+	ExpiresInSeconds int            `json:"expires_in_seconds"`
+	Uploads          []UploadTarget `json:"uploads"`
 }
 
 // UploadTarget is one photo a batch expects, and where to put it.
@@ -524,9 +538,10 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 	// rows in `pending` that no client can confirm, because it was never given
 	// their ids, and that the reconciler does not sweep.
 	batch := &UploadBatch{
-		BatchID: uuid.New(),
-		EventID: eventID,
-		Uploads: make([]UploadTarget, 0, len(sizes)),
+		BatchID:          uuid.New(),
+		EventID:          eventID,
+		ExpiresInSeconds: int(s.settings.UploadURLTTL.Seconds()),
+		Uploads:          make([]UploadTarget, 0, len(sizes)),
 	}
 
 	var created []models.Photo

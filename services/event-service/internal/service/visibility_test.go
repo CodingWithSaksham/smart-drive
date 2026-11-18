@@ -66,7 +66,7 @@ func TestReadsAreScopedByRole(t *testing.T) {
 		events := &testutil.FakeEvents{}
 		svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-		if _, _, err := svc.List(ctx, ordinary, service.Page{}); err != nil {
+		if _, _, err := svc.List(ctx, ordinary, "", service.Page{}); err != nil {
 			t.Fatalf("List: %v", err)
 		}
 		wantFilter(t, "List", events.LastListVisibleTo, &ordinaryID)
@@ -76,7 +76,7 @@ func TestReadsAreScopedByRole(t *testing.T) {
 		events := &testutil.FakeEvents{}
 		svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-		if _, _, err := svc.List(ctx, admin, service.Page{}); err != nil {
+		if _, _, err := svc.List(ctx, admin, "", service.Page{}); err != nil {
 			t.Fatalf("List: %v", err)
 		}
 		wantFilter(t, "List", events.LastListVisibleTo, nil)
@@ -86,7 +86,7 @@ func TestReadsAreScopedByRole(t *testing.T) {
 		events := &testutil.FakeEvents{}
 		svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-		if _, _, err := svc.List(ctx, ordinary, service.Page{}); err != nil {
+		if _, _, err := svc.List(ctx, ordinary, "", service.Page{}); err != nil {
 			t.Fatalf("List: %v", err)
 		}
 		// A total over the whole catalogue beside a page of one leaves the

@@ -3,6 +3,8 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -151,7 +153,7 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 	})
 
 	t.Run("the listing carries it too", func(t *testing.T) {
-		events, err := f.events.List(ctx, 100, 0, nil)
+		events, err := f.events.List(ctx, "", 100, 0, nil)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -178,7 +180,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		}
 	})
 
-	first, err := f.events.List(ctx, 1, 0, nil)
+	first, err := f.events.List(ctx, "", 1, 0, nil)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -186,7 +188,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		t.Fatalf("a limit of one returned %d rows", len(first))
 	}
 
-	second, err := f.events.List(ctx, 1, 1, nil)
+	second, err := f.events.List(ctx, "", 1, 1, nil)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -194,7 +196,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		t.Error("the second page repeated the first page's row")
 	}
 
-	total, err := f.events.Count(ctx, nil)
+	total, err := f.events.Count(ctx, "", nil)
 	if err != nil {
 		t.Fatalf("Count: %v", err)
 	}
@@ -265,7 +267,7 @@ func TestEventRepositoryVisibility(t *testing.T) {
 	})
 
 	t.Run("the listing is narrowed and the total with it", func(t *testing.T) {
-		visible, err := f.events.List(ctx, 100, 0, &appears)
+		visible, err := f.events.List(ctx, "", 100, 0, &appears)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -273,7 +275,7 @@ func TestEventRepositoryVisibility(t *testing.T) {
 			t.Fatalf("a user matched in one event was listed %d events, want just that one", len(visible))
 		}
 
-		total, err := f.events.Count(ctx, &appears)
+		total, err := f.events.Count(ctx, "", &appears)
 		if err != nil {
 			t.Fatalf("Count: %v", err)
 		}
@@ -286,7 +288,7 @@ func TestEventRepositoryVisibility(t *testing.T) {
 	})
 
 	t.Run("a user in nothing is listed nothing", func(t *testing.T) {
-		visible, err := f.events.List(ctx, 100, 0, &absent)
+		visible, err := f.events.List(ctx, "", 100, 0, &absent)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -294,6 +296,83 @@ func TestEventRepositoryVisibility(t *testing.T) {
 			t.Errorf("a user matched in no event was listed %d", len(visible))
 		}
 	})
+}
+
+// TestEventRepositorySearch covers the name filter: a case-insensitive substring
+// match whose user-supplied wildcards are literal, counted with the same filter,
+// and applied together with visibility rather than instead of it.
+func TestEventRepositorySearch(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// A token no other row in a shared database carries, so each search below is
+	// narrowed to this test's rows.
+	token := uuid.New().String()
+	appears := uuid.New()
+
+	names := []string{
+		token + " Convocation 100% Day",
+		token + " Convocation 1000 Day",
+		token + " Farewell_Party",
+		token + " FarewellXParty",
+		token + ` back\slash`,
+	}
+	// The fixture's own event is the first, and the only one `appears` is in.
+	if err := f.db.Model(&f.event).Update("name", names[0]).Error; err != nil {
+		t.Fatalf("rename the fixture event: %v", err)
+	}
+	for _, name := range names[1:] {
+		event := models.Event{ID: uuid.New(), OwnerID: uuid.New(), Name: name}
+		if err := f.events.Create(ctx, &event); err != nil {
+			t.Fatalf("create %q: %v", name, err)
+		}
+		t.Cleanup(func() { f.db.Exec("DELETE FROM events WHERE id = ?", event.ID) })
+	}
+	photo := f.photo(t, models.PhotoStatusCompleted, 1)[0]
+	if err := f.faces.ReplaceMatches(ctx, photo.ID, f.event.ID, []models.Match{{UserID: appears, Distance: 0.1}}); err != nil {
+		t.Fatalf("record a match: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		query     string
+		visibleTo *uuid.UUID
+		want      []string
+	}{
+		{"case-insensitive substring", token + " convocation", nil, names[:2]},
+		{"percent is literal", "100% day", nil, names[:1]},
+		{"underscore is literal", token + " farewell_party", nil, names[2:3]},
+		{"backslash is literal", `back\slash`, nil, names[4:]},
+		{"no match", token + " nothing", nil, nil},
+		{"the filter and visibility apply together", token + " convocation", &appears, names[:1]},
+		{"visibility still hides a match", token + " farewell", &appears, nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := f.events.List(ctx, test.query, 100, 0, test.visibleTo)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			gotNames := []string{}
+			for _, event := range got {
+				gotNames = append(gotNames, event.Name)
+			}
+			want := append([]string{}, test.want...)
+			sort.Strings(gotNames)
+			sort.Strings(want)
+			if !reflect.DeepEqual(gotNames, want) {
+				t.Errorf("List(%q) = %q, want %q", test.query, gotNames, want)
+			}
+
+			total, err := f.events.Count(ctx, test.query, test.visibleTo)
+			if err != nil {
+				t.Fatalf("Count: %v", err)
+			}
+			if int(total) != len(want) {
+				t.Errorf("Count(%q) = %d, want %d", test.query, total, len(want))
+			}
+		})
+	}
 }
 
 // TestEventRepositoryListsBothObjectsOfAPhoto covers the key a delete has to

@@ -62,12 +62,14 @@ type EventRepository interface {
 	// List returns events newest first. The limit is required rather than
 	// optional so an unbounded table scan cannot be requested by leaving a
 	// parameter out. A non-nil visibleTo narrows the page to the events the
-	// named user appears in.
-	List(ctx context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error)
+	// named user appears in. A non-empty query narrows it further to events
+	// whose name contains it, ignoring case; the text is matched literally, so
+	// `%` and `_` in it are not wildcards.
+	List(ctx context.Context, query string, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error)
 
-	// Count takes the same filter as List, so the total and the page can never
+	// Count takes the same filters as List, so the total and the page can never
 	// disagree about what is being counted.
-	Count(ctx context.Context, visibleTo *uuid.UUID) (int64, error)
+	Count(ctx context.Context, query string, visibleTo *uuid.UUID) (int64, error)
 
 	// Exists reports whether an event with this id is there, reading nothing
 	// else about it.

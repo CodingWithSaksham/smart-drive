@@ -217,6 +217,10 @@ type FakeEvents struct {
 	DeletedIDs  []uuid.UUID
 	LastListLim int
 	LastListOff int
+	// The name filter each read was asked for, recorded for the same reason as
+	// the visibility filter below: this fake holds a number, not rows to search.
+	LastListQuery  string
+	LastCountQuery string
 
 	// What each read was asked to narrow to, recorded rather than applied.
 	//
@@ -293,8 +297,9 @@ func (f *FakeEvents) Exists(_ context.Context, id uuid.UUID) (bool, error) {
 	return held, nil
 }
 
-func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
+func (f *FakeEvents) List(_ context.Context, query string, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
 	f.LastListLim, f.LastListOff = limit, offset
+	f.LastListQuery = query
 	f.LastListVisibleTo = visibleTo
 	if f.ListErr != nil {
 		return nil, f.ListErr
@@ -309,8 +314,9 @@ func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.
 // narrow. A test that wants a filtered total states that total, and reads back
 // what it asked for through LastListLim/LastListOff — the listing tests do
 // exactly that to prove the page and the total were given the same window.
-func (f *FakeEvents) Count(_ context.Context, visibleTo *uuid.UUID) (int64, error) {
+func (f *FakeEvents) Count(_ context.Context, query string, visibleTo *uuid.UUID) (int64, error) {
 	f.LastCountVisibleTo = visibleTo
+	f.LastCountQuery = query
 	// Its own error field, so a test can fail the count without failing the
 	// page — the listing reads one and then the other, and only a separate
 	// failure tells the two paths apart.

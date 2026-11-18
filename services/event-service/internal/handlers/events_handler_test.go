@@ -367,6 +367,9 @@ func TestRequestUploads(t *testing.T) {
 			if len(batch.Uploads) != test.wantUploads {
 				t.Fatalf("uploads = %d, want %d", len(batch.Uploads), test.wantUploads)
 			}
+			if want := int(testutil.EventsSettings().UploadURLTTL.Seconds()); batch.ExpiresInSeconds != want {
+				t.Errorf("expires_in_seconds = %d, want %d", batch.ExpiresInSeconds, want)
+			}
 			if batch.BatchID == uuid.Nil || batch.EventID != eventID {
 				t.Errorf("batch id = %s, event id = %s, want a batch id and %s", batch.BatchID, batch.EventID, eventID)
 			}
@@ -1447,7 +1450,22 @@ func TestListEvents(t *testing.T) {
 		wantCode   string
 		wantLimit  int
 		wantOffset int
+		wantQuery  string
 	}{
+		{
+			// Trimmed, and handed to the page and to the total alike.
+			name:       "a search is trimmed and passed through",
+			target:     "/events?q=%20Conv%20",
+			wantStatus: fiber.StatusOK,
+			wantLimit:  50,
+			wantQuery:  "Conv",
+		},
+		{
+			name:       "a search longer than a name can be is refused",
+			target:     "/events?q=" + strings.Repeat("a", 201),
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
 		{
 			name:       "a page of events with the total",
 			target:     "/events",
@@ -1531,6 +1549,10 @@ func TestListEvents(t *testing.T) {
 			if fixture.events.LastListLim != test.wantLimit || fixture.events.LastListOff != test.wantOffset {
 				t.Errorf("the repository was asked for limit=%d offset=%d, want %d/%d",
 					fixture.events.LastListLim, fixture.events.LastListOff, test.wantLimit, test.wantOffset)
+			}
+			if fixture.events.LastListQuery != test.wantQuery || fixture.events.LastCountQuery != test.wantQuery {
+				t.Errorf("the page was searched for %q and the total for %q, want %q for both",
+					fixture.events.LastListQuery, fixture.events.LastCountQuery, test.wantQuery)
 			}
 		})
 	}
