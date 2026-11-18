@@ -1,5 +1,5 @@
 import { ApiError, api } from "../lib/api";
-import { ACCEPTED_TYPES, MAX_UPLOAD_BATCH } from "../lib/limits";
+import { ACCEPTED_TYPES, DEFAULT_LINK_SECONDS, LINK_MARGIN_SECONDS, MAX_UPLOAD_BATCH } from "../lib/limits";
 
 export type UploadState = "queued" | "uploading" | "done" | "skipped" | "failed";
 export type UploadItem = { id: number; name: string; state: UploadState; error?: string };
@@ -132,11 +132,11 @@ export async function uploadPhotos(
         }
       }
 
-      const request = () =>
-        api<{ uploads: Target[] }>(`/api/events/v1/${eventId}/uploads`, {
+      const request = (list: typeof batch) =>
+        api<{ uploads: Target[]; expires_in_seconds?: number }>(`/api/events/v1/${eventId}/uploads`, {
           method: "POST",
           body: JSON.stringify({
-            photos: unique.map((e) => ({
+            photos: list.map((e) => ({
               size_bytes: e.file.size,
               sha256: hashes.get(e.index),
               ...(thumbs.get(e.index) ? { thumbnail_size_bytes: thumbs.get(e.index)!.size } : {}),
@@ -144,30 +144,49 @@ export async function uploadPhotos(
           }),
         });
       // 409 upload_conflict: another request stored the same content first; asking again returns its row.
-      const res = await request().catch((e) => (e instanceof ApiError && e.status === 409 ? request() : Promise.reject(e)));
+      const requestOnce = (list: typeof batch) =>
+        request(list).catch((e) => (e instanceof ApiError && e.status === 409 ? request(list) : Promise.reject(e)));
+      const res = await requestOnce(unique);
+      // Wall clock, not performance.now(): it keeps counting while a tab is suspended, as the link's life does.
+      const expiresAt = Date.now() + ((res.expires_in_seconds ?? DEFAULT_LINK_SECONDS) - LINK_MARGIN_SECONDS) * 1000;
       const failures = new Map<number, string>();
+
+      // One round of PUTs, sampled for the pace. With `canExpire`, a failure at or past the link window
+      // returns false and is not sampled: an expired link says nothing about the network.
+      const send = async (file: File, thumb: Blob | null | undefined, t: Target, canExpire: boolean) => {
+        let sent = true;
+        let expired = false;
+        if (putting++ === 0) since = performance.now();
+        try {
+          await put(t.upload!, file);
+          if (thumb) await put(t.thumbnail!, thumb);
+        } catch (e) {
+          sent = false;
+          expired = canExpire && Date.now() >= expiresAt;
+          if (!expired) throw e;
+        } finally {
+          if (--putting === 0) busy += performance.now() - since;
+          // Sampled before /complete: only a failed PUT may halve the limit.
+          const now = busyNow();
+          if (!expired) pace = nextLimit(pace, { bytes: file.size + (thumb?.size ?? 0), ms: now - mark, ok: sent });
+          mark = now;
+        }
+        return sent;
+      };
 
       await runPool(unique.map((e, i) => ({ ...e, target: res.uploads[i]! })), () => pace.limit, async ({ file, index, target }) => {
         if (target.duplicate || !target.upload) return onUpdate(index, { state: "skipped" });
         onUpdate(index, { state: "uploading" });
         try {
-          const thumb = target.thumbnail ? thumbs.get(index) : null;
-          let sent = true;
-          if (putting++ === 0) since = performance.now();
-          try {
-            await put(target.upload, file);
-            if (thumb) await put(target.thumbnail!, thumb);
-          } catch (e) {
-            sent = false;
-            throw e;
-          } finally {
-            if (--putting === 0) busy += performance.now() - since;
-            // Sampled before /complete: only a failed PUT may halve the limit.
-            const now = busyNow();
-            pace = nextLimit(pace, { bytes: file.size + (thumb?.size ?? 0), ms: now - mark, ok: sent });
-            mark = now;
+          let id = target.photo_id;
+          if (!(await send(file, target.thumbnail ? thumbs.get(index) : null, target, true))) {
+            // At most one relink per file: a failure of this second round is final.
+            const fresh = (await requestOnce([{ file, index }])).uploads[0];
+            if (!fresh || fresh.duplicate || !fresh.upload) return onUpdate(index, { state: "skipped" });
+            id = fresh.photo_id; // can differ from the first id if that row failed meanwhile
+            await send(file, fresh.thumbnail ? thumbs.get(index) : null, fresh, false);
           }
-          await api(`/api/events/v1/${eventId}/photos/${target.photo_id}/complete`, { method: "POST" });
+          await api(`/api/events/v1/${eventId}/photos/${id}/complete`, { method: "POST" });
           onUpdate(index, { state: "done" });
         } catch (e) {
           failures.set(index, (e as Error).message);

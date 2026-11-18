@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import {
   START_PACE,
   UNSUPPORTED,
@@ -132,7 +132,9 @@ const g = globalThis as Record<string, unknown>;
 const realBitmap = g.createImageBitmap;
 const realCanvas = g.OffscreenCanvas;
 
+let clockSpy: { mockRestore(): void } | undefined;
 afterEach(() => {
+  clockSpy?.mockRestore();
   globalThis.fetch = realFetch;
   g.createImageBitmap = realBitmap;
   g.OffscreenCanvas = realCanvas;
@@ -393,4 +395,161 @@ test("uploadPhotos: a failed PUT reduces later concurrency, a failed /complete d
   const afterPutFailure = await peakAfter("put");
   const afterCompleteFailure = await peakAfter("complete");
   expect(Math.max(...afterPutFailure)).toBeLessThan(Math.max(...afterCompleteFailure));
+});
+
+// --- expired presigned links ---
+
+// Date.now is what the link window is timed with; tests move `clock` to cross it.
+let clock = 0;
+const fakeClock = () => {
+  clock = 1_000_000;
+  clockSpy = spyOn(Date, "now").mockImplementation(() => clock);
+};
+const PAST_WINDOW = 900_000; // longer than the default 900 s link life
+
+const NEW = { photo_id: "p9", upload: { url: "https://store/new", method: "PUT", headers: {} } };
+const NEW_THUMB = { ...NEW, thumbnail: { url: "https://store/new-t", method: "PUT", headers: {} } };
+const withThumbs = () => {
+  g.createImageBitmap = async () => ({ width: 960, height: 480, close() {} });
+  g.OffscreenCanvas = class {
+    constructor(public width: number, public height: number) {}
+    getContext() { return { drawImage() {} }; }
+    convertToBlob() { return Promise.resolve(new Blob(["thumb"])); }
+  };
+};
+
+// One file. The first PUT to `failUrl` fails as `fail` says after the clock moves by `advance`;
+// `relinks` answers each later /uploads call in turn.
+function expiring(opts: { failUrl?: string; advance?: number; fail?: "reject" | 500; first?: object; relinks?: Response[] }) {
+  fakeClock();
+  const relinks = [...(opts.relinks ?? [json({ uploads: [NEW] })])];
+  let failed = false;
+  return mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return calls0++ === 0 ? json(opts.first ?? { uploads: [target(0)] }) : relinks.shift()!;
+    if (c.url === (opts.failUrl ?? "https://store/0") && !failed) {
+      failed = true;
+      clock += opts.advance ?? 0;
+      if ((opts.fail ?? "reject") === "reject") throw new TypeError("Failed to fetch");
+      return new Response("", { status: 500 });
+    }
+    return new Response(null, { status: 204 });
+  });
+}
+let calls0 = 0;
+const uploadsCalls = (calls: Call[]) => calls.filter((c) => c.url.endsWith("/uploads"));
+
+test("uploadPhotos: a rejected PUT past the link window is relinked once and completes with the new id", async () => {
+  calls0 = 0;
+  const calls = expiring({ advance: PAST_WINDOW });
+  const states = await run([jpg("a.jpg")]);
+  expect(uploadsCalls(calls).length).toBe(2);
+  expect(uploadsCalls(calls)[1]!.body).toEqual({ photos: [{ size_bytes: 4, sha256: ABCD }] });
+  expect(calls.filter((c) => c.method === "PUT").map((c) => c.url)).toEqual(["https://store/0", "https://store/new"]);
+  expect(calls.at(-1)!.url).toBe("/api/events/v1/e1/photos/p9/complete");
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadPhotos: the same rejected PUT before the window is an ordinary failure", async () => {
+  calls0 = 0;
+  const calls = expiring({ advance: 1000 });
+  const states = await run([jpg("a.jpg")]);
+  expect(uploadsCalls(calls).length).toBe(1);
+  expect(states.get(0)).toEqual({ state: "failed", error: "Failed to fetch" });
+});
+
+test("uploadPhotos: a 500 before the window is not relinked", async () => {
+  calls0 = 0;
+  const calls = expiring({ fail: 500 });
+  const states = await run([jpg("a.jpg")]);
+  expect(uploadsCalls(calls).length).toBe(1);
+  expect(states.get(0)).toEqual({ state: "failed", error: "storage rejected the upload (500)" });
+});
+
+test("uploadPhotos: two failures in a row past the window relink exactly once", async () => {
+  calls0 = 0;
+  fakeClock();
+  g.createImageBitmap = undefined;
+  const calls = mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return calls0++ === 0 ? json({ uploads: [target(0)] }) : json({ uploads: [NEW] });
+    if (c.url === "https://store/0") clock += PAST_WINDOW;
+    if (c.method === "PUT" && c.url !== "https://store/new") throw new TypeError("Failed to fetch");
+    if (c.url === "https://store/new") return new Response("", { status: 500 });
+    return new Response(null, { status: 204 });
+  });
+  const states = await run([jpg("a.jpg")]);
+  expect(uploadsCalls(calls).length).toBe(2);
+  expect(states.get(0)).toEqual({ state: "failed", error: "storage rejected the upload (500)" });
+});
+
+test("uploadPhotos: a relink answered duplicate is skipped with no further PUT", async () => {
+  calls0 = 0;
+  const calls = expiring({ advance: PAST_WINDOW, relinks: [json({ uploads: [{ photo_id: "p0", duplicate: true }] })] });
+  const states = await run([jpg("a.jpg")]);
+  expect(states.get(0)?.state).toBe("skipped");
+  expect(calls.filter((c) => c.method === "PUT").length).toBe(1);
+  expect(calls.some((c) => c.url.endsWith("/complete"))).toBe(false);
+});
+
+test("uploadPhotos: a thumbnail PUT failing past the window is relinked with the thumbnail size", async () => {
+  calls0 = 0;
+  withThumbs();
+  const calls = expiring({
+    failUrl: "https://store/t0",
+    advance: PAST_WINDOW,
+    first: { uploads: [target(0, true)] },
+    relinks: [json({ uploads: [NEW_THUMB] })],
+  });
+  const states = await run([jpg("a.jpg")]);
+  expect(uploadsCalls(calls)[1]!.body).toEqual({ photos: [{ size_bytes: 4, sha256: ABCD, thumbnail_size_bytes: 5 }] });
+  expect(calls.filter((c) => c.method === "PUT").map((c) => c.url).slice(-2)).toEqual(["https://store/new", "https://store/new-t"]);
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadPhotos: a 409 on the relink is retried and is not the one relink", async () => {
+  calls0 = 0;
+  const calls = expiring({ advance: PAST_WINDOW, relinks: [json({ code: "upload_conflict" }, 409), json({ uploads: [NEW] })] });
+  const states = await run([jpg("a.jpg")]);
+  expect(uploadsCalls(calls).length).toBe(3);
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadPhotos: a failed relink request fails the file with its message", async () => {
+  calls0 = 0;
+  expiring({ advance: PAST_WINDOW, relinks: [json({ message: "nope" }, 403)] });
+  const states = await run([jpg("a.jpg")]);
+  expect(states.get(0)).toEqual({ state: "failed", error: "nope" });
+});
+
+test("uploadPhotos: expires_in_seconds from the response sets the window", async () => {
+  calls0 = 0;
+  const calls = expiring({ advance: 40_000, first: { uploads: [target(0)], expires_in_seconds: 90 } });
+  const states = await run([jpg("a.jpg")]);
+  expect(uploadsCalls(calls).length).toBe(2); // 40 s is past 90 - 60 s, but well inside the 900 s default
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadPhotos: an expired link does not lower concurrency, an ordinary failed PUT does", async () => {
+  g.createImageBitmap = undefined;
+  const lowestAfter = async (expired: boolean) => {
+    fakeClock();
+    const { t, around } = putTracker();
+    let puts = 0;
+    let uploads = 0;
+    mockFetch((c) => {
+      if (c.url.endsWith("/uploads")) return uploads++ === 0 ? json(uploadsFor(20)) : json({ uploads: [NEW] });
+      if (c.url.startsWith("https://store/"))
+        return around(async () => {
+          await sleep(10);
+          if (++puts !== 9) return new Response(null, { status: 204 });
+          if (!expired) return new Response("", { status: 500 });
+          clock += PAST_WINDOW;
+          throw new TypeError("Failed to fetch");
+        });
+      return new Response(null, { status: 204 });
+    });
+    await run(distinct(20));
+    clockSpy?.mockRestore();
+    return Math.min(...t.seen.slice(10)); // a halved limit drains the pool
+  };
+  expect(await lowestAfter(true)).toBeGreaterThan(await lowestAfter(false));
 });
