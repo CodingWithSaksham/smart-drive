@@ -1,5 +1,5 @@
 import "./events.css";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError, getSession, listEvents, type EventItem } from "../lib/api";
 import { Link, navigate } from "../lib/nav";
 
@@ -8,16 +8,26 @@ export function Events() {
   const [error, setError] = useState("");
   const [q, setQ] = useState("");
 
+  const query = q.trim();
+  const first = useRef(true);
+
   useEffect(() => {
     if (!getSession()) return navigate("/#signin");
-    listEvents()
-      .then((r) => setEvents(r.events))
-      .catch((e: ApiError) => (e.status === 401 ? navigate("/#signin") : setError(e.message)));
-  }, []);
-
-  // The API has no search parameter, so filtering is client-side over the (max 100) listed events.
-  const query = q.trim();
-  const shown = events?.filter((e) => e.name.toLowerCase().includes(query.toLowerCase()));
+    // Debounced; the cleanup runs when the query changes, so an older response can't overwrite a newer one.
+    let current = true;
+    const timer = setTimeout(
+      () =>
+        listEvents(query)
+          .then((r) => current && (setEvents(r.events), setError("")))
+          .catch((e: ApiError) => current && (e.status === 401 ? navigate("/#signin") : setError(e.message))),
+      first.current ? 0 : 300,
+    );
+    first.current = false;
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [query]);
 
   return (
     <main className="page">
@@ -42,13 +52,13 @@ export function Events() {
       </div>
       {error && <p className="error" role="alert">{error}</p>}
       {!events && !error && <p className="notice">Loading events…</p>}
-      {shown?.length === 0 && (
+      {events?.length === 0 && (
         <p className="notice">
           {query ? `No events match "${query}".` : "No events with your photos yet. Check back after the next event."}
         </p>
       )}
       <div className="events">
-        {shown?.map((e) => (
+        {events?.map((e) => (
           <Link key={e.id} className="event" to={`/events/${e.id}`}>
             <div className="cover">{e.cover_url && <img src={e.cover_url} alt="" loading="lazy" />}</div>
             <strong>{e.name}</strong>
