@@ -113,7 +113,7 @@ func TestRequestCoverRefusesABadBody(t *testing.T) {
 			if refusal.Error != "invalid_cover" {
 				t.Errorf("error code = %q, want invalid_cover", refusal.Error)
 			}
-			if !strings.Contains(refusal.Message, "size_bytes") || strings.Contains(refusal.Message, "upload_id") {
+			if !strings.Contains(refusal.Message, "size_bytes") || !strings.Contains(refusal.Message, "sha256") || strings.Contains(refusal.Message, "upload_id") {
 				t.Errorf("message = %q, want only the fields this route takes", refusal.Message)
 			}
 			if len(fixture.blobs.PresignedSizes) != 0 {

@@ -178,12 +178,9 @@ func (f *fixture) setCover(t *testing.T, bucket, key string) {
 func (f *fixture) waitUntilBlockedBy(t *testing.T, holder *gorm.DB) {
 	t.Helper()
 
-	var pid int
-	if err := holder.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
-		t.Fatalf("read the holder's pid: %v", err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), lockTestDeadline)
 	defer cancel()
+	pid := holderPID(ctx, t, holder)
 	for ctx.Err() == nil {
 		var blocked int64
 		err := f.db.WithContext(ctx).Raw("SELECT count(*) FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))", pid).Scan(&blocked).Error
@@ -196,6 +193,46 @@ func (f *fixture) waitUntilBlockedBy(t *testing.T, holder *gorm.DB) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("nothing ever waited on the holder's lock")
+}
+
+// waitUntilBlockedWhileLive is waitUntilBlockedBy for a test about expiry: one
+// statement sees the waiting session and the row still live, so the two facts
+// cannot be read either side of the moment the row falls due.
+func (f *fixture) waitUntilBlockedWhileLive(t *testing.T, holder *gorm.DB, id uuid.UUID) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), lockTestDeadline)
+	defer cancel()
+	pid := holderPID(ctx, t, holder)
+	for ctx.Err() == nil {
+		var seen struct{ Blocked, Live bool }
+		err := f.db.WithContext(ctx).Raw(`
+			SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))) AS blocked,
+			       delete_after > clock_timestamp() AS live
+			FROM cover_objects WHERE id = ?`, pid, id).Scan(&seen).Error
+		if err != nil {
+			t.Fatalf("read the blocked sessions: %v", err)
+		}
+		if seen.Blocked && seen.Live {
+			return
+		}
+		if !seen.Live {
+			t.Fatal("the row fell due before the promotion was waiting on it")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("nothing ever waited on the holder's lock")
+}
+
+// holderPID names the session holding a test's lock.
+func holderPID(ctx context.Context, t *testing.T, holder *gorm.DB) int {
+	t.Helper()
+
+	var pid int
+	if err := holder.WithContext(ctx).Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+		t.Fatalf("read the holder's pid: %v", err)
+	}
+	return pid
 }
 
 // lockTestDeadline bounds every wait in the lock tests, so a stalled query fails
@@ -432,23 +469,19 @@ func TestAPromotionQueuedOnTheUploadRowPastItsExpiryIsRefused(t *testing.T) {
 
 	promoted := make(chan error, 1)
 	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id) }()
-	f.waitUntilBlockedBy(t, holder)
+	// The promotion has to be queued while the row is live, or this proves nothing.
+	f.waitUntilBlockedWhileLive(t, holder, id)
 
 	ctx, cancel := context.WithTimeout(context.Background(), lockTestDeadline)
 	defer cancel()
-	due := func() bool {
-		t.Helper()
+	for {
 		var due bool
 		if err := f.db.WithContext(ctx).Raw("SELECT delete_after <= clock_timestamp() FROM cover_objects WHERE id = ?", id).Scan(&due).Error; err != nil {
 			t.Fatalf("read the row: %v", err)
 		}
-		return due
-	}
-	// The promotion has to be queued while the row is live, or this proves nothing.
-	if due() {
-		t.Fatal("the row fell due before the promotion was waiting on it")
-	}
-	for !due() {
+		if due {
+			break
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if err := holder.Commit().Error; err != nil {
