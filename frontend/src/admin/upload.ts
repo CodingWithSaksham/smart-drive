@@ -14,21 +14,54 @@ export function chunk<T>(items: T[], size: number): T[][] {
   return out;
 }
 
-// Runs `work` over every item with at most `limit` in flight. `work` must not throw:
-// a rejected item would otherwise end its worker and strand the rest of the queue.
-export async function runPool<T>(items: T[], limit: number, work: (item: T) => Promise<void>) {
+// Hashing and thumbnails are CPU-bound, so more workers than this would not go faster.
+const PREPARE_LIMIT = 4;
+const MIN_LIMIT = 1;
+const MAX_LIMIT = 6; // browsers open 6 connections per host on HTTP/1.1
+
+// Upload concurrency feedback: `n`, `bytes` and `ms` accumulate over the current window.
+export type Pace = { limit: number; rate: number | null; n: number; bytes: number; ms: number };
+export type Sample = { bytes: number; ms: number; ok: boolean };
+export const START_PACE: Pace = { limit: 2, rate: null, n: 0, bytes: 0, ms: 0 };
+
+// Pure: takes the pace and one finished PUT, returns the next pace. A window is `limit` PUTs;
+// its bytes/ms is compared with the previous window's and the limit steps up, down or stays.
+export function nextLimit(pace: Pace, sample: Sample): Pace {
+  if (!sample.ok) return { ...START_PACE, limit: Math.max(MIN_LIMIT, Math.floor(pace.limit / 2)) };
+  const n = pace.n + 1;
+  const bytes = pace.bytes + sample.bytes;
+  const ms = pace.ms + sample.ms;
+  if (n < pace.limit) return { ...pace, n, bytes, ms };
+  const rate = bytes / Math.max(ms, 1);
+  const step = pace.rate === null || rate >= pace.rate * 1.1 ? 1 : rate <= pace.rate * 0.9 ? -1 : 0;
+  return { limit: Math.min(MAX_LIMIT, Math.max(MIN_LIMIT, pace.limit + step)), rate, n: 0, bytes: 0, ms: 0 };
+}
+
+// Runs `work` over every item with at most `limit` in flight; a function is re-read before each item,
+// so the pool shrinks by not starting new items and grows as soon as the limit rises.
+// A rejected item is swallowed so it cannot strand the rest of the queue.
+export async function runPool<T>(items: T[], limit: number | (() => number), work: (item: T) => Promise<void>) {
+  const max = typeof limit === "function" ? limit : () => limit;
   let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const item = items[next++]!;
-      try {
-        await work(item);
-      } catch {
-        /* the caller records failures per item */
+  let active = 0;
+  await new Promise<void>((resolve) => {
+    const pump = () => {
+      while (next < items.length && active < Math.max(MIN_LIMIT, max())) {
+        const item = items[next++]!;
+        active++;
+        (async () => work(item))()
+          .catch(() => {
+            /* the caller records failures per item */
+          })
+          .finally(() => {
+            active--;
+            pump();
+          });
       }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+      if (active === 0 && next >= items.length) resolve();
+    };
+    pump();
+  });
 }
 
 // Standard base64 of the SHA-256, the spelling event-service requires.
@@ -65,14 +98,22 @@ export async function uploadPhotos(
   eventId: string,
   files: File[],
   onUpdate: (index: number, patch: Partial<UploadItem>) => void,
-  concurrency = 4,
 ) {
+  // One pace for the whole call, so what a batch learns carries into the next.
+  let pace = START_PACE;
+  // A busy clock counts only time with a PUT in flight: /complete can take seconds while the
+  // server re-hashes, and that must not read as a slow network.
+  let putting = 0;
+  let busy = 0;
+  let since = 0;
+  let mark = 0;
+  const busyNow = () => busy + (putting > 0 ? performance.now() - since : 0);
   const entries = files.map((file, index) => ({ file, index }));
   for (const batch of chunk(entries, MAX_UPLOAD_BATCH)) {
     try {
       const thumbs = new Map<number, Blob | null>();
       const hashes = new Map<number, string>();
-      await runPool(batch, concurrency, async (e) => {
+      await runPool(batch, PREPARE_LIMIT, async (e) => {
         thumbs.set(e.index, await thumbnail(e.file));
         hashes.set(e.index, await sha256Base64(e.file));
       });
@@ -106,13 +147,26 @@ export async function uploadPhotos(
       const res = await request().catch((e) => (e instanceof ApiError && e.status === 409 ? request() : Promise.reject(e)));
       const failures = new Map<number, string>();
 
-      await runPool(unique.map((e, i) => ({ ...e, target: res.uploads[i]! })), concurrency, async ({ file, index, target }) => {
+      await runPool(unique.map((e, i) => ({ ...e, target: res.uploads[i]! })), () => pace.limit, async ({ file, index, target }) => {
         if (target.duplicate || !target.upload) return onUpdate(index, { state: "skipped" });
         onUpdate(index, { state: "uploading" });
         try {
-          await put(target.upload, file);
-          const thumb = thumbs.get(index);
-          if (target.thumbnail && thumb) await put(target.thumbnail, thumb);
+          const thumb = target.thumbnail ? thumbs.get(index) : null;
+          let sent = true;
+          if (putting++ === 0) since = performance.now();
+          try {
+            await put(target.upload, file);
+            if (thumb) await put(target.thumbnail!, thumb);
+          } catch (e) {
+            sent = false;
+            throw e;
+          } finally {
+            if (--putting === 0) busy += performance.now() - since;
+            // Sampled before /complete: only a failed PUT may halve the limit.
+            const now = busyNow();
+            pace = nextLimit(pace, { bytes: file.size + (thumb?.size ?? 0), ms: now - mark, ok: sent });
+            mark = now;
+          }
           await api(`/api/events/v1/${eventId}/photos/${target.photo_id}/complete`, { method: "POST" });
           onUpdate(index, { state: "done" });
         } catch (e) {

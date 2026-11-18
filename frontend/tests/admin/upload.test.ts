@@ -1,5 +1,16 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { UNSUPPORTED, chunk, runPool, sha256Base64, uploadCover, uploadPhotos, type UploadItem } from "../../src/admin/upload";
+import {
+  START_PACE,
+  UNSUPPORTED,
+  chunk,
+  nextLimit,
+  runPool,
+  sha256Base64,
+  uploadCover,
+  uploadPhotos,
+  type Pace,
+  type UploadItem,
+} from "../../src/admin/upload";
 
 test("chunk splits into batches of at most n", () => {
   expect(chunk([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
@@ -22,6 +33,96 @@ test("runPool respects the limit and survives a throwing item", async () => {
   expect(done.sort()).toEqual([1, 3, 4, 5, 6]); // the failure did not stall the queue
 });
 
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Feeds `samples` through nextLimit one at a time, returning the pace after each.
+const feed = (pace: Pace, samples: { bytes: number; ms: number; ok: boolean }[]) =>
+  samples.map((s) => (pace = nextLimit(pace, s)));
+const ok = (bytes: number, ms: number) => ({ bytes, ms, ok: true });
+
+test("nextLimit starts at 2 and the first window raises the limit", () => {
+  expect(START_PACE.limit).toBe(2);
+  const [a, b] = feed(START_PACE, [ok(100, 10), ok(100, 10)]);
+  expect(a!.limit).toBe(2); // a window lasts `limit` samples
+  expect(b!.limit).toBe(3);
+});
+
+test("nextLimit compares each window with the one before", () => {
+  const pace = feed(START_PACE, [ok(100, 10), ok(100, 10)]).at(-1)!; // limit 3, rate 10 bytes/ms
+  const after = (bytes: number) => feed(pace, [ok(bytes, 10), ok(bytes, 10), ok(bytes, 10)]).at(-1)!.limit;
+  expect(after(110)).toBe(4); // 10% better or more
+  expect(after(90)).toBe(2); // 10% worse or more
+  expect(after(105)).toBe(3); // within the 10% band
+});
+
+test("nextLimit stays within 1 and 6", () => {
+  let pace: Pace = { ...START_PACE, limit: 6, rate: 1 };
+  pace = feed(pace, Array(6).fill(ok(1000, 1))).at(-1)!;
+  expect(pace.limit).toBe(6);
+  pace = { ...START_PACE, limit: 1, rate: 1000 };
+  expect(nextLimit(pace, ok(1, 1000)).limit).toBe(1);
+});
+
+test("nextLimit halves on a failure, forgets the baseline and opens a new window", () => {
+  let pace: Pace = { limit: 5, rate: 10, n: 3, bytes: 300, ms: 30 };
+  pace = nextLimit(pace, { bytes: 100, ms: 10, ok: false });
+  expect(pace).toEqual({ limit: 2, rate: null, n: 0, bytes: 0, ms: 0 });
+  expect(nextLimit({ ...pace, limit: 1 }, { bytes: 0, ms: 1, ok: false }).limit).toBe(1);
+  // no baseline: the next closed window raises, even though it is slower than the old one
+  expect(feed(pace, [ok(1, 100), ok(1, 100)]).at(-1)!.limit).toBe(3);
+});
+
+test("nextLimit survives zero elapsed time", () => {
+  const pace = feed(START_PACE, [ok(100, 0), ok(100, 0)]).at(-1)!;
+  expect(Number.isFinite(pace.limit)).toBe(true);
+  expect(Number.isFinite(pace.rate!)).toBe(true);
+});
+
+test("runPool follows a limit that rises and falls", async () => {
+  let limit = 1;
+  let inFlight = 0;
+  let peak = 0;
+  const peaks: number[] = [];
+  const done: number[] = [];
+  await runPool(
+    Array.from({ length: 12 }, (_, i) => i),
+    () => limit,
+    async (n) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await sleep(5);
+      inFlight--;
+      done.push(n);
+      if (n === 3) {
+        peaks.push(peak);
+        limit = 4; // rises
+        peak = 0;
+      }
+      if (n === 8) {
+        peaks.push(peak);
+        limit = 1; // falls: in-flight work finishes, nothing new starts above 1
+        peak = 0;
+      }
+    },
+  );
+  peaks.push(peak);
+  expect(peaks[0]).toBe(1);
+  expect(peaks[1]).toBe(4);
+  expect(peaks[2]).toBeLessThanOrEqual(4); // the pool was full when the limit fell
+  expect(done.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+});
+
+test("runPool with a limit function survives a throwing item and a limit of 1", async () => {
+  const done: number[] = [];
+  await runPool([1, 2, 3, 4], () => 1, async (n) => {
+    if (n === 2) throw new Error("boom");
+    done.push(n);
+  });
+  expect(done).toEqual([1, 3, 4]);
+  await runPool([], () => 3, async () => {}); // no items: resolves
+});
+
 // --- uploadPhotos / uploadCover against a mocked fetch ---
 
 
@@ -41,7 +142,7 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 // Routes each request through `handler` and records it.
-function mockFetch(handler: (c: Call) => Response) {
+function mockFetch(handler: (c: Call) => Response | Promise<Response>) {
   const calls: Call[] = [];
   globalThis.fetch = mock(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const c: Call = { url: String(input), method: init.method ?? "GET" };
@@ -227,4 +328,69 @@ test("uploadPhotos: a second 409 fails every file in the batch", async () => {
     ["failed", "upload_conflict"],
     ["failed", "upload_conflict"],
   ]);
+});
+
+// n distinct files, each answered with its own upload target.
+const distinct = (n: number) => Array.from({ length: n }, (_, i) => jpg(`${i}.jpg`, `content-${i}`));
+const uploadsFor = (n: number) => ({ uploads: Array.from({ length: n }, (_, i) => target(i)) });
+
+// Tracks how many PUTs are in flight, recording the peak of each in order of arrival.
+function putTracker() {
+  const t = { now: 0, peak: 0, seen: [] as number[] };
+  return {
+    t,
+    async around(work: () => Promise<Response>) {
+      t.seen.push(++t.now);
+      t.peak = Math.max(t.peak, t.now);
+      try {
+        return await work();
+      } finally {
+        t.now--;
+      }
+    },
+  };
+}
+
+test("uploadPhotos: starts with at most two PUTs at once", async () => {
+  g.createImageBitmap = undefined;
+  const { t, around } = putTracker();
+  mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return json(uploadsFor(8));
+    if (c.url.startsWith("https://store/")) return around(async () => (await sleep(10), new Response(null, { status: 204 })));
+    return new Response(null, { status: 204 });
+  });
+  await run(distinct(8));
+  expect(t.seen.slice(0, 2)).toEqual([1, 2]);
+  expect(t.seen[2]).toBeLessThanOrEqual(2); // the third PUT waits for the first window
+});
+
+test("uploadPhotos: a slow /complete does not lower the limit", async () => {
+  g.createImageBitmap = undefined;
+  const { t, around } = putTracker();
+  mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return json(uploadsFor(14));
+    if (c.url.startsWith("https://store/")) return around(async () => (await sleep(20), new Response(null, { status: 204 })));
+    return sleep(300).then(() => new Response(null, { status: 204 }));
+  });
+  await run(distinct(14));
+  expect(t.peak).toBeGreaterThanOrEqual(4);
+});
+
+test("uploadPhotos: a failed PUT reduces later concurrency, a failed /complete does not", async () => {
+  g.createImageBitmap = undefined;
+  const peakAfter = async (fail: "put" | "complete") => {
+    const { t, around } = putTracker();
+    let puts = 0;
+    mockFetch((c) => {
+      if (c.url.endsWith("/uploads")) return json(uploadsFor(20));
+      if (c.url.startsWith("https://store/"))
+        return around(async () => (await sleep(10), new Response("", { status: fail === "put" && ++puts === 9 ? 500 : 204 })));
+      return new Response(null, { status: fail === "complete" && c.url.endsWith("/p8/complete") ? 500 : 204 });
+    });
+    await run(distinct(20));
+    return t.seen.slice(10); // concurrency of PUTs begun after the failure had settled
+  };
+  const afterPutFailure = await peakAfter("put");
+  const afterCompleteFailure = await peakAfter("complete");
+  expect(Math.max(...afterPutFailure)).toBeLessThan(Math.max(...afterCompleteFailure));
 });
