@@ -16,8 +16,13 @@ const built = await Bun.build({
   naming: { entry: "convert.worker.js", asset: "[name]-[hash].[ext]" },
 });
 if (!built.success) throw new AggregateError(built.logs, "Building the image converter failed");
+// The wasm's name carries its content hash, so browsers can keep it: every upload run starts a new worker.
+const cacheFor = (path: string) => (path.endsWith(".wasm") ? "public, max-age=31536000, immutable" : "no-cache");
 const converter = Object.fromEntries(
-  built.outputs.map((o) => [`/admin/${basename(o.path)}`, () => new Response(o)]),
+  built.outputs.map((o) => [
+    `/admin/${basename(o.path)}`,
+    () => new Response(o, { headers: { "Cache-Control": cacheFor(o.path) } }),
+  ]),
 );
 
 // Two bundles, one origin: Caddy proxies the frontend and /api/* from the same host,
