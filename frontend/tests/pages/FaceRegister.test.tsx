@@ -95,3 +95,38 @@ test("the file input is disabled while a registration is in flight", async () =>
   await screen.findByRole("alert");
   expect(input.disabled).toBe(false); // a failed attempt lets the user pick again
 });
+
+test("re-picking never leaves a revoked URL on screen: the new one is set before the old is revoked", () => {
+  let n = 0;
+  URL.createObjectURL = () => `blob:preview-${++n}`;
+  const shownWhenRevoked: (string | null)[] = [];
+  URL.revokeObjectURL = (url) => {
+    revoke(url);
+    shownWhenRevoked.push(document.querySelector("img.face-preview")?.getAttribute("src") ?? null);
+  };
+  render(<FaceRegister />);
+  pick();
+  pick();
+  expect(screen.getByAltText("Preview of your photo").getAttribute("src")).toBe("blob:preview-2");
+  expect(revoke).toHaveBeenCalledWith("blob:preview-1");
+  expect(shownWhenRevoked).toEqual(["blob:preview-2"]);
+});
+
+test("a network failure shows friendly text, not the raw fetch error", async () => {
+  globalThis.fetch = mock(async () => {
+    throw new TypeError("Failed to fetch");
+  }) as unknown as typeof fetch;
+  render(<FaceRegister />);
+  pick();
+  submit();
+  expect((await screen.findByRole("alert")).textContent).toBe("We couldn't reach the server. Check your connection and try again.");
+});
+
+test("the input is cleared after a pick, so choosing the same file again fires change", () => {
+  render(<FaceRegister />);
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const set = mock((_: string) => {});
+  Object.defineProperty(input, "value", { get: () => "C:\\fakepath\\me.jpg", set, configurable: true });
+  pick();
+  expect(set).toHaveBeenCalledWith("");
+});

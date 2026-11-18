@@ -21,7 +21,7 @@ export function setSession(s: Session | null) {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
   }
 }
@@ -55,7 +55,7 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
   if (res.status === 401) setSession(null);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, body.message ?? body.error ?? body.code ?? `Request failed (${res.status})`);
+    throw new ApiError(res.status, body.message ?? body.error ?? body.code ?? `Request failed (${res.status})`, body.code);
   }
   return res.status === 204 ? (undefined as T) : res.json();
 }

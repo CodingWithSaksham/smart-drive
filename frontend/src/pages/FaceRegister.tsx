@@ -14,6 +14,8 @@ const MESSAGES: Record<string, string> = {
   decoder_out_of_memory: "Something went wrong on our side. Try again.",
 };
 
+const NETWORK = "We couldn't reach the server. Check your connection and try again.";
+
 const TIPS = [
   "Just you in the frame",
   "Face the camera",
@@ -28,13 +30,9 @@ export function FaceRegister() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  // One object URL per pick; the cleanup revokes it on the next pick and on unmount.
-  useEffect(() => {
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    setPreview(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
+  // The cleanup runs after the render that shows the next preview, so a replaced URL is revoked
+  // only once it is off screen; it also revokes the last one on unmount.
+  useEffect(() => () => void (preview && URL.revokeObjectURL(preview)), [preview]);
 
   if (!getSession()) {
     return (
@@ -47,7 +45,10 @@ export function FaceRegister() {
   }
 
   const pick = (e: ChangeEvent<HTMLInputElement>) => {
-    setFile(e.target.files?.[0] ?? null);
+    const picked = e.target.files?.[0] ?? null;
+    e.target.value = ""; // so picking the same file again after a failure still fires change
+    setFile(picked);
+    setPreview(picked ? URL.createObjectURL(picked) : "");
     setError("");
   };
   const submit = async () => {
@@ -58,7 +59,8 @@ export function FaceRegister() {
       await registerFace(file);
       navigate("/events");
     } catch (e) {
-      const message = (e as Error).message;
+      // fetch rejects with a TypeError when the request never reached the server.
+      const message = e instanceof TypeError ? NETWORK : (e as Error).message;
       setError(MESSAGES[message] ?? message);
       setBusy(false);
     }

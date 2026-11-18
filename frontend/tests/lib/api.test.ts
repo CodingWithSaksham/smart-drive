@@ -114,3 +114,34 @@ test("getMyFace: GETs /api/faces/me and rejects with a 404 ApiError when not reg
   expect(err).toBeInstanceOf(ApiError);
   expect(err.status).toBe(404);
 });
+
+test("api: ApiError carries the body's machine-readable code, and none when absent", async () => {
+  serve(() => Response.json({ code: "not_registered", message: "No face on file" }, { status: 404 }));
+  const withCode = (await api("/x").catch((e: unknown) => e)) as ApiError;
+  expect(withCode.code).toBe("not_registered");
+  expect(withCode.message).toBe("No face on file");
+  serve(() => new Response("nope", { status: 404 }));
+  expect(((await api("/x").catch((e: unknown) => e)) as ApiError).code).toBeUndefined();
+});
+
+test("api: a FormData body survives the 401 refresh-and-retry, still with no forced Content-Type", async () => {
+  const sent: RequestInit[] = [];
+  const replies = [
+    new Response(null, { status: 401 }),
+    Response.json({ access_token: "new", refresh_token: "r2" }),
+    Response.json({ ok: true }),
+  ];
+  globalThis.fetch = mock(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    sent.push(init!);
+    return replies.shift()!;
+  }) as unknown as typeof fetch;
+  const body = new FormData();
+  body.set("image", new File(["x"], "me.jpg"));
+  await api("/x", { method: "POST", body });
+  expect(sent).toHaveLength(3);
+  for (const i of [0, 2]) {
+    expect(sent[i]!.body).toBe(body);
+    expect((sent[i]!.headers as Headers).has("Content-Type")).toBe(false);
+  }
+  expect((sent[2]!.headers as Headers).get("Authorization")).toBe("Bearer new");
+});
