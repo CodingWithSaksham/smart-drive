@@ -100,7 +100,12 @@ handle {
 - CORS (`FRONTEND_URL`, which defaults to `http://localhost:5173`) is irrelevant behind Caddy. It
   only matters if someone runs the app directly on :3000 against the API.
 
-## 3. Optional: server-side name search
+## 3. Server-side name search
+
+**Done.** `GET /v1/` takes `q` (trimmed, at most 200 bytes, else 400), matched with `ILIKE` and
+`ESCAPE '\'` so `%`, `_` and `\` are literal. `total` counts the filtered set and visibility still
+applies. The Events page searches through it, debounced by 300 ms. The text below is the original
+request.
 
 The Events page filters names on the client, but `listEvents` fetches `?limit=100`, so search only
 sees the newest 100 events.

@@ -53,7 +53,7 @@ published at `/api/events/healthz` and `/api/events/health`.
 | Method | Path | Who | What |
 |---|---|---|---|
 | POST | `/` | **admin** | create an event; the caller is recorded as its owner |
-| GET | `/` | authenticated | list events, newest first (`?limit`, `?offset`) — an admin sees all of them, a user only the ones they appear in |
+| GET | `/` | authenticated | list events, newest first (`?limit`, `?offset`, `?q`) — an admin sees all of them, a user only the ones they appear in. `q` is a case-insensitive substring match on the name (`%` and `_` are literal; at most 200 bytes, else 400), and `total` counts the filtered set |
 | GET | `/:eventID` | authenticated | one event, on the same terms |
 | DELETE | `/:eventID` | **admin** | delete any event, its photos and their objects |
 | POST | `/:eventID/uploads` | **admin** | create a batch of photos in any event and return one presigned upload each |
@@ -109,7 +109,7 @@ not support browser uploads to a presigned POST, and a PUT carries no policy doc
 length is signed into the URL instead — it is the only bound enforced before the bytes land. The size
 is checked again against the object that actually arrives.
 
-The response is `{batch_id, event_id, uploads}`, and `uploads` is index-aligned with the request. A
+The response is `{batch_id, event_id, expires_in_seconds, uploads}`, where `expires_in_seconds` is how long the presigned URLs stay valid, and `uploads` is index-aligned with the request. A
 new photo gets `{photo_id, object_key, upload:{url, method, headers}}` — plus a `thumbnail` and
 `thumbnail_key` if it declared a thumbnail size. Send the bytes with exactly that method and those
 headers; they are part of the signature.
