@@ -18,6 +18,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, UploadFile, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 
 # Imported at runtime on purpose: FastAPI resolves a route's annotations when it
 # builds the app, so these aliases in a type-checking block would leave every
@@ -220,7 +221,17 @@ from the token's `sub` claim.
 )
 async def me(user_id: CurrentUserIdDep, session: SessionDep) -> RegistrationResponse | JSONResponse:
     """The token's user's stored registration, or a 404 saying there is none."""
-    row = await session.get(UserFaceEmbedding, user_id)
+    # Only the identity columns: the 128-float vector is never needed to answer.
+    row = (
+        await session.execute(
+            select(
+                UserFaceEmbedding.user_id,
+                UserFaceEmbedding.model_name,
+                UserFaceEmbedding.model_version,
+                UserFaceEmbedding.preprocessing_version,
+            ).where(UserFaceEmbedding.user_id == user_id)
+        )
+    ).one_or_none()
     if row is None:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
