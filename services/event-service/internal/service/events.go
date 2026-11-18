@@ -142,7 +142,7 @@ var (
 	// accepted, or a content hash that is missing, malformed or repeated.
 	ErrInvalidBatch = errors.New("invalid upload batch")
 	// ErrInvalidCover reports a cover request that could never be accepted: a bad
-	// size, a malformed hash, or a malformed upload id.
+	// size or a malformed hash.
 	ErrInvalidCover = errors.New("invalid cover")
 	// ErrUploadConflict reports that another request stored the same content
 	// first: the unique index on (event, hash) refused the insert. The client's

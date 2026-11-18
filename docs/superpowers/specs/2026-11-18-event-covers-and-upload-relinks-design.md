@@ -346,7 +346,9 @@ unknown until step 2 passes. Record the result and the date in the doc or in `RE
 ### Edge cases
 
 - **Failure mode if CORS misses the header:** every browser PUT fails at the preflight, with no
-  useful message, so spike step 3 is the one that matters. The setting above is the escape hatch.
+  useful message, so spike step 3 is the one that matters. The setting above is the escape hatch
+  for new photo rows only. Covers always sign the header, so a cover upload that fails at the
+  preflight needs the bucket's CORS rule corrected.
 - Thumbnails have no stored hash and are not covered. They keep the prefix sniff.
 - A client that lies about the hash now fails at the PUT (storage 400), not at `/complete`. The
   frontend shows "storage rejected the upload (400)". Make that message clearer for 400.

@@ -1215,6 +1215,7 @@ func TestDeleteEvent(t *testing.T) {
 				newFixture = newUserEventsFixture
 			}
 			fixture := newFixture(t, test.userID)
+			fixture.events.Event = &models.Event{ID: eventID}
 			fixture.events.Keys = keys
 			fixture.events.KeysErr = test.keysErr
 			fixture.blobs.DeleteErr = test.deleteErr

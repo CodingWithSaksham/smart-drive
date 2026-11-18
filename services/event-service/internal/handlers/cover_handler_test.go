@@ -109,8 +109,12 @@ func TestRequestCoverRefusesABadBody(t *testing.T) {
 			if response.StatusCode != fiber.StatusBadRequest {
 				t.Fatalf("status = %d, want 400", response.StatusCode)
 			}
-			if code := errorBody(t, response).Error; code != "invalid_cover" {
-				t.Errorf("error code = %q, want invalid_cover", code)
+			refusal := errorBody(t, response)
+			if refusal.Error != "invalid_cover" {
+				t.Errorf("error code = %q, want invalid_cover", refusal.Error)
+			}
+			if !strings.Contains(refusal.Message, "size_bytes") || strings.Contains(refusal.Message, "upload_id") {
+				t.Errorf("message = %q, want only the fields this route takes", refusal.Message)
 			}
 			if len(fixture.blobs.PresignedSizes) != 0 {
 				t.Errorf("signed %v for a refused body", fixture.blobs.PresignedSizes)
@@ -137,8 +141,12 @@ func TestCompleteCoverRefusesABadUploadID(t *testing.T) {
 			if response.StatusCode != fiber.StatusBadRequest {
 				t.Fatalf("status = %d, want 400", response.StatusCode)
 			}
-			if code := errorBody(t, response).Error; code != "invalid_cover" {
-				t.Errorf("error code = %q, want invalid_cover", code)
+			refusal := errorBody(t, response)
+			if refusal.Error != "invalid_cover" {
+				t.Errorf("error code = %q, want invalid_cover", refusal.Error)
+			}
+			if !strings.Contains(refusal.Message, "upload_id") || strings.Contains(refusal.Message, "size_bytes") {
+				t.Errorf("message = %q, want only the fields this route takes", refusal.Message)
 			}
 			if fixture.blobs.StatCalls != 0 {
 				t.Error("a refused body reached storage")

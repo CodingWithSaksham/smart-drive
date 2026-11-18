@@ -182,20 +182,40 @@ func (f *fixture) waitUntilBlockedBy(t *testing.T, holder *gorm.DB) {
 	if err := holder.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
 		t.Fatalf("read the holder's pid: %v", err)
 	}
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	ctx, cancel := context.WithTimeout(context.Background(), lockTestDeadline)
+	defer cancel()
+	for ctx.Err() == nil {
 		var blocked int64
-		err := f.db.Raw("SELECT count(*) FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))", pid).Scan(&blocked).Error
+		err := f.db.WithContext(ctx).Raw("SELECT count(*) FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))", pid).Scan(&blocked).Error
 		if err != nil {
 			t.Fatalf("read the blocked sessions: %v", err)
 		}
 		if blocked > 0 {
 			return
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("nothing ever waited on the holder's lock")
 }
 
-func TestCreateCoverUploadFallsDueByTheDatabaseClock(t *testing.T) {
+// lockTestDeadline bounds every wait in the lock tests, so a stalled query fails
+// its test and lets the cleanup release the lock.
+const lockTestDeadline = 10 * time.Second
+
+// resultOf waits for a worker's answer, for no longer than lockTestDeadline.
+func resultOf[T any](t *testing.T, results <-chan T) T {
+	t.Helper()
+
+	select {
+	case result := <-results:
+		return result
+	case <-time.After(lockTestDeadline):
+		t.Fatal("the worker never answered")
+		panic("unreachable")
+	}
+}
+
+func TestCreateCoverUploadFallsDueAfterItsLifetime(t *testing.T) {
 	f := newFixture(t)
 	f.cleanCoverRows(t)
 	id, _ := f.upload(t)
@@ -385,7 +405,7 @@ func TestAPromotionThatOutwaitsTheRowsExpiryIsRefused(t *testing.T) {
 		t.Fatalf("release the event: %v", err)
 	}
 
-	if err := <-promoted; !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+	if err := resultOf(t, promoted); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
 		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
 	}
 	if _, key := f.storedCover(t); key != "" {
@@ -399,7 +419,7 @@ func TestAPromotionQueuedOnTheUploadRowPastItsExpiryIsRefused(t *testing.T) {
 	f := newFixture(t)
 	f.cleanCoverRows(t)
 	id, _ := f.upload(t)
-	if err := f.db.Exec("UPDATE cover_objects SET delete_after = clock_timestamp() + interval '2 seconds' WHERE id = ?", id).Error; err != nil {
+	if err := f.db.Exec("UPDATE cover_objects SET delete_after = clock_timestamp() + interval '3 seconds' WHERE id = ?", id).Error; err != nil {
 		t.Fatalf("shorten the row: %v", err)
 	}
 
@@ -414,23 +434,28 @@ func TestAPromotionQueuedOnTheUploadRowPastItsExpiryIsRefused(t *testing.T) {
 	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id) }()
 	f.waitUntilBlockedBy(t, holder)
 
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	ctx, cancel := context.WithTimeout(context.Background(), lockTestDeadline)
+	defer cancel()
+	due := func() bool {
+		t.Helper()
 		var due bool
-		if err := f.db.Raw("SELECT delete_after <= clock_timestamp() FROM cover_objects WHERE id = ?", id).Scan(&due).Error; err != nil {
+		if err := f.db.WithContext(ctx).Raw("SELECT delete_after <= clock_timestamp() FROM cover_objects WHERE id = ?", id).Scan(&due).Error; err != nil {
 			t.Fatalf("read the row: %v", err)
 		}
-		if due {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the row never fell due")
-		}
+		return due
+	}
+	// The promotion has to be queued while the row is live, or this proves nothing.
+	if due() {
+		t.Fatal("the row fell due before the promotion was waiting on it")
+	}
+	for !due() {
+		time.Sleep(20 * time.Millisecond)
 	}
 	if err := holder.Commit().Error; err != nil {
 		t.Fatalf("release the row: %v", err)
 	}
 
-	if err := <-promoted; !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+	if err := resultOf(t, promoted); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
 		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
 	}
 	if _, key := f.storedCover(t); key != "" {
@@ -710,7 +735,7 @@ func TestCheckDueCoverObject(t *testing.T) {
 			t.Fatalf("commit: %v", err)
 		}
 
-		if got := <-checked; got.err != nil || got.due {
+		if got := resultOf(t, checked); got.err != nil || got.due {
 			t.Errorf("= %+v, want the row no longer due", got)
 		}
 	})

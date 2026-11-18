@@ -351,7 +351,14 @@ func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) (interfaces.ObjectR
 	if f.DeleteErr != nil {
 		return interfaces.ObjectRef{}, f.DeleteErr
 	}
-	event, _ := f.row(id)
+	event, held := f.row(id)
+	if !held {
+		return interfaces.ObjectRef{}, interfaces.ErrEventNotFound
+	}
+	delete(f.Events, id)
+	if f.Event != nil && f.Event.ID == id {
+		f.Event = nil
+	}
 	return interfaces.ObjectRef{Bucket: event.CoverBucket, Key: event.CoverKey}, nil
 }
 

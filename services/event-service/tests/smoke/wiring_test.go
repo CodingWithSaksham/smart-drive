@@ -21,6 +21,7 @@
 package smoke_test
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -339,12 +340,16 @@ func TestAnAdministratorPassesTheGuard(t *testing.T) {
 	admin := testutil.AccessTokenWithRole(t, smokeUser.String(), roleAdmin)
 
 	t.Run("a delete reaches the handler and happens", func(t *testing.T) {
-		// 204 is the fake repository's answer to a delete that reached it, so
-		// passing the guard and running are the same fact here.
+		// The fake holds no events, so event_not_found is the repository's answer to
+		// a delete that reached it: a refused token or a missing route cannot say it.
 		resp := sendAs(t, router, http.MethodDelete, "/v1/"+anyEvent, admin)
-		if resp.StatusCode != fiber.StatusNoContent {
-			t.Errorf("DELETE as an administrator = %d, want %d — the guard admitted nobody, or the verifier refused the token",
-				resp.StatusCode, fiber.StatusNoContent)
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read the response: %v", err)
+		}
+		if resp.StatusCode != fiber.StatusNotFound || !strings.Contains(string(body), "event_not_found") {
+			t.Errorf("DELETE as an administrator = %d %s, want %d event_not_found — the guard admitted nobody, or the verifier refused the token",
+				resp.StatusCode, body, fiber.StatusNotFound)
 		}
 	})
 

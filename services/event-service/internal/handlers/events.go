@@ -291,11 +291,11 @@ func (h *EventHandler) CompleteCover(c fiber.Ctx) error {
 
 	var request completeCoverRequest
 	if err := c.Bind().JSON(&request); err != nil {
-		return mapServiceError(c, service.ErrInvalidCover)
+		return invalidUploadID(c)
 	}
 	uploadID, err := uuid.Parse(request.UploadID)
 	if err != nil || uploadID == uuid.Nil {
-		return mapServiceError(c, service.ErrInvalidCover)
+		return invalidUploadID(c)
 	}
 
 	event, err := h.events.CompleteCover(c.Context(), eventID, uploadID)
@@ -304,6 +304,11 @@ func (h *EventHandler) CompleteCover(c fiber.Ctx) error {
 	}
 
 	return utils.SuccessResponse(c, fiber.StatusOK, event)
+}
+
+// invalidUploadID refuses a /cover/complete body, whose only field is upload_id.
+func invalidUploadID(c fiber.Ctx) error {
+	return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_cover", "upload_id must be a uuid")
 }
 
 // ListPhotos handles GET /:eventID/photos — the photos of an event this caller
@@ -525,7 +530,7 @@ func mapServiceError(c fiber.Ctx, err error) error {
 		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size and a distinct base64 sha256 of 32 bytes, and the batch must not be empty or larger than the maximum batch")
 
 	case errors.Is(err, service.ErrInvalidCover):
-		return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_cover", "size_bytes must be between 1 and the maximum upload size, sha256 the base64 of 32 bytes, and upload_id a uuid")
+		return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_cover", "size_bytes must be between 1 and the maximum upload size and sha256 the base64 of 32 bytes")
 
 	// The row is in a state that refuses the move — a photo whose upload was
 	// rejected, say, or one deleted while the request was in flight. A retried
