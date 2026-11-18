@@ -195,9 +195,10 @@ func orEmpty[T any](rows []T) []T {
 	return rows
 }
 
-// CoverWrite is one UpdateCover call.
+// CoverWrite is one SwapCover call.
 type CoverWrite struct {
 	ID     uuid.UUID
+	From   string
 	Bucket string
 	Key    string
 }
@@ -219,7 +220,7 @@ type FakeEvents struct {
 	Keys       []string
 	KeysErr    error
 	DeleteErr  error
-	// CoverErr fails UpdateCover, and CoverWrites records each write it was asked
+	// CoverErr fails SwapCover, and CoverWrites records each write it was asked
 	// for, including the ones that failed.
 	CoverErr    error
 	CoverWrites []CoverWrite
@@ -345,16 +346,16 @@ func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) error {
 	return f.DeleteErr
 }
 
-// UpdateCover is guarded like the real UPDATE: a row it does not hold answers
-// not-found, and the write lands on the row so a read afterwards sees it.
-func (f *FakeEvents) UpdateCover(_ context.Context, id uuid.UUID, bucket, key string) error {
-	f.CoverWrites = append(f.CoverWrites, CoverWrite{ID: id, Bucket: bucket, Key: key})
+// SwapCover is guarded like the real UPDATE: a row that is missing, or whose
+// cover_key is no longer fromKey, is left alone and reported as unchanged.
+func (f *FakeEvents) SwapCover(_ context.Context, id uuid.UUID, fromKey, bucket, key string) (bool, error) {
+	f.CoverWrites = append(f.CoverWrites, CoverWrite{ID: id, From: fromKey, Bucket: bucket, Key: key})
 	if f.CoverErr != nil {
-		return f.CoverErr
+		return false, f.CoverErr
 	}
 	event, held := f.row(id)
-	if !held {
-		return interfaces.ErrEventNotFound
+	if !held || event.CoverKey != fromKey {
+		return false, nil
 	}
 	event.CoverBucket, event.CoverKey = bucket, key
 	if _, inTable := f.Events[id]; inTable {
@@ -363,7 +364,7 @@ func (f *FakeEvents) UpdateCover(_ context.Context, id uuid.UUID, bucket, key st
 	if f.Event != nil && f.Event.ID == id {
 		*f.Event = event
 	}
-	return nil
+	return true, nil
 }
 
 func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {
@@ -892,8 +893,12 @@ func (f *FakeBlobs) SHA256(ctx context.Context, _, _ string) (string, error) {
 	return f.Hash, f.HashErr
 }
 
-func (f *FakeBlobs) Delete(_ context.Context, _, objectKey string) error {
+func (f *FakeBlobs) Delete(_ context.Context, bucket, objectKey string) error {
 	f.Deleted = append(f.Deleted, objectKey)
+	if f.DeletedFrom == nil {
+		f.DeletedFrom = map[string][]string{}
+	}
+	f.DeletedFrom[bucket] = append(f.DeletedFrom[bucket], objectKey)
 	return f.DeleteErr
 }
 

@@ -168,21 +168,25 @@ is what lets one upload overwrite another photo's object.
 {"upload": {"url": "...", "method": "PUT", "headers": {"...": "..."}}}
 ```
 
-An event has one cover, at the derived key `events/<event_id>/cover.jpg`. `size_bytes` must be between
-1 and the maximum upload size, else **400** `invalid_cover`. Send the bytes as for a photo, then call
-`POST /api/events/v1/{eventID}/cover/complete` with no body. It answers **200** with the event,
-including `cover_url`, and **404** `event_not_found` for an unknown event.
+An event has one cover, stored in one of two derived slots: `events/<event_id>/cover-a.jpg` and
+`events/<event_id>/cover-b.jpg`. An upload always goes to the slot that is not being served, so viewers
+keep the current cover until the new one is confirmed, and an upload that is never confirmed is never
+shown. `size_bytes` must be between 1 and the maximum upload size, else **400** `invalid_cover`. Send
+the bytes as for a photo, then call `POST /api/events/v1/{eventID}/cover/complete` with no body. It
+answers **200** with the event, including `cover_url`, and **404** `event_not_found` for an unknown
+event. Confirming swaps the event to the new slot and deletes the previous cover.
 
 A cover passes the same gate as a photo, and a refusal is **422** `upload_rejected` with the reason in
 `message`:
 
-- `not_uploaded`: nothing is at the key. Nothing changes, so the same link can be retried.
-- `too_large` or `unsupported_format`: the object is deleted and the event is left with **no cover**,
-  because a re-upload has already overwritten the previous one.
+- `not_uploaded`: nothing is in the slot. Nothing changes, so the same link can be retried. Repeating
+  `/cover/complete` after it succeeded also lands here, because the slot it checks is then empty.
+- `too_large` or `unsupported_format`: the rejected upload is deleted and the previous cover, if any,
+  stays in place.
 
 `GET /` and `GET /:eventID` add a short-lived signed `cover_url` to each event that has a cover, and
 omit the field otherwise. Anyone who can see the event can see its cover, whoever is in the picture.
-Deleting an event deletes its cover, including one that was uploaded and never confirmed.
+Deleting an event deletes both slots, including an upload that was never confirmed.
 
 ### Polling for progress
 

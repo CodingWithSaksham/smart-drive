@@ -64,28 +64,31 @@ GET /v1/ and GET /v1/:eventID           each Event gains
   type, nullability and default all agree), and
   `CoverURL string` with `json:"cover_url,omitempty" gorm:"-"`. Use `gorm:"-"`, not `->`. See the
   `PhotoCount` comment for why `->` is wrong here.
-- `internal/objectkey/objectkey.go`: `Cover(eventID) = events/<event_id>/cover.jpg`. Derived, never
-  client-supplied. `.jpg` is only a label, and the sniffed format is what counts, as with photos.
+- `internal/objectkey/objectkey.go`: `CoverA(eventID) = events/<event_id>/cover-a.jpg` and
+  `CoverB(eventID) = events/<event_id>/cover-b.jpg`. Derived, never client-supplied. `.jpg` is only a
+  label, and the sniffed format is what counts, as with photos.
 - `internal/service/events.go`:
-  - `RequestCover(ctx, eventID, sizeBytes)`: `requireEvent`, size bounds, then
-    `blobs.PresignUpload(settings.Bucket, objectkey.Cover(id), n)`.
-  - `CompleteCover(ctx, eventID)`: the same gate as `CompleteUpload`.
+  - `RequestCover(ctx, eventID, sizeBytes)`: read the event, size bounds, then
+    `blobs.PresignUpload` for the slot that is not the event's `cover_key` (slot A when it has none).
+  - `CompleteCover(ctx, eventID)`: the same gate as `CompleteUpload`, on that same non-live slot.
     1. `Stat`. If the object is missing, return `reasonNotUploaded` and delete nothing. The admin
        can retry the same link.
     2. If the size is over `MaxUploadBytes`, return `reasonTooLarge`.
     3. `ReadPrefix(signatureBytes)` then `acceptedImage`. If it fails, return
        `reasonUnsupportedFormat`.
 
-    On 2 or 3, delete the object **and clear `cover_bucket`/`cover_key`**, then return
-    `&UploadRejection{}`. Don't reuse `rejectUpload`, because it calls `photos.MarkFailed`. On success,
-    set both columns and return the event.
+    On 2 or 3, re-read the event and delete **only the non-live slot's object**, skipping the delete
+    if that slot has since gone live. Leave the columns alone and return `&UploadRejection{}`. Don't
+    reuse `rejectUpload`, because it calls `photos.MarkFailed`. On success, swap with `SwapCover`, then
+    delete the previous slot's object (best effort, logged) and return the event.
   - `List`/`Get`: set `CoverURL` with `PresignDownload` and `settings.UploadURLTTL` for each event
     that has a `cover_key`. As in `photoViews`, a signing error fails the request.
-  - `DeleteEvent`: add `{cover_bucket or settings.Bucket, objectkey.Cover(id)}` to the batch it
-    already sends to `DeleteMany`.
-- `internal/repository/event_repository.go`: an `UpdateCover(ctx, id, bucket, key)` that is a
-  guarded update (affected rows 0 is `ErrEventNotFound`), the same way `Delete` is guarded.
-- `internal/interfaces`: add `UpdateCover` to the event repository interface and to the fake in
+  - `DeleteEvent`: add both slot keys in `settings.Bucket`, plus the live cover when it is stored
+    anywhere else, to the batch it already sends to `DeleteMany`.
+- `internal/repository/event_repository.go`: a `SwapCover(ctx, id, fromKey, bucket, key)` that sets
+  both columns `WHERE id = ? AND cover_key = <fromKey>`, the key read when the completion started, and
+  reports whether a row changed.
+- `internal/interfaces`: add `SwapCover` to the event repository interface and to the fake in
   `internal/testutil`.
 - Handlers: two methods on `EventHandler`. Body parsing follows `RequestUploads`.
 - Frontend: nothing to build, because `uploadCover()` already matches. Once the routes exist,
@@ -93,15 +96,21 @@ GET /v1/ and GET /v1/:eventID           each Event gains
 
 ### Edge cases
 
-- **Re-upload** overwrites the same key. The old object is gone after the overwrite, so a rejected
-  re-upload must clear the columns, or `cover_url` would point at a deleted object. This is why
-  the reject path is its own function.
-  Rejected alternative: a fresh key per upload, swapped on complete, which keeps the old cover
-  when a re-upload is rejected. It needs a pending-key column, because `/complete` would not know
-  which key to check, and the extra state is not worth it for one admin picture.
-- **Never confirmed.** A cover PUT with no `/complete` leaves an orphan at the derived key. The next
-  request overwrites it, and `DeleteEvent` removes it because it uses the derived key and not just
-  `cover_key`.
+- **Re-upload** goes to the slot that is not live, so its bytes are not served until `/complete`
+  accepts them and a rejected re-upload leaves the old cover in place. `cover_key` alone says which
+  slot `/complete` must check, so no extra column is needed. Accepting swaps `cover_key` and deletes
+  the previous slot's object. A repeated `/complete` then finds the idle slot empty and answers
+  `not_uploaded`.
+  Rejected alternative: a fresh key per upload, swapped on complete. It needs a pending-key column,
+  because `/complete` would not know which key to check, and the extra state is not worth it for one
+  admin picture. Its one advantage is what the two slots give up: a presigned link stays valid until
+  it expires, so an admin holding an old link can overwrite a slot after it goes live.
+- **Never confirmed.** A cover PUT with no `/complete` leaves an orphan in the idle slot, and the old
+  cover keeps being served. The next request overwrites it, and `DeleteEvent` removes it because it
+  sends both slot keys and not just `cover_key`.
+- **Racing completions.** The guard on `SwapCover` lets one completion win. The loser re-reads the
+  event, answers with the cover as it now stands and deletes nothing. A rejection that resumes after
+  another completion confirmed the same slot finds that slot live and keeps the object.
 - **Delete failures** are logged and not fatal, as for photos. The event row is already gone.
 - **Visibility** needs no new check. `cover_url` appears only on List/Get, which `visibleTo()`
   already limits. A user who can see the event sees its cover, even a cover photo of people other
@@ -111,24 +120,24 @@ GET /v1/ and GET /v1/:eventID           each Event gains
   re-fetch the list after the TTL (it already does for photos).
 - **Cache.** The signed URL changes per response, so an overwritten cover is not served stale
   from a cached URL.
-- **Concurrent re-upload and delete.** `UpdateCover` on a deleted event hits 0 rows and gives
-  `event_not_found`. Delete the object that was just confirmed in that case.
+- **Concurrent re-upload and delete.** `SwapCover` on a deleted event changes no row, and the re-read
+  gives `event_not_found`. Delete the object that was just confirmed in that case.
 
 ### Tests (stdlib `testing`, fakes in `internal/testutil`, no testify)
 
 - Service, `RequestCover`: unknown event, size 0, size over the cap, and a good request presigns
-  `events/<id>/cover.jpg`.
+  the slot that is not live.
 - Service, `CompleteCover`: missing object (nothing deleted, columns untouched), too large, not an
-  image (object deleted and columns cleared, even when a previous cover existed), and success
-  (columns set, `CoverURL` present).
+  image (only the non-live slot deleted, previous cover kept), success (columns swapped, previous slot
+  deleted, `CoverURL` present), and the races above.
 - Service, `List`/`Get`: `CoverURL` is set only for events with a key, and a presign error fails the
   call.
-- Service, `DeleteEvent`: the batch sent to `DeleteMany` includes the cover key, also when
+- Service, `DeleteEvent`: the batch sent to `DeleteMany` includes both slot keys, also when
   `cover_key` is empty.
 - Handler: admin only (403 for a user), body validation, and the 422 shape.
 - Integration (`tests/integration`, `-p 1`): migration `00003` applies on top of an existing
-  database, and the AutoMigrate no-DDL guard still passes with the new columns. Also a round trip
-  of `UpdateCover`.
+  database, and the AutoMigrate no-DDL guard still passes with the new columns. Also the guarded
+  swap of `SwapCover`, raced against the real database.
 
 ---
 

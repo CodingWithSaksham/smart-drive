@@ -2,11 +2,11 @@ package integration_test
 
 import (
 	"context"
-	"errors"
+	"sync"
 	"testing"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/database"
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/migrations"
 
 	"github.com/google/uuid"
@@ -62,8 +62,8 @@ func TestMigrate00003GivesExistingEventsNoCover(t *testing.T) {
 	}
 }
 
-// storedCover reads the columns directly: the point of the clearing test is what
-// the row holds, not what a model says it holds.
+// storedCover reads the columns directly: the point of the swap tests is what the
+// row holds, not what a model says it holds.
 func (f *fixture) storedCover(t *testing.T) (bucket, key string) {
 	t.Helper()
 
@@ -74,39 +74,85 @@ func (f *fixture) storedCover(t *testing.T) (bucket, key string) {
 	return bucket, key
 }
 
-func TestUpdateCoverSetsThenReallyClearsTheColumns(t *testing.T) {
+func TestSwapCoverMovesTheCoverOnlyFromTheExpectedKey(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
+	slotA, slotB := objectkey.CoverA(f.event.ID), objectkey.CoverB(f.event.ID)
 
 	if bucket, key := f.storedCover(t); bucket != "" || key != "" {
 		t.Fatalf("a new event has cover (%q, %q), want none", bucket, key)
 	}
 
-	if err := f.events.UpdateCover(ctx, f.event.ID, "cover-bucket", "events/x/cover.jpg"); err != nil {
-		t.Fatalf("UpdateCover: %v", err)
+	swapped, err := f.events.SwapCover(ctx, f.event.ID, "", "cover-bucket", slotA)
+	if err != nil || !swapped {
+		t.Fatalf("SwapCover from no cover = (%v, %v), want (true, nil)", swapped, err)
 	}
 	found, err := f.events.FindByID(ctx, f.event.ID, nil)
 	if err != nil {
 		t.Fatalf("FindByID: %v", err)
 	}
-	if found.CoverBucket != "cover-bucket" || found.CoverKey != "events/x/cover.jpg" {
+	if found.CoverBucket != "cover-bucket" || found.CoverKey != slotA {
 		t.Errorf("read back cover (%q, %q)", found.CoverBucket, found.CoverKey)
 	}
 
-	// Empty strings are zero values, which a struct update would silently skip.
-	if err := f.events.UpdateCover(ctx, f.event.ID, "", ""); err != nil {
-		t.Fatalf("clear the cover: %v", err)
+	// A completion that read the event before the swap above expects no cover.
+	swapped, err = f.events.SwapCover(ctx, f.event.ID, "", "other-bucket", slotB)
+	if err != nil || swapped {
+		t.Fatalf("SwapCover from a stale key = (%v, %v), want (false, nil)", swapped, err)
 	}
-	if bucket, key := f.storedCover(t); bucket != "" || key != "" {
-		t.Errorf("after clearing the row holds (%q, %q), want both empty", bucket, key)
+	if bucket, key := f.storedCover(t); bucket != "cover-bucket" || key != slotA {
+		t.Errorf("a stale swap left (%q, %q), want the cover unchanged", bucket, key)
+	}
+
+	swapped, err = f.events.SwapCover(ctx, f.event.ID, slotA, "new-bucket", slotB)
+	if err != nil || !swapped {
+		t.Fatalf("SwapCover from the live key = (%v, %v), want (true, nil)", swapped, err)
+	}
+	if bucket, key := f.storedCover(t); bucket != "new-bucket" || key != slotB {
+		t.Errorf("after the swap the row holds (%q, %q)", bucket, key)
 	}
 }
 
-func TestUpdateCoverOfAMissingEventIsANotFound(t *testing.T) {
+func TestSwapCoverOfAMissingEventChangesNothing(t *testing.T) {
 	f := newFixture(t)
 
-	err := f.events.UpdateCover(context.Background(), uuid.New(), "cover-bucket", "events/x/cover.jpg")
-	if !errors.Is(err, interfaces.ErrEventNotFound) {
-		t.Fatalf("UpdateCover = %v, want ErrEventNotFound", err)
+	swapped, err := f.events.SwapCover(context.Background(), uuid.New(), "", "cover-bucket", "events/x/cover-a.jpg")
+	if err != nil || swapped {
+		t.Fatalf("SwapCover = (%v, %v), want (false, nil)", swapped, err)
+	}
+}
+
+// The guard is what decides a race, so it is raced against the real database.
+func TestSwapCoverLetsExactlyOneOfManyRacersWin(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	slotA := objectkey.CoverA(f.event.ID)
+
+	const racers = 8
+	results := make([]bool, racers)
+	failures := make([]error, racers)
+
+	var wg sync.WaitGroup
+	for i := range racers {
+		wg.Go(func() {
+			results[i], failures[i] = f.events.SwapCover(ctx, f.event.ID, "", "cover-bucket", slotA)
+		})
+	}
+	wg.Wait()
+
+	wins := 0
+	for i := range racers {
+		if failures[i] != nil {
+			t.Fatalf("racer %d: %v", i, failures[i])
+		}
+		if results[i] {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Errorf("%d racers swapped the cover, want exactly 1", wins)
+	}
+	if bucket, key := f.storedCover(t); bucket != "cover-bucket" || key != slotA {
+		t.Errorf("the row holds (%q, %q)", bucket, key)
 	}
 }

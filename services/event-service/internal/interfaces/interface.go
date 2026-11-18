@@ -82,9 +82,10 @@ type EventRepository interface {
 
 	Delete(ctx context.Context, id uuid.UUID) error
 
-	// UpdateCover records where the event's cover is stored, and empty strings
-	// clear it. An event that is not there answers ErrEventNotFound.
-	UpdateCover(ctx context.Context, id uuid.UUID, bucket, key string) error
+	// SwapCover points the event's cover at bucket and key, only while its
+	// cover_key still equals fromKey. It reports whether a row changed: false means
+	// the event is gone or another completion moved the cover first.
+	SwapCover(ctx context.Context, id uuid.UUID, fromKey, bucket, key string) (bool, error)
 
 	// ListObjectKeys returns every object an event owns, so storage can be
 	// cleaned up after the rows are gone.

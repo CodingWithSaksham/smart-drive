@@ -44,7 +44,7 @@ func TestRequestCoverAnswersWithAPresignedPut(t *testing.T) {
 	if body.Upload.Method != http.MethodPut {
 		t.Errorf("method = %q, want PUT", body.Upload.Method)
 	}
-	if !strings.HasSuffix(body.Upload.URL, "/"+objectkey.Cover(eventID)) {
+	if !strings.HasSuffix(body.Upload.URL, "/"+objectkey.CoverA(eventID)) {
 		t.Errorf("url = %q, want the derived cover key", body.Upload.URL)
 	}
 	if body.Upload.Headers["Content-Length"] != "2048" {
@@ -154,7 +154,7 @@ func TestCompleteCoverAnswersWithTheEvent(t *testing.T) {
 	if body["id"] != eventID.String() {
 		t.Errorf("id = %v, want %s", body["id"], eventID)
 	}
-	if want := "https://storage.test/download/" + objectkey.Cover(eventID); body["cover_url"] != want {
+	if want := "https://storage.test/download/" + objectkey.CoverA(eventID); body["cover_url"] != want {
 		t.Errorf("cover_url = %v, want %s", body["cover_url"], want)
 	}
 	for _, hidden := range []string{"cover_bucket", "cover_key", "CoverBucket", "CoverKey"} {
@@ -199,11 +199,11 @@ func TestCompleteCoverRejectionShape(t *testing.T) {
 func TestReadsCarryCoverURLOnlyForAnEventWithACover(t *testing.T) {
 	fixture, eventID := coverFixture(t)
 	fixture.events.Event.CoverBucket = "cover-bucket"
-	fixture.events.Event.CoverKey = objectkey.Cover(eventID)
+	fixture.events.Event.CoverKey = objectkey.CoverA(eventID)
 	bare := models.Event{ID: uuid.New(), Name: "No cover"}
 	fixture.events.Listed = []models.Event{*fixture.events.Event, bare}
 	fixture.events.Total = 2
-	want := "https://storage.test/download/" + objectkey.Cover(eventID)
+	want := "https://storage.test/download/" + objectkey.CoverA(eventID)
 
 	var one map[string]any
 	decodeResponse(t, send(t, fixture.app, http.MethodGet, "/events/"+eventID.String(), ""), &one)

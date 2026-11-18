@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -459,10 +460,23 @@ func (s *EventService) signCover(ctx context.Context, event *models.Event) error
 	return nil
 }
 
-// RequestCover returns a presigned PUT for the event's cover image. The key is
-// derived, never supplied, so an upload can only ever land on this event's cover.
+// idleCoverSlot is the slot an upload may use: the one the event is not serving.
+// A cover outside the slots, or none, leaves slot A free.
+func idleCoverSlot(eventID uuid.UUID, liveKey string) string {
+	if liveKey == objectkey.CoverA(eventID) {
+		return objectkey.CoverB(eventID)
+	}
+	return objectkey.CoverA(eventID)
+}
+
+// RequestCover returns a presigned PUT for the slot the event is not serving, so
+// viewers keep the current cover until CompleteCover has judged the new bytes. The
+// key is derived, never supplied, so an upload can only land on this event's cover.
+//
+// shortcut: a slot's presigned link stays valid until it expires, so an admin holding an old link could overwrite that slot after it goes live, move to per-upload keys if these links ever reach anyone but admins.
 func (s *EventService) RequestCover(ctx context.Context, eventID uuid.UUID, sizeBytes int64) (*interfaces.PresignedUpload, error) {
-	if err := s.requireEvent(ctx, eventID); err != nil {
+	event, err := s.events.FindByID(ctx, eventID, nil)
+	if err != nil {
 		return nil, err
 	}
 	if sizeBytes <= 0 || sizeBytes > s.settings.MaxUploadBytes {
@@ -472,17 +486,18 @@ func (s *EventService) RequestCover(ctx context.Context, eventID uuid.UUID, size
 	presignCtx, cancelPresign := storageCtx(ctx)
 	defer cancelPresign()
 
-	return s.blobs.PresignUpload(presignCtx, s.settings.Bucket, objectkey.Cover(eventID), sizeBytes, "")
+	return s.blobs.PresignUpload(presignCtx, s.settings.Bucket, idleCoverSlot(eventID, event.CoverKey), sizeBytes, "")
 }
 
-// CompleteCover confirms an uploaded cover through the same gate a photo passes,
-// and records it on the event.
+// CompleteCover confirms the upload in the idle slot through the same gate a photo
+// passes, and swaps the event over to it. A refusal leaves the live cover alone.
 func (s *EventService) CompleteCover(ctx context.Context, eventID uuid.UUID) (*models.Event, error) {
-	if err := s.requireEvent(ctx, eventID); err != nil {
+	event, err := s.events.FindByID(ctx, eventID, nil)
+	if err != nil {
 		return nil, err
 	}
-
-	bucket, key := s.settings.Bucket, objectkey.Cover(eventID)
+	previousBucket, previousKey := event.CoverBucket, event.CoverKey
+	bucket, key := s.settings.Bucket, idleCoverSlot(eventID, previousKey)
 
 	statCtx, cancelStat := storageCtx(ctx)
 	size, err := s.blobs.Stat(statCtx, bucket, key)
@@ -496,7 +511,7 @@ func (s *EventService) CompleteCover(ctx context.Context, eventID uuid.UUID) (*m
 		return nil, fmt.Errorf("stat cover %q: %w", key, err)
 	}
 	if size > s.settings.MaxUploadBytes {
-		return nil, s.rejectCover(ctx, eventID, reasonTooLarge)
+		return nil, s.rejectCover(ctx, eventID, key, reasonTooLarge)
 	}
 
 	readCtx, cancelRead := storageCtx(ctx)
@@ -508,21 +523,31 @@ func (s *EventService) CompleteCover(ctx context.Context, eventID uuid.UUID) (*m
 	if !acceptedImage(prefix) {
 		log.Printf("complete cover: event %s holds %s, which is not an accepted image",
 			eventID, http.DetectContentType(prefix))
-		return nil, s.rejectCover(ctx, eventID, reasonUnsupportedFormat)
+		return nil, s.rejectCover(ctx, eventID, key, reasonUnsupportedFormat)
 	}
 
-	err = s.events.UpdateCover(ctx, eventID, bucket, key)
-	var event *models.Event
-	if err == nil {
-		event, err = s.events.FindByID(ctx, eventID, nil)
+	swapped, err := s.events.SwapCover(ctx, eventID, previousKey, bucket, key)
+	if err != nil {
+		return nil, err
 	}
+
+	// Read back whether or not the swap landed: a completion that lost to another
+	// answers with the cover that won, and deletes nothing.
+	event, err = s.events.FindByID(ctx, eventID, nil)
 	if err != nil {
 		// The event went while this ran, and its delete may have looked for the
 		// object before it landed, so nothing else would remove it.
 		if errors.Is(err, ErrEventNotFound) {
-			s.deleteCoverObject(ctx, eventID)
+			s.deleteCoverObject(ctx, bucket, key)
 		}
 		return nil, err
+	}
+
+	// Best effort: a failed delete leaves the old bytes in what is now the idle slot
+	// until the next upload overwrites them or DeleteEvent removes them. A repeat of
+	// this call before then would confirm those bytes again.
+	if swapped && previousKey != "" && event.CoverKey != previousKey {
+		s.deleteCoverObject(ctx, previousBucket, previousKey)
 	}
 
 	if err := s.signCover(ctx, event); err != nil {
@@ -531,33 +556,31 @@ func (s *EventService) CompleteCover(ctx context.Context, eventID uuid.UUID) (*m
 	return event, nil
 }
 
-// rejectCover clears the event's cover and removes the object that failed the
-// gate. A re-upload has already overwritten the previous cover, so the columns
-// cannot go on naming it.
-//
-// The columns go first, and a failure stops there with the object intact: a
-// retried confirmation reaches the same verdict, where deleting first would leave
-// a cover_url naming nothing and no object left to judge. It is separate from
-// rejectUpload because a cover has no photo row to fail.
-func (s *EventService) rejectCover(ctx context.Context, eventID uuid.UUID, reason string) error {
-	err := s.events.UpdateCover(ctx, eventID, "", "")
-	if err != nil && !errors.Is(err, ErrEventNotFound) {
-		return fmt.Errorf("clear cover of event %s: %w", eventID, err)
+// rejectCover removes the object that failed the gate from the idle slot. The
+// event is read again first, because this verdict may be stale: another completion
+// can have confirmed a valid upload to the same slot while this one was running.
+// A read that fails deletes nothing, since it cannot prove the slot is still idle.
+// It is separate from rejectUpload because a cover has no photo row to fail.
+func (s *EventService) rejectCover(ctx context.Context, eventID uuid.UUID, key, reason string) error {
+	event, err := s.events.FindByID(ctx, eventID, nil)
+	switch {
+	case errors.Is(err, ErrEventNotFound):
+		s.deleteCoverObject(ctx, s.settings.Bucket, key)
+	case err != nil:
+		log.Printf("complete cover: keep rejected object %q: read event %s: %v", key, eventID, err)
+	case event.CoverKey != key:
+		s.deleteCoverObject(ctx, s.settings.Bucket, key)
 	}
-
-	s.deleteCoverObject(ctx, eventID)
 	return &UploadRejection{Reason: reason}
 }
 
-// deleteCoverObject is best effort, as a rejected photo's delete is: the derived
-// key is overwritten by the next upload and removed with the event.
-func (s *EventService) deleteCoverObject(ctx context.Context, eventID uuid.UUID) {
-	key := objectkey.Cover(eventID)
-
+// deleteCoverObject is best effort, as a rejected photo's delete is: a slot is
+// overwritten by the next upload and removed with the event.
+func (s *EventService) deleteCoverObject(ctx context.Context, bucket, key string) {
 	deleteCtx, cancelDelete := storageCtx(ctx)
 	defer cancelDelete()
 
-	if err := s.blobs.Delete(deleteCtx, s.settings.Bucket, key); err != nil {
+	if err := s.blobs.Delete(deleteCtx, bucket, key); err != nil {
 		log.Printf("complete cover: delete object %q: %v", key, err)
 	}
 }
@@ -1250,14 +1273,14 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID uuid.UUID) error
 		return err
 	}
 
-	// Read for the bucket a confirmed cover was stored in. A missing event is left
-	// for the guarded delete to report, as above.
-	coverBucket := s.settings.Bucket
+	// Read for where a confirmed cover is stored. A missing event is left for the
+	// guarded delete to report, as above.
+	var liveCover interfaces.ObjectRef
 	event, err := s.events.FindByID(ctx, eventID, nil)
 	switch {
-	case err == nil && event.CoverBucket != "":
-		coverBucket = event.CoverBucket
-	case err != nil && !errors.Is(err, ErrEventNotFound):
+	case err == nil:
+		liveCover = interfaces.ObjectRef{Bucket: event.CoverBucket, Key: event.CoverKey}
+	case !errors.Is(err, ErrEventNotFound):
 		return err
 	}
 
@@ -1265,10 +1288,17 @@ func (s *EventService) DeleteEvent(ctx context.Context, eventID uuid.UUID) error
 		return err
 	}
 
-	// The derived key whether or not cover_key is set, because a cover that was
-	// PUT and never confirmed is named by no row. It also means there is always
-	// something to delete, even for an event with no photos.
-	objects = append(objects, interfaces.ObjectRef{Bucket: coverBucket, Key: objectkey.Cover(eventID)})
+	// Both slots whether or not cover_key is set, because a cover that was PUT and
+	// never confirmed is named by no row and can sit in either. It also means there
+	// is always something to delete, even for an event with no photos. The live
+	// cover is added when it is elsewhere: an older bucket, or a key outside the slots.
+	objects = append(objects,
+		interfaces.ObjectRef{Bucket: s.settings.Bucket, Key: objectkey.CoverA(eventID)},
+		interfaces.ObjectRef{Bucket: s.settings.Bucket, Key: objectkey.CoverB(eventID)},
+	)
+	if liveCover.Key != "" && !slices.Contains(objects, liveCover) {
+		objects = append(objects, liveCover)
+	}
 
 	// Grouped by the bucket each object was actually stored in, because that is
 	// the bucket the job told the peer to fetch from — not whichever one

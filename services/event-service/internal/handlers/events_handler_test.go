@@ -1247,8 +1247,9 @@ func TestDeleteEvent(t *testing.T) {
 			if got := fixture.blobs.DeletedFrom[testutil.PhotoBucket]; !reflect.DeepEqual(got, keys) {
 				t.Errorf("deleted from %q: %v, want %v", testutil.PhotoBucket, got, keys)
 			}
-			// The configured bucket holds only the event's unconfirmed cover key.
-			wantCover := []string{objectkey.Cover(eventID)}
+			// The configured bucket holds only the event's two cover slots, either
+			// of which can hold an upload that was never confirmed.
+			wantCover := []string{objectkey.CoverA(eventID), objectkey.CoverB(eventID)}
 			if got := fixture.blobs.DeletedFrom[testutil.EventsSettings().Bucket]; !reflect.DeepEqual(got, wantCover) {
 				t.Errorf("deleted from the configured bucket %q: %v, want %v", testutil.EventsSettings().Bucket, got, wantCover)
 			}

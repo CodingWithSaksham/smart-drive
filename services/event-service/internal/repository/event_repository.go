@@ -144,22 +144,14 @@ func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
-// UpdateCover records where the event's cover is stored; empty strings clear it.
-//
-// A map rather than a struct, because Updates skips a struct's zero values and
-// clearing would otherwise write nothing.
-func (r *EventRepository) UpdateCover(ctx context.Context, id uuid.UUID, bucket, key string) error {
+// SwapCover moves the cover to bucket and key if cover_key still equals fromKey.
+// The condition is in the UPDATE so two completions cannot both win.
+func (r *EventRepository) SwapCover(ctx context.Context, id uuid.UUID, fromKey, bucket, key string) (bool, error) {
 	result := r.db.WithContext(ctx).
 		Model(&models.Event{}).
-		Where("id = ?", id).
+		Where("id = ? AND cover_key = ?", id, fromKey).
 		Updates(map[string]any{"cover_bucket": bucket, "cover_key": key})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return interfaces.ErrEventNotFound
-	}
-	return nil
+	return result.RowsAffected > 0, result.Error
 }
 
 // ListObjectKeys returns every object key in the event — each photo's original
