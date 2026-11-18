@@ -102,7 +102,12 @@ async function thumbnail(file: File): Promise<Blob | null> {
 
 async function put(p: Presigned, body: Blob) {
   const r = await fetch(p.url, { method: p.method, headers: p.headers, body });
-  if (!r.ok) throw new Error(`storage rejected the upload (${r.status})`);
+  if (r.ok) return;
+  // BadDigest: the bytes that arrived don't match the SHA-256 signed into the link.
+  if (r.status === 400 && (await r.text().catch(() => "")).includes("BadDigest")) {
+    throw new Error("The file was damaged on the way to storage. Try uploading it again.");
+  }
+  throw new Error(`storage rejected the upload (${r.status})`);
 }
 
 // Direct-to-storage upload: request presigned URLs, PUT bytes, then confirm each photo.

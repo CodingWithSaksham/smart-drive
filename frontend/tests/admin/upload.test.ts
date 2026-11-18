@@ -705,3 +705,25 @@ test("uploadCover: refuses an oversized file, or one that won't convert, without
   expect(calls.length).toBe(0);
   expect(bad.close).toHaveBeenCalledTimes(1);
 });
+
+test("uploadPhotos: bytes storage refuses as damaged get a message the admin can act on", async () => {
+  g.createImageBitmap = undefined;
+  mockFetch((c) =>
+    c.url.endsWith("/uploads")
+      ? json({ uploads: [target(0)] })
+      : new Response("<Error><Code>BadDigest</Code></Error>", { status: 400 }),
+  );
+  const states = await run([jpg("a.jpg")]);
+  expect(states.get(0)).toEqual({ state: "failed", error: "The file was damaged on the way to storage. Try uploading it again." });
+});
+
+test("uploadPhotos: any other 400 from storage keeps the plain message", async () => {
+  g.createImageBitmap = undefined;
+  mockFetch((c) =>
+    c.url.endsWith("/uploads")
+      ? json({ uploads: [target(0)] })
+      : new Response("<Error><Code>InvalidRequest</Code></Error>", { status: 400 }),
+  );
+  const states = await run([jpg("a.jpg")]);
+  expect(states.get(0)).toEqual({ state: "failed", error: "storage rejected the upload (400)" });
+});
