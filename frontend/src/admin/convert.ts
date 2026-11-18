@@ -1,0 +1,64 @@
+import { ACCEPTED_TYPES } from "../lib/limits";
+import type { ConvertReply } from "./convert.worker";
+
+// Browsers often report an empty type for HEIC, so "not accepted" is the test, not "known unsupported".
+export const needsConversion = (f: File) => !ACCEPTED_TYPES.includes(f.type);
+
+const FORMATS: Record<string, string> = {
+  heic: "HEIC", heif: "HEIF", avif: "AVIF", tif: "TIFF", tiff: "TIFF", bmp: "BMP", jxl: "JXL", jp2: "JP2", psd: "PSD",
+  dng: "DNG", cr2: "CR2", cr3: "CR3", nef: "NEF", arw: "ARW", raf: "RAF", orf: "ORF", rw2: "RW2",
+};
+
+// The format is passed rather than sniffed because RAW files look like TIFF to auto-detection.
+export const formatFor = (name: string): string | undefined =>
+  name.includes(".") ? FORMATS[name.slice(name.lastIndexOf(".") + 1).toLowerCase()] : undefined;
+
+// Bun's bundler leaves `new Worker(new URL(...))` alone, so src/index.ts builds the worker and serves it here.
+const WORKER_URL = "/admin/convert.worker.js";
+
+export type Converter = { convert(file: File): Promise<File>; close(): void };
+
+// One per upload run, so closing it cannot break another run. The Worker, and the wasm it
+// downloads, are created on the first convert; a run with nothing to convert never pays for them.
+export function createConverter(): Converter {
+  let worker: Worker | undefined;
+  let cancel: (() => void) | undefined;
+  let closed = false;
+  let tail: Promise<unknown> = Promise.resolve(); // one file at a time: wasm memory is the limit
+
+  const drop = () => {
+    worker?.terminate();
+    worker = undefined;
+  };
+
+  const send = (bytes: ArrayBuffer, format?: string) =>
+    new Promise<ArrayBuffer>((resolve, reject) => {
+      if (closed) return reject(new Error("The converter was closed."));
+      cancel = () => reject(new Error("The converter was closed."));
+      const w = (worker ??= new Worker(WORKER_URL, { type: "module" }));
+      w.onmessage = (e: MessageEvent<ConvertReply>) =>
+        "error" in e.data ? reject(new Error(e.data.error)) : resolve(e.data.bytes);
+      w.onerror = (e) => {
+        e.preventDefault();
+        drop(); // a crashed worker is not reused; the next file gets a fresh one
+        reject(new Error("The image converter stopped unexpectedly."));
+      };
+      w.postMessage({ bytes, format }, [bytes]);
+    });
+
+  return {
+    convert(file) {
+      const run = tail.then(async () => {
+        const bytes = await send(await file.arrayBuffer(), formatFor(file.name));
+        return new File([bytes], `${file.name.replace(/\.[^.]*$/, "")}.jpg`, { type: "image/jpeg" });
+      });
+      tail = run.catch(() => {});
+      return run;
+    },
+    close() {
+      closed = true;
+      cancel?.();
+      drop();
+    },
+  };
+}

@@ -12,7 +12,7 @@ let events: { id: string; name: string; photo_count: number; created_at: string 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
-// A tiny fake of event-service plus storage. The cover route is not deployed (404).
+// A tiny fake of event-service plus storage. The cover route answers 404.
 function serve(url: string, method: string): Response {
   if (url.startsWith("/api/events/v1/?")) return json({ events, total: events.length });
   if (url === "/api/events/v1/" && method === "POST") return json({ id: "e1", name: "Pro Night", photo_count: 0, created_at: "" });
@@ -71,7 +71,7 @@ test("a failed cover upload doesn't stop the photo uploads", async () => {
 
   await screen.findByText("1 of 1 done · 0 failed");
   const rows = screen.getAllByRole("row").map((r) => r.textContent);
-  expect(rows[1]).toBe("cover.jpg (cover)failedCover upload isn't available yet.");
+  expect(rows[1]).toBe("cover.jpg (cover)failednot found");
   expect(rows[2]).toBe("a.jpgdone");
   expect(calls.map((c) => c.url)).toContain("/api/events/v1/e1/photos/p0/complete");
 });
@@ -100,4 +100,34 @@ test("a skipped file shows as Already uploaded and is counted apart from failure
   await screen.findByText("0 of 1 done · 0 failed · 1 already uploaded");
   expect(screen.getAllByRole("row")[1]!.textContent).toBe("a.jpgAlready uploaded");
   expect(calls.some((c) => c.url.endsWith("/complete"))).toBe(false);
+});
+
+test("the file inputs offer the convertible formats by extension", () => {
+  signIn();
+  render(<Admin />);
+  const accept = (screen.getByLabelText(/^Photos/) as HTMLInputElement).accept;
+  for (const ext of [".heic", ".avif", ".tiff", ".dng", ".cr3", ".rw2"]) expect(accept).toContain(ext);
+  expect(accept).toContain("image/jpeg");
+});
+
+test("a HEIC photo is converted and uploaded instead of being rejected", async () => {
+  signIn();
+  const g = globalThis as Record<string, unknown>;
+  const realWorker = g.Worker;
+  g.Worker = class {
+    onmessage: ((e: unknown) => void) | null = null;
+    postMessage() { setTimeout(() => this.onmessage?.({ data: { bytes: new Uint8Array([0xff, 0xd8]).buffer } }), 1); }
+    terminate() {}
+  };
+  try {
+    render(<Admin />);
+    fireEvent.change(screen.getByLabelText("Event name"), { target: { value: "Pro Night" } });
+    fireEvent.change(screen.getByLabelText(/^Photos/), { target: { files: [new File(["heic"], "IMG_1.HEIC", { type: "" })] } });
+    fireEvent.click(screen.getByRole("button", { name: "Create event and upload" }));
+
+    await screen.findByText("1 of 1 done · 0 failed");
+    expect(screen.getAllByRole("row")[1]!.textContent).toBe("IMG_1.HEICdone");
+  } finally {
+    g.Worker = realWorker;
+  }
 });

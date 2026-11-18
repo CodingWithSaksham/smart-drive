@@ -2,13 +2,15 @@ import { useEffect, useState, type ChangeEvent, type DragEvent } from "react";
 import { ApiError, GOOGLE_SIGN_IN, api, getSession, listEvents, setSession, type EventItem } from "../lib/api";
 import { RETURN_KEY } from "../pages/AuthCallback";
 import { ACCEPTED_TYPES } from "../lib/limits";
-import { UNSUPPORTED, isAccepted, uploadCover, uploadPhotos, type UploadItem } from "./upload";
+import { uploadCover, uploadPhotos, type UploadItem } from "./upload";
 
 type CoverRow = { name: string; state: "uploading" | "cover set" | "failed"; error?: string };
 type Job = { eventName: string; cover?: CoverRow; items: UploadItem[] };
 type Listed = EventItem & { cover_url?: string };
 
-const accept = ACCEPTED_TYPES.join(",");
+// Types for the formats the server takes, extensions for the rest: browsers report no type for HEIC, RAW and the like.
+// Those are converted to JPEG in the browser before upload.
+const accept = [...ACCEPTED_TYPES, ...".heic,.heif,.avif,.tif,.tiff,.bmp,.jxl,.jp2,.psd,.dng,.cr2,.cr3,.nef,.arw,.raf,.orf,.rw2".split(",")].join(",");
 
 export function Admin() {
   if (location.pathname.replace(/\/+$/, "") !== "/admin") {
@@ -68,18 +70,13 @@ function AdminHome() {
 
   const create = async () => {
     setError("");
-    const accepted = files.filter(isAccepted);
-    const rejected = files.filter((f) => !isAccepted(f));
     if (!name.trim()) return setError("Enter an event name.");
-    if (accepted.length === 0) return setError("Add at least one JPEG, PNG, WebP or GIF photo.");
+    if (files.length === 0) return setError("Add at least one photo.");
 
     setBusy(true);
     try {
       const ev = await api<EventItem>("/api/events/v1/", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
-      const items: UploadItem[] = [
-        ...accepted.map((f, id) => ({ id, name: f.name, state: "queued" as const })),
-        ...rejected.map((f, i) => ({ id: accepted.length + i, name: f.name, state: "failed" as const, error: UNSUPPORTED })),
-      ];
+      const items: UploadItem[] = files.map((f, id) => ({ id, name: f.name, state: "queued" as const }));
       const jobIndex = jobs.length;
       const coverFile = cover;
       const patchJob = (fn: (job: Job) => Job) => setJobs((all) => all.map((job, k) => (k === jobIndex ? fn(job) : job)));
@@ -99,7 +96,7 @@ function AdminHome() {
           );
           patchJob((job) => ({ ...job, cover: { name: coverFile.name, ...row } }));
         }
-        await uploadPhotos(ev.id, accepted, (i, patch) =>
+        await uploadPhotos(ev.id, files, (i, patch) =>
           patchJob((job) => ({ ...job, items: job.items.map((it) => (it.id === i ? { ...it, ...patch } : it)) })),
         );
         void reload();
@@ -156,7 +153,7 @@ function AdminHome() {
         </label>
         <div className="drop" onDrop={onDrop} onDragOver={(e) => e.preventDefault()}>
           <label>
-            Photos — drop them here, or choose files. Accepted: JPEG, PNG, WebP, GIF. Convert HEIC to JPEG first.
+            Photos — drop them here, or choose files. JPEG, PNG, WebP and GIF upload as they are; HEIC, AVIF, TIFF, RAW and other formats are converted to JPEG here first.
             <input type="file" multiple accept={accept} onChange={(e) => e.target.files && addFiles(e.target.files)} />
           </label>
           <p>{files.length} selected</p>

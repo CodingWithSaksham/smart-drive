@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { MAX_UPLOAD_BYTES } from "../../src/lib/limits";
 import {
   START_PACE,
-  UNSUPPORTED,
   chunk,
   nextLimit,
   runPool,
@@ -126,7 +126,7 @@ test("runPool with a limit function survives a throwing item and a limit of 1", 
 // --- uploadPhotos / uploadCover against a mocked fetch ---
 
 
-type Call = { url: string; method: string; body?: unknown };
+type Call = { url: string; method: string; body?: unknown; blob?: Blob };
 const realFetch = globalThis.fetch;
 const g = globalThis as Record<string, unknown>;
 const realBitmap = g.createImageBitmap;
@@ -149,6 +149,7 @@ function mockFetch(handler: (c: Call) => Response | Promise<Response>) {
   globalThis.fetch = mock(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const c: Call = { url: String(input), method: init.method ?? "GET" };
     if (typeof init.body === "string") c.body = JSON.parse(init.body);
+    else if (init.body instanceof Blob) c.blob = init.body;
     calls.push(c);
     return handler(c);
   }) as unknown as typeof fetch;
@@ -228,20 +229,14 @@ test("uploadCover: requests a URL, PUTs the bytes, then confirms", async () => {
   await uploadCover("e1", jpg("c.jpg"));
   expect(calls).toEqual([
     { url: "/api/events/v1/e1/cover", method: "POST", body: { size_bytes: 4 } },
-    { url: "https://store/cover", method: "PUT" },
+    { url: "https://store/cover", method: "PUT", blob: expect.any(Blob) },
     { url: "/api/events/v1/e1/cover/complete", method: "POST" },
   ]);
 });
 
-test("uploadCover: a 404 means the server doesn't support covers yet", async () => {
-  mockFetch(() => json({}, 404));
-  await expect(uploadCover("e1", jpg("c.jpg"))).rejects.toThrow("Cover upload isn't available yet.");
-});
-
-test("uploadCover: rejects an unsupported format without touching the network", async () => {
-  const calls = mockFetch(() => json({}));
-  await expect(uploadCover("e1", new File(["x"], "c.heic", { type: "image/heic" }))).rejects.toThrow(UNSUPPORTED);
-  expect(calls.length).toBe(0);
+test("uploadCover: a 404 is an ordinary failure now that the routes exist", async () => {
+  mockFetch(() => json({ message: "event not found" }, 404));
+  await expect(uploadCover("e1", jpg("c.jpg"))).rejects.toThrow("event not found");
 });
 
 test("sha256Base64 matches the known vector for \"abc\"", async () => {
@@ -552,4 +547,161 @@ test("uploadPhotos: an expired link does not lower concurrency, an ordinary fail
     return Math.min(...t.seen.slice(10)); // a halved limit drains the pool
   };
   expect(await lowestAfter(true)).toBeGreaterThan(await lowestAfter(false));
+});
+
+// --- conversion ---
+
+const heic = (name: string, content = "heic-data") => new File([content], name, { type: "" });
+// Stands in for the Worker: "converts" a file to a JPEG whose bytes are recognisably different.
+function fakeConverter(convert: (f: File) => Promise<File> = async (f) => new File([`jpeg:${f.name}`], f.name.replace(/\.\w+$/, ".jpg"), { type: "image/jpeg" })) {
+  return { convert: mock(convert), close: mock(() => {}) };
+}
+const withConverter = async (files: File[], conv = fakeConverter()) => {
+  const states = new Map<number, Partial<UploadItem>>();
+  const events: string[] = [];
+  await uploadPhotos("e1", files, (i, p) => { states.set(i, { ...states.get(i), ...p }); events.push(`${i}:${p.state}`); }, () => conv);
+  return { states, events, conv };
+};
+const okFetch = (n = 1) =>
+  mockFetch((c) => (c.url.endsWith("/uploads") ? json(uploadsFor(n)) : new Response(null, { status: 204 })));
+
+test("uploadPhotos: hashes, sizes and PUTs the converted file, not the original", async () => {
+  g.createImageBitmap = undefined;
+  const calls = okFetch();
+  const { states } = await withConverter([heic("a.heic")]);
+  const converted = new Blob(["jpeg:a.heic"]);
+  expect(calls[0]!.body).toEqual({ photos: [{ size_bytes: converted.size, sha256: await sha256Base64(converted) }] });
+  expect(await calls.find((c) => c.method === "PUT")!.blob!.text()).toBe("jpeg:a.heic");
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadPhotos: reports converting for a converted file only, before uploading", async () => {
+  g.createImageBitmap = undefined;
+  okFetch(2);
+  const { events } = await withConverter([heic("a.heic"), jpg("b.jpg")]);
+  expect(events.filter((e) => e.startsWith("1:"))).toEqual(["1:uploading", "1:done"]);
+  expect(events.indexOf("0:converting")).toBeGreaterThanOrEqual(0);
+  expect(events.indexOf("0:converting")).toBeLessThan(events.indexOf("0:uploading"));
+});
+
+test("uploadPhotos: a file that fails to convert fails alone and stays out of the request", async () => {
+  g.createImageBitmap = undefined;
+  const calls = okFetch();
+  const conv = fakeConverter(async () => { throw new Error("Couldn't read this image."); });
+  const { states } = await withConverter([heic("bad.heic"), jpg("good.jpg")], conv);
+  expect(states.get(0)).toEqual({ state: "failed", error: "Couldn't read this image." });
+  expect(states.get(1)?.state).toBe("done");
+  expect((calls[0]!.body as { photos: unknown[] }).photos.length).toBe(1);
+});
+
+test("uploadPhotos: an oversized file fails alone; the rest of its batch uploads", async () => {
+  g.createImageBitmap = undefined;
+  const calls = okFetch();
+  const big = new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "big.jpg", { type: "image/jpeg" });
+  const { states } = await withConverter([big, jpg("good.jpg")]);
+  expect(states.get(0)?.state).toBe("failed");
+  expect(states.get(0)?.error).toContain("20 MB");
+  expect(states.get(1)?.state).toBe("done");
+  expect((calls[0]!.body as { photos: unknown[] }).photos.length).toBe(1);
+});
+
+test("uploadPhotos: no request at all when every file in a batch failed", async () => {
+  g.createImageBitmap = undefined;
+  const calls = okFetch();
+  const big = new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "big.jpg", { type: "image/jpeg" });
+  const { states } = await withConverter([big]);
+  expect(states.get(0)?.state).toBe("failed");
+  expect(calls.length).toBe(0);
+});
+
+test("uploadPhotos: the size limit applies to the converted file, and a small original may convert under it", async () => {
+  g.createImageBitmap = undefined;
+  okFetch();
+  const conv = fakeConverter(async () => new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "x.jpg", { type: "image/jpeg" }));
+  const { states } = await withConverter([heic("x.heic")], conv);
+  expect(states.get(0)?.state).toBe("failed");
+  expect(states.get(0)?.error).toContain("20 MB");
+});
+
+test("uploadPhotos: batches of 10 when a file needs converting, 100 otherwise", async () => {
+  g.createImageBitmap = undefined;
+  const sizes = () => {
+    const calls = mockFetch((c) =>
+      c.url.endsWith("/uploads")
+        ? json(uploadsFor((c.body as { photos: unknown[] }).photos.length))
+        : new Response(null, { status: 204 }),
+    );
+    return () => calls.filter((c) => c.url.endsWith("/uploads")).map((c) => (c.body as { photos: unknown[] }).photos.length);
+  };
+  let batches = sizes();
+  await withConverter([heic("a.heic"), ...distinct(10)]);
+  expect(batches()).toEqual([10, 1]);
+  batches = sizes();
+  await withConverter(distinct(101));
+  expect(batches()).toEqual([100, 1]);
+});
+
+test("uploadPhotos: thumbnails are made only for the unique files", async () => {
+  let made = 0;
+  g.createImageBitmap = async () => { made++; return { width: 10, height: 10, close() {} }; };
+  g.OffscreenCanvas = class {
+    constructor(public width: number, public height: number) {}
+    getContext() { return { drawImage() {} }; }
+    convertToBlob() { return Promise.resolve(new Blob(["t"])); }
+  };
+  okFetch(2);
+  await run([jpg("a.jpg"), jpg("copy.jpg"), jpg("copy2.jpg"), jpg("b.jpg", "zzzz")]);
+  expect(made).toBe(2);
+});
+
+test("uploadPhotos: closes its converter when the run ends, and when the request fails", async () => {
+  g.createImageBitmap = undefined;
+  okFetch();
+  expect((await withConverter([heic("a.heic")])).conv.close).toHaveBeenCalledTimes(1);
+  mockFetch(() => json({ message: "not an admin" }, 403));
+  const { conv, states } = await withConverter([heic("a.heic")]);
+  expect(states.get(0)?.error).toBe("not an admin");
+  expect(conv.close).toHaveBeenCalledTimes(1);
+});
+
+test("uploadPhotos: a link that expires mid-upload is relinked and re-PUT with the converted bytes", async () => {
+  g.createImageBitmap = undefined;
+  calls0 = 0;
+  const calls = expiring({ advance: PAST_WINDOW });
+  const { states } = await withConverter([heic("a.heic")]);
+  const puts = calls.filter((c) => c.method === "PUT");
+  expect(puts.map((c) => c.url)).toEqual(["https://store/0", "https://store/new"]);
+  expect(await puts[1]!.blob!.text()).toBe("jpeg:a.heic");
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadCover: converts a file the server doesn't accept, then uploads the converted bytes", async () => {
+  const calls = mockFetch((c) =>
+    c.url.endsWith("/cover") ? json({ upload: { url: "https://store/cover", method: "PUT", headers: {} } }) : new Response(null, { status: 204 }),
+  );
+  const conv = fakeConverter();
+  await uploadCover("e1", heic("c.heic"), () => conv);
+  expect(calls[0]!.body).toEqual({ size_bytes: "jpeg:c.heic".length });
+  expect(await calls[1]!.blob!.text()).toBe("jpeg:c.heic");
+  expect(conv.close).toHaveBeenCalledTimes(1);
+});
+
+test("uploadCover: an accepted file isn't converted", async () => {
+  const calls = mockFetch((c) =>
+    c.url.endsWith("/cover") ? json({ upload: { url: "https://store/cover", method: "PUT", headers: {} } }) : new Response(null, { status: 204 }),
+  );
+  const conv = fakeConverter();
+  await uploadCover("e1", jpg("c.jpg"), () => conv);
+  expect(conv.convert).not.toHaveBeenCalled();
+  expect(calls.length).toBe(3);
+});
+
+test("uploadCover: refuses an oversized file, or one that won't convert, without touching the network", async () => {
+  const calls = mockFetch(() => json({}));
+  const big = new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "c.jpg", { type: "image/jpeg" });
+  await expect(uploadCover("e1", big)).rejects.toThrow("20 MB");
+  const bad = fakeConverter(async () => { throw new Error("Couldn't read this image."); });
+  await expect(uploadCover("e1", heic("c.heic"), () => bad)).rejects.toThrow("Couldn't read this image.");
+  expect(calls.length).toBe(0);
+  expect(bad.close).toHaveBeenCalledTimes(1);
 });

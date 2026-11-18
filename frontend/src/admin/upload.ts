@@ -1,7 +1,8 @@
 import { ApiError, api } from "../lib/api";
-import { ACCEPTED_TYPES, DEFAULT_LINK_SECONDS, LINK_MARGIN_SECONDS, MAX_UPLOAD_BATCH } from "../lib/limits";
+import { DEFAULT_LINK_SECONDS, LINK_MARGIN_SECONDS, MAX_UPLOAD_BATCH, MAX_UPLOAD_BYTES } from "../lib/limits";
+import { createConverter, needsConversion, type Converter } from "./convert";
 
-export type UploadState = "queued" | "uploading" | "done" | "skipped" | "failed";
+export type UploadState = "queued" | "converting" | "uploading" | "done" | "skipped" | "failed";
 export type UploadItem = { id: number; name: string; state: UploadState; error?: string };
 
 type Presigned = { url: string; method: string; headers: Record<string, string> };
@@ -13,6 +14,9 @@ export function chunk<T>(items: T[], size: number): T[][] {
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
 }
+
+// Converted copies stay in memory until their batch is done, so batches shrink when any file converts.
+const CONVERTING_BATCH = 10;
 
 // Hashing and thumbnails are CPU-bound, so more workers than this would not go faster.
 const PREPARE_LIMIT = 4;
@@ -70,8 +74,17 @@ export async function sha256Base64(file: Blob): Promise<string> {
   return btoa(String.fromCharCode(...digest));
 }
 
-export const isAccepted = (f: File) => ACCEPTED_TYPES.includes(f.type);
-export const UNSUPPORTED = "Unsupported format. Convert HEIC, AVIF, TIFF or BMP to JPEG first.";
+// The file that will actually be sent: converted when the server wouldn't accept it, and within the size limit.
+async function prepare(file: File, converter: Converter, onConvert?: () => void): Promise<File> {
+  if (needsConversion(file)) {
+    onConvert?.();
+    file = await converter.convert(file);
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error(`Too large: ${(file.size / 2 ** 20).toFixed(1)} MB (the limit is ${MAX_UPLOAD_BYTES / 2 ** 20} MB).`);
+  }
+  return file;
+}
 
 // A downscaled copy keeps the photo grid from downloading full-size images.
 async function thumbnail(file: File): Promise<Blob | null> {
@@ -93,11 +106,26 @@ async function put(p: Presigned, body: Blob) {
 }
 
 // Direct-to-storage upload: request presigned URLs, PUT bytes, then confirm each photo.
-// Reports every state change through `onUpdate`; never throws.
+// Reports every state change through `onUpdate`; never throws. Each call owns its converter.
 export async function uploadPhotos(
   eventId: string,
   files: File[],
   onUpdate: (index: number, patch: Partial<UploadItem>) => void,
+  makeConverter: () => Converter = createConverter,
+) {
+  const converter = makeConverter();
+  try {
+    await uploadAll(eventId, files, onUpdate, converter);
+  } finally {
+    converter.close();
+  }
+}
+
+async function uploadAll(
+  eventId: string,
+  files: File[],
+  onUpdate: (index: number, patch: Partial<UploadItem>) => void,
+  converter: Converter,
 ) {
   // One pace for the whole call, so what a batch learns carries into the next.
   let pace = START_PACE;
@@ -109,28 +137,42 @@ export async function uploadPhotos(
   let mark = 0;
   const busyNow = () => busy + (putting > 0 ? performance.now() - since : 0);
   const entries = files.map((file, index) => ({ file, index }));
-  for (const batch of chunk(entries, MAX_UPLOAD_BATCH)) {
+  for (const batch of chunk(entries, files.some(needsConversion) ? CONVERTING_BATCH : MAX_UPLOAD_BATCH)) {
+    // Files that survive preparation, holding the file to send (converted when it had to be).
+    const ready: typeof batch = [];
     try {
-      const thumbs = new Map<number, Blob | null>();
       const hashes = new Map<number, string>();
       await runPool(batch, PREPARE_LIMIT, async (e) => {
-        thumbs.set(e.index, await thumbnail(e.file));
-        hashes.set(e.index, await sha256Base64(e.file));
+        try {
+          const file = await prepare(e.file, converter, () => onUpdate(e.index, { state: "converting" }));
+          hashes.set(e.index, await sha256Base64(file));
+          ready.push({ file, index: e.index });
+        } catch (err) {
+          // A file that can't be prepared fails by itself and stays out of the request.
+          onUpdate(e.index, { state: "failed", error: (err as Error).message });
+        }
       });
+      ready.sort((a, b) => a.index - b.index);
 
       // Identical files in one selection are requested once; each repeat takes its first copy's outcome.
       const first = new Map<string, number>();
       const unique: typeof batch = [];
       const repeats: { index: number; of: number }[] = [];
-      for (const e of batch) {
-        const h = hashes.get(e.index);
-        if (!h) throw new Error("Couldn't read the file to check for duplicates.");
+      for (const e of ready) {
+        const h = hashes.get(e.index)!;
         if (first.has(h)) repeats.push({ index: e.index, of: first.get(h)! });
         else {
           first.set(h, e.index);
           unique.push(e);
         }
       }
+
+      if (unique.length === 0) continue;
+      // Only the files that will be uploaded get a thumbnail.
+      const thumbs = new Map<number, Blob | null>();
+      await runPool(unique, PREPARE_LIMIT, async (e) => {
+        thumbs.set(e.index, await thumbnail(e.file));
+      });
 
       const request = (list: typeof batch) =>
         api<{ uploads: Target[]; expires_in_seconds?: number }>(`/api/events/v1/${eventId}/uploads`, {
@@ -199,25 +241,24 @@ export async function uploadPhotos(
         onUpdate(index, error === undefined ? { state: "skipped" } : { state: "failed", error });
       }
     } catch (e) {
-      // The batch request itself failed (403 for a non-admin, 413, network): fail every file in it.
-      for (const { index } of batch) onUpdate(index, { state: "failed", error: (e as Error).message });
+      // The batch request itself failed (403 for a non-admin, 413, network): fail every file still in it.
+      for (const { index } of ready) onUpdate(index, { state: "failed", error: (e as Error).message });
     }
   }
 }
 
 // Same direct-to-storage flow for the event's cover. Throws on failure.
-export async function uploadCover(eventId: string, file: File) {
-  if (!isAccepted(file)) throw new Error(UNSUPPORTED);
+export async function uploadCover(eventId: string, file: File, makeConverter: () => Converter = createConverter) {
+  const converter = makeConverter();
   try {
-    const { upload } = await api<{ upload: Presigned }>(`/api/events/v1/${eventId}/cover`, {
-      method: "POST",
-      body: JSON.stringify({ size_bytes: file.size }),
-    });
-    await put(upload, file);
-    await api(`/api/events/v1/${eventId}/cover/complete`, { method: "POST" });
-  } catch (e) {
-    // The cover routes may not be deployed yet; the server then answers 404/405.
-    if (e instanceof ApiError && (e.status === 404 || e.status === 405)) throw new Error("Cover upload isn't available yet.");
-    throw e;
+    file = await prepare(file, converter);
+  } finally {
+    converter.close();
   }
+  const { upload } = await api<{ upload: Presigned }>(`/api/events/v1/${eventId}/cover`, {
+    method: "POST",
+    body: JSON.stringify({ size_bytes: file.size }),
+  });
+  await put(upload, file);
+  await api(`/api/events/v1/${eventId}/cover/complete`, { method: "POST" });
 }

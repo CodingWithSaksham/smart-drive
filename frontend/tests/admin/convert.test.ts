@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createConverter, formatFor, needsConversion } from "../../src/admin/convert";
+
+// A Worker whose behaviour a test scripts: each message is answered by `reply`.
+type Reply = "ok" | "error" | "crash" | "hang";
+class FakeWorker {
+  static made: FakeWorker[] = [];
+  static script: Reply[] = [];
+  static inFlight = 0;
+  static peak = 0;
+  onmessage: ((e: MessageEvent) => void) | null = null;
+  onerror: ((e: ErrorEvent) => void) | null = null;
+  terminated = false;
+  received: { bytes: ArrayBuffer; format?: string }[] = [];
+  constructor(public url: URL | string, public options?: WorkerOptions) {
+    FakeWorker.made.push(this);
+  }
+  postMessage(data: { bytes: ArrayBuffer; format?: string }) {
+    this.received.push(data);
+    const how = FakeWorker.script.shift() ?? "ok";
+    FakeWorker.peak = Math.max(FakeWorker.peak, ++FakeWorker.inFlight);
+    setTimeout(() => {
+      FakeWorker.inFlight--;
+      if (this.terminated || how === "hang") return;
+      if (how === "crash") this.onerror?.({ message: "boom", preventDefault() {} } as unknown as ErrorEvent);
+      else this.onmessage?.({ data: how === "ok" ? { bytes: new Uint8Array([0xff, 0xd8, 1]).buffer } : { error: "Couldn't read this image." } } as MessageEvent);
+    }, 1);
+  }
+  terminate() {
+    this.terminated = true;
+  }
+}
+
+const g = globalThis as Record<string, unknown>;
+const realWorker = g.Worker;
+beforeEach(() => {
+  FakeWorker.made = [];
+  FakeWorker.script = [];
+  FakeWorker.inFlight = 0;
+  FakeWorker.peak = 0;
+  g.Worker = FakeWorker;
+});
+afterEach(() => {
+  g.Worker = realWorker;
+});
+
+const heic = (name = "IMG_1.HEIC") => new File(["heic-bytes"], name, { type: "" });
+
+test("needsConversion is true for anything the server doesn't accept, including an empty type", () => {
+  expect(needsConversion(new File(["x"], "a.jpg", { type: "image/jpeg" }))).toBe(false);
+  expect(needsConversion(new File(["x"], "a.webp", { type: "image/webp" }))).toBe(false);
+  expect(needsConversion(heic())).toBe(true);
+  expect(needsConversion(new File(["x"], "a.avif", { type: "image/avif" }))).toBe(true);
+});
+
+test("formatFor maps every supported extension, case-insensitively, and nothing else", () => {
+  const formats: Record<string, string> = {
+    heic: "HEIC", heif: "HEIF", avif: "AVIF", tif: "TIFF", tiff: "TIFF", bmp: "BMP", jxl: "JXL", jp2: "JP2", psd: "PSD",
+    dng: "DNG", cr2: "CR2", cr3: "CR3", nef: "NEF", arw: "ARW", raf: "RAF", orf: "ORF", rw2: "RW2",
+  };
+  for (const [ext, format] of Object.entries(formats)) {
+    expect(formatFor(`photo.${ext}`)).toBe(format);
+    expect(formatFor(`PHOTO.${ext.toUpperCase()}`)).toBe(format);
+  }
+  expect(formatFor("noextension")).toBeUndefined();
+  expect(formatFor("photo.xyz")).toBeUndefined();
+  expect(formatFor("heic")).toBeUndefined(); // a name, not an extension
+});
+
+test("no worker is created until the first convert, and none when nothing is converted", async () => {
+  const c = createConverter();
+  expect(FakeWorker.made.length).toBe(0);
+  c.close();
+  expect(FakeWorker.made.length).toBe(0);
+  const d = createConverter();
+  await d.convert(heic());
+  expect(FakeWorker.made.length).toBe(1);
+  expect(FakeWorker.made[0]!.options).toEqual({ type: "module" });
+  d.close();
+});
+
+test("convert returns a JPEG File named <stem>.jpg and sends the extension's format", async () => {
+  const c = createConverter();
+  const out = await c.convert(heic("My.Holiday.HEIC"));
+  expect(out.name).toBe("My.Holiday.jpg");
+  expect(out.type).toBe("image/jpeg");
+  expect(new Uint8Array(await out.arrayBuffer())).toEqual(new Uint8Array([0xff, 0xd8, 1]));
+  const sent = FakeWorker.made[0]!.received[0]!;
+  expect(sent.format).toBe("HEIC");
+  expect(new TextDecoder().decode(sent.bytes)).toBe("heic-bytes");
+  c.close();
+});
+
+test("a file with an unknown extension is sent without a format", async () => {
+  const c = createConverter();
+  await c.convert(new File(["x"], "mystery.bin", { type: "" }));
+  expect(FakeWorker.made[0]!.received[0]!.format).toBeUndefined();
+  c.close();
+});
+
+test("one file at a time, in order, on one worker", async () => {
+  const c = createConverter();
+  const done = await Promise.all([c.convert(heic("a.heic")), c.convert(heic("b.heic")), c.convert(heic("c.heic"))]);
+  expect(done.map((f) => f.name)).toEqual(["a.jpg", "b.jpg", "c.jpg"]);
+  expect(FakeWorker.peak).toBe(1);
+  expect(FakeWorker.made.length).toBe(1);
+  c.close();
+});
+
+test("a conversion error rejects only that file and keeps the worker", async () => {
+  FakeWorker.script = ["error"];
+  const c = createConverter();
+  await expect(c.convert(heic("bad.heic"))).rejects.toThrow("Couldn't read this image.");
+  await c.convert(heic("good.heic"));
+  expect(FakeWorker.made.length).toBe(1);
+  c.close();
+});
+
+test("a worker crash rejects that file with a readable message, then a new worker serves the next", async () => {
+  FakeWorker.script = ["crash"];
+  const c = createConverter();
+  const first = c.convert(heic("a.heic"));
+  const second = c.convert(heic("b.heic")); // queued behind the crash
+  await expect(first).rejects.toThrow("The image converter stopped unexpectedly.");
+  expect((await second).name).toBe("b.jpg");
+  expect(FakeWorker.made.length).toBe(2);
+  expect(FakeWorker.made[0]!.terminated).toBe(true);
+  c.close();
+});
+
+test("close terminates the worker; a converter is per run, so another run is unaffected", async () => {
+  const a = createConverter();
+  const b = createConverter();
+  await a.convert(heic());
+  await b.convert(heic());
+  a.close();
+  expect(FakeWorker.made.map((w) => w.terminated)).toEqual([true, false]);
+  expect((await b.convert(heic("later.heic"))).name).toBe("later.jpg");
+  b.close();
+  expect(FakeWorker.made[1]!.terminated).toBe(true);
+});
+
+test("close rejects a conversion still waiting", async () => {
+  FakeWorker.script = ["hang"];
+  const c = createConverter();
+  const stuck = c.convert(heic());
+  await new Promise((r) => setTimeout(r, 5));
+  c.close();
+  await expect(stuck).rejects.toThrow("closed");
+});
