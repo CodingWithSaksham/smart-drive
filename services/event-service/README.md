@@ -133,7 +133,8 @@ re-requesting the same file gets a fresh row.
 **Storage-verified hash.** With `UPLOAD_CHECKSUM_SIGNING=true` (default `false`), a new photo's upload
 link is signed with `x-amz-checksum-sha256`, returned in `headers` like every other signed header.
 Storage then refuses any other bytes at the PUT, and `/complete` skips the whole-object download for
-that row. Its size and format checks still run. Thumbnails and covers are never signed.
+that row. Its size and format checks still run. Thumbnails are never signed. Covers always are,
+whatever this setting says.
 
 Tested against Backblaze B2 on 2026-11-18 (region `eu-central-003`, s3 SDK v1.114.3, 1 MB objects):
 matching bytes answered 200; one flipped byte answered 400 `BadDigest` and stored no object; the link
@@ -141,7 +142,8 @@ signed exactly `content-length`, `host` and `x-amz-checksum-sha256`. Objects nea
 were not part of that test.
 
 - **Before turning it on**, the bucket's CORS rule must allow the `x-amz-checksum-sha256` request
-  header, or every browser PUT fails at the preflight.
+  header, or every browser PUT fails at the preflight. Cover uploads need that rule with the setting
+  off too.
 - **The setting gates new rows only.** Whether a row is signed is recorded once, in
   `photos.checksum_signed`, when the row is created. A relink of a pending row follows that column
   whatever the setting says, so turning the setting off never issues an unsigned link for a row
@@ -163,30 +165,44 @@ is what lets one upload overwrite another photo's object.
 
 ```jsonc
 // POST /api/events/v1/{eventID}/cover
-{"size_bytes": 5242880}
+{"size_bytes": 5242880, "sha256": "<standard base64 of the SHA-256>"}
 // 200
-{"upload": {"url": "...", "method": "PUT", "headers": {"...": "..."}}}
+{"upload_id": "<uuid>", "upload": {"url": "...", "method": "PUT", "headers": {"...": "..."}}}
+
+// POST /api/events/v1/{eventID}/cover/complete
+{"upload_id": "<uuid>"}
+// 200: the event, including cover_url
 ```
 
-An event has one cover, stored in one of two derived slots: `events/<event_id>/cover-a.jpg` and
-`events/<event_id>/cover-b.jpg`. An upload always goes to the slot that is not being served, so viewers
-keep the current cover until the new one is confirmed, and an upload that is never confirmed is never
-shown. `size_bytes` must be between 1 and the maximum upload size, else **400** `invalid_cover`. Send
-the bytes as for a photo, then call `POST /api/events/v1/{eventID}/cover/complete` with no body. It
-answers **200** with the event, including `cover_url`, and **404** `event_not_found` for an unknown
-event. Confirming swaps the event to the new slot and deletes the previous cover.
+Every upload has its own key, `events/<event_id>/covers/<upload_id>.jpg`, and a key is never reused.
+Viewers keep the current cover until a new one is confirmed, and an upload that is never confirmed is
+never shown. The hash is always signed into the link, so storage refuses any other bytes at the PUT.
+
+**400** `invalid_cover` answers a size outside 1 to the maximum upload size, a hash that is not the
+canonical 44-character base64 of 32 bytes, or a missing or malformed `upload_id`. **404**
+`event_not_found` answers an unknown event. Confirming an upload that is already the cover answers
+**200** and changes nothing, so a retry is safe. When two uploads are confirmed at once, the last to
+commit is the cover.
 
 A cover passes the same gate as a photo, and a refusal is **422** `upload_rejected` with the reason in
 `message`:
 
-- `not_uploaded`: nothing is in the slot. Nothing changes, so the same link can be retried. Repeating
-  `/cover/complete` after it succeeded also lands here, because the slot it checks is then empty.
-- `too_large` or `unsupported_format`: the rejected upload is deleted and the previous cover, if any,
-  stays in place.
+- `not_uploaded`: this event has no unexpired upload with that id, or nothing has landed yet. In the
+  second case the same link can be retried.
+- `too_large` or `unsupported_format`: the upload is refused and the previous cover, if any, stays in
+  place.
 
 `GET /` and `GET /:eventID` add a short-lived signed `cover_url` to each event that has a cover, and
 omit the field otherwise. Anyone who can see the event can see its cover, whoever is in the picture.
-Deleting an event deletes both slots, including an upload that was never confirmed.
+
+`cover_objects` names every cover object no event is serving. The reconciler removes up to 100 due
+objects per tick: replaced covers and rejected uploads straight away, and abandoned uploads ten minutes
+after their link expires. Deleting an event deletes its live cover, and the sweep removes any uploads
+still pending.
+
+Two limits remain. A link that is still valid can write its own object again after the sweep removed it,
+which leaves one unreferenced object until someone removes it by hand. And the bucket's CORS rule must
+allow `x-amz-checksum-sha256`, or browser cover uploads fail at the preflight.
 
 ### Polling for progress
 

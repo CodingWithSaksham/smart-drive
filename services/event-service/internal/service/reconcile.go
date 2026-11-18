@@ -117,6 +117,23 @@ func (s *EventService) StartReconciler(ctx context.Context) func() {
 				case recovered > 0:
 					log.Printf("reconcile: republished %d photos that had been left unqueued", recovered)
 				}
+
+				// Guarded on its own, so a failed photo pass still sweeps the covers.
+				if ctx.Err() != nil {
+					return
+				}
+				var swept int
+				err = utils.Guard("reconcile: a cover sweep", func() error {
+					var passErr error
+					swept, passErr = s.SweepCoverObjects(ctx)
+					return passErr
+				})
+				switch {
+				case err != nil:
+					log.Printf("reconcile: cover sweep failed: %v", err)
+				case swept > 0:
+					log.Printf("reconcile: removed %d cover objects", swept)
+				}
 			}
 		}
 	}()
@@ -171,6 +188,63 @@ func (s *EventService) ReconcileOnce(ctx context.Context) (int, error) {
 	}
 
 	return recovered, nil
+}
+
+// SweepCoverObjects removes one bounded batch of cover objects that are due, and
+// reports how many it removed. One object's failure keeps its row for the next tick
+// and does not stop the rest. Keys are never reused, so two instances sweeping the
+// same row delete the same dead object twice, which is harmless.
+func (s *EventService) SweepCoverObjects(ctx context.Context) (int, error) {
+	ctx, cancelPass := context.WithTimeout(ctx, reconcilePassTimeout)
+	defer cancelPass()
+
+	due, err := s.events.ListDueCoverObjects(ctx, reconcileBatch)
+	if err != nil {
+		return 0, fmt.Errorf("list due cover objects: %w", err)
+	}
+
+	swept := 0
+	for _, row := range due {
+		if err := ctx.Err(); err != nil {
+			return swept, err
+		}
+
+		removed, err := s.sweepCoverObject(ctx, row)
+		switch {
+		case err != nil:
+			log.Printf("reconcile: cover object %s could not be removed: %v", row.ID, err)
+		case removed:
+			swept++
+		}
+	}
+	return swept, nil
+}
+
+// sweepCoverObject removes one object and then its row, so a failed delete leaves
+// the row to try again.
+func (s *EventService) sweepCoverObject(ctx context.Context, row models.CoverObject) (bool, error) {
+	due, live, err := s.events.CheckDueCoverObject(ctx, row.ID)
+	if err != nil || !due {
+		return false, err
+	}
+	if live {
+		// The event owns this object now, and replacing the cover or deleting the
+		// event removes it. Only the stale row goes.
+		log.Printf("reconcile: cover object %s names a live cover; keeping the object", row.ID)
+		return false, s.events.DeleteCoverObject(ctx, row.ID)
+	}
+
+	deleteCtx, cancelDelete := storageCtx(ctx)
+	err = s.blobs.Delete(deleteCtx, row.Bucket, row.ObjectKey)
+	cancelDelete()
+	if err != nil && !errors.Is(err, interfaces.ErrObjectNotFound) {
+		return false, fmt.Errorf("delete object %q: %w", row.ObjectKey, err)
+	}
+
+	if err := s.events.DeleteCoverObject(ctx, row.ID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // requeue republishes one photo's job, or reports that it should be left alone.

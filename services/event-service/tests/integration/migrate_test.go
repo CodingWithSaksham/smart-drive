@@ -83,7 +83,7 @@ func migrateCtx(t *testing.T) context.Context {
 }
 
 func automigrate(db *gorm.DB) error {
-	return db.AutoMigrate(&models.Event{}, &models.Photo{}, &models.PhotoFace{}, &models.ProcessedResult{})
+	return db.AutoMigrate(&models.Event{}, &models.Photo{}, &models.PhotoFace{}, &models.ProcessedResult{}, &models.CoverObject{})
 }
 
 func TestMigrateBuildsTheSchemaFromScratch(t *testing.T) {
@@ -94,7 +94,7 @@ func TestMigrateBuildsTheSchemaFromScratch(t *testing.T) {
 		t.Fatalf("Migrate() error = %v, want nil", err)
 	}
 
-	for _, table := range []string{"events", "photos", "photo_faces", "processed_results"} {
+	for _, table := range []string{"events", "photos", "photo_faces", "processed_results", "cover_objects"} {
 		var exists bool
 		err := db.QueryRowContext(ctx,
 			"SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = $1)",

@@ -6,10 +6,14 @@ most important first. Paths are relative to `services/event-service/` unless the
 
 ## 1. Event cover photo (most important)
 
-**Done.** `POST /v1/:eventID/cover` and `POST /v1/:eventID/cover/complete` are live, and `GET /v1/` and
-`GET /v1/:eventID` return `cover_url`. The schema comes from goose migration
-`migrations/00003_event_cover.sql`, not `AutoMigrate`, and a bad `size_bytes` answers
-`400 invalid_cover`. The text below is the original request.
+**Done, with a different contract from the original request below.** `POST /v1/:eventID/cover` takes
+`{"size_bytes": n, "sha256": "<base64>"}` and answers `{"upload_id": "<uuid>", "upload": {...}}`.
+`POST /v1/:eventID/cover/complete` takes `{"upload_id": "<uuid>"}`. A bad size, hash or upload id answers
+`400 invalid_cover`. Each upload has its own key, `events/<event_id>/covers/<upload_id>.jpg`, and
+`GET /v1/` and `GET /v1/:eventID` return `cover_url`. The schema comes from goose migrations `00003` and
+`00005`, not `AutoMigrate`. The design is section 1 of
+`docs/superpowers/specs/2026-11-18-event-covers-and-upload-relinks-design.md`. The text below is the
+original request and is kept for history.
 
 **Why.** The Events grid and the admin event page show one cover image per event. Nothing stores one
 today, and picking "the first photo" would leak photos a user does not appear in.

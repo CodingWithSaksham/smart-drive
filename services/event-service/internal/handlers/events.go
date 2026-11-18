@@ -74,15 +74,16 @@ type requestedUpload struct {
 	SHA256 string `json:"sha256"`
 }
 
-// requestCoverRequest is the body of POST /:eventID/cover. The size is declared
-// because a presigned PUT signs the content length into the URL.
+// requestCoverRequest is the body of POST /:eventID/cover. The size and the hash are
+// declared because both are signed into the presigned PUT.
 type requestCoverRequest struct {
-	SizeBytes int64 `json:"size_bytes"`
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
 }
 
-// coverUploadResponse is the body POST /:eventID/cover answers with.
-type coverUploadResponse struct {
-	Upload *interfaces.PresignedUpload `json:"upload"`
+// completeCoverRequest is the body of POST /:eventID/cover/complete.
+type completeCoverRequest struct {
+	UploadID string `json:"upload_id"`
 }
 
 // eventListResponse is the body of GET /.
@@ -259,8 +260,8 @@ func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusOK, photo)
 }
 
-// RequestCover handles POST /:eventID/cover — a presigned upload for the event's
-// cover image. Administrator, by the route's RequireAdmin.
+// RequestCover handles POST /:eventID/cover — a presigned upload for a new cover
+// image. Administrator, by the route's RequireAdmin.
 func (h *EventHandler) RequestCover(c fiber.Ctx) error {
 	eventID, err := pathID(c, "eventID")
 	if err != nil {
@@ -272,23 +273,32 @@ func (h *EventHandler) RequestCover(c fiber.Ctx) error {
 		return mapServiceError(c, service.ErrInvalidCover)
 	}
 
-	upload, err := h.events.RequestCover(c.Context(), eventID, request.SizeBytes)
+	cover, err := h.events.RequestCover(c.Context(), eventID, request.SizeBytes, request.SHA256)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusOK, coverUploadResponse{Upload: upload})
+	return utils.SuccessResponse(c, fiber.StatusOK, cover)
 }
 
 // CompleteCover handles POST /:eventID/cover/complete — an administrator confirms
-// the cover landed and passes the format gate.
+// one upload landed and passes the format gate.
 func (h *EventHandler) CompleteCover(c fiber.Ctx) error {
 	eventID, err := pathID(c, "eventID")
 	if err != nil {
 		return mapServiceError(c, err)
 	}
 
-	event, err := h.events.CompleteCover(c.Context(), eventID)
+	var request completeCoverRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return mapServiceError(c, service.ErrInvalidCover)
+	}
+	uploadID, err := uuid.Parse(request.UploadID)
+	if err != nil || uploadID == uuid.Nil {
+		return mapServiceError(c, service.ErrInvalidCover)
+	}
+
+	event, err := h.events.CompleteCover(c.Context(), eventID, uploadID)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -515,7 +525,7 @@ func mapServiceError(c fiber.Ctx, err error) error {
 		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size and a distinct base64 sha256 of 32 bytes, and the batch must not be empty or larger than the maximum batch")
 
 	case errors.Is(err, service.ErrInvalidCover):
-		return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_cover", "size_bytes must be between 1 and the maximum upload size")
+		return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_cover", "size_bytes must be between 1 and the maximum upload size, sha256 the base64 of 32 bytes, and upload_id a uuid")
 
 	// The row is in a state that refuses the move — a photo whose upload was
 	// rejected, say, or one deleted while the request was in flight. A retried

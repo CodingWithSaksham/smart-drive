@@ -510,7 +510,7 @@ func TestEventRepositoryDeleteCascades(t *testing.T) {
 		t.Fatalf("ReplaceMatches: %v", err)
 	}
 
-	if err := f.events.Delete(ctx, f.event.ID); err != nil {
+	if _, err := f.events.Delete(ctx, f.event.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
@@ -532,7 +532,7 @@ func TestEventRepositoryDeleteCascades(t *testing.T) {
 	}
 
 	t.Run("deleting it twice is a not-found", func(t *testing.T) {
-		if err := f.events.Delete(ctx, f.event.ID); !errors.Is(err, interfaces.ErrEventNotFound) {
+		if _, err := f.events.Delete(ctx, f.event.ID); !errors.Is(err, interfaces.ErrEventNotFound) {
 			t.Errorf("err = %v, want ErrEventNotFound", err)
 		}
 	})

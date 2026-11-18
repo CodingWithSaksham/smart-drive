@@ -32,16 +32,11 @@ func Original(eventID, photoID uuid.UUID, extension string) string {
 	return fmt.Sprintf("%s/%s/%s.%s", Prefix, eventID, photoID, extension)
 }
 
-// CoverA and CoverB build the two keys an event's cover alternates between. A
-// replacement goes to the one not being served, so its bytes stay out of sight
-// until they are confirmed. The extension is only a label, as it is for a photo.
-func CoverA(eventID uuid.UUID) string {
-	return fmt.Sprintf("%s/%s/cover-a.%s", Prefix, eventID, DefaultExtension)
-}
-
-// CoverB is the other slot. See CoverA.
-func CoverB(eventID uuid.UUID) string {
-	return fmt.Sprintf("%s/%s/cover-b.%s", Prefix, eventID, DefaultExtension)
+// Cover builds the key of one cover upload. The upload id is generated per upload,
+// so a key is never reused and a link can only ever write its own object. The
+// extension is only a label, as it is for a photo.
+func Cover(eventID, uploadID uuid.UUID) string {
+	return fmt.Sprintf("%s/%s/covers/%s.%s", Prefix, eventID, uploadID, DefaultExtension)
 }
 
 // Thumbnail builds the key of a photo's downscaled copy, under its own prefix so

@@ -2,15 +2,21 @@ package integration_test
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/database"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/migrations"
 
 	"github.com/google/uuid"
 	"github.com/pressly/goose/v3"
+	"gorm.io/gorm"
 )
 
 // TestMigrate00003GivesExistingEventsNoCover is the upgrade a deployed database
@@ -62,7 +68,53 @@ func TestMigrate00003GivesExistingEventsNoCover(t *testing.T) {
 	}
 }
 
-// storedCover reads the columns directly: the point of the swap tests is what the
+func TestMigrate00005CreatesCoverObjectsAndItsDownRemovesThem(t *testing.T) {
+	db := emptySchema(t)
+	ctx := migrateCtx(t)
+
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS, goose.WithTableName(database.MigrationsTable))
+	if err != nil {
+		t.Fatalf("load migrations: %v", err)
+	}
+	if _, err := provider.UpTo(ctx, 5); err != nil {
+		t.Fatalf("UpTo(5) error = %v, want nil", err)
+	}
+
+	// No foreign key: a row names an event that does not exist, as one does once
+	// its event has been deleted.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO cover_objects (id, event_id, bucket, object_key, delete_after)
+		 VALUES ($1, $2, 'b', 'k', now())`, uuid.NewString(), uuid.NewString()); err != nil {
+		t.Fatalf("insert a row for an event that does not exist: %v", err)
+	}
+
+	var indexes int
+	if err := db.QueryRowContext(ctx,
+		`SELECT count(*) FROM pg_indexes
+		 WHERE schemaname = current_schema() AND tablename = 'cover_objects'
+		   AND indexdef LIKE '%(delete_after)%'`).Scan(&indexes); err != nil {
+		t.Fatalf("read the indexes: %v", err)
+	}
+	if indexes != 1 {
+		t.Errorf("%d indexes on delete_after, want 1", indexes)
+	}
+
+	if _, err := provider.DownTo(ctx, 4); err != nil {
+		t.Fatalf("DownTo(4) error = %v, want nil", err)
+	}
+
+	var exists bool
+	if err := db.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'cover_objects')").
+		Scan(&exists); err != nil {
+		t.Fatalf("look up the table: %v", err)
+	}
+	if exists {
+		t.Error("cover_objects survived the Down")
+	}
+}
+
+// storedCover reads the columns directly: the point of these tests is what the
 // row holds, not what a model says it holds.
 func (f *fixture) storedCover(t *testing.T) (bucket, key string) {
 	t.Helper()
@@ -74,85 +126,608 @@ func (f *fixture) storedCover(t *testing.T) (bucket, key string) {
 	return bucket, key
 }
 
-func TestSwapCoverMovesTheCoverOnlyFromTheExpectedKey(t *testing.T) {
-	f := newFixture(t)
-	ctx := context.Background()
-	slotA, slotB := objectkey.CoverA(f.event.ID), objectkey.CoverB(f.event.ID)
+// coverRows reads this test's rows of cover_objects, and removes them afterwards:
+// nothing cascades to them, by design.
+func (f *fixture) coverRows(t *testing.T) []models.CoverObject {
+	t.Helper()
 
-	if bucket, key := f.storedCover(t); bucket != "" || key != "" {
-		t.Fatalf("a new event has cover (%q, %q), want none", bucket, key)
+	var rows []models.CoverObject
+	if err := f.db.Where("event_id = ?", f.event.ID).Find(&rows).Error; err != nil {
+		t.Fatalf("read cover_objects: %v", err)
 	}
+	return rows
+}
 
-	swapped, err := f.events.SwapCover(ctx, f.event.ID, "", "cover-bucket", slotA)
-	if err != nil || !swapped {
-		t.Fatalf("SwapCover from no cover = (%v, %v), want (true, nil)", swapped, err)
-	}
-	found, err := f.events.FindByID(ctx, f.event.ID, nil)
+// cleanCoverRows registers the removal of everything this event left behind.
+func (f *fixture) cleanCoverRows(t *testing.T) {
+	t.Helper()
+
+	t.Cleanup(func() {
+		if err := f.db.Exec("DELETE FROM cover_objects WHERE event_id = ?", f.event.ID).Error; err != nil {
+			t.Errorf("clean up cover_objects: %v", err)
+		}
+	})
+}
+
+// upload records a pending upload through the repository, valid for an hour.
+func (f *fixture) upload(t *testing.T) (uuid.UUID, string) {
+	t.Helper()
+
+	id := uuid.New()
+	key := objectkey.Cover(f.event.ID, id)
+	err := f.events.CreateCoverUpload(context.Background(), models.CoverObject{
+		ID: id, EventID: f.event.ID, Bucket: "cover-bucket", ObjectKey: key,
+	}, time.Hour)
 	if err != nil {
-		t.Fatalf("FindByID: %v", err)
+		t.Fatalf("CreateCoverUpload: %v", err)
 	}
-	if found.CoverBucket != "cover-bucket" || found.CoverKey != slotA {
-		t.Errorf("read back cover (%q, %q)", found.CoverBucket, found.CoverKey)
-	}
+	return id, key
+}
 
-	// A completion that read the event before the swap above expects no cover.
-	swapped, err = f.events.SwapCover(ctx, f.event.ID, "", "other-bucket", slotB)
-	if err != nil || swapped {
-		t.Fatalf("SwapCover from a stale key = (%v, %v), want (false, nil)", swapped, err)
-	}
-	if bucket, key := f.storedCover(t); bucket != "cover-bucket" || key != slotA {
-		t.Errorf("a stale swap left (%q, %q), want the cover unchanged", bucket, key)
-	}
+// setCover puts a confirmed cover on the event directly.
+func (f *fixture) setCover(t *testing.T, bucket, key string) {
+	t.Helper()
 
-	swapped, err = f.events.SwapCover(ctx, f.event.ID, slotA, "new-bucket", slotB)
-	if err != nil || !swapped {
-		t.Fatalf("SwapCover from the live key = (%v, %v), want (true, nil)", swapped, err)
-	}
-	if bucket, key := f.storedCover(t); bucket != "new-bucket" || key != slotB {
-		t.Errorf("after the swap the row holds (%q, %q)", bucket, key)
+	if err := f.db.Exec("UPDATE events SET cover_bucket = ?, cover_key = ? WHERE id = ?", bucket, key, f.event.ID).Error; err != nil {
+		t.Fatalf("set the cover: %v", err)
 	}
 }
 
-func TestSwapCoverOfAMissingEventChangesNothing(t *testing.T) {
-	f := newFixture(t)
+// waitUntilBlockedBy returns once Postgres reports a session waiting on holder's
+// locks, which is the evidence a sleep cannot give.
+func (f *fixture) waitUntilBlockedBy(t *testing.T, holder *gorm.DB) {
+	t.Helper()
 
-	swapped, err := f.events.SwapCover(context.Background(), uuid.New(), "", "cover-bucket", "events/x/cover-a.jpg")
-	if err != nil || swapped {
-		t.Fatalf("SwapCover = (%v, %v), want (false, nil)", swapped, err)
+	var pid int
+	if err := holder.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+		t.Fatalf("read the holder's pid: %v", err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		var blocked int64
+		err := f.db.Raw("SELECT count(*) FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))", pid).Scan(&blocked).Error
+		if err != nil {
+			t.Fatalf("read the blocked sessions: %v", err)
+		}
+		if blocked > 0 {
+			return
+		}
+	}
+	t.Fatal("nothing ever waited on the holder's lock")
+}
+
+func TestCreateCoverUploadFallsDueByTheDatabaseClock(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	id, _ := f.upload(t)
+
+	var seconds float64
+	if err := f.db.Raw("SELECT extract(epoch FROM delete_after - now()) FROM cover_objects WHERE id = ?", id).
+		Scan(&seconds).Error; err != nil {
+		t.Fatalf("read delete_after: %v", err)
+	}
+	if seconds < 3590 || seconds > 3600 {
+		t.Errorf("the row falls due in %.0fs, want an hour", seconds)
 	}
 }
 
-// The guard is what decides a race, so it is raced against the real database.
-func TestSwapCoverLetsExactlyOneOfManyRacersWin(t *testing.T) {
+func TestFindCoverUploadAnswersOnlyThisEventsUnexpiredRow(t *testing.T) {
 	f := newFixture(t)
+	f.cleanCoverRows(t)
 	ctx := context.Background()
-	slotA := objectkey.CoverA(f.event.ID)
+	id, key := f.upload(t)
+
+	found, err := f.events.FindCoverUpload(ctx, f.event.ID, id)
+	if err != nil {
+		t.Fatalf("FindCoverUpload: %v", err)
+	}
+	if found.ObjectKey != key || found.Bucket != "cover-bucket" {
+		t.Errorf("found %+v", found)
+	}
+
+	if _, err := f.events.FindCoverUpload(ctx, uuid.New(), id); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Errorf("another event's lookup: err = %v, want ErrCoverUploadNotFound", err)
+	}
+
+	if err := f.db.Exec("UPDATE cover_objects SET delete_after = now() - interval '1 second' WHERE id = ?", id).Error; err != nil {
+		t.Fatalf("expire the row: %v", err)
+	}
+	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, id); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Errorf("an expired row: err = %v, want ErrCoverUploadNotFound", err)
+	}
+}
+
+func TestExpireCoverUploadMarksOnlyItsOwnRow(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	rejected, _ := f.upload(t)
+	other, _ := f.upload(t)
+
+	if err := f.events.ExpireCoverUpload(ctx, uuid.New(), rejected); err != nil {
+		t.Fatalf("ExpireCoverUpload for another event: %v", err)
+	}
+	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, rejected); err != nil {
+		t.Fatalf("another event's call expired the row: %v", err)
+	}
+
+	if err := f.events.ExpireCoverUpload(ctx, f.event.ID, rejected); err != nil {
+		t.Fatalf("ExpireCoverUpload: %v", err)
+	}
+
+	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, rejected); !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Errorf("the rejected row: err = %v, want ErrCoverUploadNotFound", err)
+	}
+	// Still there, because the sweep needs the row to find the object.
+	due, live, err := f.events.CheckDueCoverObject(ctx, rejected)
+	if err != nil || !due || live {
+		t.Errorf("the rejected row = (due %v, live %v, %v), want it kept and due", due, live, err)
+	}
+	if _, err := f.events.FindCoverUpload(ctx, f.event.ID, other); err != nil {
+		t.Errorf("another upload was expired with it: %v", err)
+	}
+}
+
+func TestPromoteCoverSchedulesTheOldCoverAndRemovesTheUploadRow(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	oldKey := objectkey.Cover(f.event.ID, uuid.New())
+	f.setCover(t, "older-bucket", oldKey)
+	id, key := f.upload(t)
+
+	if err := f.events.PromoteCover(ctx, f.event.ID, id); err != nil {
+		t.Fatalf("PromoteCover: %v", err)
+	}
+
+	if bucket, live := f.storedCover(t); bucket != "cover-bucket" || live != key {
+		t.Errorf("the row holds (%q, %q), want (cover-bucket, %q)", bucket, live, key)
+	}
+	rows := f.coverRows(t)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v, want one for the old cover", rows)
+	}
+	if rows[0].ID == id || rows[0].Bucket != "older-bucket" || rows[0].ObjectKey != oldKey {
+		t.Errorf("old cover's row = %+v", rows[0])
+	}
+	due, err := f.events.ListDueCoverObjects(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListDueCoverObjects: %v", err)
+	}
+	if !slices.ContainsFunc(due, func(row models.CoverObject) bool { return row.ID == rows[0].ID }) {
+		t.Errorf("the old cover's row is not due: %+v", rows[0])
+	}
+}
+
+func TestPromoteCoverOfAFirstCoverSchedulesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	id, key := f.upload(t)
+
+	if err := f.events.PromoteCover(context.Background(), f.event.ID, id); err != nil {
+		t.Fatalf("PromoteCover: %v", err)
+	}
+
+	if _, live := f.storedCover(t); live != key {
+		t.Errorf("cover key = %q, want %q", live, key)
+	}
+	if rows := f.coverRows(t); len(rows) != 0 {
+		t.Errorf("rows = %+v, want none", rows)
+	}
+}
+
+func TestPromoteCoverAgainChangesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	f.setCover(t, "older-bucket", objectkey.Cover(f.event.ID, uuid.New()))
+	id, key := f.upload(t)
+
+	for range 2 {
+		if err := f.events.PromoteCover(ctx, f.event.ID, id); err != nil {
+			t.Fatalf("PromoteCover: %v", err)
+		}
+	}
+
+	if _, live := f.storedCover(t); live != key {
+		t.Errorf("cover key = %q, want %q", live, key)
+	}
+	if rows := f.coverRows(t); len(rows) != 1 {
+		t.Errorf("rows = %+v, want only the old cover's", rows)
+	}
+}
+
+func TestAnExpiredRowCannotBePromoted(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	oldKey := objectkey.Cover(f.event.ID, uuid.New())
+	f.setCover(t, "older-bucket", oldKey)
+	id, _ := f.upload(t)
+	if err := f.db.Exec("UPDATE cover_objects SET delete_after = now() - interval '1 second' WHERE id = ?", id).Error; err != nil {
+		t.Fatalf("expire the row: %v", err)
+	}
+
+	err := f.events.PromoteCover(context.Background(), f.event.ID, id)
+
+	if !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
+	}
+	if bucket, key := f.storedCover(t); bucket != "older-bucket" || key != oldKey {
+		t.Errorf("the row holds (%q, %q), want the old cover", bucket, key)
+	}
+	if rows := f.coverRows(t); len(rows) != 1 || rows[0].ID != id {
+		t.Errorf("rows = %+v, want the expired upload's alone", rows)
+	}
+}
+
+// The clock is read when the lock is won. A promotion that queued behind another
+// before the row expired would otherwise pass on its transaction's start time,
+// after the sweep may already have removed the object.
+func TestAPromotionThatOutwaitsTheRowsExpiryIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	id, _ := f.upload(t)
+
+	holder := f.db.Begin()
+	// Runs before the row cleanup, which a failed test would otherwise block.
+	t.Cleanup(func() { holder.Rollback() })
+	if err := holder.Exec("SELECT id FROM events WHERE id = ? FOR UPDATE", f.event.ID).Error; err != nil {
+		t.Fatalf("hold the event: %v", err)
+	}
+
+	promoted := make(chan error, 1)
+	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id) }()
+	f.waitUntilBlockedBy(t, holder)
+
+	if err := f.db.Exec("UPDATE cover_objects SET delete_after = clock_timestamp() WHERE id = ?", id).Error; err != nil {
+		t.Fatalf("expire the row: %v", err)
+	}
+	if err := holder.Commit().Error; err != nil {
+		t.Fatalf("release the event: %v", err)
+	}
+
+	if err := <-promoted; !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
+	}
+	if _, key := f.storedCover(t); key != "" {
+		t.Errorf("cover key = %q, want none", key)
+	}
+}
+
+// A lock released without a write makes Postgres skip its re-check of the WHERE, so
+// a sweep that held the row while it expired must still stop the promotion.
+func TestAPromotionQueuedOnTheUploadRowPastItsExpiryIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	id, _ := f.upload(t)
+	if err := f.db.Exec("UPDATE cover_objects SET delete_after = clock_timestamp() + interval '2 seconds' WHERE id = ?", id).Error; err != nil {
+		t.Fatalf("shorten the row: %v", err)
+	}
+
+	holder := f.db.Begin()
+	// Runs before the row cleanup, which a failed test would otherwise block.
+	t.Cleanup(func() { holder.Rollback() })
+	if err := holder.Exec("SELECT id FROM cover_objects WHERE id = ? FOR UPDATE", id).Error; err != nil {
+		t.Fatalf("hold the row: %v", err)
+	}
+
+	promoted := make(chan error, 1)
+	go func() { promoted <- f.events.PromoteCover(context.Background(), f.event.ID, id) }()
+	f.waitUntilBlockedBy(t, holder)
+
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var due bool
+		if err := f.db.Raw("SELECT delete_after <= clock_timestamp() FROM cover_objects WHERE id = ?", id).Scan(&due).Error; err != nil {
+			t.Fatalf("read the row: %v", err)
+		}
+		if due {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the row never fell due")
+		}
+	}
+	if err := holder.Commit().Error; err != nil {
+		t.Fatalf("release the row: %v", err)
+	}
+
+	if err := <-promoted; !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
+	}
+	if _, key := f.storedCover(t); key != "" {
+		t.Errorf("cover key = %q, want none", key)
+	}
+}
+
+func TestPromoteCoverRefusesAnotherEventsUpload(t *testing.T) {
+	f := newFixture(t)
+	other := newFixture(t)
+	f.cleanCoverRows(t)
+	id, _ := f.upload(t)
+
+	err := other.events.PromoteCover(context.Background(), other.event.ID, id)
+
+	if !errors.Is(err, interfaces.ErrCoverUploadNotFound) {
+		t.Fatalf("err = %v, want ErrCoverUploadNotFound", err)
+	}
+	if _, key := other.storedCover(t); key != "" {
+		t.Errorf("cover key = %q, want none", key)
+	}
+}
+
+func TestPromoteCoverOfADeletedEventLeavesTheRowForTheSweep(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	id, _ := f.upload(t)
+	if _, err := f.events.Delete(ctx, f.event.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	err := f.events.PromoteCover(ctx, f.event.ID, id)
+
+	if !errors.Is(err, interfaces.ErrEventNotFound) {
+		t.Fatalf("err = %v, want ErrEventNotFound", err)
+	}
+	if rows := f.coverRows(t); len(rows) != 1 || rows[0].ID != id {
+		t.Errorf("rows = %+v, want the upload's", rows)
+	}
+}
+
+// Whichever commits last is the cover, and every other object is scheduled: the
+// original cover and each upload that was live for a moment.
+func TestConcurrentCompletionsLeaveOneLiveCoverAndScheduleTheRest(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	oldKey := objectkey.Cover(f.event.ID, uuid.New())
+	f.setCover(t, "older-bucket", oldKey)
 
 	const racers = 8
-	results := make([]bool, racers)
-	failures := make([]error, racers)
+	ids := make([]uuid.UUID, racers)
+	keys := make([]string, racers)
+	for i := range racers {
+		ids[i], keys[i] = f.upload(t)
+	}
 
+	failures := make([]error, racers)
 	var wg sync.WaitGroup
 	for i := range racers {
-		wg.Go(func() {
-			results[i], failures[i] = f.events.SwapCover(ctx, f.event.ID, "", "cover-bucket", slotA)
-		})
+		wg.Go(func() { failures[i] = f.events.PromoteCover(ctx, f.event.ID, ids[i]) })
 	}
 	wg.Wait()
 
-	wins := 0
+	for i, err := range failures {
+		if err != nil {
+			t.Fatalf("racer %d: %v", i, err)
+		}
+	}
+
+	_, live := f.storedCover(t)
+	if !slices.Contains(keys, live) {
+		t.Fatalf("the live cover %q is none of the uploads", live)
+	}
+
+	rows := f.coverRows(t)
+	scheduled := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if slices.Contains(ids, row.ID) {
+			t.Errorf("upload row %s survived its promotion", row.ID)
+		}
+		scheduled = append(scheduled, row.ObjectKey)
+	}
+	want := []string{oldKey}
+	for _, key := range keys {
+		if key != live {
+			want = append(want, key)
+		}
+	}
+	slices.Sort(scheduled)
+	slices.Sort(want)
+	if !slices.Equal(scheduled, want) {
+		t.Errorf("scheduled %v, want every object but the live one: %v", scheduled, want)
+	}
+	if slices.Contains(scheduled, live) {
+		t.Errorf("the live cover %q is scheduled for deletion", live)
+	}
+}
+
+func TestConcurrentCompletionsOfOneUploadPromoteItOnce(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	oldKey := objectkey.Cover(f.event.ID, uuid.New())
+	f.setCover(t, "older-bucket", oldKey)
+	id, key := f.upload(t)
+
+	const racers = 8
+	failures := make([]error, racers)
+	var wg sync.WaitGroup
 	for i := range racers {
-		if failures[i] != nil {
-			t.Fatalf("racer %d: %v", i, failures[i])
-		}
-		if results[i] {
-			wins++
+		wg.Go(func() { failures[i] = f.events.PromoteCover(ctx, f.event.ID, id) })
+	}
+	wg.Wait()
+
+	for i, err := range failures {
+		if err != nil {
+			t.Errorf("racer %d: %v", i, err)
 		}
 	}
-	if wins != 1 {
-		t.Errorf("%d racers swapped the cover, want exactly 1", wins)
+	if _, live := f.storedCover(t); live != key {
+		t.Errorf("cover key = %q, want %q", live, key)
 	}
-	if bucket, key := f.storedCover(t); bucket != "cover-bucket" || key != slotA {
-		t.Errorf("the row holds (%q, %q)", bucket, key)
+	if rows := f.coverRows(t); len(rows) != 1 || rows[0].ObjectKey != oldKey {
+		t.Errorf("rows = %+v, want one for the old cover", rows)
+	}
+}
+
+func TestCoverRowsSurviveTheirEventsDelete(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	liveKey := objectkey.Cover(f.event.ID, uuid.New())
+	f.setCover(t, "older-bucket", liveKey)
+	id, key := f.upload(t)
+
+	cover, err := f.events.Delete(ctx, f.event.ID)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if cover.Bucket != "older-bucket" || cover.Key != liveKey {
+		t.Errorf("Delete returned cover %+v, want the one the row held", cover)
+	}
+	rows := f.coverRows(t)
+	if len(rows) != 1 || rows[0].ID != id || rows[0].ObjectKey != key {
+		t.Errorf("rows = %+v, want the pending upload's", rows)
+	}
+}
+
+func TestListDueCoverObjectsIsBoundedOldestFirstAndSkipsThePending(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	pending, _ := f.upload(t)
+
+	var oldest, middle, newest uuid.UUID
+	for _, age := range []string{"3 hours", "2 hours", "1 hour"} {
+		id, _ := f.upload(t)
+		if err := f.db.Exec("UPDATE cover_objects SET delete_after = now() - ?::interval WHERE id = ?", age, id).Error; err != nil {
+			t.Fatalf("age the row: %v", err)
+		}
+		switch age {
+		case "3 hours":
+			oldest = id
+		case "2 hours":
+			middle = id
+		default:
+			newest = id
+		}
+	}
+
+	due, err := f.events.ListDueCoverObjects(ctx, 2)
+	if err != nil {
+		t.Fatalf("ListDueCoverObjects: %v", err)
+	}
+	if len(due) != 2 || due[0].ID != oldest || due[1].ID != middle {
+		t.Errorf("due = %+v, want the two oldest in order", due)
+	}
+
+	all, err := f.events.ListDueCoverObjects(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListDueCoverObjects: %v", err)
+	}
+	if slices.ContainsFunc(all, func(row models.CoverObject) bool { return row.ID == pending }) {
+		t.Error("a row that is not due was listed")
+	}
+	if len(all) != 3 || all[0].ID != oldest || all[1].ID != middle || all[2].ID != newest {
+		t.Errorf("due = %+v, want all three in order", all)
+	}
+}
+
+func TestCheckDueCoverObject(t *testing.T) {
+	expire := func(t *testing.T, f *fixture, id uuid.UUID) {
+		t.Helper()
+		if err := f.db.Exec("UPDATE cover_objects SET delete_after = now() - interval '1 second' WHERE id = ?", id).Error; err != nil {
+			t.Fatalf("expire the row: %v", err)
+		}
+	}
+
+	t.Run("a due row whose key no event serves", func(t *testing.T) {
+		f := newFixture(t)
+		f.cleanCoverRows(t)
+		id, _ := f.upload(t)
+		expire(t, f, id)
+
+		due, live, err := f.events.CheckDueCoverObject(context.Background(), id)
+		if err != nil || !due || live {
+			t.Errorf("= (%v, %v, %v), want (true, false, nil)", due, live, err)
+		}
+	})
+
+	t.Run("a due row whose key some event serves", func(t *testing.T) {
+		f := newFixture(t)
+		f.cleanCoverRows(t)
+		id, key := f.upload(t)
+		expire(t, f, id)
+		f.setCover(t, "cover-bucket", key)
+
+		due, live, err := f.events.CheckDueCoverObject(context.Background(), id)
+		if err != nil || !due || !live {
+			t.Errorf("= (%v, %v, %v), want (true, true, nil)", due, live, err)
+		}
+	})
+
+	t.Run("a row not yet due", func(t *testing.T) {
+		f := newFixture(t)
+		f.cleanCoverRows(t)
+		id, _ := f.upload(t)
+
+		due, _, err := f.events.CheckDueCoverObject(context.Background(), id)
+		if err != nil || due {
+			t.Errorf("= (%v, %v), want (false, nil)", due, err)
+		}
+	})
+
+	t.Run("a row already gone", func(t *testing.T) {
+		f := newFixture(t)
+
+		due, _, err := f.events.CheckDueCoverObject(context.Background(), uuid.New())
+		if err != nil || due {
+			t.Errorf("= (%v, %v), want (false, nil)", due, err)
+		}
+	})
+
+	// A promotion that read the row before it fell due may still commit. The sweep
+	// has to wait for that answer rather than delete the object beneath it.
+	t.Run("waits for a promotion holding the row", func(t *testing.T) {
+		f := newFixture(t)
+		f.cleanCoverRows(t)
+		id, _ := f.upload(t)
+		expire(t, f, id)
+
+		holder := f.db.Begin()
+		// Runs before the row cleanup, which a failed test would otherwise block.
+		t.Cleanup(func() { holder.Rollback() })
+		if err := holder.Exec("SELECT id FROM cover_objects WHERE id = ? FOR UPDATE", id).Error; err != nil {
+			t.Fatalf("hold the row: %v", err)
+		}
+		if err := holder.Exec("DELETE FROM cover_objects WHERE id = ?", id).Error; err != nil {
+			t.Fatalf("delete the row: %v", err)
+		}
+
+		type answer struct {
+			due bool
+			err error
+		}
+		checked := make(chan answer, 1)
+		go func() {
+			due, _, err := f.events.CheckDueCoverObject(context.Background(), id)
+			checked <- answer{due, err}
+		}()
+
+		f.waitUntilBlockedBy(t, holder)
+		if err := holder.Commit().Error; err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+
+		if got := <-checked; got.err != nil || got.due {
+			t.Errorf("= %+v, want the row no longer due", got)
+		}
+	})
+}
+
+func TestDeleteCoverObjectIsANoOpTheSecondTime(t *testing.T) {
+	f := newFixture(t)
+	f.cleanCoverRows(t)
+	ctx := context.Background()
+	id, _ := f.upload(t)
+
+	for range 2 {
+		if err := f.events.DeleteCoverObject(ctx, id); err != nil {
+			t.Fatalf("DeleteCoverObject: %v", err)
+		}
+	}
+	if rows := f.coverRows(t); len(rows) != 0 {
+		t.Errorf("rows = %+v, want none", rows)
 	}
 }

@@ -172,13 +172,21 @@ func TestCompleteStillRehashesAnUnflaggedRowWithTheSettingOn(t *testing.T) {
 	}
 }
 
-func TestACoverCarriesNoChecksum(t *testing.T) {
-	fixture := newSigningFixture(t, true)
+// A cover has no re-hash at /complete, so the signature is what binds a link to the
+// bytes that were declared, whatever the rollout setting says.
+func TestACoverIsAlwaysSignedWithItsChecksum(t *testing.T) {
+	hash := hashOf("cover")
 
-	if _, err := fixture.svc.RequestCover(context.Background(), fixture.eventID, 1024); err != nil {
-		t.Fatalf("RequestCover: %v", err)
-	}
-	if !slices.Equal(fixture.blobs.PresignedChecksums, []string{""}) {
-		t.Errorf("checksums signed = %q, want none", fixture.blobs.PresignedChecksums)
+	for name, signing := range map[string]bool{"setting on": true, "setting off": false} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newSigningFixture(t, signing)
+
+			if _, err := fixture.svc.RequestCover(context.Background(), fixture.eventID, 1024, hash); err != nil {
+				t.Fatalf("RequestCover: %v", err)
+			}
+			if !slices.Equal(fixture.blobs.PresignedChecksums, []string{hash}) {
+				t.Errorf("checksums signed = %q, want [%q]", fixture.blobs.PresignedChecksums, hash)
+			}
+		})
 	}
 }

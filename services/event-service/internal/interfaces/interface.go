@@ -21,6 +21,9 @@ var (
 	ErrEventNotFound = errors.New("event not found")
 	// ErrPhotoNotFound reports that no photo with that id exists.
 	ErrPhotoNotFound = errors.New("photo not found")
+	// ErrCoverUploadNotFound reports that this event has no unexpired cover upload
+	// with that id.
+	ErrCoverUploadNotFound = errors.New("cover upload not found")
 	// ErrObjectNotFound reports that an object is not in storage. It is a fact
 	// about the request rather than about the store — the client confirmed an
 	// upload that never landed — so a caller answers it as a client error.
@@ -80,12 +83,32 @@ type EventRepository interface {
 	// photo, on the paths that only need to know the row is there.
 	Exists(ctx context.Context, id uuid.UUID) (bool, error)
 
-	Delete(ctx context.Context, id uuid.UUID) error
+	// Delete removes the event and returns the cover it held at that moment, which
+	// an earlier read could not promise: a completion can commit between the two.
+	Delete(ctx context.Context, id uuid.UUID) (ObjectRef, error)
 
-	// SwapCover points the event's cover at bucket and key, only while its
-	// cover_key still equals fromKey. It reports whether a row changed: false means
-	// the event is gone or another completion moved the cover first.
-	SwapCover(ctx context.Context, id uuid.UUID, fromKey, bucket, key string) (bool, error)
+	// CreateCoverUpload records a pending upload that falls due ttl from now by the
+	// database clock.
+	CreateCoverUpload(ctx context.Context, upload models.CoverObject, ttl time.Duration) error
+	// FindCoverUpload returns this event's unexpired upload, or
+	// ErrCoverUploadNotFound.
+	FindCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) (*models.CoverObject, error)
+	// ExpireCoverUpload makes this event's upload due now.
+	ExpireCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) error
+	// PromoteCover makes the upload the event's cover and schedules the previous
+	// cover for deletion, in one transaction. Promoting the live cover again is a
+	// no-op. It answers ErrEventNotFound, or ErrCoverUploadNotFound for an upload
+	// that is gone or expired.
+	PromoteCover(ctx context.Context, eventID, uploadID uuid.UUID) error
+	// ListDueCoverObjects returns up to limit rows whose delete_after has passed,
+	// oldest first.
+	ListDueCoverObjects(ctx context.Context, limit int) ([]models.CoverObject, error)
+	// CheckDueCoverObject waits for any promotion holding the row, then reports
+	// whether the row is still due and whether its key is some event's live cover.
+	// A row found due stays due, so it can no longer be promoted.
+	CheckDueCoverObject(ctx context.Context, id uuid.UUID) (due, live bool, err error)
+	// DeleteCoverObject removes the row, and is a no-op for one already gone.
+	DeleteCoverObject(ctx context.Context, id uuid.UUID) error
 
 	// ListObjectKeys returns every object an event owns, so storage can be
 	// cleaned up after the rows are gone.

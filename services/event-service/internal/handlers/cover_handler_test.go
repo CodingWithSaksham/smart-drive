@@ -1,11 +1,14 @@
 package handlers_test
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -14,6 +17,12 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
+)
+
+var (
+	coverDigest = sha256.Sum256([]byte("cover"))
+	coverHash   = base64.StdEncoding.EncodeToString(coverDigest[:])
+	coverBody   = fmt.Sprintf(`{"size_bytes": 2048, "sha256": %q}`, coverHash)
 )
 
 func coverFixture(t *testing.T) (*eventsFixture, uuid.UUID) {
@@ -25,44 +34,72 @@ func coverFixture(t *testing.T) (*eventsFixture, uuid.UUID) {
 	return fixture, eventID
 }
 
-func TestRequestCoverAnswersWithAPresignedPut(t *testing.T) {
+// pendingCover seeds an upload whose link is still valid.
+func pendingCover(fixture *eventsFixture, eventID uuid.UUID) (uuid.UUID, string) {
+	uploadID := uuid.New()
+	key := objectkey.Cover(eventID, uploadID)
+	fixture.events.PutCoverObject(models.CoverObject{
+		ID: uploadID, EventID: eventID, Bucket: testutil.EventsSettings().Bucket, ObjectKey: key,
+		DeleteAfter: time.Now().Add(time.Hour),
+	})
+	return uploadID, key
+}
+
+func completeBody(uploadID uuid.UUID) string {
+	return fmt.Sprintf(`{"upload_id": %q}`, uploadID)
+}
+
+func TestRequestCoverAnswersWithAnUploadIDAndAPresignedPut(t *testing.T) {
 	fixture, eventID := coverFixture(t)
 
-	response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover", `{"size_bytes": 2048}`)
+	response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover", coverBody)
 	if response.StatusCode != fiber.StatusOK {
 		t.Fatalf("status = %d, want 200", response.StatusCode)
 	}
 
 	var body struct {
-		Upload *interfaces.PresignedUpload `json:"upload"`
+		UploadID uuid.UUID                   `json:"upload_id"`
+		Upload   *interfaces.PresignedUpload `json:"upload"`
 	}
 	decodeResponse(t, response, &body)
 
 	if body.Upload == nil {
 		t.Fatal("the response carries no upload")
 	}
+	if body.UploadID == uuid.Nil {
+		t.Fatal("the response carries no upload_id")
+	}
 	if body.Upload.Method != http.MethodPut {
 		t.Errorf("method = %q, want PUT", body.Upload.Method)
 	}
-	if !strings.HasSuffix(body.Upload.URL, "/"+objectkey.CoverA(eventID)) {
-		t.Errorf("url = %q, want the derived cover key", body.Upload.URL)
+	if !strings.HasSuffix(body.Upload.URL, "/"+objectkey.Cover(eventID, body.UploadID)) {
+		t.Errorf("url = %q, want the key derived from the upload id", body.Upload.URL)
 	}
 	if body.Upload.Headers["Content-Length"] != "2048" {
 		t.Errorf("headers = %v, want the signed length", body.Upload.Headers)
 	}
+	if !reflect.DeepEqual(fixture.blobs.PresignedChecksums, []string{coverHash}) {
+		t.Errorf("signed checksums = %q, want the declared hash", fixture.blobs.PresignedChecksums)
+	}
 }
 
 func TestRequestCoverRefusesABadBody(t *testing.T) {
-	overLimit := fmt.Sprintf(`{"size_bytes": %d}`, testutil.EventsSettings().MaxUploadBytes+1)
+	sized := func(size any) string { return fmt.Sprintf(`{"size_bytes": %v, "sha256": %q}`, size, coverHash) }
+	hashed := func(hash string) string { return fmt.Sprintf(`{"size_bytes": 2048, "sha256": %q}`, hash) }
 
 	for name, body := range map[string]string{
 		"no body":          "",
 		"not JSON":         "not json",
-		"no size":          `{}`,
-		"a size of zero":   `{"size_bytes": 0}`,
-		"a negative size":  `{"size_bytes": -1}`,
-		"a size as text":   `{"size_bytes": "2048"}`,
-		"over the maximum": overLimit,
+		"no size":          fmt.Sprintf(`{"sha256": %q}`, coverHash),
+		"a size of zero":   sized(0),
+		"a negative size":  sized(-1),
+		"a size as text":   sized(`"2048"`),
+		"over the maximum": sized(testutil.EventsSettings().MaxUploadBytes + 1),
+		"no hash":          `{"size_bytes": 2048}`,
+		"an empty hash":    hashed(""),
+		"a short hash":     hashed(coverHash[:40]),
+		"an unpadded hash": hashed(strings.TrimRight(coverHash, "=")),
+		"a hash as hex":    hashed(fmt.Sprintf("%x", coverDigest)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture, eventID := coverFixture(t)
@@ -82,10 +119,38 @@ func TestRequestCoverRefusesABadBody(t *testing.T) {
 	}
 }
 
+func TestCompleteCoverRefusesABadUploadID(t *testing.T) {
+	for name, body := range map[string]string{
+		"no body":         "",
+		"not JSON":        "not json",
+		"no upload id":    `{}`,
+		"an empty id":     `{"upload_id": ""}`,
+		"a malformed id":  `{"upload_id": "not-a-uuid"}`,
+		"the nil uuid":    fmt.Sprintf(`{"upload_id": %q}`, uuid.Nil),
+		"an id as number": `{"upload_id": 7}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture, eventID := coverFixture(t)
+
+			response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover/complete", body)
+
+			if response.StatusCode != fiber.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", response.StatusCode)
+			}
+			if code := errorBody(t, response).Error; code != "invalid_cover" {
+				t.Errorf("error code = %q, want invalid_cover", code)
+			}
+			if fixture.blobs.StatCalls != 0 {
+				t.Error("a refused body reached storage")
+			}
+		})
+	}
+}
+
 func TestCoverRoutesAnswerNotFoundForAnUnknownEvent(t *testing.T) {
 	for name, route := range map[string]struct{ path, body string }{
-		"request":  {"/cover", `{"size_bytes": 2048}`},
-		"complete": {"/cover/complete", ""},
+		"request":  {"/cover", coverBody},
+		"complete": {"/cover/complete", completeBody(uuid.New())},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture, _ := coverFixture(t)
@@ -103,24 +168,30 @@ func TestCoverRoutesAnswerNotFoundForAnUnknownEvent(t *testing.T) {
 }
 
 func TestCoverRoutesRefuseAMalformedEventID(t *testing.T) {
-	for _, path := range []string{"/events/not-a-uuid/cover", "/events/not-a-uuid/cover/complete"} {
+	// Each body is valid, so only the event id can be what is refused.
+	for path, body := range map[string]string{
+		"/events/not-a-uuid/cover":          coverBody,
+		"/events/not-a-uuid/cover/complete": completeBody(uuid.New()),
+	} {
 		t.Run(path, func(t *testing.T) {
 			fixture, _ := coverFixture(t)
 
-			response := send(t, fixture.app, http.MethodPost, path, `{"size_bytes": 2048}`)
+			response := send(t, fixture.app, http.MethodPost, path, body)
 
 			if response.StatusCode != fiber.StatusBadRequest {
 				t.Fatalf("status = %d, want 400", response.StatusCode)
 			}
-			_ = response.Body.Close()
+			if code := errorBody(t, response).Error; code != "validation_error" {
+				t.Errorf("error code = %q, want validation_error", code)
+			}
 		})
 	}
 }
 
 func TestCoverRoutesAreAdministratorsOnly(t *testing.T) {
 	for name, route := range map[string]struct{ path, body string }{
-		"request":  {"/cover", `{"size_bytes": 2048}`},
-		"complete": {"/cover/complete", ""},
+		"request":  {"/cover", coverBody},
+		"complete": {"/cover/complete", completeBody(uuid.New())},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newUserEventsFixture(t, strangerID.String())
@@ -133,7 +204,7 @@ func TestCoverRoutesAreAdministratorsOnly(t *testing.T) {
 				t.Fatalf("status = %d, want 403", response.StatusCode)
 			}
 			_ = response.Body.Close()
-			if len(fixture.blobs.PresignedSizes) != 0 || fixture.blobs.StatCalls != 0 || len(fixture.events.CoverWrites) != 0 {
+			if len(fixture.blobs.PresignedSizes) != 0 || fixture.blobs.StatCalls != 0 || len(fixture.events.Promotions) != 0 {
 				t.Error("a refused caller reached the service")
 			}
 		})
@@ -142,8 +213,9 @@ func TestCoverRoutesAreAdministratorsOnly(t *testing.T) {
 
 func TestCompleteCoverAnswersWithTheEvent(t *testing.T) {
 	fixture, eventID := coverFixture(t)
+	uploadID, key := pendingCover(fixture, eventID)
 
-	response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover/complete", "")
+	response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover/complete", completeBody(uploadID))
 	if response.StatusCode != fiber.StatusOK {
 		t.Fatalf("status = %d, want 200", response.StatusCode)
 	}
@@ -154,7 +226,7 @@ func TestCompleteCoverAnswersWithTheEvent(t *testing.T) {
 	if body["id"] != eventID.String() {
 		t.Errorf("id = %v, want %s", body["id"], eventID)
 	}
-	if want := "https://storage.test/download/" + objectkey.CoverA(eventID); body["cover_url"] != want {
+	if want := "https://storage.test/download/" + key; body["cover_url"] != want {
 		t.Errorf("cover_url = %v, want %s", body["cover_url"], want)
 	}
 	for _, hidden := range []string{"cover_bucket", "cover_key", "CoverBucket", "CoverKey"} {
@@ -178,9 +250,10 @@ func TestCompleteCoverRejectionShape(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture, eventID := coverFixture(t)
+			uploadID, _ := pendingCover(fixture, eventID)
 			test.spoil(fixture.blobs)
 
-			response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover/complete", "")
+			response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover/complete", completeBody(uploadID))
 			if response.StatusCode != fiber.StatusUnprocessableEntity {
 				t.Fatalf("status = %d, want 422", response.StatusCode)
 			}
@@ -196,14 +269,30 @@ func TestCompleteCoverRejectionShape(t *testing.T) {
 	}
 }
 
+func TestCompleteCoverOfAnUnknownUploadIsNotUploaded(t *testing.T) {
+	fixture, eventID := coverFixture(t)
+
+	response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/cover/complete", completeBody(uuid.New()))
+	if response.StatusCode != fiber.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422", response.StatusCode)
+	}
+
+	var body map[string]any
+	decodeResponse(t, response, &body)
+	if want := (map[string]any{"error": "upload_rejected", "message": "not_uploaded"}); !reflect.DeepEqual(body, want) {
+		t.Errorf("body = %v, want %v", body, want)
+	}
+}
+
 func TestReadsCarryCoverURLOnlyForAnEventWithACover(t *testing.T) {
 	fixture, eventID := coverFixture(t)
+	key := objectkey.Cover(eventID, uuid.New())
 	fixture.events.Event.CoverBucket = "cover-bucket"
-	fixture.events.Event.CoverKey = objectkey.CoverA(eventID)
+	fixture.events.Event.CoverKey = key
 	bare := models.Event{ID: uuid.New(), Name: "No cover"}
 	fixture.events.Listed = []models.Event{*fixture.events.Event, bare}
 	fixture.events.Total = 2
-	want := "https://storage.test/download/" + objectkey.CoverA(eventID)
+	want := "https://storage.test/download/" + key
 
 	var one map[string]any
 	decodeResponse(t, send(t, fixture.app, http.MethodGet, "/events/"+eventID.String(), ""), &one)

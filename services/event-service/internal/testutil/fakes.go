@@ -27,6 +27,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 
 	"github.com/google/uuid"
@@ -195,14 +196,6 @@ func orEmpty[T any](rows []T) []T {
 	return rows
 }
 
-// CoverWrite is one SwapCover call.
-type CoverWrite struct {
-	ID     uuid.UUID
-	From   string
-	Bucket string
-	Key    string
-}
-
 type FakeEvents struct {
 	CreateErr error
 	FindErr   error
@@ -220,10 +213,22 @@ type FakeEvents struct {
 	Keys       []string
 	KeysErr    error
 	DeleteErr  error
-	// CoverErr fails SwapCover, and CoverWrites records each write it was asked
-	// for, including the ones that failed.
-	CoverErr    error
-	CoverWrites []CoverWrite
+	// CoverObjects is the cover_objects table, keyed by id. CoverUploadTTLs records
+	// the lifetime each upload was created with, and DueLimits the bound each sweep
+	// asked for.
+	CoverObjects    map[uuid.UUID]models.CoverObject
+	CoverUploadTTLs []time.Duration
+	DueLimits       []int
+	// CoverRowErr fails every statement on cover_objects outside the promotion, and
+	// PromoteErr fails the promotion. Promotions records those that committed.
+	CoverRowErr error
+	PromoteErr  error
+	Promotions  []uuid.UUID
+	// OnListDue runs at the start of each sweep, on the sweeper's goroutine.
+	OnListDue func()
+	// OnFindCoverUpload runs before an upload is looked up, which is how a test
+	// lands another request between a completion's two reads.
+	OnFindCoverUpload func()
 
 	Created     []*models.Event
 	DeletedIDs  []uuid.UUID
@@ -341,30 +346,145 @@ func (f *FakeEvents) Count(_ context.Context, query string, visibleTo *uuid.UUID
 	return f.Total, nil
 }
 
-func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) error {
+func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) (interfaces.ObjectRef, error) {
 	f.DeletedIDs = append(f.DeletedIDs, id)
-	return f.DeleteErr
+	if f.DeleteErr != nil {
+		return interfaces.ObjectRef{}, f.DeleteErr
+	}
+	event, _ := f.row(id)
+	return interfaces.ObjectRef{Bucket: event.CoverBucket, Key: event.CoverKey}, nil
 }
 
-// SwapCover is guarded like the real UPDATE: a row that is missing, or whose
-// cover_key is no longer fromKey, is left alone and reported as unchanged.
-func (f *FakeEvents) SwapCover(_ context.Context, id uuid.UUID, fromKey, bucket, key string) (bool, error) {
-	f.CoverWrites = append(f.CoverWrites, CoverWrite{ID: id, From: fromKey, Bucket: bucket, Key: key})
-	if f.CoverErr != nil {
-		return false, f.CoverErr
+// CreateCoverUpload stores the row with the lifetime applied to this process's
+// clock, where the real insert uses the database's.
+func (f *FakeEvents) CreateCoverUpload(_ context.Context, upload models.CoverObject, ttl time.Duration) error {
+	if f.CoverRowErr != nil {
+		return f.CoverRowErr
 	}
-	event, held := f.row(id)
-	if !held || event.CoverKey != fromKey {
-		return false, nil
+	f.CoverUploadTTLs = append(f.CoverUploadTTLs, ttl)
+	upload.DeleteAfter = time.Now().Add(ttl)
+	f.PutCoverObject(upload)
+	return nil
+}
+
+// PutCoverObject stores a row as it is given, which is how a test seeds one.
+func (f *FakeEvents) PutCoverObject(row models.CoverObject) {
+	if f.CoverObjects == nil {
+		f.CoverObjects = map[uuid.UUID]models.CoverObject{}
 	}
-	event.CoverBucket, event.CoverKey = bucket, key
-	if _, inTable := f.Events[id]; inTable {
-		f.Events[id] = event
+	f.CoverObjects[row.ID] = row
+}
+
+// pendingCover applies the WHERE every read of an upload shares: this id, this
+// event, and not yet due.
+func (f *FakeEvents) pendingCover(eventID, uploadID uuid.UUID) (models.CoverObject, bool) {
+	row, held := f.CoverObjects[uploadID]
+	return row, held && row.EventID == eventID && row.DeleteAfter.After(time.Now())
+}
+
+func (f *FakeEvents) FindCoverUpload(_ context.Context, eventID, uploadID uuid.UUID) (*models.CoverObject, error) {
+	if f.OnFindCoverUpload != nil {
+		f.OnFindCoverUpload()
 	}
-	if f.Event != nil && f.Event.ID == id {
+	if f.CoverRowErr != nil {
+		return nil, f.CoverRowErr
+	}
+	row, held := f.pendingCover(eventID, uploadID)
+	if !held {
+		return nil, interfaces.ErrCoverUploadNotFound
+	}
+	return &row, nil
+}
+
+func (f *FakeEvents) ExpireCoverUpload(_ context.Context, eventID, uploadID uuid.UUID) error {
+	if f.CoverRowErr != nil {
+		return f.CoverRowErr
+	}
+	if row, held := f.pendingCover(eventID, uploadID); held {
+		row.DeleteAfter = time.Now()
+		f.PutCoverObject(row)
+	}
+	return nil
+}
+
+// PromoteCover restates the repository's transaction, in the same order.
+func (f *FakeEvents) PromoteCover(_ context.Context, eventID, uploadID uuid.UUID) error {
+	if f.PromoteErr != nil {
+		return f.PromoteErr
+	}
+	event, held := f.row(eventID)
+	if !held {
+		return interfaces.ErrEventNotFound
+	}
+	if event.CoverKey == objectkey.Cover(eventID, uploadID) {
+		return nil
+	}
+	upload, held := f.pendingCover(eventID, uploadID)
+	if !held {
+		return interfaces.ErrCoverUploadNotFound
+	}
+
+	previousBucket, previousKey := event.CoverBucket, event.CoverKey
+	event.CoverBucket, event.CoverKey = upload.Bucket, upload.ObjectKey
+	if _, inTable := f.Events[eventID]; inTable {
+		f.Events[eventID] = event
+	}
+	if f.Event != nil && f.Event.ID == eventID {
 		*f.Event = event
 	}
-	return true, nil
+	delete(f.CoverObjects, uploadID)
+	if previousKey != "" {
+		f.PutCoverObject(models.CoverObject{
+			ID: uuid.New(), EventID: eventID, Bucket: previousBucket, ObjectKey: previousKey, DeleteAfter: time.Now(),
+		})
+	}
+	f.Promotions = append(f.Promotions, uploadID)
+	return nil
+}
+
+func (f *FakeEvents) ListDueCoverObjects(_ context.Context, limit int) ([]models.CoverObject, error) {
+	if f.OnListDue != nil {
+		f.OnListDue()
+	}
+	f.DueLimits = append(f.DueLimits, limit)
+	if f.CoverRowErr != nil {
+		return nil, f.CoverRowErr
+	}
+	due := make([]models.CoverObject, 0, len(f.CoverObjects))
+	for _, row := range f.CoverObjects {
+		if !row.DeleteAfter.After(time.Now()) {
+			due = append(due, row)
+		}
+	}
+	slices.SortFunc(due, func(a, b models.CoverObject) int { return a.DeleteAfter.Compare(b.DeleteAfter) })
+	return due[:min(limit, len(due))], nil
+}
+
+func (f *FakeEvents) CheckDueCoverObject(_ context.Context, id uuid.UUID) (bool, bool, error) {
+	if f.CoverRowErr != nil {
+		return false, false, f.CoverRowErr
+	}
+	row, held := f.CoverObjects[id]
+	if !held || row.DeleteAfter.After(time.Now()) {
+		return false, false, nil
+	}
+	if f.Event != nil && f.Event.CoverKey == row.ObjectKey {
+		return true, true, nil
+	}
+	for _, event := range f.Events {
+		if event.CoverKey == row.ObjectKey {
+			return true, true, nil
+		}
+	}
+	return true, false, nil
+}
+
+func (f *FakeEvents) DeleteCoverObject(_ context.Context, id uuid.UUID) error {
+	if f.CoverRowErr != nil {
+		return f.CoverRowErr
+	}
+	delete(f.CoverObjects, id)
+	return nil
 }
 
 func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {
@@ -782,12 +902,15 @@ func (f *FakePhotos) FailPending(ctx context.Context, id uuid.UUID, code string)
 }
 
 type FakeBlobs struct {
-	StatSize   int64
-	StatErr    error
-	Prefix     []byte
-	PrefixErr  error
-	DeleteErr  error
-	PresignErr error
+	StatSize  int64
+	StatErr   error
+	Prefix    []byte
+	PrefixErr error
+	DeleteErr error
+	// DeleteErrOnKey fails the delete of chosen keys, so a test can fail one object
+	// in a sweep without failing the rest.
+	DeleteErrOnKey map[string]error
+	PresignErr     error
 
 	StatCalls       int
 	StatHadDeadline bool
@@ -821,6 +944,8 @@ type FakeBlobs struct {
 	SignedBuckets []string
 	Deleted       []string
 	DeletedFrom   map[string][]string
+	// DeleteManyCalls counts the batches, so a test can tell one from several.
+	DeleteManyCalls int
 }
 
 func (f *FakeBlobs) PresignUpload(_ context.Context, bucket, objectKey string, contentLength int64, checksumSHA256 string) (*interfaces.PresignedUpload, error) {
@@ -838,6 +963,7 @@ func (f *FakeBlobs) PresignUpload(_ context.Context, bucket, objectKey string, c
 }
 
 func (f *FakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []string) error {
+	f.DeleteManyCalls++
 	f.Deleted = append(f.Deleted, objectKeys...)
 	if f.DeletedFrom == nil {
 		f.DeletedFrom = map[string][]string{}
@@ -894,6 +1020,9 @@ func (f *FakeBlobs) SHA256(ctx context.Context, _, _ string) (string, error) {
 }
 
 func (f *FakeBlobs) Delete(_ context.Context, bucket, objectKey string) error {
+	if err := f.DeleteErrOnKey[objectKey]; err != nil {
+		return err
+	}
 	f.Deleted = append(f.Deleted, objectKey)
 	if f.DeletedFrom == nil {
 		f.DeletedFrom = map[string][]string{}

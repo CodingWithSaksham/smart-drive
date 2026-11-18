@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type EventRepository struct{ db *gorm.DB }
@@ -130,28 +132,159 @@ func (r *EventRepository) Count(ctx context.Context, query string, visibleTo *uu
 	return total, err
 }
 
-// Delete removes the event. Photos and their face rows go with it through the
-// ON DELETE CASCADE declared on the association; the objects in storage do not,
-// and are removed by the cleanup the caller schedules.
-func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	result := r.db.WithContext(ctx).Delete(&models.Event{}, "id = ?", id)
+// Delete removes the event and returns the cover it held as it went. Photos and
+// their face rows go with it through the ON DELETE CASCADE declared on the
+// association; the objects in storage do not, and are removed by the cleanup the
+// caller schedules.
+func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID) (interfaces.ObjectRef, error) {
+	var cover struct {
+		CoverBucket string
+		CoverKey    string
+	}
+	result := r.db.WithContext(ctx).
+		Raw("DELETE FROM events WHERE id = ? RETURNING cover_bucket, cover_key", id).
+		Scan(&cover)
 	if result.Error != nil {
-		return result.Error
+		return interfaces.ObjectRef{}, result.Error
 	}
 	if result.RowsAffected == 0 {
-		return interfaces.ErrEventNotFound
+		return interfaces.ObjectRef{}, interfaces.ErrEventNotFound
 	}
-	return nil
+	return interfaces.ObjectRef{Bucket: cover.CoverBucket, Key: cover.CoverKey}, nil
 }
 
-// SwapCover moves the cover to bucket and key if cover_key still equals fromKey.
-// The condition is in the UPDATE so two completions cannot both win.
-func (r *EventRepository) SwapCover(ctx context.Context, id uuid.UUID, fromKey, bucket, key string) (bool, error) {
-	result := r.db.WithContext(ctx).
-		Model(&models.Event{}).
-		Where("id = ? AND cover_key = ?", id, fromKey).
-		Updates(map[string]any{"cover_bucket": bucket, "cover_key": key})
-	return result.RowsAffected > 0, result.Error
+// CreateCoverUpload records a pending upload, due ttl from now by the database's
+// clock, which is the clock every later check of the row reads.
+func (r *EventRepository) CreateCoverUpload(ctx context.Context, upload models.CoverObject, ttl time.Duration) error {
+	return r.db.WithContext(ctx).Exec(
+		`INSERT INTO cover_objects (id, event_id, bucket, object_key, delete_after)
+		 VALUES (?, ?, ?, ?, now() + make_interval(secs => ?))`,
+		upload.ID, upload.EventID, upload.Bucket, upload.ObjectKey, ttl.Seconds(),
+	).Error
+}
+
+// FindCoverUpload returns this event's upload while it is unexpired.
+func (r *EventRepository) FindCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) (*models.CoverObject, error) {
+	var upload models.CoverObject
+	err := r.db.WithContext(ctx).
+		Where("id = ? AND event_id = ? AND delete_after > now()", uploadID, eventID).
+		Take(&upload).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, interfaces.ErrCoverUploadNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &upload, nil
+}
+
+// ExpireCoverUpload makes this event's upload due now. It never moves a row later.
+func (r *EventRepository) ExpireCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) error {
+	return r.db.WithContext(ctx).
+		Model(&models.CoverObject{}).
+		Where("id = ? AND event_id = ? AND delete_after > now()", uploadID, eventID).
+		Update("delete_after", gorm.Expr("now()")).Error
+}
+
+// PromoteCover makes the upload the event's cover. The event's row lock orders
+// racing completions, so the last to commit wins and each schedules the cover it
+// replaced.
+//
+// Expiry is read from clock_timestamp(), not now(): now() is when this transaction
+// began, and it may have waited on the lock past the moment the sweep took the row.
+func (r *EventRepository) PromoteCover(ctx context.Context, eventID, uploadID uuid.UUID) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var event models.Event
+		err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Select("id", "cover_bucket", "cover_key").
+			Where("id = ?", eventID).
+			Take(&event).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return interfaces.ErrEventNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// A concurrent completion of this same upload got here first.
+		if event.CoverKey == objectkey.Cover(eventID, uploadID) {
+			return nil
+		}
+
+		var upload models.CoverObject
+		err = tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("id = ? AND event_id = ?", uploadID, eventID).
+			Take(&upload).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return interfaces.ErrCoverUploadNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// Asked separately, once the lock is held: Postgres does not re-check a WHERE
+		// after waiting on a lock whose holder wrote nothing, as the sweep's does not.
+		var unexpired bool
+		err = tx.Raw("SELECT delete_after > clock_timestamp() FROM cover_objects WHERE id = ?", uploadID).
+			Scan(&unexpired).Error
+		if err != nil {
+			return err
+		}
+		if !unexpired {
+			return interfaces.ErrCoverUploadNotFound
+		}
+
+		err = tx.Model(&models.Event{}).
+			Where("id = ?", eventID).
+			Updates(map[string]any{"cover_bucket": upload.Bucket, "cover_key": upload.ObjectKey}).Error
+		if err != nil {
+			return err
+		}
+		if err := tx.Delete(&models.CoverObject{}, "id = ?", uploadID).Error; err != nil {
+			return err
+		}
+		if event.CoverKey == "" {
+			return nil
+		}
+		return tx.Exec(
+			`INSERT INTO cover_objects (id, event_id, bucket, object_key, delete_after)
+			 VALUES (?, ?, ?, ?, now())`,
+			uuid.New(), eventID, event.CoverBucket, event.CoverKey,
+		).Error
+	})
+}
+
+// ListDueCoverObjects returns the oldest rows the sweep may act on.
+func (r *EventRepository) ListDueCoverObjects(ctx context.Context, limit int) ([]models.CoverObject, error) {
+	due := make([]models.CoverObject, 0, limit)
+	err := r.db.WithContext(ctx).
+		Where("delete_after <= now()").
+		Order("delete_after, id").
+		Limit(limit).
+		Find(&due).Error
+	return due, err
+}
+
+// CheckDueCoverObject takes the row's lock, so it waits for a promotion that read
+// the row before it fell due. Once this answers due, no promotion can pass its own
+// expiry check, so the object is safe to delete after the lock is released.
+func (r *EventRepository) CheckDueCoverObject(ctx context.Context, id uuid.UUID) (due, live bool, err error) {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row models.CoverObject
+		found := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("id = ? AND delete_after <= clock_timestamp()", id).
+			Limit(1).
+			Find(&row)
+		if found.Error != nil || found.RowsAffected == 0 {
+			return found.Error
+		}
+		due = true
+		return tx.Raw("SELECT EXISTS (SELECT 1 FROM events WHERE cover_key = ?)", row.ObjectKey).Scan(&live).Error
+	})
+	return due, live, err
+}
+
+// DeleteCoverObject removes the row, and is a no-op for one already gone.
+func (r *EventRepository) DeleteCoverObject(ctx context.Context, id uuid.UUID) error {
+	return r.db.WithContext(ctx).Delete(&models.CoverObject{}, "id = ?", id).Error
 }
 
 // ListObjectKeys returns every object key in the event — each photo's original
