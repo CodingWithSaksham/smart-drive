@@ -18,6 +18,7 @@ Base commit: `8181e81` on `feat/frontend`.
 - [x] **Task 6.** Storage-verified hash. `2ab3310`, reviewed, off by default. B2 refused a changed byte at 1 MB and at the 20 MiB limit.
 - [x] **Task 7a.** Parked minor findings: frontend, Caddy, face-recognition. `efce93a`, `1a83a18`, `aa10892`, `58fb113`, reviewed, 113 frontend tests pass.
 - [x] **Task 7b.** Parked minor findings: event-service. `a91dfa4` to `c4f7f89`, reviewed, unit and integration tests pass.
+- [x] **Task 8.** Per-upload cover keys with a durable cleanup table. `c1f78f8`, `7485a7a`, `6947d9d`, reviewed, unit and integration tests pass. Covers passed in Chromium through the real Caddy against LocalStack, including the real sweep.
 
 ## Final
 
