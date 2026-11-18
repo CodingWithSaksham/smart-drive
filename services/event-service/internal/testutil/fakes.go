@@ -767,13 +767,14 @@ func (f *FakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) er
 	})
 }
 
-// FailPending mirrors the guarded UPDATE: a row that is not pending is left
+// FailPending mirrors the guarded UPDATE, `WHERE id = ? AND status = 'pending'`:
+// a row that is missing or not pending, in the table or held singly, is left
 // alone and reported as not claimed.
 func (f *FakePhotos) FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error) {
 	if f.MarkErr != nil {
 		return false, f.MarkErr
 	}
-	if f.Photo != nil && f.Photo.ID == id && f.Photo.Status != models.PhotoStatusPending {
+	if photo, held := f.row(id); !held || photo.Status != models.PhotoStatusPending {
 		return false, nil
 	}
 	return true, f.MarkFailed(ctx, id, code)
