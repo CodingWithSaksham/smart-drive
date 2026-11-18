@@ -832,6 +832,10 @@ func TestCompleteUpload(t *testing.T) {
 				if reason := fixture.photos.Failed[photoID]; reason != test.wantReason {
 					t.Errorf("failure code = %q, want %q", reason, test.wantReason)
 				}
+				// A *rejected* upload must not be recorded as uploaded.
+				if len(fixture.photos.Uploaded) != 0 {
+					t.Errorf("a rejected upload marked %v uploaded", fixture.photos.Uploaded)
+				}
 				return
 			}
 
@@ -876,10 +880,6 @@ func TestCompleteUpload(t *testing.T) {
 
 			if len(fixture.photos.Failed) != 0 {
 				t.Errorf("a photo was marked failed %v without being rejected", fixture.photos.Failed)
-			}
-			// A *rejected* upload must not be recorded as uploaded.
-			if test.wantDelete && len(fixture.photos.Uploaded) != 0 {
-				t.Errorf("a rejected upload marked %v uploaded", fixture.photos.Uploaded)
 			}
 		})
 	}
