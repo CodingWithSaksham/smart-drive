@@ -60,6 +60,7 @@ services:
       MAX_IMAGE_SIZE_MB: "${MAX_IMAGE_SIZE_MB:-20}"
       UPLOAD_URL_TTL: "${UPLOAD_URL_TTL:-15m}"
       MAX_UPLOAD_BATCH: "${MAX_UPLOAD_BATCH:-100}"
+      UPLOAD_CHECKSUM_SIGNING: "${UPLOAD_CHECKSUM_SIGNING:-false}"
       SQS_REGION: "${SQS_REGION:-us-east-1}"
       SQS_ENDPOINT_URL: "${SQS_ENDPOINT_URL:-http://event-service-localstack:4566}"
       # Pinned rather than interpolated: these name this stack's own queue

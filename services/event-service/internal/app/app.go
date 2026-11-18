@@ -269,12 +269,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 		repository.NewProcessedResultRepository(db),
 		blobs,
 		queues,
-		service.ServiceSettings{
-			Bucket:         cfg.B2Bucket,
-			MaxUploadBytes: int64(cfg.MaxImageSizeMB) << 20,
-			UploadURLTTL:   cfg.UploadURLTTL,
-			MaxBatchSize:   cfg.MaxUploadBatch,
-		},
+		serviceSettings(cfg),
 	)
 	if err != nil {
 		app.Close()
@@ -338,6 +333,17 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 	app.trackLoop(eventService.StartReconciler(app.loopCtx))
 
 	return app, nil
+}
+
+// serviceSettings is the event service's slice of the configuration.
+func serviceSettings(cfg *config.Config) service.ServiceSettings {
+	return service.ServiceSettings{
+		Bucket:                cfg.B2Bucket,
+		MaxUploadBytes:        int64(cfg.MaxImageSizeMB) << 20,
+		UploadURLTTL:          cfg.UploadURLTTL,
+		MaxBatchSize:          cfg.MaxUploadBatch,
+		UploadChecksumSigning: cfg.UploadChecksumSigning,
+	}
 }
 
 // NewRouter builds the middleware chain and the route table over handlers that

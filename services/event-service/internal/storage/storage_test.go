@@ -244,7 +244,7 @@ func TestPresignUploadReturnsAPutWithASignedLength(t *testing.T) {
 	store := newTestStore(t, testEndpoint)
 	const contentLength = int64(5 << 20)
 
-	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, contentLength)
+	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, contentLength, "")
 	if err != nil {
 		t.Fatalf("PresignUpload: %v", err)
 	}
@@ -303,7 +303,7 @@ func TestPresignUsesThePublicEndpointWhenSet(t *testing.T) {
 				t.Fatalf("New: %v", err)
 			}
 
-			upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024)
+			upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024, "")
 			if err != nil {
 				t.Fatalf("PresignUpload: %v", err)
 			}
@@ -327,7 +327,7 @@ func TestPresignUploadRefusesALengthAboveTheLimit(t *testing.T) {
 
 	// The store is configured for 10 MiB; nothing larger may be signed, because
 	// a signed length is the only thing stopping it from being stored.
-	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 10<<20+1); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 10<<20+1, ""); err == nil {
 		t.Fatal("PresignUpload above the configured limit returned no error")
 	}
 }
@@ -335,13 +335,13 @@ func TestPresignUploadRefusesALengthAboveTheLimit(t *testing.T) {
 func TestPresignUploadRejectsBadArguments(t *testing.T) {
 	store := &Store{uploadURLTTL: time.Minute}
 
-	if _, err := store.PresignUpload(context.Background(), testBucket, "", 1024); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, "", 1024, ""); err == nil {
 		t.Fatal("PresignUpload with an empty key returned no error")
 	}
-	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 0); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 0, ""); err == nil {
 		t.Fatal("PresignUpload with a zero length returned no error")
 	}
-	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, -1); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, -1, ""); err == nil {
 		t.Fatal("PresignUpload with a negative length returned no error")
 	}
 }

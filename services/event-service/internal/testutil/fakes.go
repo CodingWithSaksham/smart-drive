@@ -810,18 +810,22 @@ type FakeBlobs struct {
 	HashHadDeadline bool
 
 	PresignedSizes []int64
+	// PresignedChecksums is the checksum of every upload signed, in signing order,
+	// with "" for an upload that carries none.
+	PresignedChecksums []string
 	// SignedBuckets is the bucket of every URL signed, uploads and downloads alike.
 	SignedBuckets []string
 	Deleted       []string
 	DeletedFrom   map[string][]string
 }
 
-func (f *FakeBlobs) PresignUpload(_ context.Context, bucket, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+func (f *FakeBlobs) PresignUpload(_ context.Context, bucket, objectKey string, contentLength int64, checksumSHA256 string) (*interfaces.PresignedUpload, error) {
 	if f.PresignErr != nil {
 		return nil, f.PresignErr
 	}
 	f.SignedBuckets = append(f.SignedBuckets, bucket)
 	f.PresignedSizes = append(f.PresignedSizes, contentLength)
+	f.PresignedChecksums = append(f.PresignedChecksums, checksumSHA256)
 	return &interfaces.PresignedUpload{
 		URL:     "https://storage.test/upload/" + objectKey,
 		Method:  http.MethodPut,

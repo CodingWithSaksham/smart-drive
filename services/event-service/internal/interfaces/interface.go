@@ -193,7 +193,11 @@ type Blobs interface {
 	// service itself refuse a body of any other size — a presigned PUT carries no
 	// policy document, so this is the only bound that applies before the bytes
 	// land. It is why a caller has to know each upload's size up front.
-	PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64) (*PresignedUpload, error)
+	//
+	// A non-empty checksumSHA256, the standard base64 of the body's SHA-256, is
+	// signed in as well, so the storage service refuses any other bytes at the PUT.
+	// Empty means no checksum.
+	PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64, checksumSHA256 string) (*PresignedUpload, error)
 	// PresignDownload returns a short-lived GET URL for a private object.
 	PresignDownload(ctx context.Context, bucket, objectKey string, ttl time.Duration) (string, error)
 	// Stat returns an object's size without reading it.

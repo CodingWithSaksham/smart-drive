@@ -73,6 +73,10 @@ type Config struct {
 	UploadURLTTL time.Duration
 	// MaxUploadBatch bounds one batch of presigned URLs.
 	MaxUploadBatch int
+	// UploadChecksumSigning signs each new photo's SHA-256 into its presigned PUT,
+	// so storage refuses other bytes and /complete need not download the object.
+	// It decides new rows only: a row keeps what it was created with.
+	UploadChecksumSigning bool
 
 	// Queues. The peer service reads these under the same names, so one
 	// deployment can describe both sides of the contract.
@@ -126,6 +130,11 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	uploadChecksumSigning, err := getEnvBool("UPLOAD_CHECKSUM_SIGNING", false)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		Port:                getEnv("PORT", "8084"),
 		Environment:         getEnv("ENVIRONMENT", "development"),
@@ -146,6 +155,8 @@ func Load() (*Config, error) {
 		MaxImageSizeMB:      maxImageSizeMB,
 		UploadURLTTL:        uploadTTL,
 		MaxUploadBatch:      maxUploadBatch,
+
+		UploadChecksumSigning: uploadChecksumSigning,
 
 		SQSJobQueueURL:       getEnv("SQS_JOB_QUEUE_URL", ""),
 		SQSResultsQueueURL:   getEnv("SQS_RESULTS_QUEUE_URL", ""),
@@ -249,6 +260,18 @@ func getEnv(key, defaultValue string) string {
 		return value
 	}
 	return defaultValue
+}
+
+func getEnvBool(key string, defaultValue bool) (bool, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return defaultValue, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return value, nil
 }
 
 func getEnvInt(key string, defaultValue int) (int, error) {

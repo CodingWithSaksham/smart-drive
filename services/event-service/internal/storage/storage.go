@@ -146,18 +146,23 @@ has no policy document that could carry a size range instead.
 A client that lies small gets a failed upload; one that lies large is caught by
 the size check on the object that actually landed.
 
+A checksum is signed the same way, as a header the client has to replay, so the
+storage service refuses a body with any other SHA-256 and stores nothing. It only
+holds because an upload is one PUT: a multipart upload has no whole-body checksum.
+
 Args:
 
 	ctx (context.Context): Context for the presign call
 	objectKey (string): Destination key, events/<event_id>/<photo_id>.<ext>
 	contentLength (int64): Exact number of bytes the upload will carry
+	checksumSHA256 (string): Standard base64 of the body's SHA-256; empty for none
 
 Returns:
 
 	*PresignedUpload: URL, method and the headers the client must send
 	error: Presign failure
 */
-func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64, checksumSHA256 string) (*interfaces.PresignedUpload, error) {
 	if objectKey == "" {
 		return nil, errors.New("presign upload: object key is required")
 	}
@@ -168,14 +173,25 @@ func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, con
 		return nil, fmt.Errorf("presign upload: %d bytes exceeds the %d byte limit", contentLength, s.maxUploadBytes)
 	}
 
-	presigned, err := s.presign.PresignPutObject(ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 		// Set so the presigner signs it: the storage service then rejects any
 		// body whose length differs, which is what bounds an upload before it
 		// lands rather than after.
 		ContentLength: aws.Int64(contentLength),
-	}, func(o *s3.PresignOptions) {
+	}
+	if checksumSHA256 != "" {
+		// The round trip refuses every other spelling of a digest, as the service's
+		// own check does: the decoder alone skips newlines.
+		digest, err := base64.StdEncoding.Strict().DecodeString(checksumSHA256)
+		if err != nil || len(digest) != sha256.Size || base64.StdEncoding.EncodeToString(digest) != checksumSHA256 {
+			return nil, errors.New("presign upload: checksum must be the standard base64 of a SHA-256 digest")
+		}
+		input.ChecksumSHA256 = aws.String(checksumSHA256)
+	}
+
+	presigned, err := s.presign.PresignPutObject(ctx, input, func(o *s3.PresignOptions) {
 		o.Expires = s.uploadURLTTL
 	})
 	if err != nil {

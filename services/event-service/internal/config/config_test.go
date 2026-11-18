@@ -30,6 +30,7 @@ var envVars = []string{
 	"MAX_IMAGE_SIZE_MB",
 	"UPLOAD_URL_TTL",
 	"MAX_UPLOAD_BATCH",
+	"UPLOAD_CHECKSUM_SIGNING",
 	"SQS_JOB_QUEUE_URL",
 	"SQS_RESULTS_QUEUE_URL",
 	"SQS_REGION",
@@ -87,6 +88,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"JWKSRefreshInterval", cfg.JWKSRefreshInterval, 15 * time.Minute},
 		{"FrontendURL", cfg.FrontendURL, "http://localhost:5173"},
 		{"B2PublicEndpointURL", cfg.B2PublicEndpointURL, ""},
+		{"UploadChecksumSigning", cfg.UploadChecksumSigning, false},
 	}
 
 	for _, check := range checks {
@@ -98,29 +100,30 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	setEnv(t, map[string]string{
-		"PORT":                   "9999",
-		"ENVIRONMENT":            "production",
-		"SERVICE_NAME":           "events",
-		"DATABASE_URL":           "postgres://user:pass@db:5432/other?sslmode=require",
-		"REDIS_URL":              "redis://cache:6379",
-		"JWKS_REDIS_KEY":         "custom:jwks",
-		"JWKS_URL":               "https://auth.smartdrive.app/.well-known/jwks.json",
-		"JWKS_REFRESH_INTERVAL":  "90s",
-		"FRONTEND_URL":           "https://smartdrive.app",
-		"B2_BUCKET":              "smartdrive-event-photos",
-		"B2_ENDPOINT_URL":        "https://s3.us-west-004.backblazeb2.com",
-		"B2_PUBLIC_ENDPOINT_URL": "http://localhost:4566",
-		"B2_REGION":              "us-west-004",
-		"MAX_IMAGE_SIZE_MB":      "50",
-		"UPLOAD_URL_TTL":         "5m",
-		"MAX_UPLOAD_BATCH":       "25",
-		"SQS_JOB_QUEUE_URL":      "https://sqs.us-east-1.amazonaws.com/1/jobs",
-		"SQS_RESULTS_QUEUE_URL":  "https://sqs.us-east-1.amazonaws.com/1/results",
-		"SQS_REGION":             "eu-west-1",
-		"SQS_ENDPOINT_URL":       "http://localstack:4566",
-		"SQS_MAX_MESSAGES":       "5",
-		"SQS_WAIT_TIME_SECONDS":  "10",
-		"SQS_VISIBILITY_TIMEOUT": "45s",
+		"PORT":                    "9999",
+		"ENVIRONMENT":             "production",
+		"SERVICE_NAME":            "events",
+		"DATABASE_URL":            "postgres://user:pass@db:5432/other?sslmode=require",
+		"REDIS_URL":               "redis://cache:6379",
+		"JWKS_REDIS_KEY":          "custom:jwks",
+		"JWKS_URL":                "https://auth.smartdrive.app/.well-known/jwks.json",
+		"JWKS_REFRESH_INTERVAL":   "90s",
+		"FRONTEND_URL":            "https://smartdrive.app",
+		"B2_BUCKET":               "smartdrive-event-photos",
+		"B2_ENDPOINT_URL":         "https://s3.us-west-004.backblazeb2.com",
+		"B2_PUBLIC_ENDPOINT_URL":  "http://localhost:4566",
+		"B2_REGION":               "us-west-004",
+		"MAX_IMAGE_SIZE_MB":       "50",
+		"UPLOAD_URL_TTL":          "5m",
+		"MAX_UPLOAD_BATCH":        "25",
+		"UPLOAD_CHECKSUM_SIGNING": "true",
+		"SQS_JOB_QUEUE_URL":       "https://sqs.us-east-1.amazonaws.com/1/jobs",
+		"SQS_RESULTS_QUEUE_URL":   "https://sqs.us-east-1.amazonaws.com/1/results",
+		"SQS_REGION":              "eu-west-1",
+		"SQS_ENDPOINT_URL":        "http://localstack:4566",
+		"SQS_MAX_MESSAGES":        "5",
+		"SQS_WAIT_TIME_SECONDS":   "10",
+		"SQS_VISIBILITY_TIMEOUT":  "45s",
 	})
 
 	cfg, err := config.Load()
@@ -149,6 +152,7 @@ func TestLoadOverrides(t *testing.T) {
 		{"MaxImageSizeMB", cfg.MaxImageSizeMB, 50},
 		{"UploadURLTTL", cfg.UploadURLTTL, 5 * time.Minute},
 		{"MaxUploadBatch", cfg.MaxUploadBatch, 25},
+		{"UploadChecksumSigning", cfg.UploadChecksumSigning, true},
 		{"SQSJobQueueURL", cfg.SQSJobQueueURL, "https://sqs.us-east-1.amazonaws.com/1/jobs"},
 		{"SQSResultsQueueURL", cfg.SQSResultsQueueURL, "https://sqs.us-east-1.amazonaws.com/1/results"},
 		{"SQSRegion", cfg.SQSRegion, "eu-west-1"},
@@ -247,6 +251,13 @@ func TestLoadErrors(t *testing.T) {
 			name:      "MAX_UPLOAD_BATCH is not a number",
 			overrides: map[string]string{"MAX_UPLOAD_BATCH": "many"},
 			wantErr:   "MAX_UPLOAD_BATCH",
+		},
+		{
+			// Read as off, a typo would quietly keep the download this setting exists
+			// to remove; read as on, it could break every browser upload.
+			name:      "UPLOAD_CHECKSUM_SIGNING is not a boolean",
+			overrides: map[string]string{"UPLOAD_CHECKSUM_SIGNING": "enabled"},
+			wantErr:   "UPLOAD_CHECKSUM_SIGNING",
 		},
 		{
 			name:      "UPLOAD_URL_TTL is not a duration",

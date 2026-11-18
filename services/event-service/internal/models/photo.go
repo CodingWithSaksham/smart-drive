@@ -101,6 +101,12 @@ type Photo struct {
 	// its hash — and priority 2 puts it after event_id.
 	ContentSHA256 string `json:"-" gorm:"type:varchar(44);not null;default:'';index:idx_photos_event_sha256,unique,priority:2,where:content_sha256 <> '' AND status <> 'failed'"`
 
+	// ChecksumSigned records that every upload link this row was ever given had
+	// ContentSHA256 signed in, so storage has already verified the bytes. Written
+	// when the row is created and never after: flipping it later would vouch for
+	// an unsigned link that is still valid.
+	ChecksumSigned bool `json:"-" gorm:"not null;default:false"`
+
 	// BatchID groups the photos created by one upload request. Nil on photos
 	// that predate it.
 	BatchID *uuid.UUID `json:"batch_id,omitempty" gorm:"type:uuid"`

@@ -40,7 +40,7 @@ func TestNewUsesTheSDKCredentialChainWhenNoKeysAreGiven(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024)
+	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024, "")
 	if err != nil {
 		t.Fatalf("PresignUpload: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestNewWithoutAnEndpointSignsAgainstAWS(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024)
+	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024, "")
 	if err != nil {
 		t.Fatalf("PresignUpload: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestPresignUploadReportsASigningFailure(t *testing.T) {
 	// and reports success.
 	store := newStoreWithoutCredentials(t)
 
-	_, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024)
+	_, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024, "")
 	if err == nil {
 		t.Fatal("PresignUpload without credentials returned no error")
 	}

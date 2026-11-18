@@ -225,6 +225,9 @@ type ServiceSettings struct {
 	UploadURLTTL time.Duration
 	// MaxBatchSize bounds one batch of presigned uploads.
 	MaxBatchSize int
+	// UploadChecksumSigning decides whether a new photo's upload link is signed
+	// with its hash. Only new rows: a relink follows the row's ChecksumSigned.
+	UploadChecksumSigning bool
 	// ReconcileInterval is how often the sweeper looks for photos whose job was
 	// never published. Zero takes the default; a shorter one exists so a test can
 	// watch a tick happen rather than wait five minutes for one.
@@ -455,7 +458,7 @@ func (s *EventService) RequestCover(ctx context.Context, eventID uuid.UUID, size
 	presignCtx, cancelPresign := storageCtx(ctx)
 	defer cancelPresign()
 
-	return s.blobs.PresignUpload(presignCtx, s.settings.Bucket, objectkey.Cover(eventID), sizeBytes)
+	return s.blobs.PresignUpload(presignCtx, s.settings.Bucket, objectkey.Cover(eventID), sizeBytes, "")
 }
 
 // CompleteCover confirms an uploaded cover through the same gate a photo passes,
@@ -703,10 +706,11 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 				// correlated by this key, and a fast peer can answer before the
 				// publish that would have written it returns — the result would find
 				// no row, be refused as permanently unappliable, and be deleted.
-				JobKey:        contract.JobKey(eventID, photoID),
-				ContentSHA256: request.SHA256,
-				BatchID:       &batch.BatchID,
-				Status:        models.PhotoStatusPending,
+				JobKey:         contract.JobKey(eventID, photoID),
+				ContentSHA256:  request.SHA256,
+				ChecksumSigned: s.settings.UploadChecksumSigning,
+				BatchID:        &batch.BatchID,
+				Status:         models.PhotoStatusPending,
 			}
 			created = append(created, photo)
 		}
@@ -714,8 +718,16 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 		// was never confirmed. It is handed fresh URLs for its own row rather
 		// than a second row, which the unique index would refuse.
 
+		// The row decides, not the setting, so a relink keeps the promise the row
+		// was created with: CompleteUpload skips the download for a flagged row, and
+		// an unsigned link to one would let unverified bytes through.
+		checksum := ""
+		if photo.ChecksumSigned {
+			checksum = photo.ContentSHA256
+		}
+
 		presignCtx, cancelPresign := storageCtx(ctx)
-		upload, err := s.blobs.PresignUpload(presignCtx, photo.Bucket, photo.ObjectKey, request.SizeBytes)
+		upload, err := s.blobs.PresignUpload(presignCtx, photo.Bucket, photo.ObjectKey, request.SizeBytes, checksum)
 		cancelPresign()
 		if err != nil {
 			return nil, err
@@ -730,7 +742,7 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 		if request.ThumbnailBytes > 0 {
 			thumbnailKey := objectkey.Thumbnail(eventID, photo.ID)
 			thumbnailCtx, cancelThumbnail := storageCtx(ctx)
-			thumbnail, err := s.blobs.PresignUpload(thumbnailCtx, photo.Bucket, thumbnailKey, request.ThumbnailBytes)
+			thumbnail, err := s.blobs.PresignUpload(thumbnailCtx, photo.Bucket, thumbnailKey, request.ThumbnailBytes, "")
 			cancelThumbnail()
 			if err != nil {
 				return nil, err
@@ -821,7 +833,8 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 	// objects a peer may be reading. Failing the photo, rather than leaving it
 	// pending, is what keeps the stored hash true: a client that sent other bytes
 	// than it declared must ask again, and a failed row leaves the unique index.
-	if photo.Status == models.PhotoStatusPending && photo.ContentSHA256 != "" {
+	// A row flagged ChecksumSigned is skipped: storage checked the digest at the PUT.
+	if photo.Status == models.PhotoStatusPending && photo.ContentSHA256 != "" && !photo.ChecksumSigned {
 		hashCtx, cancelHash := context.WithTimeout(ctx, hashTimeout)
 		actual, err := s.blobs.SHA256(hashCtx, photo.Bucket, photo.ObjectKey)
 		cancelHash()

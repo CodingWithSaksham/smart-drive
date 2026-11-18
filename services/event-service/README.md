@@ -130,6 +130,26 @@ that does not count failed photos. A hash the event already holds is therefore n
 `hash_mismatch` if it is not the declared one; the photo is failed and its objects deleted, and
 re-requesting the same file gets a fresh row.
 
+**Storage-verified hash.** With `UPLOAD_CHECKSUM_SIGNING=true` (default `false`), a new photo's upload
+link is signed with `x-amz-checksum-sha256`, returned in `headers` like every other signed header.
+Storage then refuses any other bytes at the PUT, and `/complete` skips the whole-object download for
+that row. Its size and format checks still run. Thumbnails and covers are never signed.
+
+Tested against Backblaze B2 on 2026-11-18 (region `eu-central-003`, s3 SDK v1.114.3, 1 MB objects):
+matching bytes answered 200; one flipped byte answered 400 `BadDigest` and stored no object; the link
+signed exactly `content-length`, `host` and `x-amz-checksum-sha256`. Objects near `MAX_IMAGE_SIZE_MB`
+were not part of that test.
+
+- **Before turning it on**, the bucket's CORS rule must allow the `x-amz-checksum-sha256` request
+  header, or every browser PUT fails at the preflight.
+- **The setting gates new rows only.** Whether a row is signed is recorded once, in
+  `photos.checksum_signed`, when the row is created. A relink of a pending row follows that column
+  whatever the setting says, so turning the setting off never issues an unsigned link for a row
+  `/complete` will not re-hash.
+- **Backing out.** Turn the setting off first. If signed rows still pending then fail at the PUT, run
+  `UPDATE photos SET checksum_signed = false WHERE status = 'pending'`; those rows are re-hashed at
+  `/complete` instead. In that order, so no new signed row is created after the update.
+
 If two requests store the same content at once, the loser is answered **409** `upload_conflict`;
 ask again and the first one's row is what comes back.
 
@@ -271,6 +291,10 @@ The probes tier needs the same five variables the service refuses to start witho
 queue URLs are names, not dependencies: nothing under `/healthz` or `/health` reads a bucket or
 publishes a job, so the probes tier runs against a real Postgres and Redis with no LocalStack
 anywhere. The golden tier is the one that needs somewhere for those names to point.
+
+`TestTheStoreEnforcesASignedChecksum` sits outside the tiers. It boots nothing and needs only
+`B2_ENDPOINT_URL` and `B2_BUCKET`, then puts matching and altered bytes through whichever store those
+name, using `B2_ACCESS_KEY_ID` and `B2_SECRET_ACCESS_KEY` if they are set.
 
 Stdlib `testing` only — table-driven, with hand-written fakes that implement the `internal/interfaces`
 contracts. There is no mocking framework, and new tests should not add one.
