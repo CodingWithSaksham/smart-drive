@@ -877,11 +877,7 @@ func TestCompleteUpload(t *testing.T) {
 			if len(fixture.photos.Failed) != 0 {
 				t.Errorf("a photo was marked failed %v without being rejected", fixture.photos.Failed)
 			}
-			// A *rejected* upload must not be recorded as uploaded. Keyed on
-			// wantDelete rather than on the status, because not every non-200 is
-			// a rejection: a failure after the bytes validated — the thumbnail
-			// could not be recorded, say — leaves a photo that really is
-			// uploaded, and marking it is correct.
+			// A *rejected* upload must not be recorded as uploaded.
 			if test.wantDelete && len(fixture.photos.Uploaded) != 0 {
 				t.Errorf("a rejected upload marked %v uploaded", fixture.photos.Uploaded)
 			}
@@ -889,17 +885,12 @@ func TestCompleteUpload(t *testing.T) {
 	}
 }
 
-// TestTheLostRacePathSniffsAThumbnailBeforeRecordingIt covers the second of the
-// two places a confirmation writes a thumbnail key.
-//
-// A retry of a confirmed photo never reaches it: the service answers the row it
-// read without touching storage. What does is a confirmation that read the photo
-// pending and then lost the race to a peer's — `MarkUploaded` refuses it, the
-// photo is already uploaded, and this path finishes the confirmation off by
-// recording a thumbnail the peer did not get to. Read without sniffing it, that
-// is the one format check in the pipeline a client skips by sending the same
-// request twice at once, and bytes the README says are decided by sniffing end
-// up stored and served.
+// TestTheLostRacePathSniffsAThumbnailBeforeRecordingIt covers a confirmation that
+// read the photo pending and then lost the race to a peer's: `MarkUploaded`
+// refuses it, after the thumbnail was already recorded. Recorded without sniffing
+// it, that is the one format check in the pipeline a client skips by sending the
+// same request twice at once, and bytes the README says are decided by sniffing
+// end up stored and served.
 //
 // The passing case is here so the first cannot be satisfied by refusing every
 // thumbnail this path is offered.

@@ -597,6 +597,103 @@ func TestARetriedCompletePublishesNothingForAQueuedOrCompletedPhoto(t *testing.T
 	}
 }
 
+// newThumbnailFixture holds one pending photo whose original and thumbnail are
+// both valid images, with the published jobs in reach.
+func newThumbnailFixture(t *testing.T) (*dedupFixture, models.Photo, *testutil.FakeJobs) {
+	t.Helper()
+
+	fixture := newDedupFixture(t)
+	photo := fixture.pendingPhoto("")
+	fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+	jobs := &testutil.FakeJobs{}
+	svc, err := service.NewEventService(
+		&testutil.FakeEvents{Event: &models.Event{ID: fixture.eventID, Name: "Convocation"}},
+		fixture.photos, &testutil.FakeFaces{}, &testutil.FakeResults{}, fixture.blobs, jobs,
+		testutil.EventsSettings(),
+	)
+	if err != nil {
+		t.Fatalf("NewEventService: %v", err)
+	}
+	fixture.svc = svc
+	return fixture, photo, jobs
+}
+
+// A retry of an `uploaded` photo reads no storage, so a thumbnail not recorded
+// before the row left pending would never be recorded at all.
+func TestAThumbnailThatFailsToRecordIsRecordedByTheRetry(t *testing.T) {
+	fixture, photo, jobs := newThumbnailFixture(t)
+	thumbnailKey := objectkey.Thumbnail(photo.EventID, photo.ID)
+	fixture.photos.ThumbnailErr = errors.New("connection refused")
+
+	if _, err := fixture.complete(photo); err == nil {
+		t.Fatal("CompleteUpload succeeded with the thumbnail unrecorded")
+	}
+	if got := fixture.photos.Photo.Status; got != models.PhotoStatusPending {
+		t.Fatalf("status after the failure = %s, want pending so the retry records the thumbnail", got)
+	}
+	if len(jobs.Published) != 0 {
+		t.Fatalf("published %v before the thumbnail was recorded", jobs.Published)
+	}
+
+	fixture.photos.ThumbnailErr = nil
+	got, err := fixture.complete(photo)
+	if err != nil {
+		t.Fatalf("CompleteUpload retry: %v", err)
+	}
+
+	if got.ThumbnailKey != thumbnailKey || fixture.photos.Photo.ThumbnailKey != thumbnailKey {
+		t.Errorf("thumbnail = %q in the response and %q on the row, want %q",
+			got.ThumbnailKey, fixture.photos.Photo.ThumbnailKey, thumbnailKey)
+	}
+	if len(jobs.Published) != 1 || got.Status != models.PhotoStatusQueued {
+		t.Errorf("published %d jobs with status %s, want one job and queued", len(jobs.Published), got.Status)
+	}
+}
+
+// The thumbnail is written first, so an attempt can record one and then fail at
+// MarkUploaded. A retry that finds those bytes bad must not leave the row naming
+// the object it just dropped.
+func TestARetryClearsARecordedThumbnailThatNoLongerPasses(t *testing.T) {
+	fixture, photo, jobs := newThumbnailFixture(t)
+	thumbnailKey := objectkey.Thumbnail(photo.EventID, photo.ID)
+	fixture.photos.Photo.ThumbnailKey = thumbnailKey
+	fixture.blobs.PrefixOnCall = func(_ int, key string) ([]byte, bool) {
+		if key == thumbnailKey {
+			return []byte("PK\x03\x04 not an image"), true
+		}
+		return nil, false
+	}
+
+	got, err := fixture.complete(photo)
+	if err != nil {
+		t.Fatalf("CompleteUpload: %v", err)
+	}
+
+	if got.ThumbnailKey != "" || fixture.photos.Photo.ThumbnailKey != "" {
+		t.Errorf("thumbnail = %q in the response and %q on the row, want neither",
+			got.ThumbnailKey, fixture.photos.Photo.ThumbnailKey)
+	}
+	if !slices.Contains(fixture.blobs.Deleted, thumbnailKey) {
+		t.Errorf("deleted = %v, want the refused thumbnail removed", fixture.blobs.Deleted)
+	}
+	if len(jobs.Published) != 1 {
+		t.Errorf("published %d jobs, want the photo queued without its thumbnail", len(jobs.Published))
+	}
+}
+
+// A refused photo stays refused, so nothing is written to its row.
+func TestAFailedPhotoRecordsNoThumbnail(t *testing.T) {
+	fixture, photo, jobs := newThumbnailFixture(t)
+	fixture.photos.Photo.Status = models.PhotoStatusFailed
+
+	if _, err := fixture.complete(photo); !errors.Is(err, interfaces.ErrIllegalTransition) {
+		t.Fatalf("err = %v, want the refusal to stand", err)
+	}
+	if len(fixture.photos.Thumbnails) != 0 || len(jobs.Published) != 0 {
+		t.Errorf("recorded %v and published %v for a failed photo", fixture.photos.Thumbnails, jobs.Published)
+	}
+}
+
 // racingBlobs lets a peer's confirmation land while this one is hashing: the
 // row moves to `to` before the mismatching digest comes back, which is the
 // window between the read that saw it pending and the rejection.

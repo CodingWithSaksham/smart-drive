@@ -887,20 +887,10 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		return nil, err
 	}
 
-	// Sniffed here, before the status moves, because there are two places below
-	// that record this key and this is the only check either of them makes.
-	//
-	// Doing it on one path only — which is what this did — left the other free
-	// to record whatever bytes happened to be at the key when it ran. The
-	// lost-race path below is reachable by two confirmations in flight at once:
-	// one wins `MarkUploaded`, the other finds the row already moved and finishes
-	// off the thumbnail, so the bytes would be stored unexamined.
-	//
-	// The object is not re-read between this and either write, so the two paths
-	// cannot disagree about what was checked. The window between them is the one
-	// the ordinary path has always had — a client that overwrites the object in
-	// the moment between the read and the row update — and closing that needs
-	// object versioning rather than a second read.
+	// Sniffed here, before the status moves, because this is the only check the
+	// key gets before it is recorded below. The window that remains is a client
+	// overwriting the object between this read and the row update, and closing
+	// that needs object versioning rather than a second read.
 	if present {
 		// The thumbnail is an object in the same bucket and passes the same gate.
 		// Without this the one format check in the pipeline is the one a client
@@ -925,6 +915,23 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		}
 	}
 
+	// Recorded while the photo is still pending, because a retry of an `uploaded`
+	// photo reads no storage and could never record it: a failure here has to leave
+	// the confirmation repeatable. The key is cleared as well as set, since an
+	// earlier attempt may have recorded a thumbnail this one has just dropped.
+	if photo.Status == models.PhotoStatusPending {
+		verdict := ""
+		if present {
+			verdict = thumbnailKey
+		}
+		if photo.ThumbnailKey != verdict {
+			if err := s.photos.SetThumbnail(ctx, photo.ID, verdict); err != nil {
+				return nil, err
+			}
+			photo.ThumbnailKey = verdict
+		}
+	}
+
 	if err := s.photos.MarkUploaded(ctx, photo.ID); err != nil {
 		if !errors.Is(err, interfaces.ErrIllegalTransition) {
 			return nil, err
@@ -944,26 +951,9 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 			// stands.
 			return nil, err
 		}
-
-		// Finish what the first attempt did not get to before its response was
-		// lost, which is only ever the thumbnail. `present` carries the result
-		// of the sniff above rather than a fresh lookup, so this records exactly
-		// what the ordinary path below would have.
-		if present && current.ThumbnailKey == "" {
-			if setErr := s.photos.SetThumbnail(ctx, photo.ID, thumbnailKey); setErr != nil {
-				return nil, setErr
-			}
-			current.ThumbnailKey = thumbnailKey
-		}
 		return current, nil
 	}
 
-	if present {
-		if err := s.photos.SetThumbnail(ctx, photo.ID, thumbnailKey); err != nil {
-			return nil, err
-		}
-		photo.ThumbnailKey = thumbnailKey
-	}
 	// The row is the authority, and the response is read back from it below: the
 	// writes above move columns this value does not carry — queued_at,
 	// updated_at, a cleared failure_code — so a client comparing this body with a
