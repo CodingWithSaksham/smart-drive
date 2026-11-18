@@ -3,6 +3,8 @@
 export type Session = { access_token: string; refresh_token: string; user?: { email?: string; name?: string; display_name?: string } };
 
 const KEY = "sat.session";
+// The access token the latest refresh replaced: only a request sent with it may be replayed on the new one.
+let replaced: string | undefined;
 
 export function getSession(): Session | null {
   try {
@@ -12,6 +14,7 @@ export function getSession(): Session | null {
   }
 }
 export function setSession(s: Session | null) {
+  replaced = undefined;
   try {
     if (s) localStorage.setItem(KEY, JSON.stringify(s));
     else localStorage.removeItem(KEY);
@@ -38,6 +41,7 @@ function refresh(): Promise<boolean> {
     });
     if (!r.ok) return false;
     setSession({ ...s, ...(await r.json()) });
+    replaced = s.access_token;
     return true;
   })().finally(() => (refreshing = null));
   return refreshing;
@@ -53,8 +57,9 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   const res = await fetch(path, { ...init, headers });
-  // Superseded: a newer session exists, so retry with it rather than refresh (and rotate) it away.
-  if (res.status === 401 && retry && (superseded() || (await refresh()))) return api<T>(path, init, false);
+  // Superseded by a refresh: retry on it rather than refresh (and rotate) it away. Any other newer session
+  // is a different login, and this request must not run under it.
+  if (res.status === 401 && retry && (superseded() ? !!token && token === replaced : await refresh())) return api<T>(path, init, false);
   if (res.status === 401 && !superseded()) setSession(null);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));

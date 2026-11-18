@@ -58,20 +58,40 @@ test("a 401 for the current session still clears it, even after a refresh and a 
   expect(getSession()).toBeNull();
 });
 
-test("a stale 401 leaves a newer session intact and retries with the newer token", async () => {
+test("a stale 401 keeps the refreshed session and retries with the refreshed token", async () => {
   let release!: (r: Response) => void;
-  const calls: Headers[] = [];
-  globalThis.fetch = mock(async (_url: RequestInfo | URL, init?: RequestInit) => {
-    calls.push(new Headers(init?.headers));
-    return calls.length === 1 ? new Promise<Response>((r) => (release = r)) : Response.json({ ok: true });
+  const seen: { url: string; auth: string | null }[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    seen.push({ url, auth: new Headers(init?.headers).get("Authorization") });
+    if (url === "/api/auth/v1/refresh") return Response.json({ access_token: "new", refresh_token: "r2" });
+    const tries = seen.filter((c) => c.url === url).length;
+    if (url === "/api/older" && tries === 1) return new Promise<Response>((r) => (release = r));
+    if (url === "/api/newer" && tries === 1) return new Response(null, { status: 401 });
+    return Response.json({ ok: true });
   }) as unknown as typeof fetch;
-  const older = api<{ ok: boolean }>("/api/x"); // sent with "old"
-  setSession({ access_token: "new", refresh_token: "r2" }); // a newer request refreshed meanwhile
+  const older = api<{ ok: boolean }>("/api/older"); // sent with "old"
+  await api("/api/newer"); // refreshes to "new" while the older request is in flight
   release(new Response(null, { status: 401 }));
   expect(await older).toEqual({ ok: true });
   expect(getSession()).toEqual({ access_token: "new", refresh_token: "r2" });
-  expect(calls).toHaveLength(2); // no extra refresh, which would rotate the newer token away
-  expect(calls[1]!.get("Authorization")).toBe("Bearer new");
+  expect(seen.filter((c) => c.url === "/api/auth/v1/refresh")).toHaveLength(1); // a second refresh would rotate "new" away
+  expect(seen.at(-1)).toEqual({ url: "/api/older", auth: "Bearer new" });
+});
+
+test("a stale 401 is never replayed under a different login", async () => {
+  let release!: (r: Response) => void;
+  const calls: string[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return new Promise<Response>((r) => (release = r));
+  }) as unknown as typeof fetch;
+  const older = api("/api/x", { method: "DELETE" }).catch((e) => e); // sent by the first account
+  setSession({ access_token: "other-account", refresh_token: "r9" });
+  release(new Response(null, { status: 401 }));
+  expect(((await older) as ApiError).status).toBe(401);
+  expect(calls).toEqual(["/api/x"]);
+  expect(getSession()?.access_token).toBe("other-account");
 });
 
 test("a 204 resolves to undefined", async () => {
