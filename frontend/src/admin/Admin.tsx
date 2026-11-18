@@ -1,11 +1,11 @@
-import { useEffect, useState, type ChangeEvent, type DragEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { ApiError, GOOGLE_SIGN_IN, api, getSession, listEvents, setSession, type EventItem } from "../lib/api";
 import { RETURN_KEY } from "../pages/AuthCallback";
 import { ACCEPTED_TYPES } from "../lib/limits";
 import { uploadCover, uploadPhotos, type UploadItem } from "./upload";
 
 type CoverRow = { name: string; state: "uploading" | "cover set" | "failed"; error?: string };
-type Job = { eventName: string; cover?: CoverRow; items: UploadItem[] };
+type Job = { id: number; eventName: string; cover?: CoverRow; items: UploadItem[] };
 type Listed = EventItem & { cover_url?: string };
 
 // Types for the formats the server takes, extensions for the rest: browsers report no type for HEIC, RAW and the like.
@@ -31,6 +31,7 @@ function AdminHome() {
   const [cover, setCover] = useState<File | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const nextJob = useRef(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -68,6 +69,28 @@ function AdminHome() {
     addFiles(e.dataTransfer.files);
   };
 
+  // Not awaited by callers: uploads continue while the admin does something else.
+  const startUpload = (ev: { id: string; name: string }, photos: File[], coverFile: File | null = null) => {
+    const id = nextJob.current++;
+    const items: UploadItem[] = photos.map((f, i) => ({ id: i, name: f.name, state: "queued" as const }));
+    const patchJob = (fn: (job: Job) => Job) => setJobs((all) => all.map((job) => (job.id === id ? fn(job) : job)));
+    setJobs((j) => [...j, { id, eventName: ev.name, items, cover: coverFile ? { name: coverFile.name, state: "uploading" } : undefined }]);
+    void (async () => {
+      if (coverFile) {
+        // Caught here so a cover failure never stops the photos.
+        const row = await uploadCover(ev.id, coverFile).then(
+          () => ({ state: "cover set" as const }),
+          (e: Error) => ({ state: "failed" as const, error: e.message }),
+        );
+        patchJob((job) => ({ ...job, cover: { name: coverFile.name, ...row } }));
+      }
+      await uploadPhotos(ev.id, photos, (i, patch) =>
+        patchJob((job) => ({ ...job, items: job.items.map((it) => (it.id === i ? { ...it, ...patch } : it)) })),
+      );
+      void reload();
+    })();
+  };
+
   const create = async () => {
     setError("");
     if (!name.trim()) return setError("Enter an event name.");
@@ -76,37 +99,24 @@ function AdminHome() {
     setBusy(true);
     try {
       const ev = await api<EventItem>("/api/events/v1/", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
-      const items: UploadItem[] = files.map((f, id) => ({ id, name: f.name, state: "queued" as const }));
-      const jobIndex = jobs.length;
-      const coverFile = cover;
-      const patchJob = (fn: (job: Job) => Job) => setJobs((all) => all.map((job, k) => (k === jobIndex ? fn(job) : job)));
-      setJobs((j) => [...j, { eventName: ev.name, items, cover: coverFile ? { name: coverFile.name, state: "uploading" } : undefined }]);
+      startUpload(ev, files, cover);
       setName("");
       setCover(null);
       setFiles([]);
       setFormKey((k) => k + 1);
       void reload();
-      // Not awaited: uploads continue while the admin creates another event.
-      void (async () => {
-        if (coverFile) {
-          // Caught here so a cover failure never stops the photos.
-          const row = await uploadCover(ev.id, coverFile).then(
-            () => ({ state: "cover set" as const }),
-            (e: Error) => ({ state: "failed" as const, error: e.message }),
-          );
-          patchJob((job) => ({ ...job, cover: { name: coverFile.name, ...row } }));
-        }
-        await uploadPhotos(ev.id, files, (i, patch) =>
-          patchJob((job) => ({ ...job, items: job.items.map((it) => (it.id === i ? { ...it, ...patch } : it)) })),
-        );
-        void reload();
-      })();
     } catch (e) {
       const err = e as ApiError;
       setError(err.status === 403 ? "Your account isn't an admin, so it can't create events." : err.status === 409 ? "An event with that name already exists." : err.message);
     } finally {
       setBusy(false);
     }
+  };
+
+  const addPhotos = (ev: Listed, e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = ""; // lets the same files be picked again after a failure
+    if (picked.length > 0) startUpload(ev, picked);
   };
 
   const setEventCover = async (ev: Listed, e: ChangeEvent<HTMLInputElement>) => {
@@ -162,12 +172,12 @@ function AdminHome() {
         {error && <p role="alert" className="fail">{error}</p>}
       </section>
 
-      {jobs.map((job, k) => {
+      {jobs.map((job) => {
         const done = job.items.filter((i) => i.state === "done").length;
         const failed = job.items.filter((i) => i.state === "failed").length;
         const skipped = job.items.filter((i) => i.state === "skipped").length;
         return (
-          <section key={k}>
+          <section key={job.id}>
             <h2>Uploading to {job.eventName}</h2>
             <progress max={job.items.length} value={done + failed + skipped} aria-label={`Upload progress for ${job.eventName}`} />
             <p>{done} of {job.items.length} done · {failed} failed{skipped > 0 && ` · ${skipped} already uploaded`}</p>
@@ -204,6 +214,10 @@ function AdminHome() {
             <li key={ev.id}>
               {ev.cover_url ? <img src={ev.cover_url} alt="" /> : <span className="nocover">none</span>}
               <span className="evname">{ev.name} ({ev.photo_count} photos)</span>
+              <label className="inline">
+                Add photos
+                <input type="file" multiple accept={accept} aria-label={`Add photos to ${ev.name}`} onChange={(e) => addPhotos(ev, e)} />
+              </label>
               <label className="inline">
                 Set cover
                 <input type="file" accept={accept} aria-label={`Set cover for ${ev.name}`} disabled={coverNote[ev.id] === "Uploading cover…"} onChange={(e) => setEventCover(ev, e)} />

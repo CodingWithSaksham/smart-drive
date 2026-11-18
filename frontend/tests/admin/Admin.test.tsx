@@ -131,3 +131,41 @@ test("a HEIC photo is converted and uploaded instead of being rejected", async (
     g.Worker = realWorker;
   }
 });
+
+test("photos can be added to an existing event", async () => {
+  signIn();
+  events = [{ id: "e9", name: "Old Night", photo_count: 3, created_at: "" }];
+  render(<Admin />);
+  const input = (await screen.findByLabelText("Add photos to Old Night")) as HTMLInputElement;
+  expect(input.multiple).toBe(true);
+  expect(input.accept).toContain(".heic");
+  fireEvent.change(input, { target: { files: [jpg("late.jpg")] } });
+
+  await screen.findByText("1 of 1 done · 0 failed");
+  expect(screen.getByRole("heading", { name: "Uploading to Old Night" })).toBeTruthy();
+  expect(calls).toContainEqual({ url: "/api/events/v1/e9/uploads", method: "POST" });
+  expect(calls).toContainEqual({ url: "/api/events/v1/e9/photos/p0/complete", method: "POST" });
+});
+
+test("photos added while another event is being created keep their own progress", async () => {
+  signIn();
+  events = [{ id: "e9", name: "Old Night", photo_count: 3, created_at: "" }];
+  const served = globalThis.fetch;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    if (String(input) === "/api/events/v1/" && init.method === "POST") await gate;
+    return served(input, init);
+  }) as unknown as typeof fetch;
+  render(<Admin />);
+  const add = await screen.findByLabelText("Add photos to Old Night");
+  fireEvent.change(screen.getByLabelText("Event name"), { target: { value: "Pro Night" } });
+  fireEvent.change(screen.getByLabelText(/^Photos/), { target: { files: [jpg("new.jpg")] } });
+  fireEvent.click(screen.getByRole("button", { name: "Create event and upload" }));
+  fireEvent.change(add, { target: { files: [jpg("late.jpg")] } });
+  release();
+
+  await waitFor(() => expect(screen.getAllByText("1 of 1 done · 0 failed")).toHaveLength(2));
+  expect(screen.getByRole("heading", { name: "Uploading to Old Night" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Uploading to Pro Night" })).toBeTruthy();
+});
