@@ -24,7 +24,7 @@ s=$(status /api/unknown); b=$(body /api/unknown)
 # No dedicated 500MB rule any more: the path goes through the generic event-service
 # route, so Caddy's own 404 body must not be what comes back.
 s=$(status /api/events/x/images); b=$(body /api/events/x/images)
-[ "$s" != 000 ] && [ "$s" != 502 ] && [ "$s" != 503 ] && [ "$b" != "$caddy404" ]; check "/api/events/x/images -> event-service, not the catch-all" $? "got $s $b"
+[ "$s" != 000 ] && [ "$s" != 502 ] && [ "$s" != 503 ] && [ "$s" != 504 ] && [ "$b" != "$caddy404" ]; check "/api/events/x/images -> event-service, not the catch-all" $? "got $s $b"
 
 # Every path of the face API but its probes needs a token, so an unauthenticated
 # call that reaches it answers 401 (Caddy would answer 404 or 502 itself).
