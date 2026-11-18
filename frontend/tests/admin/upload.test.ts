@@ -1,17 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { MAX_CONVERT_INPUT_BYTES, MAX_UPLOAD_BYTES } from "../../src/lib/limits";
 import { CONVERT_TIMEOUT_MS } from "../../src/admin/convert";
-import {
-  START_PACE,
-  chunk,
-  nextLimit,
-  runPool,
-  sha256Base64,
-  uploadCover,
-  uploadPhotos,
-  type Pace,
-  type UploadItem,
-} from "../../src/admin/upload";
+import { createPacer, START_PACE, chunk, nextLimit, runPool, sha256Base64, uploadCover, uploadPhotos, type Pace, type UploadItem } from "../../src/admin/upload";
 
 test("chunk splits into batches of at most n", () => {
   expect(chunk([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
@@ -362,37 +352,6 @@ test("uploadPhotos: starts with at most two PUTs at once", async () => {
   expect(t.seen[2]).toBeLessThanOrEqual(2); // the third PUT waits for the first window
 });
 
-test("uploadPhotos: a slow /complete does not lower the limit", async () => {
-  g.createImageBitmap = undefined;
-  const { t, around } = putTracker();
-  mockFetch((c) => {
-    if (c.url.endsWith("/uploads")) return json(uploadsFor(14));
-    if (c.url.startsWith("https://store/")) return around(async () => (await sleep(20), new Response(null, { status: 204 })));
-    return sleep(300).then(() => new Response(null, { status: 204 }));
-  });
-  await run(distinct(14));
-  expect(t.peak).toBeGreaterThanOrEqual(4);
-});
-
-test("uploadPhotos: a failed PUT reduces later concurrency, a failed /complete does not", async () => {
-  g.createImageBitmap = undefined;
-  const peakAfter = async (fail: "put" | "complete") => {
-    const { t, around } = putTracker();
-    let puts = 0;
-    mockFetch((c) => {
-      if (c.url.endsWith("/uploads")) return json(uploadsFor(20));
-      if (c.url.startsWith("https://store/"))
-        return around(async () => (await sleep(10), new Response("", { status: fail === "put" && ++puts === 9 ? 500 : 204 })));
-      return new Response(null, { status: fail === "complete" && c.url.endsWith("/p8/complete") ? 500 : 204 });
-    });
-    await run(distinct(20));
-    return t.seen.slice(10); // concurrency of PUTs begun after the failure had settled
-  };
-  const afterPutFailure = await peakAfter("put");
-  const afterCompleteFailure = await peakAfter("complete");
-  expect(Math.max(...afterPutFailure)).toBeLessThan(Math.max(...afterCompleteFailure));
-});
-
 // --- expired presigned links ---
 
 // Date.now is what the link window is timed with; tests move `clock` to cross it.
@@ -524,30 +483,181 @@ test("uploadPhotos: expires_in_seconds from the response sets the window", async
   expect(states.get(0)?.state).toBe("done");
 });
 
-test("uploadPhotos: an expired link does not lower concurrency, an ordinary failed PUT does", async () => {
+// --- pacing ---
+
+// A pacer on a clock the test moves, so no result depends on how busy the machine is.
+function pacedClock() {
+  let at = 0;
+  const pacer = createPacer(() => at);
+  const finish = (ms: number, ok?: boolean) => {
+    pacer.started();
+    at += ms;
+    pacer.finished(1000, ok);
+  };
+  return { pacer, put: (ms: number, ok = true) => finish(ms, ok), unsampled: (ms: number) => finish(ms), wait: (ms: number) => void (at += ms) };
+}
+
+test("createPacer: starts at two and raises the limit after the first window", () => {
+  const { pacer, put } = pacedClock();
+  expect(pacer.limit()).toBe(2);
+  put(20);
+  expect(pacer.limit()).toBe(2);
+  put(20);
+  expect(pacer.limit()).toBe(3);
+});
+
+test("createPacer: time with no PUT in flight is not counted as a slow network", () => {
+  const { pacer, put, wait } = pacedClock();
+  put(20);
+  put(20); // limit 3, at 50 bytes per ms
+  for (let i = 0; i < 9; i++) {
+    wait(5000 * (i + 1)); // the server re-hashing, slower each time
+    put(20);
+  }
+  expect(pacer.limit()).toBe(3);
+});
+
+test("createPacer: overlapping PUTs share the time they overlap", () => {
+  let at = 0;
+  const pacer = createPacer(() => at);
+  pacer.started();
+  pacer.started();
+  at = 20;
+  pacer.finished(1000, true);
+  pacer.finished(1000, true); // two PUTs in 20 ms: 100 bytes per ms
+  expect(pacer.limit()).toBe(3);
+  pacer.started();
+  pacer.started();
+  pacer.started();
+  at = 40;
+  pacer.finished(1000, true);
+  pacer.finished(1000, true);
+  pacer.finished(1000, true); // three in the same 20 ms: faster, so the limit rises again
+  expect(pacer.limit()).toBe(4);
+});
+
+test("createPacer: a slower window lowers the limit and a failed PUT halves it", () => {
+  const { pacer, put } = pacedClock();
+  put(20);
+  put(20); // limit 3
+  put(40);
+  put(40);
+  put(40); // half the rate
+  expect(pacer.limit()).toBe(2);
+  put(10);
+  put(10); // much faster
+  expect(pacer.limit()).toBe(3);
+  put(10);
+  put(10);
+  put(10); // same rate, limit holds
+  expect(pacer.limit()).toBe(3);
+  put(10, false);
+  expect(pacer.limit()).toBe(1);
+});
+
+test("createPacer: a PUT that says nothing about the network leaves the limit alone", () => {
+  const { pacer, put, unsampled } = pacedClock();
+  put(20);
+  put(20); // limit 3
+  unsampled(90000);
+  put(20);
+  put(20);
+  put(20); // the unsampled PUT's time is not charged to this window
+  expect(pacer.limit()).toBe(3);
+});
+
+// Records what uploadPhotos tells the pacer, in order with the requests around it.
+function pacerLog(limit = 2) {
+  const log: string[] = [];
+  const pacer = {
+    limit: () => limit,
+    started: () => void log.push("started"),
+    finished: (bytes: number, ok?: boolean) => void log.push(`finished ${bytes} ${ok}`),
+  };
+  return { log, pacer };
+}
+
+test("uploadPhotos: a PUT is reported to the pacer before /complete is called", async () => {
   g.createImageBitmap = undefined;
-  const lowestAfter = async (expired: boolean) => {
-    fakeClock();
+  const { log, pacer } = pacerLog();
+  mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return json(uploadsFor(1));
+    if (c.url.endsWith("/complete")) log.push("complete");
+    return new Response(null, { status: 204 });
+  });
+  await uploadPhotos("e1", [jpg("a.jpg")], () => {}, undefined, pacer);
+  expect(log).toEqual(["started", "finished 4 true", "complete"]);
+});
+
+test("uploadPhotos: the pacer is told the photo and thumbnail bytes together", async () => {
+  withThumbs();
+  const { log, pacer } = pacerLog();
+  mockFetch((c) => (c.url.endsWith("/uploads") ? json({ uploads: [target(0, true)] }) : new Response(null, { status: 204 })));
+  await uploadPhotos("e1", [jpg("a.jpg")], () => {}, undefined, pacer);
+  expect(log).toEqual(["started", "finished 9 true"]); // 4 bytes of photo, 5 of thumbnail
+});
+
+test("uploadPhotos: a failed PUT reports a failure to the pacer", async () => {
+  g.createImageBitmap = undefined;
+  const { log, pacer } = pacerLog();
+  mockFetch((c) => (c.url.endsWith("/uploads") ? json(uploadsFor(1)) : new Response("", { status: 500 })));
+  await uploadPhotos("e1", [jpg("a.jpg")], () => {}, undefined, pacer);
+  expect(log).toEqual(["started", "finished 4 false"]);
+});
+
+test("uploadPhotos: a failed /complete is not reported to the pacer as a failed PUT", async () => {
+  g.createImageBitmap = undefined;
+  const { log, pacer } = pacerLog();
+  mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return json(uploadsFor(1));
+    return new Response(null, { status: c.url.endsWith("/complete") ? 500 : 204 });
+  });
+  const states = await (async () => {
+    const seen = new Map<number, Partial<UploadItem>>();
+    await uploadPhotos("e1", [jpg("a.jpg")], (i, p) => seen.set(i, { ...seen.get(i), ...p }), undefined, pacer);
+    return seen;
+  })();
+  expect(states.get(0)?.state).toBe("failed");
+  expect(log).toEqual(["started", "finished 4 true"]);
+});
+
+test("uploadPhotos: an expired link is not sampled, and its retry is", async () => {
+  g.createImageBitmap = undefined;
+  fakeClock();
+  const { log, pacer } = pacerLog();
+  let uploads = 0;
+  mockFetch((c) => {
+    if (c.url.endsWith("/uploads")) return uploads++ === 0 ? json(uploadsFor(1)) : json({ uploads: [NEW] });
+    if (c.url === "https://store/0") {
+      clock += PAST_WINDOW;
+      throw new TypeError("Failed to fetch");
+    }
+    return new Response(null, { status: 204 });
+  });
+  await uploadPhotos("e1", [jpg("a.jpg")], () => {}, undefined, pacer);
+  expect(log).toEqual(["started", "finished 4 undefined", "started", "finished 4 true"]);
+});
+
+test("uploadPhotos: a duplicate never reaches the pacer", async () => {
+  g.createImageBitmap = undefined;
+  const { log, pacer } = pacerLog();
+  mockFetch(() => json({ uploads: [{ photo_id: "p0", duplicate: true, status: "completed" }] }));
+  await uploadPhotos("e1", [jpg("a.jpg")], () => {}, undefined, pacer);
+  expect(log).toEqual([]);
+});
+
+test("uploadPhotos: the pacer's limit decides how many PUTs run at once", async () => {
+  g.createImageBitmap = undefined;
+  for (const limit of [1, 3]) {
     const { t, around } = putTracker();
-    let puts = 0;
-    let uploads = 0;
     mockFetch((c) => {
-      if (c.url.endsWith("/uploads")) return uploads++ === 0 ? json(uploadsFor(20)) : json({ uploads: [NEW] });
-      if (c.url.startsWith("https://store/"))
-        return around(async () => {
-          await sleep(10);
-          if (++puts !== 9) return new Response(null, { status: 204 });
-          if (!expired) return new Response("", { status: 500 });
-          clock += PAST_WINDOW;
-          throw new TypeError("Failed to fetch");
-        });
+      if (c.url.endsWith("/uploads")) return json(uploadsFor(6));
+      if (c.url.startsWith("https://store/")) return around(async () => (await sleep(5), new Response(null, { status: 204 })));
       return new Response(null, { status: 204 });
     });
-    await run(distinct(20));
-    clockSpy?.mockRestore();
-    return Math.min(...t.seen.slice(10)); // a halved limit drains the pool
-  };
-  expect(await lowestAfter(true)).toBeGreaterThan(await lowestAfter(false));
+    await uploadPhotos("e1", distinct(6), () => {}, undefined, pacerLog(limit).pacer);
+    expect(t.peak).toBe(limit);
+  }
 });
 
 // --- conversion ---

@@ -41,6 +41,30 @@ export function nextLimit(pace: Pace, sample: Sample): Pace {
   return { limit: Math.min(MAX_LIMIT, Math.max(MIN_LIMIT, pace.limit + step)), rate, n: 0, bytes: 0, ms: 0 };
 }
 
+// Turns finished PUTs into the upload limit. Its clock counts only time with a PUT in flight:
+// /complete can take seconds while the server re-hashes, and that must not read as a slow network.
+export function createPacer(now: () => number = () => performance.now()) {
+  let pace = START_PACE;
+  let putting = 0;
+  let busy = 0;
+  let since = 0;
+  let mark = 0;
+  return {
+    limit: () => pace.limit,
+    started() {
+      if (putting++ === 0) since = now();
+    },
+    // `ok` is undefined for a PUT that says nothing about the network: an expired link.
+    finished(bytes: number, ok?: boolean) {
+      if (--putting === 0) busy += now() - since;
+      const at = busy + (putting > 0 ? now() - since : 0);
+      if (ok !== undefined) pace = nextLimit(pace, { bytes, ms: at - mark, ok });
+      mark = at;
+    },
+  };
+}
+export type Pacer = ReturnType<typeof createPacer>;
+
 // Runs `work` over every item with at most `limit` in flight; a function is re-read before each item,
 // so the pool shrinks by not starting new items and grows as soon as the limit rises.
 // A rejected item is swallowed so it cannot strand the rest of the queue.
@@ -120,10 +144,11 @@ export async function uploadPhotos(
   files: File[],
   onUpdate: (index: number, patch: Partial<UploadItem>) => void,
   makeConverter: () => Converter = createConverter,
+  pacer: Pacer = createPacer(), // one for the whole call, so what a batch learns carries into the next
 ) {
   const converter = makeConverter();
   try {
-    await uploadAll(eventId, files, onUpdate, converter);
+    await uploadAll(eventId, files, onUpdate, converter, pacer);
   } finally {
     converter.close();
   }
@@ -134,16 +159,8 @@ async function uploadAll(
   files: File[],
   onUpdate: (index: number, patch: Partial<UploadItem>) => void,
   converter: Converter,
+  pacer: Pacer,
 ) {
-  // One pace for the whole call, so what a batch learns carries into the next.
-  let pace = START_PACE;
-  // A busy clock counts only time with a PUT in flight: /complete can take seconds while the
-  // server re-hashes, and that must not read as a slow network.
-  let putting = 0;
-  let busy = 0;
-  let since = 0;
-  let mark = 0;
-  const busyNow = () => busy + (putting > 0 ? performance.now() - since : 0);
   const entries = files.map((file, index) => ({ file, index }));
   for (const batch of chunk(entries, files.some(needsConversion) ? CONVERTING_BATCH : MAX_UPLOAD_BATCH)) {
     // Files that survive preparation, holding the file to send (converted when it had to be).
@@ -204,27 +221,22 @@ async function uploadAll(
       // One round of PUTs, sampled for the pace. With `canExpire`, a failure at or past the link window
       // returns false and is not sampled: an expired link says nothing about the network.
       const send = async (file: File, thumb: Blob | null | undefined, t: Target, canExpire: boolean) => {
-        let sent = true;
-        let expired = false;
-        if (putting++ === 0) since = performance.now();
+        let ok: boolean | undefined = true;
+        pacer.started();
         try {
           await put(t.upload!, file);
           if (thumb) await put(t.thumbnail!, thumb);
         } catch (e) {
-          sent = false;
-          expired = canExpire && Date.now() >= expiresAt;
-          if (!expired) throw e;
+          ok = canExpire && Date.now() >= expiresAt ? undefined : false;
+          if (ok === false) throw e;
         } finally {
-          if (--putting === 0) busy += performance.now() - since;
-          // Sampled before /complete: only a failed PUT may halve the limit.
-          const now = busyNow();
-          if (!expired) pace = nextLimit(pace, { bytes: file.size + (thumb?.size ?? 0), ms: now - mark, ok: sent });
-          mark = now;
+          // Reported before /complete: only a failed PUT may halve the limit.
+          pacer.finished(file.size + (thumb?.size ?? 0), ok);
         }
-        return sent;
+        return ok === true;
       };
 
-      await runPool(unique.map((e, i) => ({ ...e, target: res.uploads[i]! })), () => pace.limit, async ({ file, index, target }) => {
+      await runPool(unique.map((e, i) => ({ ...e, target: res.uploads[i]! })), pacer.limit, async ({ file, index, target }) => {
         if (target.duplicate || !target.upload) return onUpdate(index, { state: "skipped" });
         onUpdate(index, { state: "uploading" });
         try {
