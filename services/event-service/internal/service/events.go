@@ -852,6 +852,10 @@ func (s *EventService) CompleteUpload(ctx context.Context, eventID, photoID uuid
 		hashCtx, cancelHash := context.WithTimeout(ctx, hashTimeoutFor(s.settings.MaxUploadBytes))
 		actual, err := s.blobs.SHA256(hashCtx, photo.Bucket, photo.ObjectKey)
 		cancelHash()
+		if errors.Is(err, interfaces.ErrObjectNotFound) {
+			// Gone since the Stat above: the same fact, so the same answer.
+			return nil, &UploadRejection{Reason: reasonNotUploaded}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("hash object %q: %w", photo.ObjectKey, err)
 		}

@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
@@ -439,6 +441,29 @@ func TestCompleteReportsAHashReadFailureAsAServerError(t *testing.T) {
 	// Still pending, so the client can confirm again.
 	if got := fixture.photos.Photo.Status; got != models.PhotoStatusPending {
 		t.Errorf("status = %s, want pending", got)
+	}
+}
+
+// The object can vanish between the size lookup and the download. That is the
+// same fact the lookup reports, so it gets the same answer: a correctable
+// rejection that leaves the photo pending and deletes nothing.
+func TestCompleteAnswersNotUploadedWhenTheObjectVanishesBeforeTheHash(t *testing.T) {
+	fixture := newDedupFixture(t)
+	photo := fixture.pendingPhoto(hashOf("declared"))
+	fixture.blobs.StatSize, fixture.blobs.Prefix = 1024, pngHead
+	fixture.blobs.HashErr = fmt.Errorf("sha256 %q: %w", photo.ObjectKey, interfaces.ErrObjectNotFound)
+
+	_, err := fixture.complete(photo)
+
+	rejection, ok := errors.AsType[*service.UploadRejection](err)
+	if !ok || rejection.Reason != "not_uploaded" {
+		t.Fatalf("err = %v, want a not_uploaded rejection", err)
+	}
+	if got := fixture.photos.Photo.Status; got != models.PhotoStatusPending {
+		t.Errorf("status = %s, want pending so the same link can be retried", got)
+	}
+	if len(fixture.photos.Failed) != 0 || len(fixture.blobs.Deleted) != 0 {
+		t.Errorf("failed = %v, deleted = %v, want nothing touched", fixture.photos.Failed, fixture.blobs.Deleted)
 	}
 }
 
