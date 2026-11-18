@@ -63,17 +63,17 @@ test("a response that arrives after a newer query was issued is ignored", async 
   render(<Events />);
   const search = screen.getByRole("searchbox", { name: "Search events" });
   await settle();
-  pending[""](Response.json({ events, total: 2 }));
+  pending[""]!(Response.json({ events, total: 2 }));
   await screen.findByText("Battle of Bands");
 
   fireEvent.change(search, { target: { value: "a" } });
   await settle();
   fireEvent.change(search, { target: { value: "ab" } });
   await settle();
-  pending["ab"](Response.json({ events: [events[1]], total: 1 }));
+  pending["ab"]!(Response.json({ events: [events[1]], total: 1 }));
   await settle();
   expect(screen.queryByText("Battle of Bands")).toBeNull();
-  pending["a"](Response.json({ events: [events[0]], total: 1 })); // the slow, older answer
+  pending["a"]!(Response.json({ events: [events[0]], total: 1 })); // the slow, older answer
   await settle();
   expect(screen.queryByText("Battle of Bands")).toBeNull();
   expect(screen.getByText("Pro Night")).toBeTruthy();
