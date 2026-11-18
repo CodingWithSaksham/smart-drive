@@ -123,6 +123,19 @@ GET /v1/ and GET /v1/:eventID           each Event gains
 - **Concurrent re-upload and delete.** `SwapCover` on a deleted event changes no row, and the re-read
   gives `event_not_found`. Delete the object that was just confirmed in that case.
 
+### Known limits
+
+The two slots are reused, so a few overlaps on **one event's cover** are not closed. All of them need
+an admin's own requests to overlap in a narrow window. Per-upload keys, with a pending-key column, would
+close them if cover links ever reach anyone but admins.
+
+- A second PUT to the idle slot between validation and the swap publishes bytes that were not checked.
+- A completion paused across two full swaps can pass the `cover_key` guard and name a deleted object.
+- Cleanup of a rejected or retired slot can remove a newer upload that landed in that slot meanwhile.
+- If the swap commits and the read-back fails, a retry works on the other slot and can bring back the
+  old cover or answer `not_uploaded`.
+- A PUT that finishes after `DeleteEvent` leaves an object behind until a bucket lifecycle rule removes it.
+
 ### Tests (stdlib `testing`, fakes in `internal/testutil`, no testify)
 
 - Service, `RequestCover`: unknown event, size 0, size over the cap, and a good request presigns
