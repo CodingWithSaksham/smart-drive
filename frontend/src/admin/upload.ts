@@ -276,10 +276,10 @@ export async function uploadCover(eventId: string, file: File, makeConverter: ()
   } finally {
     converter.close();
   }
-  const { upload } = await api<{ upload: Presigned }>(`/api/events/v1/${eventId}/cover`, {
+  const { upload_id, upload } = await api<{ upload_id: string; upload: Presigned }>(`/api/events/v1/${eventId}/cover`, {
     method: "POST",
-    body: JSON.stringify({ size_bytes: file.size }),
+    body: JSON.stringify({ size_bytes: file.size, sha256: await sha256Base64(file) }),
   });
   await put(upload, file);
-  await api(`/api/events/v1/${eventId}/cover/complete`, { method: "POST" });
+  await api(`/api/events/v1/${eventId}/cover/complete`, { method: "POST", body: JSON.stringify({ upload_id }) });
 }

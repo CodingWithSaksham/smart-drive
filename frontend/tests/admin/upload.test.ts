@@ -214,14 +214,14 @@ test("uploadPhotos: skips the thumbnail when the browser can't make one", async 
 test("uploadCover: requests a URL, PUTs the bytes, then confirms", async () => {
   const calls = mockFetch((c) =>
     c.url.endsWith("/cover")
-      ? json({ upload: { url: "https://store/cover", method: "PUT", headers: { "x-a": "1" } } })
+      ? json({ upload_id: "u1", upload: { url: "https://store/cover", method: "PUT", headers: { "x-a": "1" } } })
       : new Response(null, { status: 204 }),
   );
   await uploadCover("e1", jpg("c.jpg"));
   expect(calls).toEqual([
-    { url: "/api/events/v1/e1/cover", method: "POST", body: { size_bytes: 4 } },
+    { url: "/api/events/v1/e1/cover", method: "POST", body: { size_bytes: 4, sha256: ABCD } },
     { url: "https://store/cover", method: "PUT", blob: expect.any(Blob) },
-    { url: "/api/events/v1/e1/cover/complete", method: "POST" },
+    { url: "/api/events/v1/e1/cover/complete", method: "POST", body: { upload_id: "u1" } },
   ]);
 });
 
@@ -848,7 +848,8 @@ test("uploadCover: converts a file the server doesn't accept, then uploads the c
   );
   const conv = fakeConverter();
   await uploadCover("e1", heic("c.heic"), () => conv);
-  expect(calls[0]!.body).toEqual({ size_bytes: "jpeg:c.heic".length });
+  // The hash is of the converted bytes, because those are what the link is signed for.
+  expect(calls[0]!.body).toEqual({ size_bytes: "jpeg:c.heic".length, sha256: await sha256Base64(new Blob(["jpeg:c.heic"])) });
   expect(await calls[1]!.blob!.text()).toBe("jpeg:c.heic");
   expect(conv.close).toHaveBeenCalledTimes(1);
 });
