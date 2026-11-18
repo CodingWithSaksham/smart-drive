@@ -55,6 +55,7 @@ export function createPacer(now: () => number = () => performance.now()) {
       if (putting++ === 0) since = now();
     },
     // `ok` is undefined for a PUT that says nothing about the network: an expired link.
+    // shortcut: an expired PUT overlapping a sampled one skews that window's rate and can move the limit by one, track each attempt's interval if limits ever swing visibly.
     finished(bytes: number, ok?: boolean) {
       if (--putting === 0) busy += now() - since;
       const at = busy + (putting > 0 ? now() - since : 0);
