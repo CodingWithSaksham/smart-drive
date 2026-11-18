@@ -265,6 +265,25 @@ catches SDK-side problems cheaply). Use a throwaway key and a 1 MB file.
    throws a bare `TypeError`, the status is unobservable and section 2 stays on its elapsed-time
    trigger alone. Nobody has run this against B2 yet.
 
+**Results on real B2, 2026-11-18** (region `eu-central-003`, `aws-sdk-go-v2/service/s3 v1.114.3`, 1 MB objects):
+
+| Step | Result |
+|---|---|
+| Control, link without a checksum | 200 |
+| 1. Checksum link, matching bytes | 200 |
+| 2. Checksum link, one flipped byte | 400 `BadDigest`, no object stored |
+| 3. Browser preflight from `https://localhost` | 403 `AccessDenied`, until the bucket has a CORS rule |
+| 4. Signed headers | `content-length`, `host`, `x-amz-checksum-sha256`, nothing else |
+| 5. Expired link | 401 `UnauthorizedAccess`, no `Access-Control-Allow-Origin` |
+
+B2 enforces the checksum, so option B can be built. Steps 3 and 5 were repeated with the upload CORS
+rule in place: the preflight from `https://localhost` answers 200 and allows `PUT`, `content-type` and
+`x-amz-checksum-sha256`, another origin gets 403, and a real PUT returns `Access-Control-Allow-Origin`.
+An expired link still answers 401 with no `Access-Control-Allow-Origin`, so a browser cannot read that
+status and section 2 relies on its elapsed-time trigger alone. A rule made in the dashboard is a native
+rule, which B2 refuses to change through the S3 API, so use `b2_update_bucket`. Step 2 was repeated at the 20 MiB upload
+limit with only the last byte flipped: 400 `BadDigest`, nothing stored, and matching bytes answered 200.
+
 **Known risk.** Backblaze's guide "Use the AWS SDK for Go with Backblaze B2"
 (`backblaze.com/docs/cloud-storage-use-the-aws-sdk-for-go-with-backblaze-b2`) listed
 `x-amz-checksum-sha256` among the headers B2 did not yet accept, and told users to pin the SDK
