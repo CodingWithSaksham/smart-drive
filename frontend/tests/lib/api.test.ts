@@ -45,6 +45,35 @@ test("a failed refresh clears the session", async () => {
   expect(getSession()).toBeNull();
 });
 
+test("a 401 for the current session still clears it, even after a refresh and a second 401", async () => {
+  respond(
+    new Response(null, { status: 401 }),
+    Response.json({ access_token: "new", refresh_token: "r2" }),
+    new Response(null, { status: 401 }),
+  );
+  const err = (await api("/api/x").catch((e) => e)) as ApiError;
+  expect(err.status).toBe(401);
+  expect(fetchMock).toHaveBeenCalledTimes(3); // request, refresh, retry
+  expect(auth(2)).toBe("Bearer new");
+  expect(getSession()).toBeNull();
+});
+
+test("a stale 401 leaves a newer session intact and retries with the newer token", async () => {
+  let release!: (r: Response) => void;
+  const calls: Headers[] = [];
+  globalThis.fetch = mock(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push(new Headers(init?.headers));
+    return calls.length === 1 ? new Promise<Response>((r) => (release = r)) : Response.json({ ok: true });
+  }) as unknown as typeof fetch;
+  const older = api<{ ok: boolean }>("/api/x"); // sent with "old"
+  setSession({ access_token: "new", refresh_token: "r2" }); // a newer request refreshed meanwhile
+  release(new Response(null, { status: 401 }));
+  expect(await older).toEqual({ ok: true });
+  expect(getSession()).toEqual({ access_token: "new", refresh_token: "r2" });
+  expect(calls).toHaveLength(2); // no extra refresh, which would rotate the newer token away
+  expect(calls[1]!.get("Authorization")).toBe("Bearer new");
+});
+
 test("a 204 resolves to undefined", async () => {
   respond(new Response(null, { status: 204 }));
   expect(await api("/api/x", { method: "DELETE" })).toBeUndefined();

@@ -1,5 +1,5 @@
 import { ApiError, api } from "../lib/api";
-import { DEFAULT_LINK_SECONDS, LINK_MARGIN_SECONDS, MAX_UPLOAD_BATCH, MAX_UPLOAD_BYTES } from "../lib/limits";
+import { DEFAULT_LINK_SECONDS, LINK_MARGIN_SECONDS, MAX_CONVERT_INPUT_BYTES, MAX_UPLOAD_BATCH, MAX_UPLOAD_BYTES } from "../lib/limits";
 import { createConverter, needsConversion, type Converter } from "./convert";
 
 export type UploadState = "queued" | "converting" | "uploading" | "done" | "skipped" | "failed";
@@ -77,6 +77,9 @@ export async function sha256Base64(file: Blob): Promise<string> {
 // The file that will actually be sent: converted when the server wouldn't accept it, and within the size limit.
 async function prepare(file: File, converter: Converter, onConvert?: () => void): Promise<File> {
   if (needsConversion(file)) {
+    if (file.size > MAX_CONVERT_INPUT_BYTES) {
+      throw new Error(`Too large to convert: ${(file.size / 2 ** 20).toFixed(0)} MB (the limit is ${MAX_CONVERT_INPUT_BYTES / 2 ** 20} MB).`);
+    }
     onConvert?.();
     file = await converter.convert(file);
   }

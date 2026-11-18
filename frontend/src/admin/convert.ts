@@ -16,6 +16,9 @@ export const formatFor = (name: string): string | undefined =>
 // Bun's bundler leaves `new Worker(new URL(...))` alone, so src/index.ts builds the worker and serves it here.
 const WORKER_URL = "/admin/convert.worker.js";
 
+// Per request: covers downloading the 15 MB converter on a slow connection and decoding a large RAW file.
+export const CONVERT_TIMEOUT_MS = 5 * 60 * 1000;
+
 export type Converter = { convert(file: File): Promise<File>; close(): void };
 
 // One per upload run, so closing it cannot break another run. The Worker, and the wasm it
@@ -34,12 +37,23 @@ export function createConverter(): Converter {
   const send = (bytes: ArrayBuffer, format?: string) =>
     new Promise<ArrayBuffer>((resolve, reject) => {
       if (closed) return reject(new Error("The converter was closed."));
-      cancel = () => reject(new Error("The converter was closed."));
       const w = (worker ??= new Worker(WORKER_URL, { type: "module" }));
-      w.onmessage = (e: MessageEvent<ConvertReply>) =>
+      // A synchronous decode can't be interrupted, so killing its worker is the only way to stop a hung one.
+      const timer = setTimeout(() => {
+        drop();
+        reject(new Error("Converting this image took too long."));
+      }, CONVERT_TIMEOUT_MS);
+      cancel = () => {
+        clearTimeout(timer);
+        reject(new Error("The converter was closed."));
+      };
+      w.onmessage = (e: MessageEvent<ConvertReply>) => {
+        clearTimeout(timer);
         "error" in e.data ? reject(new Error(e.data.error)) : resolve(e.data.bytes);
+      };
       w.onerror = (e) => {
         e.preventDefault();
+        clearTimeout(timer);
         drop(); // a crashed worker is not reused; the next file gets a fresh one
         reject(new Error("The image converter stopped unexpectedly."));
       };

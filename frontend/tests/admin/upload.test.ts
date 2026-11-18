@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { MAX_UPLOAD_BYTES } from "../../src/lib/limits";
+import { MAX_CONVERT_INPUT_BYTES, MAX_UPLOAD_BYTES } from "../../src/lib/limits";
+import { CONVERT_TIMEOUT_MS } from "../../src/admin/convert";
 import {
   START_PACE,
   chunk,
@@ -603,6 +604,62 @@ test("uploadPhotos: an oversized file fails alone; the rest of its batch uploads
   expect(states.get(0)?.error).toContain("20 MB");
   expect(states.get(1)?.state).toBe("done");
   expect((calls[0]!.body as { photos: unknown[] }).photos.length).toBe(1);
+});
+
+test("uploadPhotos: a file over the conversion input limit fails alone, unread and unconverted; the rest uploads", async () => {
+  g.createImageBitmap = undefined;
+  const calls = okFetch();
+  const video = heic("movie.mov");
+  Object.defineProperty(video, "size", { value: MAX_CONVERT_INPUT_BYTES + 1 });
+  const read = spyOn(video, "arrayBuffer");
+  const { states, conv } = await withConverter([video, jpg("good.jpg")]);
+  expect(states.get(0)?.state).toBe("failed");
+  expect(states.get(0)?.error).toContain("200 MB");
+  expect(states.get(1)?.state).toBe("done");
+  expect(conv.convert).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  expect((calls[0]!.body as { photos: unknown[] }).photos.length).toBe(1);
+});
+
+test("uploadCover: a file over the conversion input limit is refused before the converter is called", async () => {
+  const calls = mockFetch(() => json({}));
+  const video = heic("movie.mov");
+  Object.defineProperty(video, "size", { value: MAX_CONVERT_INPUT_BYTES + 1 });
+  const conv = fakeConverter();
+  await expect(uploadCover("e1", video, () => conv)).rejects.toThrow("200 MB");
+  expect(conv.convert).not.toHaveBeenCalled();
+  expect(calls.length).toBe(0);
+});
+
+test("uploadPhotos: one conversion that never finishes times out alone; the other files still upload", async () => {
+  g.createImageBitmap = undefined;
+  const calls = okFetch(2);
+  // The first file's conversion hangs; every other one is answered. The 5 minute deadline is shortened to 1 ms.
+  let asked = 0;
+  class HangingWorker {
+    onmessage: ((e: MessageEvent) => void) | null = null;
+    onerror: ((e: ErrorEvent) => void) | null = null;
+    postMessage() {
+      if (asked++ > 0) queueMicrotask(() => this.onmessage?.({ data: { bytes: new Uint8Array([0xff, 0xd8, 1]).buffer } } as MessageEvent));
+    }
+    terminate() {}
+  }
+  const realWorker = g.Worker;
+  const realSetTimeout = globalThis.setTimeout;
+  g.Worker = HangingWorker;
+  g.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) =>
+    realSetTimeout(fn, ms === CONVERT_TIMEOUT_MS ? 1 : ms, ...rest)) as unknown;
+  try {
+    const states = new Map<number, Partial<UploadItem>>();
+    await uploadPhotos("e1", [heic("hang.heic"), heic("a.heic", "a"), jpg("b.jpg")], (i, p) => states.set(i, { ...states.get(i), ...p }));
+    expect(states.get(0)).toEqual({ state: "failed", error: "Converting this image took too long." });
+    expect(states.get(1)?.state).toBe("done");
+    expect(states.get(2)?.state).toBe("done");
+    expect((calls[0]!.body as { photos: unknown[] }).photos.length).toBe(2);
+  } finally {
+    g.Worker = realWorker;
+    g.setTimeout = realSetTimeout;
+  }
 });
 
 test("uploadPhotos: no request at all when every file in a batch failed", async () => {

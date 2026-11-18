@@ -46,13 +46,16 @@ function refresh(): Promise<boolean> {
 export async function api<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
   const headers = new Headers(init.headers);
   const token = getSession()?.access_token;
+  // A response can arrive after a newer request has already replaced the session this one was sent with.
+  const superseded = () => getSession()?.access_token !== token;
   if (token) headers.set("Authorization", `Bearer ${token}`);
   // A FormData body needs the browser's own multipart Content-Type (it carries the boundary).
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   const res = await fetch(path, { ...init, headers });
-  if (res.status === 401 && retry && (await refresh())) return api<T>(path, init, false);
-  if (res.status === 401) setSession(null);
+  // Superseded: a newer session exists, so retry with it rather than refresh (and rotate) it away.
+  if (res.status === 401 && retry && (superseded() || (await refresh()))) return api<T>(path, init, false);
+  if (res.status === 401 && !superseded()) setSession(null);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new ApiError(res.status, body.message ?? body.error ?? body.code ?? `Request failed (${res.status})`, body.code);

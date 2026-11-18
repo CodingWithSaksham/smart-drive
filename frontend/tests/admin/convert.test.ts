@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { createConverter, formatFor, needsConversion } from "../../src/admin/convert";
+import { CONVERT_TIMEOUT_MS, createConverter, formatFor, needsConversion } from "../../src/admin/convert";
 
 // A Worker whose behaviour a test scripts: each message is answered by `reply`.
 type Reply = "ok" | "error" | "crash" | "hang";
@@ -33,7 +33,23 @@ class FakeWorker {
 
 const g = globalThis as Record<string, unknown>;
 const realWorker = g.Worker;
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+// The converter's deadline timers, captured instead of scheduled so a test fires or inspects them by hand.
+let deadlines: { fire: () => void; cleared: boolean }[] = [];
 beforeEach(() => {
+  deadlines = [];
+  g.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+    if (ms !== CONVERT_TIMEOUT_MS) return realSetTimeout(fn, ms, ...rest);
+    const d = { fire: fn, cleared: false };
+    deadlines.push(d);
+    return d;
+  }) as unknown;
+  g.clearTimeout = ((id: unknown) => {
+    const d = deadlines.find((x) => x === id);
+    if (d) d.cleared = true;
+    else realClearTimeout(id as Parameters<typeof clearTimeout>[0]);
+  }) as unknown;
   FakeWorker.made = [];
   FakeWorker.script = [];
   FakeWorker.inFlight = 0;
@@ -42,6 +58,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   g.Worker = realWorker;
+  g.setTimeout = realSetTimeout;
+  g.clearTimeout = realClearTimeout;
 });
 
 const heic = (name = "IMG_1.HEIC") => new File(["heic-bytes"], name, { type: "" });
@@ -147,4 +165,40 @@ test("close rejects a conversion still waiting", async () => {
   await new Promise((r) => setTimeout(r, 5));
   c.close();
   await expect(stuck).rejects.toThrow("closed");
+});
+
+const tick = () => new Promise((r) => realSetTimeout(r, 5));
+
+test("a conversion that never replies is cut off at the deadline: that file fails, its worker is terminated, the next gets a new one", async () => {
+  FakeWorker.script = ["hang"];
+  const c = createConverter();
+  const stuck = c.convert(heic("a.heic"));
+  const next = c.convert(heic("b.heic")); // queued behind the hang
+  await tick();
+  expect(deadlines).toHaveLength(1);
+  deadlines[0]!.fire();
+  await expect(stuck).rejects.toThrow("Converting this image took too long.");
+  expect(FakeWorker.made[0]!.terminated).toBe(true);
+  expect((await next).name).toBe("b.jpg");
+  expect(FakeWorker.made.length).toBe(2);
+  expect(FakeWorker.made[1]!.terminated).toBe(false);
+  c.close();
+});
+
+test("the deadline is 5 minutes, long enough to download the converter and decode a large RAW file", () => {
+  expect(CONVERT_TIMEOUT_MS).toBe(5 * 60 * 1000);
+});
+
+test("the deadline timer is cleared on a reply, an error reply, a crash and close", async () => {
+  FakeWorker.script = ["ok", "error", "crash", "hang"];
+  const c = createConverter();
+  await c.convert(heic("a.heic"));
+  await c.convert(heic("b.heic")).catch(() => {});
+  await c.convert(heic("c.heic")).catch(() => {});
+  const stuck = c.convert(heic("d.heic"));
+  await tick();
+  expect(deadlines.map((d) => d.cleared)).toEqual([true, true, true, false]);
+  c.close();
+  await stuck.catch(() => {});
+  expect(deadlines.map((d) => d.cleared)).toEqual([true, true, true, true]);
 });
