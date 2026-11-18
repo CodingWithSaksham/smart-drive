@@ -58,6 +58,8 @@ published at `/api/events/healthz` and `/api/events/health`.
 | DELETE | `/:eventID` | **admin** | delete any event, its photos and their objects |
 | POST | `/:eventID/uploads` | **admin** | create a batch of photos in any event and return one presigned upload each |
 | POST | `/:eventID/photos/:photoID/complete` | **admin** | confirm an upload landed and passed the format gate |
+| POST | `/:eventID/cover` | **admin** | return one presigned upload for the event's cover image |
+| POST | `/:eventID/cover/complete` | **admin** | confirm the cover landed and passed the format gate, and record it on the event |
 | GET | `/:eventID/photos` | authenticated | list photos — an admin sees all of them, a user only their own; `?mine=true` narrows anyone to their own |
 | GET | `/:eventID/photos/stale` | **admin** | photos changed since a cursor, for progress polling |
 | GET | `/healthz` | none | liveness: is the process serving, checked against nothing else |
@@ -70,7 +72,7 @@ which is either `admin` or `user`, and it is the whole of the difference.
 
 **That claim is not issued yet.** It and this enforcement are one contract shipping from two services,
 and the half that writes it belongs to auth-service's RBAC work, which is on an unmerged branch. Until
-it lands, no token carries a role, every caller reads as an ordinary user, and the four writes below
+it lands, no token carries a role, every caller reads as an ordinary user, and the six writes below
 answer **403** — correctly, because nothing has said anyone is an administrator, and uselessly, until
 the other half arrives. Nothing here is relaxed to cover the gap: reading a missing role as
 administrative would hand this service's only authorization boundary to every signed-in account.
@@ -136,6 +138,31 @@ converting a HEIC, so a downscaled copy is nearly free to produce there and it i
 view from downloading full-size photos. A photo without one is complete and lists against its
 original. The thumbnail's key is derived from the photo's ids, never supplied — a key a client picks
 is what lets one upload overwrite another photo's object.
+
+### Event covers
+
+```jsonc
+// POST /api/events/v1/{eventID}/cover
+{"size_bytes": 5242880}
+// 200
+{"upload": {"url": "...", "method": "PUT", "headers": {"...": "..."}}}
+```
+
+An event has one cover, at the derived key `events/<event_id>/cover.jpg`. `size_bytes` must be between
+1 and the maximum upload size, else **400** `invalid_cover`. Send the bytes as for a photo, then call
+`POST /api/events/v1/{eventID}/cover/complete` with no body. It answers **200** with the event,
+including `cover_url`, and **404** `event_not_found` for an unknown event.
+
+A cover passes the same gate as a photo, and a refusal is **422** `upload_rejected` with the reason in
+`message`:
+
+- `not_uploaded`: nothing is at the key. Nothing changes, so the same link can be retried.
+- `too_large` or `unsupported_format`: the object is deleted and the event is left with **no cover**,
+  because a re-upload has already overwritten the previous one.
+
+`GET /` and `GET /:eventID` add a short-lived signed `cover_url` to each event that has a cover, and
+omit the field otherwise. Anyone who can see the event can see its cover, whoever is in the picture.
+Deleting an event deletes its cover, including one that was uploaded and never confirmed.
 
 ### Polling for progress
 

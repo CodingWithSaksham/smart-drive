@@ -195,6 +195,13 @@ func orEmpty[T any](rows []T) []T {
 	return rows
 }
 
+// CoverWrite is one UpdateCover call.
+type CoverWrite struct {
+	ID     uuid.UUID
+	Bucket string
+	Key    string
+}
+
 type FakeEvents struct {
 	CreateErr error
 	FindErr   error
@@ -212,6 +219,10 @@ type FakeEvents struct {
 	Keys       []string
 	KeysErr    error
 	DeleteErr  error
+	// CoverErr fails UpdateCover, and CoverWrites records each write it was asked
+	// for, including the ones that failed.
+	CoverErr    error
+	CoverWrites []CoverWrite
 
 	Created     []*models.Event
 	DeletedIDs  []uuid.UUID
@@ -332,6 +343,27 @@ func (f *FakeEvents) Count(_ context.Context, query string, visibleTo *uuid.UUID
 func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) error {
 	f.DeletedIDs = append(f.DeletedIDs, id)
 	return f.DeleteErr
+}
+
+// UpdateCover is guarded like the real UPDATE: a row it does not hold answers
+// not-found, and the write lands on the row so a read afterwards sees it.
+func (f *FakeEvents) UpdateCover(_ context.Context, id uuid.UUID, bucket, key string) error {
+	f.CoverWrites = append(f.CoverWrites, CoverWrite{ID: id, Bucket: bucket, Key: key})
+	if f.CoverErr != nil {
+		return f.CoverErr
+	}
+	event, held := f.row(id)
+	if !held {
+		return interfaces.ErrEventNotFound
+	}
+	event.CoverBucket, event.CoverKey = bucket, key
+	if _, inTable := f.Events[id]; inTable {
+		f.Events[id] = event
+	}
+	if f.Event != nil && f.Event.ID == id {
+		*f.Event = event
+	}
+	return nil
 }
 
 func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {
@@ -778,14 +810,17 @@ type FakeBlobs struct {
 	HashHadDeadline bool
 
 	PresignedSizes []int64
-	Deleted        []string
-	DeletedFrom    map[string][]string
+	// SignedBuckets is the bucket of every URL signed, uploads and downloads alike.
+	SignedBuckets []string
+	Deleted       []string
+	DeletedFrom   map[string][]string
 }
 
-func (f *FakeBlobs) PresignUpload(_ context.Context, _, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+func (f *FakeBlobs) PresignUpload(_ context.Context, bucket, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
 	if f.PresignErr != nil {
 		return nil, f.PresignErr
 	}
+	f.SignedBuckets = append(f.SignedBuckets, bucket)
 	f.PresignedSizes = append(f.PresignedSizes, contentLength)
 	return &interfaces.PresignedUpload{
 		URL:     "https://storage.test/upload/" + objectKey,
@@ -803,12 +838,13 @@ func (f *FakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []st
 	return f.DeleteErr
 }
 
-func (f *FakeBlobs) PresignDownload(_ context.Context, _, objectKey string, _ time.Duration) (string, error) {
+func (f *FakeBlobs) PresignDownload(_ context.Context, bucket, objectKey string, _ time.Duration) (string, error) {
 	// It honours presignErr like PresignUpload does. A double that can only
 	// succeed cannot stand in for code whose whole job is to handle a failure.
 	if f.PresignErr != nil {
 		return "", f.PresignErr
 	}
+	f.SignedBuckets = append(f.SignedBuckets, bucket)
 	return "https://storage.test/download/" + objectKey, nil
 }
 

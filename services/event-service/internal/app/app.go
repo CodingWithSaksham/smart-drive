@@ -434,6 +434,8 @@ func NewRouter(cfg *config.Config, deps RouterDeps) *fiber.App {
 	api.Get("/:eventID", deps.Events.Get)
 	api.Delete("/:eventID", middleware.RequireAdmin(), deps.Events.Delete)
 	api.Post("/:eventID/uploads", middleware.RequireAdmin(), deps.Events.RequestUploads)
+	api.Post("/:eventID/cover", middleware.RequireAdmin(), deps.Events.RequestCover)
+	api.Post("/:eventID/cover/complete", middleware.RequireAdmin(), deps.Events.CompleteCover)
 	// Static segments before the dynamic photo id, so "stale" is never read as
 	// one.
 	api.Get("/:eventID/photos", deps.Events.ListPhotos)

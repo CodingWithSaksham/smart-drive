@@ -96,7 +96,7 @@ func newRoleEventsFixture(t *testing.T, userID string, admin bool) *eventsFixtur
 		}
 		return c.Next()
 	})
-	// The real guard, on the same five routes the real router puts it on. Spelled
+	// The real guard, on the same seven routes the real router puts it on. Spelled
 	// out rather than assumed, so a test that reaches a write has reached it the
 	// way a request does — through the middleware, not around it.
 	api.Post("/", middleware.RequireAdmin(), handler.Create)
@@ -104,6 +104,8 @@ func newRoleEventsFixture(t *testing.T, userID string, admin bool) *eventsFixtur
 	api.Get("/:eventID", handler.Get)
 	api.Delete("/:eventID", middleware.RequireAdmin(), handler.Delete)
 	api.Post("/:eventID/uploads", middleware.RequireAdmin(), handler.RequestUploads)
+	api.Post("/:eventID/cover", middleware.RequireAdmin(), handler.RequestCover)
+	api.Post("/:eventID/cover/complete", middleware.RequireAdmin(), handler.CompleteCover)
 	api.Post("/:eventID/photos/:photoID/complete", middleware.RequireAdmin(), handler.CompleteUpload)
 	api.Get("/:eventID/photos", handler.ListPhotos)
 	api.Get("/:eventID/photos/stale", middleware.RequireAdmin(), handler.StalePhotos)
@@ -1247,9 +1249,6 @@ func TestDeleteEvent(t *testing.T) {
 			if !reflect.DeepEqual(fixture.events.DeletedIDs, []uuid.UUID{eventID}) {
 				t.Errorf("deleted ids = %v, want [%s]", fixture.events.DeletedIDs, eventID)
 			}
-			if !reflect.DeepEqual(fixture.blobs.Deleted, keys) {
-				t.Errorf("deleted objects = %v, want %v", fixture.blobs.Deleted, keys)
-			}
 
 			// From the bucket each photo was stored against, not the configured
 			// one. The two differ here on purpose: reading configuration would
@@ -1258,8 +1257,10 @@ func TestDeleteEvent(t *testing.T) {
 			if got := fixture.blobs.DeletedFrom[testutil.PhotoBucket]; !reflect.DeepEqual(got, keys) {
 				t.Errorf("deleted from %q: %v, want %v", testutil.PhotoBucket, got, keys)
 			}
-			if got := fixture.blobs.DeletedFrom[testutil.EventsSettings().Bucket]; len(got) != 0 {
-				t.Errorf("deleted from the configured bucket %q: %v — the objects live in the photo's own", testutil.EventsSettings().Bucket, got)
+			// The configured bucket holds only the event's unconfirmed cover key.
+			wantCover := []string{objectkey.Cover(eventID)}
+			if got := fixture.blobs.DeletedFrom[testutil.EventsSettings().Bucket]; !reflect.DeepEqual(got, wantCover) {
+				t.Errorf("deleted from the configured bucket %q: %v, want %v", testutil.EventsSettings().Bucket, got, wantCover)
 			}
 		})
 	}

@@ -32,6 +32,12 @@ func Original(eventID, photoID uuid.UUID, extension string) string {
 	return fmt.Sprintf("%s/%s/%s.%s", Prefix, eventID, photoID, extension)
 }
 
+// Cover builds the key of an event's cover image. There is one per event, so a
+// re-upload overwrites it. The extension is only a label, as it is for a photo.
+func Cover(eventID uuid.UUID) string {
+	return fmt.Sprintf("%s/%s/cover.%s", Prefix, eventID, DefaultExtension)
+}
+
 // Thumbnail builds the key of a photo's downscaled copy, under its own prefix so
 // the two are separable in the bucket and neither can be mistaken for the other.
 //

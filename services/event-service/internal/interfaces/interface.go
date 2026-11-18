@@ -82,6 +82,10 @@ type EventRepository interface {
 
 	Delete(ctx context.Context, id uuid.UUID) error
 
+	// UpdateCover records where the event's cover is stored, and empty strings
+	// clear it. An event that is not there answers ErrEventNotFound.
+	UpdateCover(ctx context.Context, id uuid.UUID, bucket, key string) error
+
 	// ListObjectKeys returns every object an event owns, so storage can be
 	// cleaned up after the rows are gone.
 	ListObjectKeys(ctx context.Context, id uuid.UUID) ([]ObjectRef, error)

@@ -6,6 +6,11 @@ most important first. Paths are relative to `services/event-service/` unless the
 
 ## 1. Event cover photo (most important)
 
+**Done.** `POST /v1/:eventID/cover` and `POST /v1/:eventID/cover/complete` are live, and `GET /v1/` and
+`GET /v1/:eventID` return `cover_url`. The schema comes from goose migration
+`migrations/00003_event_cover.sql`, not `AutoMigrate`, and a bad `size_bytes` answers
+`400 invalid_cover`. The text below is the original request.
+
 **Why.** The Events grid and the admin event page show one cover image per event. Nothing stores one
 today, and picking "the first photo" would leak photos a user does not appear in.
 

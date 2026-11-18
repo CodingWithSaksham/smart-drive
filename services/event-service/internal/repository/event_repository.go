@@ -144,6 +144,24 @@ func (r *EventRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
+// UpdateCover records where the event's cover is stored; empty strings clear it.
+//
+// A map rather than a struct, because Updates skips a struct's zero values and
+// clearing would otherwise write nothing.
+func (r *EventRepository) UpdateCover(ctx context.Context, id uuid.UUID, bucket, key string) error {
+	result := r.db.WithContext(ctx).
+		Model(&models.Event{}).
+		Where("id = ?", id).
+		Updates(map[string]any{"cover_bucket": bucket, "cover_key": key})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return interfaces.ErrEventNotFound
+	}
+	return nil
+}
+
 // ListObjectKeys returns every object key in the event — each photo's original
 // and its thumbnail — so a delete can clean up storage after the rows are gone.
 //
