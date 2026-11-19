@@ -31,6 +31,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 )
 
 // ErrObjectNotFound is the contract's sentinel, re-exported so a caller that
@@ -182,10 +183,7 @@ func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, con
 		ContentLength: aws.Int64(contentLength),
 	}
 	if checksumSHA256 != "" {
-		// The round trip refuses every other spelling of a digest, as the service's
-		// own check does: the decoder alone skips newlines.
-		digest, err := base64.StdEncoding.Strict().DecodeString(checksumSHA256)
-		if err != nil || len(digest) != sha256.Size || base64.StdEncoding.EncodeToString(digest) != checksumSHA256 {
+		if !utils.ValidSHA256(checksumSHA256) {
 			return nil, errors.New("presign upload: checksum must be the standard base64 of a SHA-256 digest")
 		}
 		input.ChecksumSHA256 = aws.String(checksumSHA256)

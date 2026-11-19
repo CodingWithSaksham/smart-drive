@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -16,6 +14,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -490,7 +489,7 @@ func (s *EventService) RequestCover(ctx context.Context, eventID uuid.UUID, size
 	if err := s.requireEvent(ctx, eventID); err != nil {
 		return nil, err
 	}
-	if sizeBytes <= 0 || sizeBytes > s.settings.MaxUploadBytes || !validSHA256(checksumSHA256) {
+	if sizeBytes <= 0 || sizeBytes > s.settings.MaxUploadBytes || !utils.ValidSHA256(checksumSHA256) {
 		return nil, ErrInvalidCover
 	}
 
@@ -697,7 +696,7 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 		}
 		// The hash is refused when empty before any lookup, because "" would match
 		// every row that predates the column.
-		if !validSHA256(request.SHA256) || seen[request.SHA256] {
+		if !utils.ValidSHA256(request.SHA256) || seen[request.SHA256] {
 			return nil, ErrInvalidBatch
 		}
 		seen[request.SHA256] = true
@@ -815,16 +814,6 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 	}
 
 	return batch, nil
-}
-
-// validSHA256 reports whether value is the canonical standard base64 of a SHA-256.
-//
-// Strict, so a digest has one spelling: a lenient decoder would let two strings for
-// the same bytes pass as two photos and meet only at the unique index. The decoder
-// still skips CR and LF, so the round trip is what proves the string is canonical.
-func validSHA256(value string) bool {
-	digest, err := base64.StdEncoding.Strict().DecodeString(value)
-	return err == nil && len(digest) == sha256.Size && value == base64.StdEncoding.EncodeToString(digest)
 }
 
 // CompleteUpload confirms that an uploaded object exists and is an image, which
