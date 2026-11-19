@@ -275,6 +275,44 @@ test("uploadCover: requests a URL, PUTs the bytes, then confirms", async () => {
   ]);
 });
 
+const canvases: string[] = [];
+function stubCover(w: number, h: number) {
+  canvases.length = 0;
+  g.createImageBitmap = async () => ({ width: w, height: h, close() {} });
+  g.OffscreenCanvas = class {
+    constructor(public width: number, public height: number) { canvases.push(`${width}x${height}`); }
+    getContext() { return { drawImage() {}, fillRect() {}, fillStyle: "" }; }
+    convertToBlob(o: { type: string }) { return Promise.resolve(new Blob(["small"], { type: o.type })); }
+  };
+  return mockFetch((c) =>
+    c.url.endsWith("/cover")
+      ? json({ upload_id: "u1", upload: { url: "https://store/cover", method: "PUT", headers: {} } })
+      : new Response(null, { status: 204 }),
+  );
+}
+
+test("uploadCover: a large cover is shrunk to JPEG before hashing", async () => {
+  const calls = stubCover(4000, 3000);
+  await uploadCover("e1", jpg("c.jpg"));
+  const put = calls.find((c) => c.method === "PUT")!;
+  expect(put.blob!.type).toBe("image/jpeg");
+  expect(canvases).toEqual(["1600x1200"]);
+  expect(calls[0]!.body).toEqual({ size_bytes: 5, sha256: await sha256Base64(put.blob as File) });
+});
+
+test("uploadCover: a small cover uploads unchanged", async () => {
+  const calls = stubCover(1200, 800);
+  await uploadCover("e1", jpg("c.jpg"));
+  expect(calls[0]!.body).toEqual({ size_bytes: 4, sha256: ABCD });
+});
+
+test("uploadCover: an undecodable cover uploads unchanged", async () => {
+  const calls = stubCover(4000, 3000);
+  g.createImageBitmap = async () => { throw new Error("bad image"); };
+  await uploadCover("e1", jpg("c.jpg"));
+  expect(calls[0]!.body).toEqual({ size_bytes: 4, sha256: ABCD });
+});
+
 test("uploadCover: a 404 is an ordinary failure now that the routes exist", async () => {
   mockFetch(() => json({ message: "event not found" }, 404));
   await expect(uploadCover("e1", jpg("c.jpg"))).rejects.toThrow("event not found");

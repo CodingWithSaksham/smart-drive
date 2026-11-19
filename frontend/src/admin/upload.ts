@@ -128,19 +128,35 @@ async function prepare(file: File, converter: Converter, limits: Limits, onConve
   return file;
 }
 
-// A downscaled copy keeps the photo grid from downloading full-size images.
-async function thumbnail(file: File): Promise<Blob | null> {
+export const COVER_MAX_SIDE = 1600;
+
+// Null when undecodable, or already within maxSide if onlyIfLarger; callers then keep the original.
+export async function downscale(file: Blob, maxSide: number, type: string, quality: number, onlyIfLarger = false): Promise<Blob | null> {
   try {
     const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, 480 / Math.max(bmp.width, bmp.height));
+    const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    if (onlyIfLarger && scale === 1) {
+      bmp.close();
+      return null;
+    }
     const c = new OffscreenCanvas(Math.round(bmp.width * scale), Math.round(bmp.height * scale));
-    c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
+    const ctx = c.getContext("2d")!;
+    if (type === "image/jpeg") {
+      // JPEG has no alpha, so transparent pixels would turn black.
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, c.width, c.height);
+    }
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
     bmp.close();
-    return await c.convertToBlob({ type: "image/webp", quality: 0.8 });
+    return await c.convertToBlob({ type, quality });
   } catch {
-    return null; // a photo without a thumbnail is still complete
+    return null;
   }
 }
+
+// A downscaled copy keeps the photo grid from downloading full-size images.
+// A photo without a thumbnail is still complete, so null is fine.
+const thumbnail = (file: File) => downscale(file, 480, "image/webp", 0.8);
 
 async function put(p: Presigned, body: Blob) {
   const r = await fetch(p.url, { method: p.method, headers: p.headers, body });
@@ -291,6 +307,8 @@ export async function uploadCover(eventId: string, file: File, makeConverter: ()
   } finally {
     converter.close();
   }
+  const small = await downscale(file, COVER_MAX_SIDE, "image/jpeg", 0.85, true);
+  if (small) file = new File([small], `${file.name.replace(/\.[^.]+$/, "")}.jpg`, { type: "image/jpeg" });
   const { upload_id, upload } = await api<{ upload_id: string; upload: Presigned }>(`/api/events/v1/${eventId}/cover`, {
     method: "POST",
     body: JSON.stringify({ size_bytes: file.size, sha256: await sha256Base64(file) }),
