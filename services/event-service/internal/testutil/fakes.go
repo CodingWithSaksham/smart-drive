@@ -584,8 +584,11 @@ type FakePhotos struct {
 	// AfterStaleClaim runs after FailStalePending wins, so a test can end the
 	// sweep's pass between the claim and the deletes.
 	AfterStaleClaim func()
-	ThumbnailErr    error
-	Thumbnails      map[uuid.UUID]string
+	// StaleClaimErr fails FailStalePending for chosen rows, so one claim can fail
+	// while the rest of the sweep goes on.
+	StaleClaimErr map[uuid.UUID]error
+	ThumbnailErr  error
+	Thumbnails    map[uuid.UUID]string
 
 	// the reconciler's work queue
 	Stale            []models.Photo
@@ -985,6 +988,9 @@ func (f *FakePhotos) TouchPending(_ context.Context, id uuid.UUID) (bool, error)
 func (f *FakePhotos) FailStalePending(_ context.Context, id uuid.UUID, cutoff time.Time, code string) (bool, error) {
 	if f.MarkErr != nil {
 		return false, f.MarkErr
+	}
+	if err := f.StaleClaimErr[id]; err != nil {
+		return false, err
 	}
 	photo, held := f.row(id)
 	if !held || photo.Status != models.PhotoStatusPending || !photo.UpdatedAt.Before(cutoff) {

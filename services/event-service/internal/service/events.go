@@ -351,10 +351,10 @@ func NewEventService(
 //
 // It asks whether the row exists rather than reading it, and that distinction is
 // worth more than it looks. Reading an event computes its photo_count in the
-// same statement — a count over every photo it holds — and the callers below
-// discard everything except the answer to "is it there?". On an event of tens of
-// thousands of photos, that aggregate ran before a single upload URL had been
-// signed.
+// same statement — a count over its uploaded, queued and completed photos — and
+// the callers below discard everything except the answer to "is it there?". On
+// an event of tens of thousands of photos, that aggregate ran before a single
+// upload URL had been signed.
 func (s *EventService) requireEvent(ctx context.Context, eventID uuid.UUID) error {
 	exists, err := s.events.Exists(ctx, eventID)
 	if err != nil {

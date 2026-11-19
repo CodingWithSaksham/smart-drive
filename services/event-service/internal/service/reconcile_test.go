@@ -1,10 +1,15 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/testutil"
+	"log"
+	"os"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -785,5 +790,89 @@ func TestSweepDeletesAfterThePassEndsMidClaim(t *testing.T) {
 	want := []string{photo.ObjectKey, objectkey.Thumbnail(photo.EventID, photo.ID)}
 	if !slices.Equal(fixture.blobs.Deleted, want) {
 		t.Errorf("deleted %v, want %v despite the pass ending after the claim", fixture.blobs.Deleted, want)
+	}
+}
+
+// abandonedPair is two pending rows past the cutoff, both in the sweep's queue.
+func abandonedPair(t *testing.T) (*dedupFixture, models.Photo, models.Photo) {
+	t.Helper()
+	fixture := newDedupFixture(t)
+	old := time.Now().Add(-25 * time.Hour)
+	first := fixture.hold(models.Photo{ContentSHA256: hashOf("a"), Status: models.PhotoStatusPending, Bucket: "test-bucket", UpdatedAt: old})
+	second := fixture.hold(models.Photo{ContentSHA256: hashOf("b"), Status: models.PhotoStatusPending, Bucket: "test-bucket", UpdatedAt: old})
+	fixture.photos.Stale = []models.Photo{first, second}
+	return fixture, first, second
+}
+
+// TestSweepLogsAFailedDeleteAndKeepsGoing: the row is already failed when its
+// delete fails, so the claim still counts and the next row is still swept.
+func TestSweepLogsAFailedDeleteAndKeepsGoing(t *testing.T) {
+	fixture, first, second := abandonedPair(t)
+	fixture.blobs.DeleteErrOnKey = map[string]error{first.ObjectKey: errors.New("bucket unreachable")}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	swept, err := fixture.svc.SweepAbandonedUploads(context.Background())
+	if err != nil || swept != 2 {
+		t.Fatalf("SweepAbandonedUploads = %d, %v, want 2, nil", swept, err)
+	}
+	for _, photo := range []models.Photo{first, second} {
+		if got := fixture.photos.Photos[photo.ID]; got.Status != models.PhotoStatusFailed {
+			t.Errorf("row %s = %s, want failed", photo.ID, got.Status)
+		}
+	}
+	want := []string{objectkey.Thumbnail(first.EventID, first.ID), second.ObjectKey, objectkey.Thumbnail(second.EventID, second.ID)}
+	if !slices.Equal(fixture.blobs.Deleted, want) {
+		t.Errorf("deleted %v, want %v", fixture.blobs.Deleted, want)
+	}
+	if !strings.Contains(logged.String(), first.ObjectKey) || !strings.Contains(logged.String(), "bucket unreachable") {
+		t.Errorf("log %q does not name the failed delete", logged.String())
+	}
+}
+
+// TestSweepLeavesARowWhoseClaimFailed: without a won claim nothing may be
+// deleted, since the row may still be a client's live upload.
+func TestSweepLeavesARowWhoseClaimFailed(t *testing.T) {
+	fixture, first, second := abandonedPair(t)
+	fixture.photos.StaleClaimErr = map[uuid.UUID]error{first.ID: errors.New("connection reset")}
+
+	swept, err := fixture.svc.SweepAbandonedUploads(context.Background())
+	if err != nil || swept != 1 {
+		t.Fatalf("SweepAbandonedUploads = %d, %v, want 1, nil", swept, err)
+	}
+	if got := fixture.photos.Photos[first.ID]; got.Status != models.PhotoStatusPending {
+		t.Errorf("row whose claim failed = %s, want it left pending", got.Status)
+	}
+	if got := fixture.photos.Photos[second.ID]; got.Status != models.PhotoStatusFailed {
+		t.Errorf("next row = %s, want failed", got.Status)
+	}
+	want := []string{second.ObjectKey, objectkey.Thumbnail(second.EventID, second.ID)}
+	if !slices.Equal(fixture.blobs.Deleted, want) {
+		t.Errorf("deleted %v, want only the claimed row's %v", fixture.blobs.Deleted, want)
+	}
+}
+
+func TestStartReconcilerSweepsAbandonedUploads(t *testing.T) {
+	settings := testutil.EventsSettings()
+	settings.ReconcileInterval = 5 * time.Millisecond
+	fixture, photo := abandonedUploadIn(newDedupFixtureWith(t, settings), 25*time.Hour)
+	// Signalled from the sweeper's goroutine; the row is read only after the join.
+	claimed := make(chan struct{})
+	var once sync.Once
+	fixture.photos.AfterStaleClaim = func() { once.Do(func() { close(claimed) }) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	join := fixture.svc.StartReconciler(ctx)
+	select {
+	case <-claimed:
+	case <-time.After(2 * time.Second):
+		t.Error("the sweeper never failed the abandoned upload")
+	}
+	cancel()
+	join()
+
+	if got := fixture.photos.Photos[photo.ID]; got.Status != models.PhotoStatusFailed || got.FailureCode != service.FailureUploadAbandoned {
+		t.Errorf("row = %s/%q, want failed with %q", got.Status, got.FailureCode, service.FailureUploadAbandoned)
 	}
 }

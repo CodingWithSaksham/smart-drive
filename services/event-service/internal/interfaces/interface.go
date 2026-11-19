@@ -78,8 +78,8 @@ type EventRepository interface {
 	// else about it.
 	//
 	// It is deliberately not FindByID with the result thrown away. That one
-	// computes photo_count in the same statement — a count over every photo the
-	// event holds — so asking it "does this exist?" costs one aggregate per
+	// computes photo_count in the same statement — a count over the event's
+	// uploaded, queued and completed photos — so asking it "does this exist?" costs one aggregate per
 	// photo, on the paths that only need to know the row is there.
 	Exists(ctx context.Context, id uuid.UUID) (bool, error)
 

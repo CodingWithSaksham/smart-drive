@@ -24,10 +24,10 @@ func NewEventRepository(db *gorm.DB) *EventRepository { return &EventRepository{
 // ones whose file arrived. A pending photo may never be uploaded and a failed one
 // never will be, so neither counts.
 //
-// It counts every photo of the event, not the ones the caller may see, and that
-// is deliberate: photo_count is a property of the event, like its name, and a
-// number that changed with who was asking would make the same event describe
-// itself two ways.
+// It counts the event's uploaded, queued and completed photos whoever is asking,
+// not just the ones the caller may see, and that is deliberate: photo_count is a
+// property of the event, like its name, and a number that changed with who was
+// asking would make the same event describe itself two ways.
 const photoCountSelect = "events.*, (SELECT count(*) FROM photos WHERE photos.event_id = events.id AND photos.status IN ('uploaded','queued','completed')) AS photo_count"
 
 // visibleToClause narrows a query over events to those the named user appears in
