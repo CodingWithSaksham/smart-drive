@@ -161,6 +161,13 @@ type PhotoRepository interface {
 	// whether it did. A rejection claims the row with it before deleting
 	// objects, so a peer's confirmation that got there first keeps its objects.
 	FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error)
+	// TouchPending moves updated_at to now while the photo is still pending, so a
+	// relinked upload restarts the abandoned-upload clock, and reports whether it
+	// did. False means the row left pending, typically to the sweep's claim.
+	TouchPending(ctx context.Context, id uuid.UUID) (bool, error)
+	// FailStalePending is FailPending that also refuses a row touched at or after
+	// cutoff, so a relink that landed after the sweep listed the row wins.
+	FailStalePending(ctx context.Context, id uuid.UUID, cutoff time.Time, code string) (bool, error)
 }
 
 // PhotoFaceRepository stores the matches a result reported.

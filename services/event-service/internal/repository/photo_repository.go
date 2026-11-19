@@ -217,6 +217,29 @@ func (r *PhotoRepository) FailPending(ctx context.Context, id uuid.UUID, code st
 	return result.RowsAffected > 0, result.Error
 }
 
+// TouchPending restarts the abandoned-upload clock of a photo still pending.
+func (r *PhotoRepository) TouchPending(ctx context.Context, id uuid.UUID) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("id = ? AND status = ?", id, models.PhotoStatusPending).
+		Update("updated_at", time.Now())
+	return result.RowsAffected > 0, result.Error
+}
+
+// FailStalePending claims an abandoned upload for the sweep. The updated_at guard
+// is in the UPDATE so a relink between the listing and the claim keeps its row.
+func (r *PhotoRepository) FailStalePending(ctx context.Context, id uuid.UUID, cutoff time.Time, code string) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("id = ? AND status = ? AND updated_at < ?", id, models.PhotoStatusPending, cutoff).
+		Updates(map[string]any{
+			"status":       models.PhotoStatusFailed,
+			"completed_at": time.Now(),
+			"failure_code": code,
+		})
+	return result.RowsAffected > 0, result.Error
+}
+
 // mark moves a photo to `to`, refusing unless the row is in one of the states
 // the transition table allows it to come from.
 //

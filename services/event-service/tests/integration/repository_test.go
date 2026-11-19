@@ -1250,3 +1250,56 @@ func TestPhotoRepositoryFailPendingClaimsOnlyAPendingRow(t *testing.T) {
 		t.Errorf("unclaimed row = %+v, %v, want it left uploaded", got, err)
 	}
 }
+
+func TestFailStalePendingIsGuarded(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	pending := f.photo(t, models.PhotoStatusPending, 1)[0]
+	uploaded := f.photo(t, models.PhotoStatusUploaded, 1)[0]
+	later := time.Now().Add(time.Hour)
+
+	claimed, err := f.photos.FailStalePending(ctx, uploaded.ID, later, "upload_abandoned")
+	if err != nil || claimed {
+		t.Fatalf("FailStalePending(uploaded) = %v, %v, want false, nil", claimed, err)
+	}
+	touched, err := f.photos.TouchPending(ctx, uploaded.ID)
+	if err != nil || touched {
+		t.Fatalf("TouchPending(uploaded) = %v, %v, want false, nil", touched, err)
+	}
+
+	// Read back so the cutoff carries the stored precision.
+	row, err := f.photos.FindByID(ctx, pending.ID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	claimed, err = f.photos.FailStalePending(ctx, pending.ID, row.UpdatedAt, "upload_abandoned")
+	if err != nil || claimed {
+		t.Fatalf("FailStalePending(updated_at == cutoff) = %v, %v, want false, nil", claimed, err)
+	}
+
+	// A relink moves updated_at past a cutoff the row was older than.
+	if err := f.db.Exec("UPDATE photos SET updated_at = now() - interval '2 days' WHERE id = ?", pending.ID).Error; err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	if touched, err := f.photos.TouchPending(ctx, pending.ID); err != nil || !touched {
+		t.Fatalf("TouchPending(pending) = %v, %v, want true, nil", touched, err)
+	}
+	claimed, err = f.photos.FailStalePending(ctx, pending.ID, cutoff, "upload_abandoned")
+	if err != nil || claimed {
+		t.Fatalf("FailStalePending(touched) = %v, %v, want false, nil", claimed, err)
+	}
+
+	claimed, err = f.photos.FailStalePending(ctx, pending.ID, later, "upload_abandoned")
+	if err != nil || !claimed {
+		t.Fatalf("FailStalePending(stale pending) = %v, %v, want true, nil", claimed, err)
+	}
+	got, err := f.photos.FindByID(ctx, pending.ID)
+	if err != nil || got.Status != models.PhotoStatusFailed || got.FailureCode != "upload_abandoned" {
+		t.Errorf("claimed row = %+v, %v, want failed with upload_abandoned", got, err)
+	}
+	got, err = f.photos.FindByID(ctx, uploaded.ID)
+	if err != nil || got.Status != models.PhotoStatusUploaded {
+		t.Errorf("unclaimed row = %+v, %v, want it left uploaded", got, err)
+	}
+}

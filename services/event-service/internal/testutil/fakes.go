@@ -577,6 +577,13 @@ type FakePhotos struct {
 	Completed       []uuid.UUID
 	FacesDetected   int
 	Queued          []uuid.UUID
+	// Touched is every TouchPending call, in order. BeforeTouch runs as one
+	// starts, so a test can land a sweep's claim between the lookup and the touch.
+	Touched     []uuid.UUID
+	BeforeTouch func()
+	// AfterStaleClaim runs after FailStalePending wins, so a test can end the
+	// sweep's pass between the claim and the deletes.
+	AfterStaleClaim func()
 	ThumbnailErr    error
 	Thumbnails      map[uuid.UUID]string
 
@@ -940,6 +947,66 @@ func (f *FakePhotos) FailPending(ctx context.Context, id uuid.UUID, code string)
 	return true, f.MarkFailed(ctx, id, code)
 }
 
+// update writes a change to the row id names, wherever the fake holds it.
+func (f *FakePhotos) update(id uuid.UUID, change func(*models.Photo)) {
+	if photo, held := f.Photos[id]; held {
+		change(&photo)
+		f.Photos[id] = photo
+		return
+	}
+	if f.Photo != nil && f.Photo.ID == id {
+		change(f.Photo)
+	}
+}
+
+// TouchPending records the touch and moves updated_at on a held pending row, as
+// `UPDATE … WHERE id = ? AND status = 'pending'` does, reporting whether it did.
+func (f *FakePhotos) TouchPending(_ context.Context, id uuid.UUID) (bool, error) {
+	if f.BeforeTouch != nil {
+		f.BeforeTouch()
+	}
+	if f.MarkErr != nil {
+		return false, f.MarkErr
+	}
+	f.Touched = append(f.Touched, id)
+	touched := false
+	f.update(id, func(photo *models.Photo) {
+		if photo.Status == models.PhotoStatusPending {
+			photo.UpdatedAt = time.Now()
+			touched = true
+		}
+	})
+	return touched, nil
+}
+
+// FailStalePending mirrors `WHERE id = ? AND status = 'pending' AND updated_at <
+// cutoff` against the held row, not the Stale snapshot, so a touch after the
+// listing makes the claim lose.
+func (f *FakePhotos) FailStalePending(_ context.Context, id uuid.UUID, cutoff time.Time, code string) (bool, error) {
+	if f.MarkErr != nil {
+		return false, f.MarkErr
+	}
+	photo, held := f.row(id)
+	if !held || photo.Status != models.PhotoStatusPending || !photo.UpdatedAt.Before(cutoff) {
+		return false, nil
+	}
+	if f.Failed == nil {
+		f.Failed = map[uuid.UUID]string{}
+	}
+	f.Failed[id] = code
+	f.update(id, func(photo *models.Photo) {
+		now := time.Now()
+		photo.Status = models.PhotoStatusFailed
+		photo.FailureCode = code
+		photo.CompletedAt = &now
+		photo.UpdatedAt = now
+	})
+	if f.AfterStaleClaim != nil {
+		f.AfterStaleClaim()
+	}
+	return true, nil
+}
+
 type FakeBlobs struct {
 	StatSize  int64
 	StatErr   error
@@ -1060,9 +1127,13 @@ func (f *FakeBlobs) SHA256(ctx context.Context, _, _ string) (string, error) {
 	return f.Hash, f.HashErr
 }
 
-func (f *FakeBlobs) Delete(_ context.Context, bucket, objectKey string) error {
+func (f *FakeBlobs) Delete(ctx context.Context, bucket, objectKey string) error {
 	if f.OnDelete != nil {
 		f.OnDelete()
+	}
+	// A real delete on a done context fails before it reaches storage.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := f.DeleteErrOnKey[objectKey]; err != nil {
 		return err

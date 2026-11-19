@@ -49,6 +49,10 @@ const (
 	// reasonObjectMissing is a photo whose object has gone since it was
 	// confirmed, found by the reconciler rather than by a request.
 	reasonObjectMissing = "object_missing"
+	// FailureUploadAbandoned is a pending photo nobody confirmed or relinked for
+	// the longer of 24 h and the upload URL's lifetime plus an hour, failed by the
+	// reconciler's abandoned-upload sweep.
+	FailureUploadAbandoned = "upload_abandoned"
 
 	// storageTimeout bounds one object-store call.
 	//
@@ -144,8 +148,10 @@ var (
 	// size or a malformed hash.
 	ErrInvalidCover = errors.New("invalid cover")
 	// ErrUploadConflict reports that another request stored the same content
-	// first: the unique index on (event, hash) refused the insert. The client's
-	// answer is to ask again, which then sees that row.
+	// first: the unique index on (event, hash) refused the insert, or the pending
+	// row being relinked moved on — the abandoned-upload sweep failed it, or a
+	// concurrent /complete confirmed it. The client's answer is to ask again, which
+	// then sees the stored row as a duplicate or gets a fresh one.
 	ErrUploadConflict = errors.New("an upload with that content was stored concurrently")
 	// ErrUploadRejected reports an object that failed the upload gate: too
 	// large, or not an accepted image format.
@@ -717,7 +723,7 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 	// Presigning comes first, and the batch is only written once every URL has
 	// been signed. The other order leaves rows behind when a presign fails —
 	// rows in `pending` that no client can confirm, because it was never given
-	// their ids, and that the reconciler does not sweep.
+	// their ids, and that sit for a day before the abandoned-upload sweep fails them.
 	batch := &UploadBatch{
 		BatchID:          uuid.New(),
 		EventID:          eventID,
@@ -758,10 +764,23 @@ func (s *EventService) RequestUploads(ctx context.Context, eventID uuid.UUID, si
 				Status:         models.PhotoStatusPending,
 			}
 			created = append(created, photo)
+
+		default:
+			// The hash is a pending row — a batch whose PUT never landed or was
+			// never confirmed. It is handed fresh URLs for its own row rather than
+			// a second row, which the unique index would refuse, and touched so the
+			// abandoned-upload sweep does not delete what this client is about to send.
+			// An untouched row left pending since the lookup — failed by the sweep, or
+			// confirmed by a concurrent /complete. URLs for it would orphan the bytes
+			// or overwrite confirmed ones, and the retry sees the row as it now is.
+			touched, err := s.photos.TouchPending(ctx, photo.ID)
+			if err != nil {
+				return nil, err
+			}
+			if !touched {
+				return nil, ErrUploadConflict
+			}
 		}
-		// Otherwise the hash is a pending row — a batch whose PUT never landed or
-		// was never confirmed. It is handed fresh URLs for its own row rather
-		// than a second row, which the unique index would refuse.
 
 		// The row decides, not the setting, so a relink keeps the promise the row
 		// was created with: CompleteUpload skips the download for a flagged row, and
@@ -1128,8 +1147,8 @@ func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, re
 		// row cannot be marked. The alternative, a 500, would hide a rejection
 		// the bytes actually earned. Nothing is deleted: without the claim there
 		// is no proof the objects are still this rejection's to remove, and the
-		// row stays pending: the reconciler does not sweep pending photos, so it
-		// is a retried /complete that re-rejects it.
+		// row stays pending: a retried /complete re-rejects it, or the
+		// abandoned-upload sweep removes the bytes after at least 24 h.
 		log.Printf("complete upload: mark photo %s failed: %v", photo.ID, err)
 		return nil, &UploadRejection{Reason: reason}
 	}
@@ -1142,22 +1161,26 @@ func (s *EventService) rejectUpload(ctx context.Context, photo *models.Photo, re
 		return current, nil
 	}
 
-	// Both objects. The client PUT the thumbnail as well as the original, and
-	// the thumbnail's key is derived rather than stored, so this is the only
-	// place that knows to remove it — the row never recorded it, and nothing
-	// enumerating stored keys would find it.
+	s.deleteUploadObjects(ctx, photo, "complete upload: delete rejected object")
+	return nil, &UploadRejection{Reason: reason}
+}
+
+// deleteUploadObjects removes both objects a client may have PUT for a photo
+// whose row the caller has claimed as failed.
+//
+// Both, because the thumbnail's key is derived rather than stored, so this is the
+// only place that knows to remove it — the row never recorded it, and nothing
+// enumerating stored keys would find it.
+func (s *EventService) deleteUploadObjects(ctx context.Context, photo *models.Photo, logPrefix string) {
 	for _, key := range []string{photo.ObjectKey, objectkey.Thumbnail(photo.EventID, photo.ID)} {
 		deleteCtx, cancelDelete := storageCtx(ctx)
 		if err := s.blobs.Delete(deleteCtx, photo.Bucket, key); err != nil {
-			// Best effort. The upload is refused either way, and failing the
-			// request here would leave the object behind anyway — it only turns
-			// a clear rejection into a 500 the client can do nothing with.
-			log.Printf("complete upload: delete rejected object %q: %v", key, err)
+			// Best effort. The row is failed either way, and failing the caller
+			// here would leave the object behind anyway.
+			log.Printf("%s %q: %v", logPrefix, key, err)
 		}
 		cancelDelete()
 	}
-
-	return nil, &UploadRejection{Reason: reason}
 }
 
 // PhotoView is one photo as the API reports it.
@@ -1169,7 +1192,8 @@ type PhotoView struct {
 	ID     uuid.UUID          `json:"id"`
 	Status models.PhotoStatus `json:"status"`
 	// FailureCode is the machine-readable reason a photo failed — object_missing
-	// from the reconciler, too_large or unsupported_format from the upload gate,
+	// from the reconciler, upload_abandoned from its abandoned-upload sweep,
+	// too_large or unsupported_format from the upload gate,
 	// processing_failed from the peer. Without it a failed photo is a state with
 	// no explanation: the 422 that carried the reason at confirmation time is
 	// long past by the time a client lists the event.

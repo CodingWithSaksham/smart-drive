@@ -35,6 +35,11 @@ type dedupFixture struct {
 
 func newDedupFixture(t *testing.T) *dedupFixture {
 	t.Helper()
+	return newDedupFixtureWith(t, testutil.EventsSettings())
+}
+
+func newDedupFixtureWith(t *testing.T, settings service.ServiceSettings) *dedupFixture {
+	t.Helper()
 
 	eventID := uuid.New()
 	photos := &testutil.FakePhotos{}
@@ -42,7 +47,7 @@ func newDedupFixture(t *testing.T) *dedupFixture {
 	svc, err := service.NewEventService(
 		&testutil.FakeEvents{Event: &models.Event{ID: eventID, Name: "Convocation"}},
 		photos, &testutil.FakeFaces{}, &testutil.FakeResults{}, blobs, &testutil.FakeJobs{},
-		testutil.EventsSettings(),
+		settings,
 	)
 	if err != nil {
 		t.Fatalf("NewEventService: %v", err)

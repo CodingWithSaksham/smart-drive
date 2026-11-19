@@ -43,6 +43,17 @@ const (
 	// coverDeferTimeout bounds recording that delay. It has its own budget because
 	// the delete that failed may have used up what was left of the pass.
 	coverDeferTimeout = 5 * time.Second
+
+	// pendingAbandonAfter is how long a pending photo can go without a request or
+	// a relink before the sweep fails it and deletes whatever bytes it has. The
+	// sweep waits for UPLOAD_URL_TTL plus an hour instead when that is longer
+	// (the TTL may be up to 7 days): a PUT through a link still valid after the
+	// sweep would land bytes on a failed row that nothing deletes.
+	pendingAbandonAfter = 24 * time.Hour
+	// abandonedDeleteTimeout bounds deleting a claimed upload's two objects. It has
+	// its own budget because the claim already failed the row: deletes cut off by
+	// the pass deadline would orphan the keys, and no later pass would find them.
+	abandonedDeleteTimeout = 2 * storageTimeout
 )
 
 // StartReconciler sweeps until ctx is cancelled, and returns a join handle: a
@@ -141,6 +152,22 @@ func (s *EventService) StartReconciler(ctx context.Context) func() {
 				case swept > 0:
 					log.Printf("reconcile: removed %d cover objects", swept)
 				}
+
+				if ctx.Err() != nil {
+					return
+				}
+				var abandoned int
+				err = utils.Guard("reconcile: an abandoned-upload sweep", func() error {
+					var passErr error
+					abandoned, passErr = s.SweepAbandonedUploads(ctx)
+					return passErr
+				})
+				switch {
+				case err != nil:
+					log.Printf("reconcile: abandoned-upload sweep failed: %v", err)
+				case abandoned > 0:
+					log.Printf("reconcile: failed %d abandoned uploads", abandoned)
+				}
 			}
 		}
 	}()
@@ -221,6 +248,43 @@ func (s *EventService) SweepCoverObjects(ctx context.Context) (int, error) {
 		case err != nil:
 			log.Printf("reconcile: cover object %s could not be removed: %v", row.ID, err)
 		case removed:
+			swept++
+		}
+	}
+	return swept, nil
+}
+
+// SweepAbandonedUploads fails one bounded batch of photos left pending for
+// pendingAbandonAfter and deletes their objects, and reports how many it failed.
+//
+// Each row is claimed against the same cutoff it was listed with, and only a won
+// claim deletes: a relink between the listing and the claim moves updated_at, so
+// the claim loses and the client keeps the row it was just handed URLs for.
+func (s *EventService) SweepAbandonedUploads(ctx context.Context) (int, error) {
+	ctx, cancelPass := context.WithTimeout(ctx, reconcilePassTimeout)
+	defer cancelPass()
+
+	cutoff := time.Now().Add(-max(pendingAbandonAfter, s.settings.UploadURLTTL+time.Hour))
+	abandoned, err := s.photos.ListStale(ctx,
+		[]models.PhotoStatus{models.PhotoStatusPending}, cutoff, reconcileBatch)
+	if err != nil {
+		return 0, fmt.Errorf("list abandoned uploads: %w", err)
+	}
+
+	swept := 0
+	for _, photo := range abandoned {
+		if err := ctx.Err(); err != nil {
+			return swept, err
+		}
+
+		claimed, err := s.photos.FailStalePending(ctx, photo.ID, cutoff, FailureUploadAbandoned)
+		switch {
+		case err != nil:
+			log.Printf("reconcile: abandoned upload %s could not be failed: %v", photo.ID, err)
+		case claimed:
+			deleteCtx, cancelDelete := context.WithTimeout(context.WithoutCancel(ctx), abandonedDeleteTimeout)
+			s.deleteUploadObjects(deleteCtx, &photo, "reconcile: delete abandoned object")
+			cancelDelete()
 			swept++
 		}
 	}

@@ -39,6 +39,13 @@ still there before republishing the same job key. It deliberately does not sweep
 photo whose result was lost cannot be recovered by republishing, because the peer acknowledges a job
 key it has already recorded.
 
+The same reconciler fails photos left `pending` for 24 hours with `upload_abandoned` and deletes the
+original and thumbnail keys. If `UPLOAD_URL_TTL` plus an hour is longer, it waits that long instead,
+so no URL outlives the sweep. The claim is `UPDATE … WHERE status = 'pending' AND updated_at <
+cutoff`, and relinking a pending hash through `/uploads` touches `updated_at`. So a client that was
+just handed URLs for the row wins over a sweep that listed it a moment earlier. If the sweep claimed
+the row first, the relink answers 409 `upload_conflict`, and the retry gets a fresh row.
+
 **Still outstanding:** queue-depth and processing counters, and integration tests against LocalStack
 for the storage and queue paths. `ROADMAP.md` tracks both.
 
