@@ -189,6 +189,11 @@ func (h *EventHandler) Get(c fiber.Ctx) error {
 	return utils.SuccessResponse(c, fiber.StatusOK, event)
 }
 
+// Limits handles GET /limits — the upload limits the admin page checks against.
+func (h *EventHandler) Limits(c fiber.Ctx) error {
+	return utils.SuccessResponse(c, fiber.StatusOK, h.events.Limits())
+}
+
 // Delete handles DELETE /:eventID — an administrator removes the event and its
 // objects.
 //

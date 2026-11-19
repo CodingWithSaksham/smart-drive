@@ -437,6 +437,8 @@ func NewRouter(cfg *config.Config, deps RouterDeps) *fiber.App {
 	// service narrows what it returns.
 	api.Post("/", middleware.RequireAdmin(), deps.Events.Create)
 	api.Get("/", deps.Events.List)
+	// Before /:eventID, or "limits" would be read as an event id.
+	api.Get("/limits", middleware.RequireAdmin(), deps.Events.Limits)
 	api.Get("/:eventID", deps.Events.Get)
 	api.Delete("/:eventID", middleware.RequireAdmin(), deps.Events.Delete)
 	api.Post("/:eventID/uploads", middleware.RequireAdmin(), deps.Events.RequestUploads)

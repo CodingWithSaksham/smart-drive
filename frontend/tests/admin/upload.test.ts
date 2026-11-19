@@ -141,7 +141,8 @@ function mockFetch(handler: (c: Call) => Response | Promise<Response>) {
     const c: Call = { url: String(input), method: init.method ?? "GET" };
     if (typeof init.body === "string") c.body = JSON.parse(init.body);
     else if (init.body instanceof Blob) c.blob = init.body;
-    calls.push(c);
+    // /limits is read once per call and is not what these tests are about; the handler still answers it.
+    if (!c.url.endsWith("/limits")) calls.push(c);
     return handler(c);
   }) as unknown as typeof fetch;
   return calls;
@@ -209,6 +210,55 @@ test("uploadPhotos: skips the thumbnail when the browser can't make one", async 
   const states = await run([jpg("a.jpg")]);
   expect(calls[0]!.body).toEqual({ photos: [{ size_bytes: 4, sha256: ABCD }] });
   expect(states.get(0)?.state).toBe("done");
+});
+
+// Answers /limits with `limits`, /uploads with one target per photo, and everything else with 204.
+const withLimits = (limits: Response) =>
+  mockFetch((c) =>
+    c.url.endsWith("/limits")
+      ? limits
+      : c.url.endsWith("/uploads")
+        ? json({ uploads: (c.body as { photos: unknown[] }).photos.map((_, i) => target(i)) })
+        : new Response(null, { status: 204 }),
+  );
+const uploadsOf = (calls: Call[]) => calls.filter((c) => c.url.endsWith("/uploads"));
+const distinctJpgs = (n: number) => Array.from({ length: n }, (_, i) => jpg(`f${i}.jpg`, `content-${i}`));
+
+test("uploadPhotos: uses the server's batch size", async () => {
+  g.createImageBitmap = undefined;
+  const calls = withLimits(json({ max_upload_bytes: MAX_UPLOAD_BYTES, max_upload_batch: 2 }));
+  await run(distinctJpgs(5));
+  expect(uploadsOf(calls).length).toBe(3);
+});
+
+test("uploadPhotos: uses the server's byte limit", async () => {
+  g.createImageBitmap = undefined;
+  withLimits(json({ max_upload_bytes: 25 * 2 ** 20, max_upload_batch: 100 }));
+  const states = await run([new File([new Uint8Array(21 * 2 ** 20)], "big.jpg", { type: "image/jpeg" })]);
+  expect(states.get(0)?.state).toBe("done");
+});
+
+test("uploadPhotos: falls back when /limits fails", async () => {
+  g.createImageBitmap = undefined;
+  const calls = withLimits(json({ message: "boom" }, 500));
+  await run(distinctJpgs(101));
+  expect(uploadsOf(calls).map((c) => (c.body as { photos: unknown[] }).photos.length)).toEqual([100, 1]);
+});
+
+test("uploadPhotos: falls back when /limits answers values that are not positive integers", async () => {
+  g.createImageBitmap = undefined;
+  const calls = withLimits(json({ max_upload_bytes: "20", max_upload_batch: 0 }));
+  await run(distinctJpgs(101));
+  expect(uploadsOf(calls).map((c) => (c.body as { photos: unknown[] }).photos.length)).toEqual([100, 1]);
+});
+
+test("uploadPhotos: an empty file fails alone", async () => {
+  g.createImageBitmap = undefined;
+  const calls = withLimits(json({ max_upload_bytes: MAX_UPLOAD_BYTES, max_upload_batch: 100 }));
+  const states = await run([jpg("a.jpg", "one"), jpg("empty.jpg", ""), jpg("c.jpg", "three")]);
+  expect(states.get(1)).toMatchObject({ state: "failed", error: "Empty file." });
+  expect(uploadsOf(calls).length).toBe(1);
+  expect((uploadsOf(calls)[0]!.body as { photos: unknown[] }).photos.length).toBe(2);
 });
 
 test("uploadCover: requests a URL, PUTs the bytes, then confirms", async () => {

@@ -1,4 +1,4 @@
-import { ApiError, api } from "../lib/api";
+import { ApiError, api, getLimits } from "../lib/api";
 import { DEFAULT_LINK_SECONDS, LINK_MARGIN_SECONDS, MAX_CONVERT_INPUT_BYTES, MAX_UPLOAD_BATCH, MAX_UPLOAD_BYTES } from "../lib/limits";
 import { createConverter, needsConversion, type Converter } from "./convert";
 
@@ -99,8 +99,22 @@ export async function sha256Base64(file: Blob): Promise<string> {
   return btoa(String.fromCharCode(...digest));
 }
 
+type Limits = { bytes: number; batch: number };
+
+// The server's limits, so a changed MAX_IMAGE_SIZE_MB needs no frontend release; the built-in ones cover a failed request.
+export async function loadLimits(): Promise<Limits> {
+  try {
+    const l = await getLimits();
+    if (Number.isInteger(l.max_upload_bytes) && l.max_upload_bytes > 0 && Number.isInteger(l.max_upload_batch) && l.max_upload_batch > 0) return { bytes: l.max_upload_bytes, batch: l.max_upload_batch };
+  } catch {
+    /* fall through to the defaults */
+  }
+  return { bytes: MAX_UPLOAD_BYTES, batch: MAX_UPLOAD_BATCH };
+}
+
 // The file that will actually be sent: converted when the server wouldn't accept it, and within the size limit.
-async function prepare(file: File, converter: Converter, onConvert?: () => void): Promise<File> {
+async function prepare(file: File, converter: Converter, limits: Limits, onConvert?: () => void): Promise<File> {
+  if (file.size === 0) throw new Error("Empty file.");
   if (needsConversion(file)) {
     if (file.size > MAX_CONVERT_INPUT_BYTES) {
       throw new Error(`Too large to convert: ${(file.size / 2 ** 20).toFixed(0)} MB (the limit is ${MAX_CONVERT_INPUT_BYTES / 2 ** 20} MB).`);
@@ -108,8 +122,8 @@ async function prepare(file: File, converter: Converter, onConvert?: () => void)
     onConvert?.();
     file = await converter.convert(file);
   }
-  if (file.size > MAX_UPLOAD_BYTES) {
-    throw new Error(`Too large: ${(file.size / 2 ** 20).toFixed(1)} MB (the limit is ${MAX_UPLOAD_BYTES / 2 ** 20} MB).`);
+  if (file.size > limits.bytes) {
+    throw new Error(`Too large: ${(file.size / 2 ** 20).toFixed(1)} MB (the limit is ${limits.bytes / 2 ** 20} MB).`);
   }
   return file;
 }
@@ -149,7 +163,7 @@ export async function uploadPhotos(
 ) {
   const converter = makeConverter();
   try {
-    await uploadAll(eventId, files, onUpdate, converter, pacer);
+    await uploadAll(eventId, files, onUpdate, converter, pacer, await loadLimits());
   } finally {
     converter.close();
   }
@@ -161,16 +175,17 @@ async function uploadAll(
   onUpdate: (index: number, patch: Partial<UploadItem>) => void,
   converter: Converter,
   pacer: Pacer,
+  limits: Limits,
 ) {
   const entries = files.map((file, index) => ({ file, index }));
-  for (const batch of chunk(entries, files.some(needsConversion) ? CONVERTING_BATCH : MAX_UPLOAD_BATCH)) {
+  for (const batch of chunk(entries, files.some(needsConversion) ? Math.min(CONVERTING_BATCH, limits.batch) : limits.batch)) {
     // Files that survive preparation, holding the file to send (converted when it had to be).
     const ready: typeof batch = [];
     try {
       const hashes = new Map<number, string>();
       await runPool(batch, PREPARE_LIMIT, async (e) => {
         try {
-          const file = await prepare(e.file, converter, () => onUpdate(e.index, { state: "converting" }));
+          const file = await prepare(e.file, converter, limits, () => onUpdate(e.index, { state: "converting" }));
           hashes.set(e.index, await sha256Base64(file));
           ready.push({ file, index: e.index });
         } catch (err) {
@@ -272,7 +287,7 @@ async function uploadAll(
 export async function uploadCover(eventId: string, file: File, makeConverter: () => Converter = createConverter) {
   const converter = makeConverter();
   try {
-    file = await prepare(file, converter);
+    file = await prepare(file, converter, await loadLimits());
   } finally {
     converter.close();
   }

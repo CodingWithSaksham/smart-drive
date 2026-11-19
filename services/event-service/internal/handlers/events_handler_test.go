@@ -101,6 +101,7 @@ func newRoleEventsFixture(t *testing.T, userID string, admin bool) *eventsFixtur
 	// way a request does — through the middleware, not around it.
 	api.Post("/", middleware.RequireAdmin(), handler.Create)
 	api.Get("/", handler.List)
+	api.Get("/limits", middleware.RequireAdmin(), handler.Limits)
 	api.Get("/:eventID", handler.Get)
 	api.Delete("/:eventID", middleware.RequireAdmin(), handler.Delete)
 	api.Post("/:eventID/uploads", middleware.RequireAdmin(), handler.RequestUploads)
@@ -1614,4 +1615,48 @@ func TestGetEvent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLimitsReportsTheConfiguredValues(t *testing.T) {
+	settings := testutil.EventsSettings()
+	settings.MaxUploadBytes = 25 << 20
+	settings.MaxBatchSize = 40
+	newApp := func(admin bool) *fiber.App {
+		eventService, err := service.NewEventService(&testutil.FakeEvents{}, &testutil.FakePhotos{}, &testutil.FakeFaces{},
+			&testutil.FakeResults{}, &testutil.FakeBlobs{}, &testutil.FakeJobs{}, settings)
+		if err != nil {
+			t.Fatalf("NewEventService: %v", err)
+		}
+		handler := handlers.NewEventHandler(eventService)
+		app := fiber.New()
+		api := app.Group("/events", func(c fiber.Ctx) error {
+			c.Locals("user_id", callerID.String())
+			c.Locals("is_admin", admin)
+			return c.Next()
+		})
+		// Before /:eventID, or "limits" would be read as an event id.
+		api.Get("/limits", middleware.RequireAdmin(), handler.Limits)
+		api.Get("/:eventID", handler.Get)
+		return app
+	}
+
+	t.Run("an administrator reads them", func(t *testing.T) {
+		response := send(t, newApp(true), http.MethodGet, "/events/limits", "")
+		if response.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, want 200", response.StatusCode)
+		}
+		var got map[string]int64
+		decodeResponse(t, response, &got)
+		want := map[string]int64{"max_upload_bytes": 26214400, "max_upload_batch": 40}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("body = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("a non-administrator is refused", func(t *testing.T) {
+		response := send(t, newApp(false), http.MethodGet, "/events/limits", "")
+		if response.StatusCode != fiber.StatusForbidden {
+			t.Fatalf("status = %d, want 403", response.StatusCode)
+		}
+	})
 }

@@ -1403,3 +1403,15 @@ func validateName(name string) (string, error) {
 
 	return trimmed, nil
 }
+
+// UploadLimits is what a client may send in one upload, as the service enforces it.
+type UploadLimits struct {
+	MaxUploadBytes int64 `json:"max_upload_bytes"`
+	MaxUploadBatch int   `json:"max_upload_batch"`
+}
+
+// Limits reports the limits the upload routes enforce, so a client does not
+// carry a copy of them that drifts when the configuration changes.
+func (s *EventService) Limits() UploadLimits {
+	return UploadLimits{MaxUploadBytes: s.settings.MaxUploadBytes, MaxUploadBatch: s.settings.MaxBatchSize}
+}

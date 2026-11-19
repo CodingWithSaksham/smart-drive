@@ -98,6 +98,7 @@ export type Photo = { id: string; status: string; url: string; thumbnail_url?: s
 
 export const listEvents = (q = "") =>
   api<{ events: EventItem[]; total: number }>(`/api/events/v1/?limit=100${q ? `&q=${encodeURIComponent(q)}` : ""}`);
+export const getLimits = () => api<{ max_upload_bytes: number; max_upload_batch: number }>("/api/events/v1/limits");
 export const getEvent = (id: string) => api<EventItem>(`/api/events/v1/${id}`);
 export const listMyPhotos = (id: string) =>
   api<{ photos: Photo[]; total: number }>(`/api/events/v1/${id}/photos?mine=true&limit=200`);
