@@ -18,6 +18,19 @@ VISIBILITY_TIMEOUT=60
 
 awslocal s3 mb "s3://${BUCKET}" 2>/dev/null || true
 
+# The browser PUTs straight to the bucket, so without CORS every upload from the
+# dev frontend is refused before it is sent. AllowedHeaders "*" covers the signed
+# x-amz-checksum-sha256 and Content-Length; ETag is read back after a PUT.
+awslocal s3api put-bucket-cors --bucket "${BUCKET}" --cors-configuration '{
+	"CORSRules": [{
+		"AllowedOrigins": ["https://localhost", "http://localhost:3000"],
+		"AllowedMethods": ["GET", "PUT", "HEAD"],
+		"AllowedHeaders": ["*"],
+		"ExposeHeaders": ["ETag"],
+		"MaxAgeSeconds": 3000
+	}]
+}'
+
 for name in job results; do
 	awslocal sqs create-queue --queue-name "${name}-dlq" >/dev/null
 
@@ -33,4 +46,4 @@ for name in job results; do
 		>/dev/null
 done
 
-echo "localstack: created s3://${BUCKET} and the job/results queues with their dead-letter queues"
+echo "localstack: created s3://${BUCKET} with browser CORS and the job/results queues with their dead-letter queues"
