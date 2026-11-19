@@ -18,7 +18,7 @@ PRESENT_ROOTS  := $(wildcard internal tools)
 # project smartdrive — a single merged `-f` run would resolve every build
 # context to the repo root instead of each service dir. Infra definitions are
 # byte-identical across files, so later files reuse already-running containers.
-COMPOSE_FILES  := docker-compose.yml $(wildcard services/*/docker-compose.yml)
+COMPOSE_FILES  := docker-compose.yml $(wildcard services/*/docker-compose.yml) frontend/docker-compose.yml
 PROJECT        := docker compose -p smartdrive
 
 .PHONY: all build test lint fmt vet tidy up down logs clean \
