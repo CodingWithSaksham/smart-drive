@@ -140,7 +140,7 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 		}
 	})
 
-	f.photo(t, models.PhotoStatusPending, 3)
+	f.photo(t, models.PhotoStatusUploaded, 3)
 
 	t.Run("the count is the photos that exist", func(t *testing.T) {
 		found, err := f.events.FindByID(ctx, f.event.ID, nil)
@@ -163,6 +163,42 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A pending photo may never arrive and a failed one never will, so neither is a
+// photo the event holds.
+func TestPhotoCountExcludesPendingAndFailed(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	for _, status := range models.AllStatuses() {
+		f.photo(t, status, 1)
+	}
+
+	found, err := f.events.FindByID(ctx, f.event.ID, nil)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if found.PhotoCount != 3 {
+		t.Errorf("photo_count = %d, want 3", found.PhotoCount)
+	}
+
+	events, err := f.events.List(ctx, f.event.Name, 100, 0, nil)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	listed := false
+	for _, event := range events {
+		if event.ID == f.event.ID {
+			listed = true
+			if event.PhotoCount != 3 {
+				t.Errorf("listed photo_count = %d, want 3", event.PhotoCount)
+			}
+		}
+	}
+	if !listed {
+		t.Error("the event is missing from the listing")
+	}
 }
 
 func TestEventRepositoryListPages(t *testing.T) {

@@ -20,13 +20,15 @@ type EventRepository struct{ db *gorm.DB }
 func NewEventRepository(db *gorm.DB) *EventRepository { return &EventRepository{db: db} }
 
 // photoCountSelect computes photo_count in the same statement as the row, so the
-// number the API reports is the number of photos that exist at that moment.
+// number the API reports is the number of photos the event holds at that moment:
+// ones whose file arrived. A pending photo may never be uploaded and a failed one
+// never will be, so neither counts.
 //
 // It counts every photo of the event, not the ones the caller may see, and that
 // is deliberate: photo_count is a property of the event, like its name, and a
 // number that changed with who was asking would make the same event describe
 // itself two ways.
-const photoCountSelect = "events.*, (SELECT count(*) FROM photos WHERE photos.event_id = events.id) AS photo_count"
+const photoCountSelect = "events.*, (SELECT count(*) FROM photos WHERE photos.event_id = events.id AND photos.status IN ('uploaded','queued','completed')) AS photo_count"
 
 // visibleToClause narrows a query over events to those the named user appears in
 // — that is, ones holding a photo their face was matched in.
@@ -296,7 +298,8 @@ func (r *EventRepository) CheckDueCoverObject(ctx context.Context, id uuid.UUID)
 			return found.Error
 		}
 		due = true
-		return tx.Raw("SELECT EXISTS (SELECT 1 FROM events WHERE cover_key = ?)", row.ObjectKey).Scan(&live).Error
+		// The redundant <> '' lets even a generic plan use the partial idx_events_cover_key.
+		return tx.Raw("SELECT EXISTS (SELECT 1 FROM events WHERE cover_key = ? AND cover_key <> '')", row.ObjectKey).Scan(&live).Error
 	})
 	return due, live, err
 }

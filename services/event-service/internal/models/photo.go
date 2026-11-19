@@ -139,7 +139,8 @@ type Photo struct {
 	// them oldest first. The index is partial on that one status, so it holds the
 	// rows the sweep is looking for — normally none — rather than one entry per
 	// photo ever uploaded, and it carries them in the order the sweep wants them.
-	UpdatedAt time.Time `json:"updated_at" gorm:"index:idx_photos_reconcile_sweep,where:status = 'uploaded'"`
+	// idx_photos_pending_sweep does the same for the sweep of pending photos.
+	UpdatedAt time.Time `json:"updated_at" gorm:"index:idx_photos_reconcile_sweep,where:status = 'uploaded';index:idx_photos_pending_sweep,where:status = 'pending'"`
 }
 
 func (Photo) TableName() string { return "photos" }
