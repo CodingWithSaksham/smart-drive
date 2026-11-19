@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { render, waitFor } from "@testing-library/react";
 import { AuthCallback, RETURN_KEY } from "../../src/pages/AuthCallback";
 
@@ -71,4 +71,15 @@ test("an /admin return target never asks /me", async () => {
   } finally {
     Object.defineProperty(window, "location", realLoc);
   }
+});
+
+test.each([
+  ["/events", () => Response.json({ registered: true })],
+  ["/face", () => Response.json({ code: "not_registered" }, { status: 404 })],
+])("replaces the callback entry with %s", async (dest, me) => {
+  serve(me);
+  const replace = spyOn(history, "replaceState");
+  render(<AuthCallback />);
+  await waitFor(() => expect(replace.mock.calls.some((c) => c[2] === dest)).toBe(true));
+  replace.mockRestore();
 });

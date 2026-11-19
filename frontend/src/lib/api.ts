@@ -57,7 +57,7 @@ function refresh(): Promise<boolean> {
   return refreshing;
 }
 
-export async function api<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
+export async function api<T>(path: string, init: RequestInit = {}, retry = true, clearOn401 = true): Promise<T> {
   const headers = new Headers(init.headers);
   const token = getSession()?.access_token;
   // A response can arrive after a newer request has already replaced the session this one was sent with.
@@ -69,8 +69,8 @@ export async function api<T>(path: string, init: RequestInit = {}, retry = true)
   const res = await fetch(path, { ...init, headers });
   // Superseded within the same login: retry on the current token rather than refresh (and rotate) it away.
   // A different login's session must never run this request.
-  if (res.status === 401 && retry && (superseded() ? sameLogin(token, getSession()?.access_token) : await refresh())) return api<T>(path, init, false);
-  if (res.status === 401 && !superseded()) setSession(null);
+  if (res.status === 401 && retry && (superseded() ? sameLogin(token, getSession()?.access_token) : await refresh())) return api<T>(path, init, false, clearOn401);
+  if (res.status === 401 && clearOn401 && !superseded()) setSession(null);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new ApiError(res.status, body.message ?? body.error ?? body.code ?? `Request failed (${res.status})`, body.code);
@@ -108,7 +108,8 @@ export const listMyPhotos = (id: string, offset = 0) =>
   api<{ photos: Photo[]; total: number }>(`/api/events/v1/${id}/photos?mine=true&limit=${PHOTOS_PAGE}&offset=${offset}`);
 
 // Face-recognition API. getMyFace rejects with a 404 ApiError until a face is registered.
-export const getMyFace = () => api<unknown>("/api/faces/me");
+// A 401 here must not end the sign-in: the face API can reject a token the auth service still honours.
+export const getMyFace = () => api<unknown>("/api/faces/me", {}, true, false);
 export const registerFace = (file: File) => {
   const body = new FormData();
   body.set("image", file);

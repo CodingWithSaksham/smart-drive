@@ -45,6 +45,12 @@ test("a failed refresh clears the session", async () => {
   expect(getSession()).toBeNull();
 });
 
+test("getMyFace keeps the session on a 401", async () => {
+  respond(new Response(null, { status: 401 }), new Response(null, { status: 401 }));
+  expect(((await getMyFace().catch((e) => e)) as ApiError).status).toBe(401);
+  expect(getSession()).not.toBeNull();
+});
+
 test("a 401 for the current session still clears it, even after a refresh and a second 401", async () => {
   respond(
     new Response(null, { status: 401 }),

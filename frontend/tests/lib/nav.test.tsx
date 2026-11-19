@@ -11,6 +11,15 @@ test("navigate pushes history and usePath follows", () => {
   act(() => history.back());
 });
 
+test("navigate with replace does not add a history entry", () => {
+  const { result } = renderHook(() => usePath());
+  const before = history.length;
+  act(() => navigate("/replaced", { replace: true }));
+  expect(history.length).toBe(before);
+  expect(location.pathname).toBe("/replaced");
+  expect(result.current).toBe("/replaced");
+});
+
 test("usePath follows back/forward popstate", () => {
   const { result } = renderHook(() => usePath());
   act(() => {

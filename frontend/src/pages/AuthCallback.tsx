@@ -31,7 +31,8 @@ export function AuthCallback() {
           () => false,
           (e) => e instanceof ApiError && e.status === 404 && e.code === "not_registered",
         );
-        navigate(unregistered ? "/face" : to);
+        // Replace, so Back doesn't return to the spent code.
+        navigate(unregistered ? "/face" : to, { replace: true });
       })
       .catch((e: Error) => setError(e.message));
   }, []);

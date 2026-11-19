@@ -1,8 +1,8 @@
 // Minimal client-side routing: pushState + a popstate-aware path hook. No router dependency.
 import { useEffect, useState, type AnchorHTMLAttributes } from "react";
 
-export function navigate(to: string) {
-  history.pushState(null, "", to);
+export function navigate(to: string, opts: { replace?: boolean } = {}) {
+  history[opts.replace ? "replaceState" : "pushState"](null, "", to);
   window.dispatchEvent(new PopStateEvent("popstate"));
   const hash = to.split("#")[1];
   if (hash) requestAnimationFrame(() => document.getElementById(hash)?.scrollIntoView());
