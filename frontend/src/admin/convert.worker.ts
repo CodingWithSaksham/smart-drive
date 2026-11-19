@@ -3,8 +3,10 @@ import {
   ColorSpace,
   ImageMagick,
   MagickColors,
+  MagickImageInfo,
   MagickReadSettings,
   initializeImageMagick,
+  type IMagickImageInfo,
   type MagickFormat,
 } from "@imagemagick/magick-wasm";
 import wasm from "@imagemagick/magick-wasm/magick.wasm";
@@ -19,15 +21,28 @@ class Refused extends Error {}
 
 let ready: Promise<void> | undefined;
 
+function refuseIfHuge({ width, height }: { width: number; height: number }) {
+  if (width * height > MAX_PIXELS) {
+    throw new Refused(`The image is too large to convert (${width}x${height} pixels; the limit is 50 million).`);
+  }
+}
+
 function toJpeg(bytes: Uint8Array, format?: string): Uint8Array {
   // First frame only. Reading a RAW file under its own format decodes the sensor data;
   // auto-detection takes it for a TIFF and returns only the small embedded preview.
-  const settings = new MagickReadSettings({ frameIndex: 0, frameCount: 1, ...(format ? { format: format as MagickFormat } : {}) });
+  const options = { frameIndex: 0, frameCount: 1, ...(format ? { format: format as MagickFormat } : {}) };
+  const settings = new MagickReadSettings(options);
+  let info: IMagickImageInfo | undefined;
+  try {
+    // Its own settings: a ping marks the settings it is given as ping-only.
+    info = MagickImageInfo.create(bytes, new MagickReadSettings(options));
+  } catch {
+    // The read below reports the real error.
+  }
+  // Checked on the header before decoding, so a huge image is refused without allocating its pixels.
+  if (info) refuseIfHuge(info);
   return ImageMagick.read(bytes, settings, (image) => {
-    // Checked before encoding, so a huge image costs one decode, not a decode and an encode.
-    if (image.width * image.height > MAX_PIXELS) {
-      throw new Refused(`The image is too large to convert (${image.width}x${image.height} pixels; the limit is 50 million).`);
-    }
+    refuseIfHuge(image); // in case the ping failed but the read did not
     image.autoOrient();
     image.backgroundColor = MagickColors.White;
     image.alpha(AlphaAction.Remove); // flattened on white: JPEG has no transparency

@@ -2,12 +2,14 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { CONVERT_TIMEOUT_MS, createConverter, formatFor, needsConversion } from "../../src/admin/convert";
 
 // A Worker whose behaviour a test scripts: each message is answered by `reply`.
-type Reply = "ok" | "error" | "crash" | "hang";
+// "hold" waits for the test to call one of FakeWorker.held.
+type Reply = "ok" | "error" | "crash" | "hang" | "hold";
 class FakeWorker {
   static made: FakeWorker[] = [];
   static script: Reply[] = [];
   static inFlight = 0;
   static peak = 0;
+  static held: (() => void)[] = [];
   onmessage: ((e: MessageEvent) => void) | null = null;
   onerror: ((e: ErrorEvent) => void) | null = null;
   terminated = false;
@@ -19,12 +21,14 @@ class FakeWorker {
     this.received.push(data);
     const how = FakeWorker.script.shift() ?? "ok";
     FakeWorker.peak = Math.max(FakeWorker.peak, ++FakeWorker.inFlight);
-    setTimeout(() => {
+    const reply = () => {
       FakeWorker.inFlight--;
       if (this.terminated || how === "hang") return;
       if (how === "crash") this.onerror?.({ message: "boom", preventDefault() {} } as unknown as ErrorEvent);
-      else this.onmessage?.({ data: how === "ok" ? { bytes: new Uint8Array([0xff, 0xd8, 1]).buffer } : { error: "Couldn't read this image." } } as MessageEvent);
-    }, 1);
+      else this.onmessage?.({ data: how === "error" ? { error: "Couldn't read this image." } : { bytes: new Uint8Array([0xff, 0xd8, 1]).buffer } } as MessageEvent);
+    };
+    if (how === "hold") FakeWorker.held.push(reply);
+    else setTimeout(reply, 1);
   }
   terminate() {
     this.terminated = true;
@@ -54,6 +58,7 @@ beforeEach(() => {
   FakeWorker.script = [];
   FakeWorker.inFlight = 0;
   FakeWorker.peak = 0;
+  FakeWorker.held = [];
   g.Worker = FakeWorker;
 });
 afterEach(() => {
@@ -146,16 +151,16 @@ test("a worker crash rejects that file with a readable message, then a new worke
   c.close();
 });
 
-test("close terminates the worker; a converter is per run, so another run is unaffected", async () => {
+test("an idle close keeps the shared worker for another run; the last close terminates it", async () => {
   const a = createConverter();
   const b = createConverter();
   await a.convert(heic());
   await b.convert(heic());
   a.close();
-  expect(FakeWorker.made.map((w) => w.terminated)).toEqual([true, false]);
+  expect(FakeWorker.made.map((w) => w.terminated)).toEqual([false]);
   expect((await b.convert(heic("later.heic"))).name).toBe("later.jpg");
   b.close();
-  expect(FakeWorker.made[1]!.terminated).toBe(true);
+  expect(FakeWorker.made.map((w) => w.terminated)).toEqual([true]);
 });
 
 test("close rejects a conversion still waiting", async () => {
@@ -237,4 +242,63 @@ test("a dispatch that throws rejects the file and clears its deadline", async ()
     globalThis.clearTimeout = realClear;
     FakeWorker.prototype.postMessage = realPost;
   }
+});
+
+test("two converters share one worker and one queue", async () => {
+  const a = createConverter();
+  const b = createConverter();
+  const done = await Promise.all([a.convert(heic("a.heic")), b.convert(heic("b.heic"))]);
+  expect(done.map((f) => f.name)).toEqual(["a.jpg", "b.jpg"]);
+  expect(FakeWorker.made.length).toBe(1);
+  expect(FakeWorker.peak).toBe(1); // b's postMessage waited for a's reply
+  a.close();
+  b.close();
+});
+
+test("closing one converter leaves another's file running", async () => {
+  FakeWorker.script = ["hold"];
+  const a = createConverter();
+  const b = createConverter();
+  const running = a.convert(heic("a.heic"));
+  const queued = b.convert(heic("b.heic"));
+  await tick();
+  b.close();
+  await expect(queued).rejects.toThrow("closed");
+  expect(FakeWorker.made[0]!.terminated).toBe(false);
+  FakeWorker.held[0]!();
+  expect((await running).name).toBe("a.jpg");
+  expect(FakeWorker.made[0]!.received).toHaveLength(1);
+  a.close();
+});
+
+test("closing the owner of the in-flight file terminates the worker", async () => {
+  FakeWorker.script = ["hang"];
+  const a = createConverter();
+  const b = createConverter();
+  const stuck = a.convert(heic("a.heic"));
+  const next = b.convert(heic("b.heic"));
+  await tick();
+  a.close();
+  await expect(stuck).rejects.toThrow("closed");
+  expect(FakeWorker.made[0]!.terminated).toBe(true);
+  expect((await next).name).toBe("b.jpg");
+  expect(FakeWorker.made.length).toBe(2);
+  expect(FakeWorker.made[1]!.terminated).toBe(false);
+  b.close();
+});
+
+test("a timeout fails only the running file", async () => {
+  FakeWorker.script = ["hang"];
+  const a = createConverter();
+  const b = createConverter();
+  const stuck = a.convert(heic("a.heic"));
+  const next = b.convert(heic("b.heic"));
+  await tick();
+  expect(deadlines).toHaveLength(1);
+  deadlines[0]!.fire();
+  await expect(stuck).rejects.toThrow("Converting this image took too long.");
+  expect((await next).name).toBe("b.jpg");
+  expect(FakeWorker.made.map((w) => w.terminated)).toEqual([true, false]);
+  a.close();
+  b.close();
 });

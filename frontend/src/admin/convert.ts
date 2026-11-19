@@ -23,63 +23,92 @@ export const CONVERT_TIMEOUT_MS = 5 * 60 * 1000;
 
 export type Converter = { convert(file: File): Promise<File>; close(): void };
 
-// One per upload run, so closing it cannot break another run. The Worker, and the wasm it
-// downloads, are created on the first convert; a run with nothing to convert never pays for them.
-export function createConverter(): Converter {
-  let worker: Worker | undefined;
-  let cancel: (() => void) | undefined;
-  let closed = false;
-  let tail: Promise<unknown> = Promise.resolve(); // one file at a time: wasm memory is the limit
+const closedError = () => new Error("The converter was closed.");
 
-  const drop = () => {
-    worker?.terminate();
-    worker = undefined;
-  };
+// One worker and one queue per tab, so two upload runs never hold two decoded images in memory.
+// The Worker, and the wasm it downloads, are created on the first convert; a run with nothing to
+// convert never pays for them. The last converter to close terminates it, freeing that memory.
+let worker: Worker | undefined;
+let tail: Promise<unknown> = Promise.resolve(); // one file at a time: wasm memory is the limit
+let running: { owner: symbol; cancel(): void } | undefined;
+let open = 0;
 
-  const send = (bytes: ArrayBuffer, format?: string) =>
-    new Promise<ArrayBuffer>((resolve, reject) => {
-      if (closed) return reject(new Error("The converter was closed."));
-      const w = (worker ??= new Worker(WORKER_URL, { type: "module" }));
-      // A synchronous decode can't be interrupted, so killing its worker is the only way to stop a hung one.
-      const timer = setTimeout(() => {
+const drop = () => {
+  worker?.terminate();
+  worker = undefined;
+};
+
+const send = (owner: symbol, bytes: ArrayBuffer, format?: string) =>
+  new Promise<ArrayBuffer>((resolve, reject) => {
+    const w = (worker ??= new Worker(WORKER_URL, { type: "module" }));
+    const finish = () => {
+      clearTimeout(timer);
+      running = undefined;
+    };
+    // A synchronous decode can't be interrupted, so killing its worker is the only way to stop a hung one.
+    const timer = setTimeout(() => {
+      finish();
+      drop();
+      reject(new Error("Converting this image took too long."));
+    }, CONVERT_TIMEOUT_MS);
+    running = {
+      owner,
+      cancel() {
+        finish();
         drop();
-        reject(new Error("Converting this image took too long."));
-      }, CONVERT_TIMEOUT_MS);
-      cancel = () => {
-        clearTimeout(timer);
-        reject(new Error("The converter was closed."));
-      };
-      w.onmessage = (e: MessageEvent<ConvertReply>) => {
-        clearTimeout(timer);
-        "error" in e.data ? reject(new Error(e.data.error)) : resolve(e.data.bytes);
-      };
-      w.onerror = (e) => {
-        e.preventDefault();
-        clearTimeout(timer);
-        drop(); // a crashed worker is not reused; the next file gets a fresh one
-        reject(new Error("The image converter stopped unexpectedly."));
-      };
-      try {
-        w.postMessage({ bytes, format }, [bytes]);
-      } catch (e) {
-        clearTimeout(timer); // left armed, it would later kill the worker of whichever file is running then
-        reject(e as Error);
-      }
-    });
+        reject(closedError());
+      },
+    };
+    w.onmessage = (e: MessageEvent<ConvertReply>) => {
+      finish();
+      "error" in e.data ? reject(new Error(e.data.error)) : resolve(e.data.bytes);
+    };
+    w.onerror = (e) => {
+      e.preventDefault();
+      finish();
+      drop(); // a crashed worker is not reused; the next file gets a fresh one
+      reject(new Error("The image converter stopped unexpectedly."));
+    };
+    try {
+      w.postMessage({ bytes, format }, [bytes]);
+    } catch (e) {
+      finish(); // left armed, it would later kill the worker of whichever file is running then
+      reject(e as Error);
+    }
+  });
+
+// One per upload run, so closing it fails only that run's files.
+export function createConverter(): Converter {
+  const me = Symbol();
+  const queued = new Set<(e: Error) => void>(); // rejecters of this run's files not yet sent
+  let closed = false;
+  open++;
 
   return {
     convert(file) {
-      const run = tail.then(async () => {
-        const bytes = await send(await file.arrayBuffer(), formatFor(file.name));
-        return new File([bytes], `${file.name.replace(/\.[^.]*$/, "")}.jpg`, { type: "image/jpeg" });
+      return new Promise<File>((resolve, reject) => {
+        if (closed) return reject(closedError());
+        queued.add(reject);
+        tail = tail.then(async () => {
+          if (!queued.delete(reject)) return; // rejected by close while it waited
+          try {
+            const bytes = await file.arrayBuffer();
+            if (closed) throw closedError();
+            const out = await send(me, bytes, formatFor(file.name));
+            resolve(new File([out], `${file.name.replace(/\.[^.]*$/, "")}.jpg`, { type: "image/jpeg" }));
+          } catch (e) {
+            reject(e as Error);
+          }
+        });
       });
-      tail = run.catch(() => {});
-      return run;
     },
     close() {
+      if (closed) return;
       closed = true;
-      cancel?.();
-      drop();
+      for (const reject of queued) reject(closedError());
+      queued.clear();
+      if (running?.owner === me) running.cancel();
+      if (--open === 0) drop();
     },
   };
 }
