@@ -114,14 +114,20 @@ export async function loadLimits(): Promise<Limits> {
 
 // The file that will actually be sent: converted when the server wouldn't accept it, and within the size limit.
 async function prepare(file: File, converter: Converter, limits: Limits, onConvert?: () => void): Promise<File> {
+  return fits(await convertIfNeeded(file, converter, onConvert), limits);
+}
+
+async function convertIfNeeded(file: File, converter: Converter, onConvert?: () => void): Promise<File> {
   if (file.size === 0) throw new Error("Empty file.");
-  if (needsConversion(file)) {
-    if (file.size > MAX_CONVERT_INPUT_BYTES) {
-      throw new Error(`Too large to convert: ${(file.size / 2 ** 20).toFixed(0)} MB (the limit is ${MAX_CONVERT_INPUT_BYTES / 2 ** 20} MB).`);
-    }
-    onConvert?.();
-    file = await converter.convert(file);
+  if (!needsConversion(file)) return file;
+  if (file.size > MAX_CONVERT_INPUT_BYTES) {
+    throw new Error(`Too large to convert: ${(file.size / 2 ** 20).toFixed(0)} MB (the limit is ${MAX_CONVERT_INPUT_BYTES / 2 ** 20} MB).`);
   }
+  onConvert?.();
+  return converter.convert(file);
+}
+
+function fits(file: File, limits: Limits): File {
   if (file.size > limits.bytes) {
     throw new Error(`Too large: ${(file.size / 2 ** 20).toFixed(1)} MB (the limit is ${limits.bytes / 2 ** 20} MB).`);
   }
@@ -303,12 +309,14 @@ async function uploadAll(
 export async function uploadCover(eventId: string, file: File, makeConverter: () => Converter = createConverter) {
   const converter = makeConverter();
   try {
-    file = await prepare(file, converter, await loadLimits());
+    file = await convertIfNeeded(file, converter);
   } finally {
     converter.close();
   }
   const small = await downscale(file, COVER_MAX_SIDE, "image/jpeg", 0.85, true);
   if (small) file = new File([small], `${file.name.replace(/\.[^.]+$/, "")}.jpg`, { type: "image/jpeg" });
+  // Checked after shrinking: a cover is sent at most COVER_MAX_SIDE wide, so only those bytes must fit.
+  file = fits(file, await loadLimits());
   const { upload_id, upload } = await api<{ upload_id: string; upload: Presigned }>(`/api/events/v1/${eventId}/cover`, {
     method: "POST",
     body: JSON.stringify({ size_bytes: file.size, sha256: await sha256Base64(file) }),

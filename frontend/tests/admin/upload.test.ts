@@ -300,6 +300,23 @@ test("uploadCover: a large cover is shrunk to JPEG before hashing", async () => 
   expect(calls[0]!.body).toEqual({ size_bytes: 5, sha256: await sha256Base64(put.blob as File) });
 });
 
+test("uploadCover: a cover over the byte limit uploads once it is shrunk under it", async () => {
+  const calls = stubCover(8000, 6000);
+  const big = new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "c.png", { type: "image/png" });
+  await uploadCover("e1", big);
+  expect(calls[0]!.body).toMatchObject({ size_bytes: 5 });
+  expect(calls.find((c) => c.method === "PUT")!.blob!.type).toBe("image/jpeg");
+});
+
+test("uploadCover: a cover still over the byte limit after shrinking is refused", async () => {
+  const calls = stubCover(8000, 6000);
+  (g.OffscreenCanvas as { prototype: { convertToBlob(): Promise<Blob> } }).prototype.convertToBlob = () =>
+    Promise.resolve(new Blob([new Uint8Array(MAX_UPLOAD_BYTES + 1)], { type: "image/jpeg" }));
+  const big = new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "c.png", { type: "image/png" });
+  await expect(uploadCover("e1", big)).rejects.toThrow("Too large: 20.0 MB (the limit is 20 MB).");
+  expect(calls).toEqual([]);
+});
+
 test("uploadCover: a small cover uploads unchanged", async () => {
   const calls = stubCover(1200, 800);
   await uploadCover("e1", jpg("c.jpg"));
