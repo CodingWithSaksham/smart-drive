@@ -98,6 +98,15 @@ export type Photo = { id: string; status: string; url: string; thumbnail_url?: s
 export const EVENTS_PAGE = 100;
 export const PHOTOS_PAGE = 200;
 
+// Puts a fetched page over rows [offset, offset + replacing). The list can shift between requests,
+// so a row already shown outside that range is dropped rather than shown twice.
+export function placePage<T extends { id: string }>(rows: T[], page: T[], offset: number, replacing = 0): T[] {
+  const before = rows.slice(0, offset);
+  const after = rows.slice(offset + replacing);
+  const shown = new Set([...before, ...after].map((r) => r.id));
+  return [...before, ...page.filter((r) => !shown.has(r.id)), ...after];
+}
+
 export const listEvents = (q = "", offset = 0) =>
   api<{ events: EventItem[]; total: number }>(
     `/api/events/v1/?limit=${EVENTS_PAGE}&offset=${offset}${q ? `&q=${encodeURIComponent(q)}` : ""}`,

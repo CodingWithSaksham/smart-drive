@@ -1,6 +1,6 @@
 import "./events.css";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, PHOTOS_PAGE, getEvent, getSession, listMyPhotos, type Photo } from "../lib/api";
+import { ApiError, PHOTOS_PAGE, getEvent, getSession, listMyPhotos, placePage, type Photo } from "../lib/api";
 import { Link, navigate } from "../lib/nav";
 
 export function EventPhotos({ id }: { id: string }) {
@@ -12,18 +12,23 @@ export function EventPhotos({ id }: { id: string }) {
   const [error, setError] = useState("");
   const [open, setOpen] = useState<Photo | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
-  const live = useRef(id); // the event on screen; a late response for another one is dropped
+  const gen = useRef(0); // bumped on every event change; a response that started under an older value is dropped
   const refetched = useRef<Record<number, number>>({}); // page offset -> when its images were last refetched
 
   useEffect(() => {
     if (!getSession()) return navigate("/#signin");
-    getEvent(id).then((e) => setName(e.name), () => {}); // the title is cosmetic; the photo list reports errors
-    live.current = id;
+    const g = ++gen.current;
+    // The old event's rows go, so nothing is paged against them while the new first page is pending.
+    setRows(null);
+    inFlight.current = false;
+    setPaging(false);
     refetched.current = {};
+    getEvent(id).then((e) => gen.current === g && setName(e.name), () => {}); // the title is cosmetic; the photo list reports errors
     listMyPhotos(id)
-      .then((r) => (setRows(r.photos), setTotal(r.total)))
+      .then((r) => gen.current === g && (setRows(r.photos), setTotal(r.total)))
       .catch((e: ApiError) =>
-        e.status === 401 ? navigate("/#signin") : setError(e.status === 404 ? "This event isn't available to you." : e.message),
+        gen.current === g &&
+        (e.status === 401 ? navigate("/#signin") : setError(e.status === 404 ? "This event isn't available to you." : e.message)),
       );
   }, [id]);
 
@@ -38,10 +43,11 @@ export function EventPhotos({ id }: { id: string }) {
     if (inFlight.current) return;
     inFlight.current = true;
     setPaging(true);
+    const g = gen.current;
     listMyPhotos(id, rows!.length)
-      .then((r) => live.current === id && (setRows((cur) => [...cur!, ...r.photos]), setTotal(r.total)))
-      .catch((e: ApiError) => live.current === id && (e.status === 401 ? navigate("/#signin") : setError(e.message)))
-      .finally(() => ((inFlight.current = false), setPaging(false)));
+      .then((r) => gen.current === g && (setRows((cur) => placePage(cur!, r.photos, cur!.length)), setTotal(r.total)))
+      .catch((e: ApiError) => gen.current === g && (e.status === 401 ? navigate("/#signin") : setError(e.message)))
+      .finally(() => gen.current === g && ((inFlight.current = false), setPaging(false)));
   };
 
   // Image links are signed and expire, so a failed one gets its page's links refreshed (once a minute per page).
@@ -49,8 +55,9 @@ export function EventPhotos({ id }: { id: string }) {
     const offset = Math.floor(i / PHOTOS_PAGE) * PHOTOS_PAGE;
     if (Date.now() - (refetched.current[offset] ?? 0) < 60_000) return;
     refetched.current[offset] = Date.now();
+    const g = gen.current;
     listMyPhotos(id, offset)
-      .then((r) => live.current === id && setRows((cur) => cur && [...cur.slice(0, offset), ...r.photos, ...cur.slice(offset + PHOTOS_PAGE)]))
+      .then((r) => gen.current === g && setRows((cur) => cur && placePage(cur, r.photos, offset, PHOTOS_PAGE)))
       .catch(() => {});
   };
 

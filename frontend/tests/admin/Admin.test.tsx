@@ -185,3 +185,33 @@ test("Load more fetches the next page of events and goes away when all are loade
   expect(calls.map((c) => c.url)).toEqual(["/api/events/v1/?limit=100&offset=0", "/api/events/v1/?limit=100&offset=100"]);
   expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
 });
+
+test("a Load more page that arrives after a reload is dropped", async () => {
+  const all = Array.from({ length: 150 }, (_, i) => ({ id: `e${i}`, name: `Event ${i}`, photo_count: 0, created_at: "" }));
+  let release!: (r: Response) => void;
+  globalThis.fetch = mock((input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    calls.push({ url, method: init.method ?? "GET" });
+    if (init.method === "DELETE") return Promise.resolve(new Response(null, { status: 204 }));
+    const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
+    if (offset === 100 && calls.filter((c) => c.url.includes("offset=100")).length === 1) {
+      return new Promise<Response>((r) => (release = r));
+    }
+    return Promise.resolve(json({ events: all.slice(offset, offset + 100), total: 150 }));
+  }) as unknown as typeof fetch;
+  signIn();
+  const { container } = render(<Admin />);
+  await screen.findByText("Event 0 (0 photos)");
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[0]!);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+  await waitFor(() => expect(calls.filter((c) => c.url.includes("offset=0"))).toHaveLength(2));
+  await new Promise((r) => setTimeout(r, 50));
+  release(json({ events: all.slice(100), total: 150 })); // fetched before the reload
+  await new Promise((r) => setTimeout(r, 50));
+  expect(screen.queryByText("Event 149 (0 photos)")).toBeNull();
+  expect(container.querySelectorAll("li")).toHaveLength(100);
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await screen.findByText("Event 149 (0 photos)");
+  expect(calls.at(-1)!.url).toBe("/api/events/v1/?limit=100&offset=100");
+});

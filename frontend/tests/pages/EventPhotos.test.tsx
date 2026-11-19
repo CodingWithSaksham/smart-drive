@@ -105,3 +105,34 @@ test("a Load more page that arrives after the event changed is dropped", async (
   await new Promise((r) => setTimeout(r, 100));
   expect(container.querySelectorAll(".photos img")).toHaveLength(1);
 });
+
+test("after the event changes, Load more waits for the new event and counts from its rows", async () => {
+  let releaseOld!: (r: Response) => void;
+  let releaseNew!: (r: Response) => void;
+  const other = Array.from({ length: 3 }, (_, i) => ({ id: `q${i}`, status: "completed", url: `/other/${i}.jpg` }));
+  const fetchMock = mock((url: string) => {
+    const u = new URL(String(url), "http://x");
+    if (!u.pathname.endsWith("/photos")) return Promise.resolve(Response.json({ id: "x", name: "E", photo_count: 1, created_at: "" }));
+    if (u.pathname.includes("/e2/")) {
+      if (u.searchParams.get("offset") === "0") return new Promise<Response>((r) => (releaseNew = r));
+      return Promise.resolve(Response.json({ photos: other.slice(1), total: 3 }));
+    }
+    if (u.searchParams.get("offset") === "200") return new Promise<Response>((r) => (releaseOld = r));
+    return Promise.resolve(Response.json({ photos: rows.slice(0, 200), total: 250 }));
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const { container, rerender } = render(<EventPhotos id="e1" />);
+  await waitFor(() => expect(container.querySelectorAll(".photos img")).toHaveLength(160));
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  rerender(<EventPhotos id="e2" />);
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull(); // e1's rows are gone, e2's not yet here
+  expect(container.querySelectorAll(".photos img")).toHaveLength(0);
+  releaseNew(Response.json({ photos: other.slice(0, 1), total: 3 }));
+  await waitFor(() => expect(container.querySelectorAll(".photos img")).toHaveLength(1));
+  releaseOld(Response.json({ photos: rows.slice(200), total: 250 }));
+  await new Promise((r) => setTimeout(r, 100));
+  expect(container.querySelectorAll(".photos img")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(container.querySelectorAll(".photos img")).toHaveLength(3));
+  expect(fetchMock.mock.calls.map((c) => String(c[0])).at(-1)).toBe("/api/events/v1/e2/photos?mine=true&limit=200&offset=1");
+});

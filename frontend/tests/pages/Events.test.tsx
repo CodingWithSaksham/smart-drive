@@ -186,3 +186,53 @@ test("a Load more page that arrives after the query changed is dropped", async (
   expect(screen.queryByText("Event 149")).toBeNull();
   expect(screen.getByText("Pro Night")).toBeTruthy();
 });
+
+test("a Load more page from an earlier run of the same query is dropped (A, B, then A again)", async () => {
+  let release!: (r: Response) => void;
+  globalThis.fetch = mock((url: string) => {
+    if (url.includes("offset=100")) return new Promise<Response>((r) => (release = r));
+    if (url.includes("q=b")) return Promise.resolve(Response.json({ events: [events[1]], total: 1 }));
+    return Promise.resolve(Response.json({ events: many.slice(0, 100), total: 150 }));
+  }) as unknown as typeof fetch;
+  const { container } = render(<Events />);
+  const search = screen.getByRole("searchbox", { name: "Search events" });
+  fireEvent.change(search, { target: { value: "a" } });
+  await settle();
+  await screen.findByText("Event 0");
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  fireEvent.change(search, { target: { value: "b" } });
+  await settle();
+  expect(screen.getByText("Pro Night")).toBeTruthy();
+  fireEvent.change(search, { target: { value: "a" } });
+  await settle();
+  await screen.findByText("Event 0");
+  release(Response.json({ events: many.slice(100), total: 150 })); // the first "a" run's page
+  await settle();
+  expect(screen.queryByText("Event 149")).toBeNull();
+  expect(container.querySelectorAll(".event")).toHaveLength(100);
+});
+
+test("Load more isn't offered for the old rows while a new query's first page is pending", async () => {
+  paged();
+  render(<Events />);
+  await screen.findByText("Event 0");
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search events" }), { target: { value: "x" } });
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  expect(screen.queryByText("Event 0")).toBeNull();
+  await screen.findByText("Event 0"); // x's own first page
+  expect(screen.getByRole("button", { name: "Load more" })).toBeTruthy();
+});
+
+test("a Load more page that overlaps the rows already shown adds each event once", async () => {
+  globalThis.fetch = mock(async (url: string) => {
+    const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
+    // The list shifted by one between requests, so the second page repeats the last row of the first.
+    return Response.json({ events: offset ? many.slice(99) : many.slice(0, 100), total: 150 });
+  }) as unknown as typeof fetch;
+  const { container } = render(<Events />);
+  await screen.findByText("Event 0");
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await screen.findByText("Event 149");
+  expect(screen.getAllByText("Event 99")).toHaveLength(1);
+  expect(container.querySelectorAll(".event")).toHaveLength(150);
+});

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { ApiError, GOOGLE_SIGN_IN, api, getSession, listEvents, setSession, type EventItem } from "../lib/api";
+import { ApiError, GOOGLE_SIGN_IN, api, getSession, listEvents, placePage, setSession, type EventItem } from "../lib/api";
 import { RETURN_KEY } from "../pages/AuthCallback";
 import { ACCEPTED_TYPES } from "../lib/limits";
 import { uploadCover, uploadPhotos, type UploadItem } from "./upload";
@@ -40,22 +40,32 @@ function AdminHome() {
   const [coverNote, setCoverNote] = useState<Record<string, string>>({});
   const [formKey, setFormKey] = useState(0); // remounts the file inputs to clear them
 
-  const reload = () =>
-    listEvents()
-      .then((r) => (setEvents(r.events), setTotal(r.total)))
+  const gen = useRef(0); // bumped on every reload; a response that started before the latest one is dropped
+
+  const reload = () => {
+    const g = ++gen.current;
+    // Hides Load more until the fresh first page lands, so nothing is paged against rows about to be replaced.
+    setTotal(0);
+    inFlight.current = false;
+    setPaging(false);
+    return listEvents()
+      .then((r) => gen.current === g && (setEvents(r.events), setTotal(r.total)))
       .catch((e: ApiError) => {
+        if (gen.current !== g) return;
         if (e.status === 401) setSignedIn(false);
         else setError(e.message);
       });
+  };
 
   const loadMore = () => {
     if (inFlight.current) return;
     inFlight.current = true;
     setPaging(true);
+    const g = gen.current;
     listEvents("", events.length)
-      .then((r) => (setEvents((cur) => [...cur, ...r.events]), setTotal(r.total)))
-      .catch((e: ApiError) => (e.status === 401 ? setSignedIn(false) : setError(e.message)))
-      .finally(() => ((inFlight.current = false), setPaging(false)));
+      .then((r) => gen.current === g && (setEvents((cur) => placePage(cur, r.events, cur.length)), setTotal(r.total)))
+      .catch((e: ApiError) => gen.current === g && (e.status === 401 ? setSignedIn(false) : setError(e.message)))
+      .finally(() => gen.current === g && ((inFlight.current = false), setPaging(false)));
   };
 
   useEffect(() => {
