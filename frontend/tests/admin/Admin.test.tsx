@@ -215,3 +215,24 @@ test("a Load more page that arrives after a reload is dropped", async () => {
   await screen.findByText("Event 149 (0 photos)");
   expect(calls.at(-1)!.url).toBe("/api/events/v1/?limit=100&offset=100");
 });
+
+test("a failed reload leaves Load more available", async () => {
+  const all = Array.from({ length: 150 }, (_, i) => ({ id: `e${i}`, name: `Event ${i}`, photo_count: 0, created_at: "" }));
+  let lists = 0;
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    calls.push({ url, method: init.method ?? "GET" });
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    if (url.includes("offset=0") && ++lists === 2) return json({ message: "boom" }, 500); // the reload after the delete
+    const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
+    return json({ events: all.slice(offset, offset + 100), total: 150 });
+  }) as unknown as typeof fetch;
+  signIn();
+  render(<Admin />);
+  await screen.findByText("Event 0 (0 photos)");
+  fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[0]!);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("boom");
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await screen.findByText("Event 149 (0 photos)");
+});

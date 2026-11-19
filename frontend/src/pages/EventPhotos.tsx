@@ -6,6 +6,7 @@ import { Link, navigate } from "../lib/nav";
 export function EventPhotos({ id }: { id: string }) {
   const [rows, setRows] = useState<Photo[] | null>(null); // every row loaded, ready or not: "Load more" counts these against total
   const [total, setTotal] = useState(0);
+  const [next, setNext] = useState(0); // the server offset consumed; rows can be fewer, since repeats are dropped
   const [paging, setPaging] = useState(false);
   const inFlight = useRef(false); // set synchronously, so a second click before the re-render is ignored
   const [name, setName] = useState("");
@@ -25,7 +26,7 @@ export function EventPhotos({ id }: { id: string }) {
     refetched.current = {};
     getEvent(id).then((e) => gen.current === g && setName(e.name), () => {}); // the title is cosmetic; the photo list reports errors
     listMyPhotos(id)
-      .then((r) => gen.current === g && (setRows(r.photos), setTotal(r.total)))
+      .then((r) => gen.current === g && (setRows(r.photos), setTotal(r.total), setNext(r.photos.length)))
       .catch((e: ApiError) =>
         gen.current === g &&
         (e.status === 401 ? navigate("/#signin") : setError(e.status === 404 ? "This event isn't available to you." : e.message)),
@@ -44,8 +45,8 @@ export function EventPhotos({ id }: { id: string }) {
     inFlight.current = true;
     setPaging(true);
     const g = gen.current;
-    listMyPhotos(id, rows!.length)
-      .then((r) => gen.current === g && (setRows((cur) => placePage(cur!, r.photos, cur!.length)), setTotal(r.total)))
+    listMyPhotos(id, next)
+      .then((r) => gen.current === g && (setRows((cur) => placePage(cur!, r.photos, cur!.length)), setTotal(r.total), setNext(next + r.photos.length)))
       .catch((e: ApiError) => gen.current === g && (e.status === 401 ? navigate("/#signin") : setError(e.message)))
       .finally(() => gen.current === g && ((inFlight.current = false), setPaging(false)));
   };
@@ -88,7 +89,7 @@ export function EventPhotos({ id }: { id: string }) {
           ) : null,
         )}
       </div>
-      {rows && rows.length < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
+      {rows && next < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
       <dialog
         ref={dialog}
         aria-label="Photo"

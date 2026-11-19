@@ -136,3 +136,20 @@ test("after the event changes, Load more waits for the new event and counts from
   await waitFor(() => expect(container.querySelectorAll(".photos img")).toHaveLength(3));
   expect(fetchMock.mock.calls.map((c) => String(c[0])).at(-1)).toBe("/api/events/v1/e2/photos?mine=true&limit=200&offset=1");
 });
+
+test("a Load more page of only rows already shown still moves the next request on by a page", async () => {
+  const fetchMock = mock(async (url: string) => {
+    const u = new URL(String(url), "http://x");
+    if (!u.pathname.endsWith("/photos")) return Response.json({ id: "e1", name: "E", photo_count: 600, created_at: "" });
+    return Response.json({ photos: rows.slice(0, 200), total: 600 }); // every page repeats the first
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const { container } = render(<EventPhotos id="e1" />);
+  await waitFor(() => expect(container.querySelectorAll(".photos img")).toHaveLength(160));
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(photoUrls(fetchMock)).toHaveLength(2));
+  await waitFor(() => expect((screen.getByRole("button", { name: "Load more" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(photoUrls(fetchMock)).toHaveLength(3));
+  expect(photoUrls(fetchMock)[2]).toBe("/api/events/v1/e1/photos?mine=true&limit=200&offset=400");
+});

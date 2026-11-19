@@ -7,6 +7,7 @@ export function Events() {
   const [events, setEvents] = useState<EventItem[] | null>(null);
   const [error, setError] = useState("");
   const [total, setTotal] = useState(0);
+  const [next, setNext] = useState(0); // the server offset consumed; rows shown can be fewer, since repeats are dropped
   const [paging, setPaging] = useState(false);
   const inFlight = useRef(false); // set synchronously, so a second click before the re-render is ignored
   const [q, setQ] = useState("");
@@ -27,7 +28,7 @@ export function Events() {
     const timer = setTimeout(
       () =>
         listEvents(query)
-          .then((r) => gen.current === g && (setEvents(r.events), setTotal(r.total), setError("")))
+          .then((r) => gen.current === g && (setEvents(r.events), setTotal(r.total), setNext(r.events.length), setError("")))
           .catch((e: ApiError) => gen.current === g && (e.status === 401 ? navigate("/#signin") : setError(e.message))),
       first.current ? 0 : 300,
     );
@@ -40,8 +41,8 @@ export function Events() {
     inFlight.current = true;
     setPaging(true);
     const g = gen.current;
-    listEvents(query, events!.length)
-      .then((r) => gen.current === g && (setEvents((cur) => placePage(cur!, r.events, cur!.length)), setTotal(r.total)))
+    listEvents(query, next)
+      .then((r) => gen.current === g && (setEvents((cur) => placePage(cur!, r.events, cur!.length)), setTotal(r.total), setNext(next + r.events.length)))
       .catch((e: ApiError) => gen.current === g && (e.status === 401 ? navigate("/#signin") : setError(e.message)))
       .finally(() => gen.current === g && ((inFlight.current = false), setPaging(false)));
   };
@@ -94,7 +95,7 @@ export function Events() {
           </Link>
         ))}
       </div>
-      {events && events.length < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
+      {events && next < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
     </main>
   );
 }

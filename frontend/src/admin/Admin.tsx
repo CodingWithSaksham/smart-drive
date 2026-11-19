@@ -27,6 +27,8 @@ function AdminHome() {
   const [signedIn, setSignedIn] = useState(!!getSession());
   const [events, setEvents] = useState<EventItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [next, setNext] = useState(0); // the server offset consumed; rows shown can be fewer, since repeats are dropped
+  const [reloading, setReloading] = useState(false); // Load more waits, so nothing is paged against rows about to be replaced
   const [paging, setPaging] = useState(false);
   const inFlight = useRef(false); // set synchronously, so a second click before the re-render is ignored
   const [name, setName] = useState("");
@@ -44,17 +46,17 @@ function AdminHome() {
 
   const reload = () => {
     const g = ++gen.current;
-    // Hides Load more until the fresh first page lands, so nothing is paged against rows about to be replaced.
-    setTotal(0);
+    setReloading(true);
     inFlight.current = false;
     setPaging(false);
     return listEvents()
-      .then((r) => gen.current === g && (setEvents(r.events), setTotal(r.total)))
+      .then((r) => gen.current === g && (setEvents(r.events), setTotal(r.total), setNext(r.events.length)))
       .catch((e: ApiError) => {
         if (gen.current !== g) return;
         if (e.status === 401) setSignedIn(false);
         else setError(e.message);
-      });
+      })
+      .finally(() => gen.current === g && setReloading(false));
   };
 
   const loadMore = () => {
@@ -62,8 +64,8 @@ function AdminHome() {
     inFlight.current = true;
     setPaging(true);
     const g = gen.current;
-    listEvents("", events.length)
-      .then((r) => gen.current === g && (setEvents((cur) => placePage(cur, r.events, cur.length)), setTotal(r.total)))
+    listEvents("", next)
+      .then((r) => gen.current === g && (setEvents((cur) => placePage(cur, r.events, cur.length)), setTotal(r.total), setNext(next + r.events.length)))
       .catch((e: ApiError) => gen.current === g && (e.status === 401 ? setSignedIn(false) : setError(e.message)))
       .finally(() => gen.current === g && ((inFlight.current = false), setPaging(false)));
   };
@@ -256,7 +258,7 @@ function AdminHome() {
             </li>
           ))}
         </ul>
-        {events.length < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
+        {!reloading && next < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
       </section>
     </main>
   );

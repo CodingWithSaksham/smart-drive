@@ -236,3 +236,21 @@ test("a Load more page that overlaps the rows already shown adds each event once
   expect(screen.getAllByText("Event 99")).toHaveLength(1);
   expect(container.querySelectorAll(".event")).toHaveLength(150);
 });
+
+test("a Load more page of only rows already shown still moves the next request on by a page", async () => {
+  const fetchMock = mock(async (url: string) => {
+    const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
+    // Rows inserted ahead of the list pushed the first page into the second.
+    return Response.json({ events: offset === 200 ? many.slice(100) : many.slice(0, 100), total: 300 });
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const { container } = render(<Events />);
+  await screen.findByText("Event 0");
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(urls(fetchMock)).toHaveLength(2));
+  await waitFor(() => expect((screen.getByRole("button", { name: "Load more" }) as HTMLButtonElement).disabled).toBe(false));
+  expect(container.querySelectorAll(".event")).toHaveLength(100);
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(urls(fetchMock)).toHaveLength(3));
+  expect(urls(fetchMock)[2]).toBe("/api/events/v1/?limit=100&offset=200");
+});
