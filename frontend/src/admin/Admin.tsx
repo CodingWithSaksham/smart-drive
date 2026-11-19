@@ -6,7 +6,6 @@ import { uploadCover, uploadPhotos, type UploadItem } from "./upload";
 
 type CoverRow = { name: string; state: "uploading" | "cover set" | "failed"; error?: string };
 type Job = { id: number; eventName: string; cover?: CoverRow; items: UploadItem[] };
-type Listed = EventItem & { cover_url?: string };
 
 // Types for the formats the server takes, extensions for the rest: browsers report no type for HEIC, RAW and the like.
 // Those are converted to JPEG in the browser before upload.
@@ -26,7 +25,10 @@ export function Admin() {
 
 function AdminHome() {
   const [signedIn, setSignedIn] = useState(!!getSession());
-  const [events, setEvents] = useState<Listed[]>([]);
+  const [events, setEvents] = useState<EventItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [paging, setPaging] = useState(false);
+  const inFlight = useRef(false); // set synchronously, so a second click before the re-render is ignored
   const [name, setName] = useState("");
   const [cover, setCover] = useState<File | null>(null);
   const [files, setFiles] = useState<File[]>([]);
@@ -40,11 +42,21 @@ function AdminHome() {
 
   const reload = () =>
     listEvents()
-      .then((r) => setEvents(r.events))
+      .then((r) => (setEvents(r.events), setTotal(r.total)))
       .catch((e: ApiError) => {
         if (e.status === 401) setSignedIn(false);
         else setError(e.message);
       });
+
+  const loadMore = () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPaging(true);
+    listEvents("", events.length)
+      .then((r) => (setEvents((cur) => [...cur, ...r.events]), setTotal(r.total)))
+      .catch((e: ApiError) => (e.status === 401 ? setSignedIn(false) : setError(e.message)))
+      .finally(() => ((inFlight.current = false), setPaging(false)));
+  };
 
   useEffect(() => {
     if (signedIn) void reload();
@@ -113,13 +125,13 @@ function AdminHome() {
     }
   };
 
-  const addPhotos = (ev: Listed, e: ChangeEvent<HTMLInputElement>) => {
+  const addPhotos = (ev: EventItem, e: ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? []);
     e.target.value = ""; // lets the same files be picked again after a failure
     if (picked.length > 0) startUpload(ev, picked);
   };
 
-  const setEventCover = async (ev: Listed, e: ChangeEvent<HTMLInputElement>) => {
+  const setEventCover = async (ev: EventItem, e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = ""; // lets the same file be picked again after a failure
     if (!file) return;
@@ -134,7 +146,7 @@ function AdminHome() {
     }
   };
 
-  const remove = async (ev: Listed) => {
+  const remove = async (ev: EventItem) => {
     setConfirming(null);
     try {
       await api(`/api/events/v1/${ev.id}`, { method: "DELETE" });
@@ -234,6 +246,7 @@ function AdminHome() {
             </li>
           ))}
         </ul>
+        {events.length < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
       </section>
     </main>
   );

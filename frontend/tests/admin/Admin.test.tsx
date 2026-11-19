@@ -169,3 +169,19 @@ test("photos added while another event is being created keep their own progress"
   expect(screen.getByRole("heading", { name: "Uploading to Old Night" })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Uploading to Pro Night" })).toBeTruthy();
 });
+
+test("Load more fetches the next page of events and goes away when all are loaded", async () => {
+  const all = Array.from({ length: 150 }, (_, i) => ({ id: `e${i}`, name: `Event ${i}`, photo_count: 0, created_at: "" }));
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const offset = Number(new URL(String(input), "http://x").searchParams.get("offset"));
+    calls.push({ url: String(input), method: "GET" });
+    return json({ events: all.slice(offset, offset + 100), total: 150 });
+  }) as unknown as typeof fetch;
+  signIn();
+  render(<Admin />);
+  await screen.findByText("Event 0 (0 photos)");
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await screen.findByText("Event 149 (0 photos)");
+  expect(calls.map((c) => c.url)).toEqual(["/api/events/v1/?limit=100&offset=0", "/api/events/v1/?limit=100&offset=100"]);
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+});

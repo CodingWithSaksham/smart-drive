@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { api, ApiError, getMyFace, getSession, registerFace, setSession } from "../../src/lib/api";
+import { api, ApiError, getMyFace, getSession, listEvents, listMyPhotos, registerFace, setSession } from "../../src/lib/api";
 
 const realFetch = globalThis.fetch;
 let fetchMock: ReturnType<typeof mock>;
@@ -232,4 +232,12 @@ test("api: a FormData body survives the 401 refresh-and-retry, still with no for
     expect((sent[i]!.headers as Headers).has("Content-Type")).toBe(false);
   }
   expect((sent[2]!.headers as Headers).get("Authorization")).toBe("Bearer new");
+});
+
+test("listEvents and listMyPhotos page by offset", async () => {
+  const seen: string[] = [];
+  globalThis.fetch = mock(async (url: string) => (seen.push(String(url)), Response.json({}))) as unknown as typeof fetch;
+  await listEvents("a b", 100);
+  await listMyPhotos("e1", 200);
+  expect(seen).toEqual(["/api/events/v1/?limit=100&offset=100&q=a%20b", "/api/events/v1/e1/photos?mine=true&limit=200&offset=200"]);
 });

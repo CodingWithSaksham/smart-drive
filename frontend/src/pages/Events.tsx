@@ -1,24 +1,31 @@
 import "./events.css";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, getSession, listEvents, type EventItem } from "../lib/api";
+import { ApiError, EVENTS_PAGE, getSession, listEvents, type EventItem } from "../lib/api";
 import { Link, navigate } from "../lib/nav";
 
 export function Events() {
   const [events, setEvents] = useState<EventItem[] | null>(null);
   const [error, setError] = useState("");
+  const [total, setTotal] = useState(0);
+  const [paging, setPaging] = useState(false);
+  const inFlight = useRef(false); // set synchronously, so a second click before the re-render is ignored
   const [q, setQ] = useState("");
 
   const query = q.trim();
   const first = useRef(true);
+  const live = useRef(query); // the query on screen; a late page for an older one is dropped
+  const refetched = useRef<Record<number, number>>({}); // page offset -> when its images were last refetched
 
   useEffect(() => {
     if (!getSession()) return navigate("/#signin");
     // Debounced; the cleanup runs when the query changes, so an older response can't overwrite a newer one.
     let current = true;
+    live.current = query;
+    refetched.current = {};
     const timer = setTimeout(
       () =>
         listEvents(query)
-          .then((r) => current && (setEvents(r.events), setError("")))
+          .then((r) => current && (setEvents(r.events), setTotal(r.total), setError("")))
           .catch((e: ApiError) => current && (e.status === 401 ? navigate("/#signin") : setError(e.message))),
       first.current ? 0 : 300,
     );
@@ -28,6 +35,26 @@ export function Events() {
       clearTimeout(timer);
     };
   }, [query]);
+
+  const loadMore = () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPaging(true);
+    listEvents(query, events!.length)
+      .then((r) => live.current === query && (setEvents((cur) => [...cur!, ...r.events]), setTotal(r.total)))
+      .catch((e: ApiError) => live.current === query && (e.status === 401 ? navigate("/#signin") : setError(e.message)))
+      .finally(() => ((inFlight.current = false), setPaging(false)));
+  };
+
+  // Image links are signed and expire, so a failed one gets its page's links refreshed (once a minute per page).
+  const refresh = (i: number) => {
+    const offset = Math.floor(i / EVENTS_PAGE) * EVENTS_PAGE;
+    if (Date.now() - (refetched.current[offset] ?? 0) < 60_000) return;
+    refetched.current[offset] = Date.now();
+    listEvents(query, offset)
+      .then((r) => live.current === query && setEvents((cur) => cur && [...cur.slice(0, offset), ...r.events, ...cur.slice(offset + EVENTS_PAGE)]))
+      .catch(() => {});
+  };
 
   return (
     <main className="page">
@@ -58,14 +85,15 @@ export function Events() {
         </p>
       )}
       <div className="events">
-        {events?.map((e) => (
+        {events?.map((e, i) => (
           <Link key={e.id} className="event" to={`/events/${e.id}`}>
-            <div className="cover">{e.cover_url && <img src={e.cover_url} alt="" loading="lazy" />}</div>
+            <div className="cover">{e.cover_url && <img src={e.cover_url} alt="" loading="lazy" onError={() => refresh(i)} />}</div>
             <strong>{e.name}</strong>
             <span className="muted">{e.photo_count.toLocaleString("en-IN")} photo{e.photo_count === 1 ? "" : "s"}</span>
           </Link>
         ))}
       </div>
+      {events && events.length < total && <button onClick={loadMore} disabled={paging}>Load more</button>}
     </main>
   );
 }
