@@ -19,13 +19,6 @@ import (
 	"gorm.io/gorm"
 )
 
-// stubEmailer is a stand-in for the one collaborator a test can supply without
-// a server behind it. Nothing here sends mail; the constructor only has to see
-// something that is not nil.
-type stubEmailer struct{}
-
-func (stubEmailer) SendOTPEmail(string, string) error { return nil }
-
 // workingConfig is a config that gets app.New as far as its dependencies. The
 // committed keypair loads, the JWT settings the constructor refuses empty are
 // set, and the frontend URL keeps the CORS middleware from panicking on an
@@ -48,8 +41,8 @@ func workingConfig() *config.Config {
 
 // TestNewRefusesIncompleteDeps pins the contract Deps states. A nil dependency
 // is a mistake at the call site, and without the check it is a mistake that
-// surfaces later and elsewhere — the emailer's only shows up the first time
-// somebody registers.
+// surfaces later and elsewhere — a nil store only shows up on the first
+// request that touches it.
 //
 // The config is a working one on purpose, down to the committed keypair. With
 // a zero Config this test passes whether or not the guards exist: NewJWTService
@@ -68,9 +61,8 @@ func TestNewRefusesIncompleteDeps(t *testing.T) {
 		wantErr string
 	}{
 		{"nothing at all", app.Deps{}, "Deps.DB is nil"},
-		{"no database", app.Deps{Redis: redisClient, Emailer: stubEmailer{}}, "Deps.DB is nil"},
-		{"no redis", app.Deps{DB: db, Emailer: stubEmailer{}}, "Deps.Redis is nil"},
-		{"no emailer", app.Deps{DB: db, Redis: redisClient}, "Deps.Emailer is nil"},
+		{"no database", app.Deps{Redis: redisClient}, "Deps.DB is nil"},
+		{"no redis", app.Deps{DB: db}, "Deps.Redis is nil"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := app.New(workingConfig(), tc.deps)
@@ -95,9 +87,8 @@ func TestUnroutedRequestRendersTheServiceErrorShape(t *testing.T) {
 	t.Cleanup(func() { _ = redisClient.Close() })
 
 	fiberApp, err := app.New(workingConfig(), app.Deps{
-		DB:      &gorm.DB{},
-		Redis:   redisClient,
-		Emailer: stubEmailer{},
+		DB:    &gorm.DB{},
+		Redis: redisClient,
 	})
 	if err != nil {
 		t.Fatalf("assemble the app: %v", err)
@@ -144,9 +135,8 @@ func TestJWKSServesTheDiscoveryPathOnly(t *testing.T) {
 	t.Cleanup(func() { _ = redisClient.Close() })
 
 	fiberApp, err := app.New(workingConfig(), app.Deps{
-		DB:      &gorm.DB{},
-		Redis:   redisClient,
-		Emailer: stubEmailer{},
+		DB:    &gorm.DB{},
+		Redis: redisClient,
 	})
 	if err != nil {
 		t.Fatalf("assemble the app: %v", err)
@@ -187,7 +177,7 @@ func TestJWKSServesTheDiscoveryPathOnly(t *testing.T) {
 // collaborators are all present and the keys they sign with are not. keys/ is
 // gitignored and absent in a fresh clone, so this is the failure a new
 // deployment meets first, and it has to name the layer that failed — a service
-// that assembled anyway would serve every route until the first login and then
+// that assembled anyway would serve every route until the first token is minted and then
 // fail with nothing pointing at the key.
 func TestNewReportsUnusableSigningKeys(t *testing.T) {
 	redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
@@ -197,9 +187,8 @@ func TestNewReportsUnusableSigningKeys(t *testing.T) {
 	cfg.JWT.PrivateKeyPath = "../fixtures/rsa/nonexistent.pem"
 
 	svc, err := app.New(cfg, app.Deps{
-		DB:      &gorm.DB{},
-		Redis:   redisClient,
-		Emailer: stubEmailer{},
+		DB:    &gorm.DB{},
+		Redis: redisClient,
 	})
 	if err == nil {
 		t.Fatal("New() assembled an app that cannot sign a token")
@@ -209,50 +198,6 @@ func TestNewReportsUnusableSigningKeys(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "init JWT service") {
 		t.Errorf("New() error = %q, want it to name the JWT service", err)
-	}
-}
-
-// TestNewRefusesATypedNilEmailer covers the nil the guard above cannot see. Deps
-// documents the check as catching a mistake at the call site before it surfaces
-// far away, on the first /v1/register — and an interface value holding a typed
-// nil is not == nil, so a `var e *service.EmailService` satisfies the comparison
-// and reaches exactly that first register.
-//
-// The premise is asserted first, because the whole test is about the gap between
-// the two checks: if the assignment below ever compared equal to nil, the case
-// would be the plain-nil one and prove nothing about typed nils.
-//
-// Breaks if: the isNil guard is removed from the Emailer case, or the field goes
-// back to a plain interface comparison.
-func TestNewRefusesATypedNilEmailer(t *testing.T) {
-	t.Parallel()
-
-	redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
-	t.Cleanup(func() { _ = redisClient.Close() })
-
-	// A *service.EmailService that was never constructed, stored in the
-	// interface. Nothing in cmd/api produces one today; the guard's promise is
-	// that a caller who does is told at assembly rather than at the first
-	// register.
-	var emailer *service.EmailService
-
-	if service.EmailSender(emailer) == nil {
-		t.Fatal("a typed-nil emailer compares equal to nil here, so this test exercises the plain nil the guard already catches")
-	}
-
-	fiberApp, err := app.New(workingConfig(), app.Deps{
-		DB:      &gorm.DB{},
-		Redis:   redisClient,
-		Emailer: emailer,
-	})
-	if err == nil {
-		t.Fatal("New() assembled an app whose emailer is a typed nil — the first register would panic into the recover middleware")
-	}
-	if fiberApp != nil {
-		t.Error("New() returned an app alongside its error")
-	}
-	if !strings.Contains(err.Error(), "Deps.Emailer is nil") {
-		t.Errorf("New() error = %q, want it to name Deps.Emailer", err)
 	}
 }
 
@@ -281,9 +226,8 @@ func TestARecoveredPanicLeavesARecord(t *testing.T) {
 	t.Cleanup(func() { _ = redisClient.Close() })
 
 	fiberApp, err := app.New(workingConfig(), app.Deps{
-		DB:      &gorm.DB{},
-		Redis:   redisClient,
-		Emailer: stubEmailer{},
+		DB:    &gorm.DB{},
+		Redis: redisClient,
 	})
 	if err != nil {
 		t.Fatalf("assemble the app: %v", err)

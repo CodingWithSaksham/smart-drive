@@ -14,9 +14,6 @@ import (
 // requiredEnvVars are the variables config.Load() refuses to start without.
 var requiredEnvVars = []string{
 	"DATABASE_URL",
-	"SMTP_HOST",
-	"SMTP_USER",
-	"SMTP_PASSWORD",
 	"GOOGLE_CLIENT_ID",
 	"GOOGLE_CLIENT_SECRET",
 }
@@ -52,9 +49,6 @@ var defaultedEnvVars = []string{
 func validLoadEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("DATABASE_URL", "postgres://localhost/testdb")
-	t.Setenv("SMTP_HOST", "smtp.test.com")
-	t.Setenv("SMTP_USER", "test@test.com")
-	t.Setenv("SMTP_PASSWORD", "testpass")
 	t.Setenv("GOOGLE_CLIENT_ID", "test-id")
 	t.Setenv("GOOGLE_CLIENT_SECRET", "test-secret")
 }
@@ -278,15 +272,14 @@ func TestLoadRefusesEachRequiredVariableSeparately(t *testing.T) {
 	}
 }
 
-// TestLoadRefusesMalformedValues covers the three settings that are parsed
+// TestLoadRefusesMalformedValues covers the two settings that are parsed
 // rather than merely read. Each gets its own case because they fail in the same
 // place and for the same reason — a typo — and a run that stops at the first
-// one would leave the other two unread.
+// one would leave the other unread.
 func TestLoadRefusesMalformedValues(t *testing.T) {
 	for _, tc := range []struct{ name, key, value string }{
 		{"ACCESS_TOKEN_EXPIRY", "ACCESS_TOKEN_EXPIRY", "fifteen-minutes"},
 		{"REFRESH_TOKEN_EXPIRY", "REFRESH_TOKEN_EXPIRY", "one week"},
-		{"SMTP_PORT", "SMTP_PORT", "five-eighty-seven"},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			validLoadEnv(t)

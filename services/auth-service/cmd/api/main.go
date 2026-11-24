@@ -9,7 +9,6 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/app"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/database"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 )
 
 // main opens what the process owns, hands it to the app's constructor, and
@@ -42,9 +41,8 @@ func main() {
 	log.Println("Connected to Redis")
 
 	server, err := app.New(cfg, app.Deps{
-		DB:      db,
-		Redis:   redisClient,
-		Emailer: service.NewEmailService(cfg),
+		DB:    db,
+		Redis: redisClient,
 	})
 	if err != nil {
 		log.Fatalf("Failed to initialize the app: %v", err)

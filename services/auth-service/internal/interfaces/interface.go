@@ -11,12 +11,8 @@ import (
 
 // AuthServiceInterface defines every method the handlers depend on.
 // Keeping an interface here allows the handlers to be fully unit-tested
-// without a real database, Redis, or SMTP server.
+// without a real database, Redis.
 type AuthServiceInterface interface {
-	Register(ctx context.Context, email, password string) error
-	VerifyOTP(ctx context.Context, email, otp string) (*models.AuthResponse, error)
-	ResendOTP(ctx context.Context, email string) error
-	Login(ctx context.Context, email, password string) (*models.AuthResponse, error)
 	RefreshToken(ctx context.Context, refreshToken string) (*models.AuthResponse, error)
 	// Logout revokes the refresh token and returns the id of the user it
 	// belonged to. /logout is not behind RequireAuth — a client whose access

@@ -20,7 +20,6 @@ const (
 type User struct {
 	ID            uuid.UUID `json:"id"                       gorm:"type:uuid;primaryKey"`
 	Email         string    `json:"email"                    gorm:"uniqueIndex;not null"`
-	PasswordHash  *string   `json:"-"                        gorm:"type:text"`
 	EmailVerified bool      `json:"email_verified"           gorm:"default:false"`
 	// Role is constrained at the schema level as well as in the generator: a
 	// value outside the two roles is a typo in an operator's statement, and the
@@ -51,25 +50,6 @@ type RefreshToken struct {
 
 // TableName overrides the default GORM table name.
 func (RefreshToken) TableName() string { return "refresh_tokens" }
-
-type RegisterRequest struct {
-	Email    string `json:"email" validate:"required,email"`
-	Password string `json:"password" validate:"required,min=8"`
-}
-
-type VerifyOTPRequest struct {
-	Email string `json:"email" validate:"required,email"`
-	OTP   string `json:"otp" validate:"required,len=6"`
-}
-
-type ResendOTPRequest struct {
-	Email string `json:"email" validate:"required,email"`
-}
-
-type LoginRequest struct {
-	Email    string `json:"email" validate:"required,email"`
-	Password string `json:"password" validate:"required"`
-}
 
 type RefreshTokenRequest struct {
 	RefreshToken string `json:"refresh_token" validate:"required"`

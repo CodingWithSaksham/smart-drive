@@ -6,66 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"math/big"
-
-	"golang.org/x/crypto/bcrypt"
 )
-
-const bcryptCost = 12
-
-/*
-Hash password using bcrypt
-
-Args:
-
-	password (string): Plain text password
-
-Returns:
-
-	string: Hashed password
-	error: Hashing error if failed
-*/
-func HashPassword(password string) (string, error) {
-	bytes, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
-	if err != nil {
-		return "", fmt.Errorf("failed to hash password: %w", err)
-	}
-	return string(bytes), nil
-}
-
-/*
-Verify password against hash
-
-Args:
-
-	password (string): Plain text password
-	hash (string): Bcrypt hash
-
-Returns:
-
-	bool: True if password matches hash
-*/
-func CheckPasswordHash(password, hash string) bool {
-	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
-	return err == nil
-}
-
-/*
-Generate a 6-digit OTP code
-
-Returns:
-
-	string: 6-digit OTP code
-	error: Random generation error if failed
-*/
-func GenerateOTP() (string, error) {
-	max := big.NewInt(1000000)
-	n, err := rand.Int(rand.Reader, max)
-	if err != nil {
-		return "", fmt.Errorf("failed to generate OTP: %w", err)
-	}
-	return fmt.Sprintf("%06d", n.Int64()), nil
-}
 
 /*
 Generate a high-entropy, URL-safe token.

@@ -11,7 +11,6 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
-	"github.com/google/uuid"
 )
 
 // doWithAuthHeader sends a GET carrying whatever Authorization value the case
@@ -42,7 +41,7 @@ func doWithAuthHeader(t *testing.T, env *testEnv, path, header string) *http.Res
 // test that only checked the status.
 func TestRequireAuthRejectsMalformedHeaders(t *testing.T) {
 	env := newTestEnv(t)
-	auth := registerAndVerify(t, env, "malformed-header@example.com", "securepass1")
+	auth := signIn(t, env, "malformed-header@example.com")
 
 	for _, tc := range []struct {
 		name   string
@@ -73,7 +72,7 @@ func TestRequireAuthRejectsMalformedHeaders(t *testing.T) {
 // against an account that is gone.
 func TestRequireAuthRejectsATokenForADeletedUser(t *testing.T) {
 	env := newTestEnv(t)
-	auth := registerAndVerify(t, env, "deleted-user@example.com", "securepass1")
+	auth := signIn(t, env, "deleted-user@example.com")
 
 	if err := env.db.Exec("DELETE FROM users WHERE id = ?", auth.User.ID).Error; err != nil {
 		t.Fatalf("delete user: %v", err)
@@ -95,7 +94,7 @@ func TestRequireAuthRejectsATokenForADeletedUser(t *testing.T) {
 // catch — and it is the one #63 is about.
 func TestRefreshTokenHonoursTheStoredExpiry(t *testing.T) {
 	env := newTestEnv(t)
-	auth := registerAndVerify(t, env, "stored-expiry@example.com", "securepass1")
+	auth := signIn(t, env, "stored-expiry@example.com")
 
 	if err := env.db.Model(&models.RefreshToken{}).
 		Where("token_hash = ?", utils.HashToken(auth.RefreshToken)).
@@ -125,7 +124,7 @@ func TestRefreshTokenHonoursTheStoredExpiry(t *testing.T) {
 // pair is minted around its absence.
 func TestRefreshTokenRefusesADeletedAccount(t *testing.T) {
 	env := newTestEnv(t)
-	auth := registerAndVerify(t, env, "deleted-refresh@example.com", "securepass1")
+	auth := signIn(t, env, "deleted-refresh@example.com")
 
 	if err := env.db.Exec("DELETE FROM users WHERE id = ?", auth.User.ID).Error; err != nil {
 		t.Fatalf("delete user: %v", err)
@@ -147,101 +146,6 @@ func TestRefreshTokenRefusesADeletedAccount(t *testing.T) {
 	decodeJSON(t, resp, &body)
 	if body.Message != "refresh token not found" {
 		t.Errorf("message = %q, want the refresh refused — the row is gone with the account", body.Message)
-	}
-}
-
-// TestLoginRefusesAnAccountWithNoPassword stores a user the way the OAuth
-// callback does — a provider, an id, and no password hash at all — and logs in
-// with a password. The nil hash is the whole case: reading through it would
-// panic into the recover middleware and answer 500 for what is an ordinary
-// wrong-credentials attempt.
-func TestLoginRefusesAnAccountWithNoPassword(t *testing.T) {
-	env := newTestEnv(t)
-
-	provider, oauthID := "google", "google-only-"+uuid.NewString()
-	user := &models.User{
-		ID:            uuid.New(),
-		Email:         "oauth-only@example.com",
-		EmailVerified: true,
-		OAuthProvider: &provider,
-		OAuthID:       &oauthID,
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-	}
-	if err := env.db.Create(user).Error; err != nil {
-		t.Fatalf("create oauth-only user: %v", err)
-	}
-
-	resp := post(t, env, "/v1/login", map[string]string{
-		"email": "oauth-only@example.com", "password": "securepass1",
-	})
-	mustBe(t, http.StatusUnauthorized, resp.StatusCode)
-
-	var body models.ErrorResponse
-	decodeJSON(t, resp, &body)
-	if body.Message != "Invalid email or password" {
-		t.Errorf("message = %q, want the same refusal every bad login gets — not a hint that this account is passwordless", body.Message)
-	}
-
-	// The account must still be there: a failed login is not a delete.
-	var count int64
-	if err := env.db.Model(&models.User{}).Where("id = ?", user.ID).Count(&count).Error; err != nil {
-		t.Fatalf("count user: %v", err)
-	}
-	if count != 1 {
-		t.Errorf("user row count = %d, want 1", count)
-	}
-}
-
-// TestServiceValidationRejectsBeforeTouchingTheStore covers the guards at the
-// top of the three entry points the HTTP layer does not check itself. Each one
-// is asserted on its message, because the property is not "an error came back"
-// but "the input was refused as malformed before any lookup happened" — the
-// alternative is a failed query wearing the same status code.
-func TestServiceValidationRejectsBeforeTouchingTheStore(t *testing.T) {
-	env := newTestEnv(t)
-	ctx := context.Background()
-
-	for _, tc := range []struct {
-		name    string
-		call    func() error
-		wantErr string
-	}{
-		{
-			"Login with an unparseable email",
-			func() error { _, err := env.authSvc.Login(ctx, "not-an-email", "securepass1"); return err },
-			"invalid email format",
-		},
-		{
-			"Login with a password under the minimum",
-			func() error { _, err := env.authSvc.Login(ctx, "valid@example.com", "short"); return err },
-			"password must be at least 8 characters",
-		},
-		{
-			"VerifyOTP with an unparseable email",
-			func() error { _, err := env.authSvc.VerifyOTP(ctx, "not-an-email", "123456"); return err },
-			"invalid email format",
-		},
-		{
-			"VerifyOTP with a code that is not six digits",
-			func() error { _, err := env.authSvc.VerifyOTP(ctx, "valid@example.com", "12"); return err },
-			"OTP must be 6 digits",
-		},
-		{
-			"ResendOTP with an unparseable email",
-			func() error { return env.authSvc.ResendOTP(ctx, "not-an-email") },
-			"invalid email format",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.call()
-			if err == nil {
-				t.Fatalf("%s was accepted", tc.name)
-			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("error = %q, want it to say %q", err, tc.wantErr)
-			}
-		})
 	}
 }
 

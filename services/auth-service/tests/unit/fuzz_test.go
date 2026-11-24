@@ -33,7 +33,6 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/middleware"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
@@ -59,57 +58,11 @@ func fuzzConfig() *config.Config {
 // ─── The service stand-in ─────────────────────────────────────────────────────
 
 // fuzzAuthService answers for interfaces.AuthServiceInterface the way the real
-// service answers for input it refuses before reaching a store.
-//
-// It is a stand-in, not a mock: the refusals it returns are produced by the
-// service's own validators, in the service's own order, so an input the real
-// Register refuses with an InvalidInputError is refused with the identical
-// error here. That is what makes the handler's mapping of that error
-// observable from a request — the property these targets assert.
-//
-// Past validation it answers with the shape the real path returns on a miss (an
-// unknown account, an unknown token, a Google refusal) rather than with an
+// service answers on a miss: an unknown token, a Google refusal, rather than an
 // invented fault. The stores that would answer differently are absent by
 // design, and a 5xx made up here would be this harness's missing database
 // rather than the service's behaviour.
 type fuzzAuthService struct{}
-
-// fuzzInvalidInput is the first refusal among errs, in the order the service
-// checks them. Both are evaluated eagerly, which is safe: the validators are
-// pure.
-func fuzzInvalidInput(errs ...error) error {
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (fuzzAuthService) Register(_ context.Context, email, password string) error {
-	return fuzzInvalidInput(utils.ValidateEmail(email), utils.ValidatePassword(password))
-}
-
-func (fuzzAuthService) VerifyOTP(_ context.Context, email, otp string) (*models.AuthResponse, error) {
-	if err := fuzzInvalidInput(utils.ValidateEmail(email), utils.ValidateOTP(otp)); err != nil {
-		return nil, err
-	}
-	return nil, errors.New("invalid OTP")
-}
-
-func (fuzzAuthService) ResendOTP(_ context.Context, email string) error {
-	if err := utils.ValidateEmail(email); err != nil {
-		return err
-	}
-	return errors.New("user not found")
-}
-
-func (fuzzAuthService) Login(_ context.Context, email, password string) (*models.AuthResponse, error) {
-	if err := fuzzInvalidInput(utils.ValidateEmail(email), utils.ValidatePassword(password)); err != nil {
-		return nil, err
-	}
-	return nil, errors.New("invalid email or password")
-}
 
 func (fuzzAuthService) RefreshToken(_ context.Context, _ string) (*models.AuthResponse, error) {
 	return nil, errors.New("invalid refresh token")
@@ -256,15 +209,10 @@ var fuzzErrorMarkers = []string{
 // Invariant: a malformed request is the caller's mistake and is answered as
 // one — never 5xx, and never with an internal failure quoted back. A client
 // cannot tell a bug from an outage through a 500, and this service has already
-// shipped one instance of it: a password over bcrypt's 72-byte limit reached
-// the hasher and /v1/register answered 500, which this target reproduces from
-// its corpus.
+// shipped one instance of it.
 //
-// Breaks if: a handler stops mapping utils.InvalidInputError to 400 (drop the
-// IsInvalidInput branch in Register, Login, VerifyOTP or ResendOTP); a
-// validator starts returning an error that is not an InvalidInputError for
-// input a caller controls; or a handler returns an error the binder or the
-// service layer produced without classifying it.
+// Breaks if: a handler returns an error the binder or the service layer
+// produced without classifying it.
 func FuzzInputTakingEndpointsNeverAnswerAServerFault(f *testing.F) {
 	cfg := fuzzConfig()
 	auth := handlers.NewAuthHandler(fuzzAuthService{}, nil, 0)
@@ -276,10 +224,6 @@ func FuzzInputTakingEndpointsNeverAnswerAServerFault(f *testing.F) {
 		path    string
 		handler fiber.Handler
 	}{
-		{"/v1/register", auth.Register},
-		{"/v1/verify-otp", auth.VerifyOTP},
-		{"/v1/resend-otp", auth.ResendOTP},
-		{"/v1/login", auth.Login},
 		{"/v1/refresh", auth.RefreshToken},
 		{"/v1/logout", auth.Logout},
 		{"/v1/oauth/exchange", oauth.GoogleExchange},

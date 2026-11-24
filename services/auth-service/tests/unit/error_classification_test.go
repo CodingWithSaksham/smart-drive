@@ -148,7 +148,7 @@ func TestRequireAuthClassifiesTheUserLookupFailure(t *testing.T) {
 
 // TestHandlerBodiesCarryNoDriverText walks every route that can answer an
 // internal failure with the same wrapped driver error and asserts the text stays
-// out of the body. It is one test rather than six because the defect is one
+// out of the body. It is one test rather than two because the defect is one
 // decision repeated: each site made its own choice to render err.Error().
 //
 // Breaks if: any of these handlers goes back to utils.InternalError(c,
@@ -163,36 +163,6 @@ func TestHandlerBodiesCarryNoDriverText(t *testing.T) {
 		route  func(*handlers.AuthHandler) fiber.Handler
 		expect func(*MockAuthService)
 	}{
-		{
-			"register", "/register",
-			map[string]string{"email": "new@example.com", "password": "securepass"},
-			func(h *handlers.AuthHandler) fiber.Handler { return h.Register },
-			func(s *MockAuthService) {
-				s.On("Register", mock.Anything, mock.Anything).Return(errors.New(driverText))
-			},
-		},
-		{
-			"verify-otp", "/verify-otp",
-			map[string]string{"email": "user@example.com", "otp": "123456"},
-			func(h *handlers.AuthHandler) fiber.Handler { return h.VerifyOTP },
-			func(s *MockAuthService) {
-				s.On("VerifyOTP", mock.Anything, mock.Anything).Return(nil, errors.New(driverText))
-			},
-		},
-		{
-			"resend-otp", "/resend-otp",
-			map[string]string{"email": "user@example.com"},
-			func(h *handlers.AuthHandler) fiber.Handler { return h.ResendOTP },
-			func(s *MockAuthService) { s.On("ResendOTP", mock.Anything).Return(errors.New(driverText)) },
-		},
-		{
-			"login", "/login",
-			map[string]string{"email": "user@example.com", "password": "securepass"},
-			func(h *handlers.AuthHandler) fiber.Handler { return h.Login },
-			func(s *MockAuthService) {
-				s.On("Login", mock.Anything, mock.Anything).Return(nil, errors.New(driverText))
-			},
-		},
 		{
 			"refresh", "/refresh",
 			map[string]string{"refresh_token": "header.refresh.sig"},

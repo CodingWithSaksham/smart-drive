@@ -5,16 +5,16 @@ every other service verifies them against the public key this one publishes, and
 database.
 
 **The boundary.** This service owns the account row and the refresh-token row, and nothing else. An
-account is an email, an optional password hash, a verified flag, a role, and the Google identity it was
+account is an email, a verified flag, a role, and the Google identity it was
 created from; those rows are the source of truth for all of it. Events, photos, face matches and every
 other product object belong to the service that serves them, which keeps its own rows and keeps them
 private. What crosses between the two is the token — see [the token contract](#the-token-contract) —
 and never a shared table.
 
-**Password sign-in is the legacy path here, not the forward one.** The direction of travel is Google
-OAuth as the only way in, so the password flow (register → verify → sign in) is documented because it is
-what the service does today, not because it is where the product is going. Anything built on top of
-this service should assume the OAuth flow: that is the one whose shape survives.
+**Google is the only way in.** There is no password, no emailed code and no sign-up form: an account is
+created the first time Google vouches for an email. An account that predates this, written by the old
+email-and-password flow, keeps its row but has no way to sign in through this service until its email
+is linked to a Google identity by hand.
 
 ## How a sign-in becomes a token
 
@@ -52,11 +52,6 @@ token, fetches the public key from `/.well-known/jwks.json`, and verifies the si
 service is not in the request path of any other service's requests, which is the entire point of issuing
 a token rather than running a session.
 
-**The password flow, for as long as it lasts.** `register` writes the account unverified and emails a
-6-digit code; `verify-otp` activates the account and returns the first token pair; `login` checks the
-hash and refuses an account that has not verified. A code lives 5 minutes, works once, and is refused
-after 3 wrong attempts — `resend-otp` issues a fresh one and resets that counter.
-
 **The service itself is exercised; the process around it is not.** The integration suite and the smoke
 group below both serve the app assembled by `internal/app`'s constructor — the one `cmd/api/main.go`
 calls — so the routes, the prefixes and the real `RequireAuth` are the ones a deployment serves. What no
@@ -75,15 +70,11 @@ inside the service. The root routes sit outside the versioned group and are publ
 `/api/auth/.well-known/jwks.json`.
 
 Both `/v1` groups sit behind the same rate limiter — 10 requests a minute per client, and the limit is
-deliberately the same for signing in and for refreshing a token. "Per client" is the whole of what
+deliberately the same for every route. "Per client" is the whole of what
 `TRUSTED_PROXIES` decides behind the edge; see [the configuration section](#trusted_proxies-what-the-rate-limiter-counts).
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| POST | `/register` | none | create a password account and email a 6-digit verification code |
-| POST | `/verify-otp` | none | activate the account and return the first token pair |
-| POST | `/resend-otp` | none | email a fresh code to an account that has not verified |
-| POST | `/login` | none | password sign-in for a verified account |
 | POST | `/refresh` | a refresh token in the body | mint a new pair and revoke the one presented |
 | POST | `/logout` | a refresh token in the body | revoke that refresh token |
 | GET | `/me` | a bearer access token | the caller's own profile, and nobody else's — or `503` when the account lookup cannot run (see [Errors](#errors)) |
@@ -99,7 +90,7 @@ deliberately the same for signing in and for refreshing a token. "Per client" is
 
 Every handler-produced error is one shape: `{"error": "<code>", "message": "<sentence>"}`, where `error`
 is a stable name and `message` is for a human. The names in the table above's flows include
-`validation_error`, `invalid_otp`, `email_exists`, `invalid_code`, `unauthorized`,
+`validation_error`, `invalid_code`, `unauthorized`,
 `service_unavailable` and `rate_limit_exceeded`; a 429 also carries `Retry-After`, and both rate-limit
 headers are exposed to the browser.
 
@@ -181,15 +172,7 @@ file in the repository instead, for when you want the whole stack rather than th
 
 **The Google flow is not exercised locally by default**, because it needs a real client pair and a
 callback registered in the Google console that matches `GOOGLE_REDIRECT_URL` character for character.
-The password flow needs no Google account, but the code normally arrives by email — with the placeholder
-SMTP settings from `.env.example` it does not arrive at all, while the code the email would have carried
-sits in Redis:
-
-```bash
-# from the repository root — the address is the key's suffix
-docker compose -p smartdrive -f services/auth-service/docker-compose.yml \
-  exec redis redis-cli GET otp:you@example.com
-```
+The integration and smoke suites below stand in for the Google round trip.
 
 **Still outstanding: the edge cannot be exercised end to end.** Caddy's `/api/auth/*` route strips the
 prefix and the service serves exactly what remains, but on a fresh `up` the edge reaches no service at
@@ -289,11 +272,10 @@ token any other party's key can satisfy. The rules a consumer has to state are i
 
 ## Configuration
 
-Every setting is in `.env.example`, with the reasoning for the non-obvious ones and the six that
-`validate()` requires — `DATABASE_URL`, `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`, `GOOGLE_CLIENT_ID`
-and `GOOGLE_CLIENT_SECRET`. The service refuses to start without those, and names the missing one.
-Placeholders are enough for it to boot and serve; a real OAuth round trip needs real Google credentials,
-and registration needs a relay that will actually deliver.
+Every setting is in `.env.example`, with the reasoning for the non-obvious ones and the three that
+`validate()` requires — `DATABASE_URL`, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. The service
+refuses to start without those, and names the missing one. Placeholders are enough for it to boot and
+serve; a real OAuth round trip needs real Google credentials.
 
 **An empty value means the default, not "no check".** `getEnv()` treats a set-but-empty variable as
 unset and substitutes the default, so `JWT_AUDIENCE=` does not disable the audience check — it sets the
@@ -392,14 +374,14 @@ docker compose -p smartdrive-auth-smoke -f services/auth-service/docker-compose.
 
 The smoke group is not another way to run the same tests, and it is not about the binary either. What it
 covers is the deployment contract: it calls the real `config.Load()` over a realistic environment — the
-six settings `validate()` refuses to start without, the signing-key paths, the stores — and then serves
+settings `validate()` refuses to start without, the signing-key paths, the stores — and then serves
 what `app.New` assembles from it. `tests/integration` builds its config by hand, so nothing there ever
 runs `Load()`; a service that cannot read its own environment is the failure a deploy actually sees, and
 this is the group that reproduces it. It then drives the token contract through the real route table:
-login → `/me` → refresh → logout, the three probes, and a JWKS round trip that verifies a token the
+exchange → `/me` → refresh → logout, the three probes, and a JWKS round trip that verifies a token the
 service issued against the key the same service publishes, selected by `kid`. Two users are seeded
-directly — registration is not exercised here, because the OTP it sends needs a mail catcher this stack
-has no room for and the password-and-OTP path is on its way out.
+directly and handed a token pair behind an exchange code — the Google round trip needs Google — and the
+journey redeems it through the real `/oauth/exchange` route.
 
 The app itself lives in `internal/app`, assembled by the constructor `cmd/api/main.go` calls. That is
 what makes this group and the integration half able to serve the real thing rather than a second copy of

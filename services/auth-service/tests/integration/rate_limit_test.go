@@ -110,21 +110,21 @@ func bucketOf(t *testing.T, client *redis.Client) map[string]int64 {
 	return buckets
 }
 
-// login drives one request through a route the limiter guards. The credentials
-// are of an account that does not exist, so the handler answers 401 without
-// touching a password hash and the only cost of the request is the limiter's
-// own — which is what puts several of them inside one minute cheaply.
-func login(t *testing.T, env *testEnv, forwardedFor string) *http.Response {
+// badRefresh drives one request through a route the limiter guards. The token is
+// garbage, so the handler answers 401 without touching a store and the only cost
+// of the request is the limiter's own — which is what puts several of them
+// inside one minute cheaply.
+func badRefresh(t *testing.T, env *testEnv, forwardedFor string) *http.Response {
 	t.Helper()
 
 	body, err := json.Marshal(map[string]string{
-		"email": "nobody@example.com", "password": "irrelevant1",
+		"refresh_token": "not.a.token",
 	})
 	if err != nil {
 		t.Fatalf("marshal body: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/login", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/refresh", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if forwardedFor != "" {
 		req.Header.Set(fiber.HeaderXForwardedFor, forwardedFor)
@@ -159,8 +159,8 @@ func TestRateLimitTrustsNothingByDefault(t *testing.T) {
 	}
 
 	// Two requests, two different claimed addresses, one shared bucket.
-	login(t, env, "198.51.100.9")
-	login(t, env, "198.51.100.10")
+	badRefresh(t, env, "198.51.100.9")
+	badRefresh(t, env, "198.51.100.10")
 
 	buckets := bucketOf(t, env.redis)
 	if len(buckets) != 1 {
@@ -178,9 +178,9 @@ func TestRateLimitSeparatesClientsBehindATrustedProxy(t *testing.T) {
 	env := newTestEnvTrusting(t, []string{testPeerAddress})
 	assertTrustsOnly(t, env, []string{testPeerAddress})
 
-	login(t, env, "198.51.100.9")
-	login(t, env, "198.51.100.10")
-	login(t, env, "198.51.100.9") // the first caller again, to show counting continued
+	badRefresh(t, env, "198.51.100.9")
+	badRefresh(t, env, "198.51.100.10")
+	badRefresh(t, env, "198.51.100.9") // the first caller again, to show counting continued
 
 	buckets := bucketOf(t, env.redis)
 	want := map[string]int64{
@@ -211,7 +211,7 @@ func TestRateLimitIgnoresAForgeFromAnUntrustedPeer(t *testing.T) {
 	assertTrustsOnly(t, env, []string{testProxyAddress})
 
 	for _, claimed := range []string{"198.51.100.9", "198.51.100.10", "198.51.100.11"} {
-		login(t, env, claimed)
+		badRefresh(t, env, claimed)
 	}
 
 	buckets := bucketOf(t, env.redis)
@@ -237,8 +237,8 @@ func TestRateLimitReadsTheChainNotTheRawHeader(t *testing.T) {
 	assertTrustsOnly(t, env, []string{testPeerAddress})
 
 	const real = "198.51.100.9"
-	login(t, env, "203.0.113.7, "+real)
-	login(t, env, "203.0.113.8, "+real)
+	badRefresh(t, env, "203.0.113.7, "+real)
+	badRefresh(t, env, "203.0.113.8, "+real)
 
 	buckets := bucketOf(t, env.redis)
 	if len(buckets) != 1 {
@@ -264,12 +264,12 @@ func TestRateLimitBites(t *testing.T) {
 	}
 
 	for i := 1; i <= 10; i++ {
-		if resp := login(t, env, ""); resp.StatusCode == http.StatusTooManyRequests {
+		if resp := badRefresh(t, env, ""); resp.StatusCode == http.StatusTooManyRequests {
 			t.Fatalf("request %d of 10 was refused; the ceiling is ten a minute", i)
 		}
 	}
 
-	if resp := login(t, env, ""); resp.StatusCode != http.StatusTooManyRequests {
+	if resp := badRefresh(t, env, ""); resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("the 11th request returned %d, want 429", resp.StatusCode)
 	} else if retryAfter := resp.Header.Get("Retry-After"); retryAfter == "" {
 		t.Error("the 429 carries no Retry-After, so a client cannot know when to come back")
@@ -304,7 +304,7 @@ func TestRateLimitRetryAfterIsNeverNegative(t *testing.T) {
 		t.Fatalf("the planted counter should have no expiry (TTL = %v, err = %v) — without that this is not the sentinel case", ttl, err)
 	}
 
-	resp := login(t, env, "")
+	resp := badRefresh(t, env, "")
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429", resp.StatusCode)
 	}
@@ -361,7 +361,7 @@ func TestRateLimitDoesNotLeaveALockoutNothingEnds(t *testing.T) {
 	// Well over the ceiling: without the fix the eleventh request is refused and
 	// stays refused, because the count it is compared against never expires.
 	for i := 1; i <= 11; i++ {
-		if resp := login(t, env, ""); resp.StatusCode == http.StatusTooManyRequests {
+		if resp := badRefresh(t, env, ""); resp.StatusCode == http.StatusTooManyRequests {
 			t.Fatalf("request %d was refused: EXPIRE failed, so the counter it is counted against can never expire", i)
 		}
 	}

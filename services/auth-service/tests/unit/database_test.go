@@ -33,7 +33,7 @@ func TestNewPostgresDBReportsAnUnreachableServer(t *testing.T) {
 // TestNewRedisClientRefusesWhatItCannotUse covers the two ways the Redis
 // client is rejected at startup: a URL that does not parse, and a server that
 // does not answer. The second is the one an operator meets in practice, and it
-// must be a startup failure — the rate limiter and the OTP store both fail
+// must be a startup failure — the rate limiter and the OAuth exchange store both fail
 // closed, but not until they are already serving traffic.
 func TestNewRedisClientRefusesWhatItCannotUse(t *testing.T) {
 	t.Parallel()

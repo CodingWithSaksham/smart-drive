@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"reflect"
 	"runtime/debug"
 
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
@@ -29,13 +28,10 @@ import (
 )
 
 // Deps are the collaborators the service is assembled from: the two stores the
-// process has already opened, and the mail sender — the one dependency a test
-// has to substitute, because register sends its OTP through it and the suites
-// capture the code instead of delivering it.
+// process has already opened.
 type Deps struct {
-	DB      *gorm.DB
-	Redis   *redis.Client
-	Emailer service.EmailSender
+	DB    *gorm.DB
+	Redis *redis.Client
 }
 
 // New builds the app the process serves: the middleware chain, the probes, the
@@ -46,23 +42,15 @@ type Deps struct {
 // prefix or a middleware order that changes here changes what every test in
 // this repository drives.
 func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
-	// The three collaborators every deployment has. A nil one is a mistake at
-	// the call site, and the failure it causes otherwise surfaces far from the
-	// mistake: a nil emailer serves every route normally until the first
-	// /v1/register panics into the recover middleware.
-	//
-	// The emailer is the one that arrives as an interface, where "is it nil" and
-	// "does it hold a nil" are different questions: a (*service.EmailService)(nil)
-	// satisfies EmailSender and is not == nil, so the comparison that catches the
-	// other two would let it through to that same first register. The two stores
-	// are concrete pointers, where the comparison is the whole test.
+	// A nil store is a mistake at the call site, and the failure it causes
+	// otherwise surfaces far from the mistake: the service serves every route
+	// normally until the first request that touches it panics into the recover
+	// middleware.
 	switch {
 	case deps.DB == nil:
 		return nil, errors.New("init app: Deps.DB is nil")
 	case deps.Redis == nil:
 		return nil, errors.New("init app: Deps.Redis is nil")
-	case isNil(deps.Emailer):
-		return nil, errors.New("init app: Deps.Emailer is nil")
 	}
 
 	userRepo := repository.NewUserRepository(deps.DB)
@@ -74,7 +62,7 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 	}
 
 	oauthService := service.NewOAuthService(cfg)
-	authService := service.NewAuthService(userRepo, tokenRepo, jwtService, deps.Emailer, oauthService, deps.Redis)
+	authService := service.NewAuthService(userRepo, tokenRepo, jwtService, oauthService, deps.Redis)
 
 	authHandler := handlers.NewAuthHandler(authService, handlers.NewRedisUserCache(deps.Redis), cfg.JWT.AccessTokenExpiry)
 	oauthHandler := handlers.NewOAuthHandler(authService, oauthService, cfg)
@@ -160,10 +148,6 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 	auth := app.Group("/v1")
 	auth.Use(limit)
 
-	auth.Post("/register", authHandler.Register)
-	auth.Post("/verify-otp", authHandler.VerifyOTP)
-	auth.Post("/resend-otp", authHandler.ResendOTP)
-	auth.Post("/login", authHandler.Login)
 	auth.Post("/refresh", authHandler.RefreshToken)
 	auth.Post("/logout", authHandler.Logout)
 
@@ -183,23 +167,6 @@ func New(cfg *config.Config, deps Deps) (*fiber.App, error) {
 	oauth.Post("/exchange", oauthHandler.GoogleExchange)
 
 	return app, nil
-}
-
-// isNil reports whether v is nil, including the typed nil an interface value can
-// hold: (*service.EmailService)(nil) satisfies EmailSender and is not == nil, so
-// a plain interface comparison lets it past a guard whose whole point is to catch
-// a collaborator that will fail far from the call site that supplied it.
-func isNil(v any) bool {
-	if v == nil {
-		return true
-	}
-
-	value := reflect.ValueOf(v)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	}
-	return false
 }
 
 // errorHandler renders every error no handler dealt with itself.

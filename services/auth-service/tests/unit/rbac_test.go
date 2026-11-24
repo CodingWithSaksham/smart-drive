@@ -3,12 +3,10 @@ package unit_test
 import (
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/handlers"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -188,37 +186,6 @@ func TestHandEditedRoleClaimFailsSignature(t *testing.T) {
 	if !strings.Contains(err.Error(), "signature") {
 		t.Errorf("ValidateToken() error = %v, want a signature failure", err)
 	}
-}
-
-// TestRegisterBodyCannotGrantARole is the registration escalation attempt, at
-// the boundary every request crosses first. It asserts absence rather than a
-// rejection: the body is decoded into a struct with no role field, so the extra
-// fields are dropped before any code sees them, and the call the service
-// receives carries the email and the password and nothing else. What the
-// service then stores is asserted against the database in the integration half
-// of this pair.
-func TestRegisterBodyCannotGrantARole(t *testing.T) {
-	t.Parallel()
-
-	// Exact arguments, not mock.Anything: a role that reached the service would
-	// arrive as an unexpected call and fail here.
-	svc := new(MockAuthService)
-	svc.Test(t)
-	svc.On("Register", "escalate@example.com", "pass1234").Return(nil).Once()
-
-	h := handlers.NewAuthHandler(svc, noopCache(t), 15*time.Minute)
-	app := newApp(http.MethodPost, "/register", h.Register)
-
-	resp := do(t, app, postJSON(t, "/register", map[string]any{
-		"email":    "escalate@example.com",
-		"password": "pass1234",
-		"role":     models.RoleAdmin,
-		"admin":    true,
-		"is_admin": true,
-	}))
-	assertStatus(t, http.StatusOK, resp.StatusCode)
-
-	svc.AssertExpectations(t)
 }
 
 // rewriteClaim re-signs nothing: it decodes the payload of a token, replaces one

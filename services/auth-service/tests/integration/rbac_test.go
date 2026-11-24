@@ -15,7 +15,6 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,8 +34,6 @@ import (
 	"golang.org/x/oauth2"
 	"gorm.io/gorm"
 )
-
-const rbacPassword = "pass1234"
 
 // rbacJWTService is the service the tests use to read the tokens the flows mint:
 // the same configured pair newTestEnv wires, over the committed test keypair.
@@ -59,30 +56,18 @@ func rbacJWTService(t *testing.T) *service.JWTService {
 	return jwtService
 }
 
-// rbacVerifiedUser takes an account through the flows that create one —
-// registration, then verification, which is also the first token issuance — and
-// returns what verification handed back.
+// rbacVerifiedUser creates an account the way a Google sign-in does and returns
+// the first token pair it was issued.
 func rbacVerifiedUser(t *testing.T, env *testEnv, email string) *models.AuthResponse {
 	t.Helper()
 
-	ctx := context.Background()
-	if err := env.authSvc.Register(ctx, email, rbacPassword); err != nil {
-		t.Fatalf("Register(%s): %v", email, err)
-	}
-	otp := env.emailer.lastOTPFor(email)
-	if otp == "" {
-		t.Fatalf("no OTP was captured for %s", email)
-	}
-	resp, err := env.authSvc.VerifyOTP(ctx, email, otp)
-	if err != nil {
-		t.Fatalf("VerifyOTP(%s): %v", email, err)
-	}
-	return resp
+	auth := signIn(t, env, email)
+	return &auth
 }
 
 // rbacStoredRole reads the column straight from the row, which is the thing the
-// escalation attempts are asserted against: registration answers 200 whatever
-// the body said, so the absence has to be observed where it would have landed.
+// escalation attempts are asserted against: a sign-in succeeds whatever
+// the profile said, so the absence has to be observed where it would have landed.
 func rbacStoredRole(t *testing.T, db *gorm.DB, email string) string {
 	t.Helper()
 
@@ -323,29 +308,18 @@ func TestRBACCheckConstraintRejectsValuesOutsideTheTwoRoles(t *testing.T) {
 	}
 }
 
-// TestRBACRegistrationBodyCannotSetARole: the registration body is the first way
-// in. There is no rejection to observe — the body is decoded into a struct with
-// no role field, so the extra fields are dropped before any code sees them, and
-// the assertion belongs on the row that gets written.
-func TestRBACRegistrationBodyCannotSetARole(t *testing.T) {
+// TestRBACStalePasswordColumnDoesNotBlockANewAccount: AutoMigrate never drops a
+// column, so a database that predates the move to Google-only sign-in keeps its
+// password_hash column. It is nullable, so the insert the OAuth callback makes —
+// which no longer names it — must still land.
+func TestRBACStalePasswordColumnDoesNotBlockANewAccount(t *testing.T) {
 	env := newTestEnv(t)
-	const email = "register-escalation@example.com"
 
-	body := `{"email":"` + email + `","password":"` + rbacPassword + `","role":"admin","admin":true,"is_admin":true}`
+	withLegacyUsersTable(t, env, "pre-role@example.com")
 
-	// Exactly what the handler does with the request body.
-	var req models.RegisterRequest
-	if err := json.Unmarshal([]byte(body), &req); err != nil {
-		t.Fatalf("decode the registration body: %v", err)
-	}
-
-	ctx := context.Background()
-	if err := env.authSvc.Register(ctx, req.Email, req.Password); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-
-	if got := rbacStoredRole(t, env.db, email); got != models.RoleUser {
-		t.Errorf("an account registered by a body carrying role=admin reads %q, want %q", got, models.RoleUser)
+	user := &models.User{ID: uuid.New(), Email: "after-migration@example.com", EmailVerified: true, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := env.db.Create(user).Error; err != nil {
+		t.Fatalf("create a user on a table that still has password_hash: %v", err)
 	}
 }
 
@@ -364,7 +338,6 @@ func TestRBACOAuthLoginCannotSetARole(t *testing.T) {
 		repository.NewUserRepository(env.db),
 		repository.NewTokenRepository(env.db),
 		jwtService,
-		env.emailer,
 		rbacStubGoogle(t),
 		env.redis,
 	)
@@ -427,13 +400,13 @@ func TestRBACRefreshedTokenTakesTheRoleFromTheRow(t *testing.T) {
 
 // TestRBACSeededAdministratorGetsAnAdminToken runs the ROADMAP's seeding step —
 // the UPDATE, executed against this test's own database, with the row count it
-// says to confirm — and then the sign-in that makes the role visible in a token.
+// says to confirm — and then the token issue that makes the role visible in a token.
 func TestRBACSeededAdministratorGetsAnAdminToken(t *testing.T) {
 	env := newTestEnv(t)
 	const email = "seeded-admin@example.com"
 
 	ctx := context.Background()
-	rbacVerifiedUser(t, env, email)
+	first := rbacVerifiedUser(t, env, email)
 
 	result := env.db.Exec("UPDATE users SET role = 'admin' WHERE email = ?", email)
 	if result.Error != nil {
@@ -446,9 +419,9 @@ func TestRBACSeededAdministratorGetsAnAdminToken(t *testing.T) {
 		t.Fatalf("after seeding the row reads %q, want %q", got, models.RoleAdmin)
 	}
 
-	resp, err := env.authSvc.Login(ctx, email, rbacPassword)
+	resp, err := env.authSvc.RefreshToken(ctx, first.RefreshToken)
 	if err != nil {
-		t.Fatalf("Login: %v", err)
+		t.Fatalf("RefreshToken: %v", err)
 	}
 
 	if role, ok := rbacClaim(t, resp.AccessToken, "role"); !ok || role != models.RoleAdmin {
