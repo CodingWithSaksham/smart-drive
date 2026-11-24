@@ -74,6 +74,9 @@ func TestRequireAuthRejectsATokenForADeletedUser(t *testing.T) {
 	env := newTestEnv(t)
 	auth := signIn(t, env, "deleted-user@example.com")
 
+	// A cached profile must not keep a deleted account signed in.
+	primeProfileCache(t, env, auth)
+
 	if err := env.db.Exec("DELETE FROM users WHERE id = ?", auth.User.ID).Error; err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
