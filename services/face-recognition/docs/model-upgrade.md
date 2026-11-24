@@ -63,13 +63,17 @@ are the two callers, and they read the same three settings —
 `tests/unit/test_vector_compatibility.py` is what holds them to it.
 
 **The width is not configurable.** It is stated once in the code — `EMBEDDING_DIM`
-in `indexer/inference.py` and in `database/models.py` — and once in the schema
-(`migrations/versions/001_initial.py`, column type and `ck_embedding_dim`). A
-width change is a code change plus a revision, never an environment variable.
+in `indexer/inference.py` and in `database/models.py` — and once per vector column
+in the schema: `migrations/versions/001_initial.py` builds
+`user_face_embeddings.embedding` with `ck_embedding_dim`, and
+`migrations/versions/002_event_faces.py` builds `event_faces.embedding` with
+`ck_event_faces_embedding_dim`. A width change is a code change plus a revision
+that moves both columns, never an environment variable.
 
 ## 3. What the service already does for you
 
-* The column and its CHECK constraint refuse any vector that is not 128 wide.
+* Both vector columns and their CHECK constraints refuse any vector that is not
+  128 wide.
 * Both write paths validate the vector against that same width before it is
   compared or stored, and refuse it under the code `invalid_embedding`: the
   registration flow before it writes, the event pipeline before it matches. A
@@ -177,18 +181,24 @@ is wrong matches.
 
 ## 7. Procedure B — a change of the embedding width
 
-The width is written in two code files and one revision, and a width change is
-the upgrade that most easily half-lands:
+The width is written in two code files and in both vector columns of the schema,
+and a width change is the upgrade that most easily half-lands:
 
 1. `indexer/inference.py: EMBEDDING_DIM` and `database/models.py: EMBEDDING_DIM`
    change together. They are the width the engine produces and the width both
    write paths validate against; `tests/unit/test_vector_compatibility.py` fails
    if they disagree, and if either disagrees with the engine's default.
-2. Add a **new** alembic revision. Do not edit `001_initial`: it is a frozen
-   snapshot, and it says so. The new revision alters `embedding` to the new
-   width, replaces `ck_embedding_dim`, and rebuilds `ix_user_face_embeddings_hnsw`
-   — an HNSW index is built for one vector type, so it does not survive a column
-   type change.
+2. Add a **new** alembic revision. Do not edit `001_initial` or
+   `002_event_faces`: they are frozen snapshots, and they say so. Both tables
+   hold a vector column, so the new revision moves **both**: it alters
+   `embedding` to the new width in `user_face_embeddings` and in `event_faces`,
+   replaces each table's CHECK (`ck_embedding_dim` and
+   `ck_event_faces_embedding_dim`), and rebuilds both HNSW indexes
+   (`ix_user_face_embeddings_hnsw`, `ix_event_faces_hnsw`) — an HNSW index is
+   built for one vector type, so it does not survive a column type change.
+   Moving one table and not the other leaves the registration path writing
+   vectors the stored event faces cannot be compared against, which surfaces as
+   a dimension error rather than as the half-landed migration it is.
 3. Bump the identity as well. A width change is by definition a different vector
    space, so all of Procedure A applies — including re-registration.
 4. Follow Procedure A's deploy, window and verification steps.
@@ -245,31 +255,134 @@ identities:
    window does not by itself mean the upgrade went wrong.
 
 The mitigation that exists is `hnsw.iterative_scan` (0.8.0+), set on the session
-the match runs in. It is **not** enabled here: the setting was deliberately
-deferred rather than shipped unmeasured. It is not that the case cannot be
-exercised — a temporary table of 40 000 rows with an HNSW index over it is a
-~20-second integration fixture that does not touch `user_face_embeddings` at all
-(that is how the measurement above was taken) — it is that no such fixture is
-built and the setting is not shipped. The procedural mitigation is to keep the
-window short: one deploy, then re-register users promptly.
+the match runs in. For **`nearest_users`** — the forward matcher — it is still
+**not** enabled: the setting was deliberately deferred there rather than shipped
+unmeasured. It is not that the case cannot be exercised — a temporary table of
+40 000 rows with an HNSW index over it is a ~20-second integration fixture that
+does not touch `user_face_embeddings` at all (that is how the measurement above
+was taken) — it is that no such fixture is built and the setting is not shipped
+for that reader. The procedural mitigation is to keep the window short: one
+deploy, then re-register users promptly.
+
+**The retroactive scan is the second reader of the same index**, through the probe
+over `event_faces` that `nearest_event_faces` builds, and `indexer/retroactive.py`
+stops when that probe returns fewer rows than the window it asked for, on the
+reading that the table has no more rows to give. That reading is false for
+exactly the reason this section is about: the walk returns its nearest candidates
+without regard to identity, the filter discards them afterwards, and during a
+mixed window the probe can come back short with matching rows still outside it —
+so a scan for a user whose photographs span the boundary returns an incomplete
+set. The scan does now warn when it stops on a short window whose farthest row is
+still inside its tolerance, which is this defect's shape whenever some of the
+wanted identity's rows *were* reached; what stays silent is the case measured
+here, where every row the walk surfaced was discarded and the probe came back
+with nothing to compare. There is a second and unrelated way the window comes
+back short, measured and recorded in `docs/retroactive-matching.md` §2:
+pgvector's HNSW walk returns at most `hnsw.ef_search` rows whatever the `LIMIT`
+says, and that default is 40; a third is the walk's own resource budget, which
+stops it short of a window it could have filled (`retroactive-matching.md` §5).
+`nearest_event_faces` therefore sets `hnsw.ef_search` to the window it was asked
+for, `hnsw.iterative_scan = strict_order`, `hnsw.max_scan_tuples` to the window
+and `hnsw.scan_mem_multiplier` to its maximum, all transaction-locally.
+**Whoever changes that probe must keep all four settings**: the scan's own exit
+condition depends on them, and `tests/integration/test_retroactive.py` holds them
+— its two index-path scenarios force the sequential scan off, and the second asks
+for a window wider than `ef_search`'s own maximum, so that removing
+`iterative_scan` alone fails it rather than passing alongside `ef_search`. What
+none of that removes is this section's hazard: the budget is finite, so a table
+holding *more* foreign candidates than the walk may visit still comes back short.
+
+### The window closes in one table and not in the other
+
+Everything above treats the mixed state as temporary. For
+`user_face_embeddings` it is: a re-registration replaces that user's one row —
+`upsert_embedding`'s `ON CONFLICT DO UPDATE`, the identity columns included — so
+a re-registration campaign drains the table of the previous identity, and the
+window closes with the last user who registers again. **`event_faces` has no
+equivalent step, so its half of the window does not close at all.** A stored
+event face is rewritten by exactly one thing — `replace_event_faces`, called
+from the event-photo pipeline as it processes a photograph — and that runs only
+while that photograph's job is being processed. Nothing here reprocesses one:
+there is no rerun route and no sweep, and the row keeps `event_id`, `photo_id`,
+its vector and the triple but no bucket and no object key, so this service
+cannot even assemble the job message that would fetch the photograph again
+(`JobMessage` carries both, `schemas/messages.py`). A redelivered message does
+not do it either: the ledger's row for the key is terminal, and a terminal row
+for the same photograph is acknowledged and deleted without running anything.
+
+**So the older triple stays in `event_faces` for good, and those rows are out of
+every scan that follows.** The scan narrows on the deployed triple, so a
+photograph whose faces were stored before the bump is not a candidate for any
+user who registers afterwards — until someone sends its job again, which is
+Events' action and not this service's, and under a key the ledger does not
+already hold terminal, or the consumer reads the delivery as a redelivery of the
+job it already ran and deletes it. For photographs belonging to events that are
+over and forgotten, that may never happen.
+
+**An operator should decide this rather than assume it away.** Either arrange
+the reprocessing with Events — each affected photograph's job sent again under a
+fresh key — or accept that events photographed before the upgrade are outside
+the retroactive scan from then on, and say so on the product side: a user who
+registers afterwards is shown nothing from them, and no answer says why. The
+stale rows are inert either way, since no query the deployment runs can reach
+them, and the README's Limitations already record that they are kept for ever.
+Two things are worth weighing before deleting them, which is the other way to
+close this out: a rollback (§6, step 5) is what would make them live again, and
+until then they are biometric data that nothing here uses.
 
 ## 10. Verification
 
 Through `psql`, before and after the rollout:
 
 ```sql
--- Which identities does the index actually hold, and at what width?
--- Expect one row: the deployed triple — the preprocessing version as the
--- derived string, e.g. 1.0+det=hog+jit=1 — and 128 (or the new width).
+-- Which identities do the two tables hold, and at which width? Each row comes
+-- with its count, and what is expected is the deployed triple — the
+-- preprocessing version as the derived string, e.g. 1.0+det=hog+jit=1 — at the
+-- *same* width in both tables, 128 or the new one. Two answers are not faults:
+-- event_faces reports no row at all when no event photo has been processed yet,
+-- and it holds a row for the *older* triple until the photographs written under
+-- it are processed again — which, as §9's last note says, is not a window: a
+-- re-registration drains the older triple out of user_face_embeddings, and
+-- nothing drains it out of event_faces. A second row there is expected however
+-- long ago the upgrade happened, and what it means is that the events
+-- photographed before it are outside the retroactive scan rather than that the
+-- deploy half-landed. What is a fault is a width that differs between the
+-- tables, or a triple no release ever shipped — the half-landed migration §7
+-- warns about, invisible in the other table's answer.
 SELECT model_name, model_version, preprocessing_version,
        vector_dims(embedding) AS width, count(*)
 FROM user_face_embeddings
 GROUP BY 1, 2, 3, 4;
+
+SELECT model_name, model_version, preprocessing_version,
+       vector_dims(embedding) AS width, count(*)
+FROM event_faces
+GROUP BY 1, 2, 3, 4;
 ```
 
 ```sql
--- The column and its constraint, as the database has them.
+-- Both columns and their constraints, as the database has them.
 \d user_face_embeddings
+\d event_faces
+```
+
+```sql
+-- §9's window, seen from the retroactive scan's probe: a window of 1000 on a
+-- table big enough for the HNSW index must come back full, not forty rows.
+-- pgvector returns at most `hnsw.ef_search` rows whatever the LIMIT says, and
+-- the scan reads a short window as an exhausted table — so 40 rows here means
+-- the probe is not setting the walk's budget and a late registration will be
+-- shown forty photographs with no warning at all. `<vector>` is any registered
+-- user's embedding, e.g. via
+--   SELECT embedding FROM user_face_embeddings LIMIT 1;
+BEGIN;
+SET LOCAL hnsw.ef_search = 1000;
+SET LOCAL hnsw.iterative_scan = strict_order;
+SELECT count(*) FROM (
+    SELECT id FROM event_faces ORDER BY embedding <=> '<vector>'::vector LIMIT 1000
+) AS window;
+COMMIT;
+-- Expect the number of rows in event_faces, or 1000, whichever is smaller.
 ```
 
 Then, end to end: register a test user through `POST /faces/register` and check

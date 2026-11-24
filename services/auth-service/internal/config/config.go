@@ -70,7 +70,6 @@ type OAuthConfig struct {
 }
 
 type AppConfig struct {
-	AppURL      string
 	FrontendURL string
 }
 
@@ -133,7 +132,6 @@ func Load() (*Config, error) {
 			GoogleRedirectURL:  getEnv("GOOGLE_REDIRECT_URL", ""),
 		},
 		App: AppConfig{
-			AppURL:      getEnv("APP_URL", "http://localhost:3000"),
 			FrontendURL: getEnv("FRONTEND_URL", "http://localhost:5173"),
 		},
 	}

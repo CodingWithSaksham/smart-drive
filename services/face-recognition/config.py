@@ -129,6 +129,28 @@ class Config(BaseSettings):
     match_max_distance: float = Field(ge=0, le=2)  # cosine distance, so 0..2
     match_neighbours: int = Field(ge=1)
 
+    # The tolerance the retroactive scan runs at, and it is deliberately not
+    # `match_max_distance`. The two compare in opposite directions: the forward
+    # one asks whether a face resembles one of the registered users, while this
+    # one asks whether a registration resembles one of the faces the service has
+    # ever stored — so the number of comparisons, and with it the expected number
+    # of false accepts, scales with the size of the whole table rather than with
+    # the size of one gallery. Nothing has calibrated that trade-off in this
+    # repository, and the forward figure is not evidence about it: it is a
+    # measurement over one photograph (`tests/unit/test_config.py`), and the
+    # deployment's reverse direction needs its own data. Required with no default
+    # for the same reason as the forward one — a default here would silently
+    # decide who matches whom (`docs/retroactive-matching.md` §4).
+    retroactive_max_distance: float = Field(ge=0, le=2)  # cosine distance, so 0..2
+    # How far the scan's window may grow before it stops and says so. The bound
+    # exists because a scan that grew without end would hold a registration for
+    # ever, and it is a number of candidates rather than a time so that one
+    # user's answer cannot differ from another's because of machine load. A
+    # deployment whose catalogue is larger than this should raise it: reaching it
+    # means the scan returned an answer it could not prove complete, which it
+    # warns about, and the warning is what an operator acts on.
+    retroactive_max_probes: int = Field(default=1_000_000, ge=1)
+
     # Identity of the embeddings in the index, so a model or preprocessing
     # change can be re-indexed deliberately rather than mixed in.
     face_model_name: str = "dlib_face_recognition_resnet_model_v1"
@@ -213,6 +235,9 @@ class Config(BaseSettings):
           settings were not there. This is the accident ``.env.example`` warns
           about (`leave both unset — not present, rather than empty`), and it is
           also the documented way to say "use the chain", so it is not an error.
+          Empty is read as unset for both halves, and an empty ``SecretStr`` is
+          falsy as a plain string is, which is what makes the two tests below
+          truthiness rather than ``is None``.
         * **exactly one set** — a refusal, here, at configuration. Falling back
           to another credential set from a half-written pair is the guess this
           module refuses to make everywhere else, and it is a guess with a
@@ -224,26 +249,17 @@ class Config(BaseSettings):
         pydantic does, and a credential is the one value that must not reach a
         log through a message this service wrote.
         """
-        empty = object()
-        pair = {
-            "b2_access_key_id": self.b2_access_key_id or empty,
-            "b2_secret_access_key": self.b2_secret_access_key or empty,
-        }
-        unset = [name for name, value in pair.items() if value is empty]
-        if not unset:
-            return self
-        if len(unset) == 2:
-            # An empty value is unset, for both halves. The SecretStr is falsy
-            # when empty, which is what makes `or` the right test rather than
-            # `is None`.
+        key, secret = bool(self.b2_access_key_id), bool(self.b2_secret_access_key)
+        if key != secret:
+            raise ValueError(
+                "b2_access_key_id and b2_secret_access_key must both be set, or both be "
+                "left unset to use the standard AWS_* environment variables and credential "
+                "chain: exactly one of the pair is empty or unset here"
+            )
+        if not key:
             object.__setattr__(self, "b2_access_key_id", None)
             object.__setattr__(self, "b2_secret_access_key", None)
-            return self
-        raise ValueError(
-            f"{unset[0]} is empty or unset while the other half of the Backblaze B2 "
-            f"credential pair is set: set both, or leave both unset to use the "
-            f"standard AWS_* environment variables and credential chain"
-        )
+        return self
 
     @field_validator("log_level")
     @classmethod
@@ -291,6 +307,34 @@ class Config(BaseSettings):
             f"{self.face_preprocessing_version}+det={self.face_detection_model}"
             f"+jit={self.num_jitters}"
         )
+
+    @property
+    def identity(self) -> dict[str, str]:
+        """The three values a stored vector is signed with, as the one value they are.
+
+        A vector means nothing on its own: it is comparable only with vectors
+        produced by the same model, version and preprocessing, and every writer
+        and reader of the index passes exactly those three — as the keyword
+        arguments ``database/repositories.py`` takes them by. So they are one
+        value rather than three settings that must be spelled out in agreement,
+        and a call site is ``**settings.identity``.
+
+        That is not tidiness. Six sites used to compose the triple by hand, and a
+        fourth component added to one of them is invisible to the others: the
+        vectors of two pipelines are then compared as though one had produced
+        both, every distance still lands in ``[0, 2]``, and nothing fails. One
+        definition is what makes that a change rather than a drift.
+
+        The preprocessing version is the derived
+        :attr:`recorded_preprocessing_version` and never the raw
+        ``face_preprocessing_version``: the composed string is what a row
+        records, and the base is only an input to it.
+        """
+        return {
+            "model_name": self.face_model_name,
+            "model_version": self.face_model_version,
+            "preprocessing_version": self.recorded_preprocessing_version,
+        }
 
     @property
     def max_image_size_bytes(self) -> int:

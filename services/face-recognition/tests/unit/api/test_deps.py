@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from conftest import StubScanRequester
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -20,7 +21,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from starlette.requests import Request
 
-from api.deps import get_engine, get_face_engine, get_session
+from api.deps import get_engine, get_face_engine, get_scan_requester, get_session
 from indexer.inference import InferenceEngine
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ async def app() -> AsyncIterator[FastAPI]:
     app.state.engine = create_async_engine(DSN)
     app.state.session_factory = async_sessionmaker(app.state.engine)
     app.state.face_engine = InferenceEngine()
+    app.state.scan_requester = StubScanRequester()
     try:
         yield app
     finally:
@@ -69,6 +71,19 @@ def test_get_face_engine_returns_the_applications_engine(app: FastAPI) -> None:
     engine: InferenceEngine = get_face_engine(request_for(app))
 
     assert engine is app.state.face_engine
+
+
+def test_get_scan_requester_returns_the_processes_queue_client(app: FastAPI) -> None:
+    """One client per process, for the same reason the engine is one.
+
+    The client is the process's — built by the lifespan and closed with it — so
+    what a request is handed has to be that object rather than one built per
+    request, which would be a client, a credential resolution and a connection
+    pool for every registration.
+    """
+    requester = get_scan_requester(request_for(app))
+
+    assert requester is app.state.scan_requester
 
 
 async def test_get_session_yields_a_session_from_the_applications_factory(app: FastAPI) -> None:

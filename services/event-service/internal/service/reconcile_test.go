@@ -114,6 +114,12 @@ func TestReconcileRepublishesAPhotoLeftUnqueued(t *testing.T) {
 	if job.PhotoID != photo.ID || job.EventID != photo.EventID {
 		t.Errorf("job names photo %s of event %s, want %s of %s", job.PhotoID, job.EventID, photo.ID, photo.EventID)
 	}
+	// The type the body declares. The job queue carries the peer's scan request
+	// too, so a job published without this one is refused at the far end of the
+	// queue and the photo is never processed.
+	if job.MessageType != contract.MessageTypeJob {
+		t.Errorf("job message type = %q, want %q", job.MessageType, contract.MessageTypeJob)
+	}
 	// The same key the confirmation would have used. A job that did reach the
 	// queue is then acknowledged by the peer rather than processed twice, which
 	// is what makes an unpublishable failure safe to retry.

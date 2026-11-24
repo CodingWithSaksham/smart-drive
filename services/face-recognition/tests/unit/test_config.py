@@ -94,7 +94,7 @@ def _env_example() -> str:
     return (_SERVICE_ROOT / ".env.example").read_text(encoding="utf-8")
 
 
-# The files `make up` starts, by the rule the Makefile states: the root compose
+# The files the dev chain starts, by the rule CLAUDE.md states: the root compose
 # file plus each service's own, chained one at a time under the project
 # `smartdrive`. A service's test stack (`docker-compose.test.yml`) is
 # deliberately not in that set — it runs from its own directory — and is read
@@ -556,6 +556,10 @@ REQUIRED = {
     "jwks_url": "http://auth/.well-known/jwks.json",
     "match_max_distance": 0.6,
     "match_neighbours": 5,
+    # The retroactive scan's tolerance is required like the forward one, and it
+    # is a different number on purpose: the reverse direction compares one face
+    # against every stored face, so the deployment owns its calibration too.
+    "retroactive_max_distance": 0.19,
     "s3_allowed_buckets": ["smartdrive-photos"],
     "sqs_job_queue_url": "http://sqs/jobs",
     "sqs_results_queue_url": "http://sqs/results",
@@ -604,10 +608,31 @@ def test_postgres_password_is_absent_from_repr() -> None:
     assert "user:**********@db:5432/smartdrive" in repr(cfg)
 
 
-@pytest.mark.parametrize("missing", ["match_max_distance", "match_neighbours", "sqs_job_queue_url"])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "match_max_distance",
+        "match_neighbours",
+        "retroactive_max_distance",
+        "sqs_job_queue_url",
+    ],
+)
 def test_settings_without_defaults_are_required(missing: str) -> None:
     with pytest.raises(ValidationError, match=missing):
         Config(_env_file=None, **required_without(missing))
+
+
+def test_the_scan_ceiling_defaults_where_the_tolerance_beside_it_does_not() -> None:
+    """One of the scan's two settings may have a default and the other may not.
+
+    The ceiling bounds what one registration may cost and is the same number for
+    every deployment's answer quality, so a default is a decision nothing has to
+    make. The tolerance decides who matches whom and is calibrated from a
+    deployment's own data — the reverse direction compares one face against every
+    face ever stored, so the forward setting is not evidence for it — which is why
+    it is required and its absence is a startup failure.
+    """
+    assert build_config().retroactive_max_probes == 1_000_000
 
 
 def test_match_settings_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -642,6 +667,32 @@ def test_the_image_size_limit_is_the_same_number_in_bytes() -> None:
 
     assert cfg.max_image_size_bytes == 50 * 1024 * 1024
     assert build_config().max_image_size_bytes == 20 * 1024 * 1024
+
+
+def test_the_identity_is_the_three_fields_the_index_is_keyed_by() -> None:
+    """The triple every writer and reader of the index passes, derived once.
+
+    Six sites used to compose these three by hand, and a component added to some
+    of them is the quietest failure this service has: two pipelines' vectors rank
+    against each other and every distance still looks ordinary. So what is
+    asserted is the composition itself — the raw base is not what a row records,
+    and the two knobs that move the encoding are inside the string the index is
+    queried with. The keys are the parameter names the repositories take, which
+    is what makes ``**settings.identity`` a call site.
+    """
+    identity = build_config(
+        face_model_name="arcface_r100",
+        face_model_version="3.1",
+        face_preprocessing_version="2.0",
+        face_detection_model="cnn",
+        num_jitters=4,
+    ).identity
+
+    assert identity == {
+        "model_name": "arcface_r100",
+        "model_version": "3.1",
+        "preprocessing_version": "2.0+det=cnn+jit=4",
+    }
 
 
 def test_secret_settings_are_secret_and_absent_from_repr() -> None:

@@ -1,6 +1,9 @@
 import logging
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any
+from uuid import UUID
 
 from fastapi import FastAPI, Response
 
@@ -12,6 +15,63 @@ from config import config
 from database.session import create_engine, create_session_factory
 from indexer.inference import InferenceEngine
 from observability import METRICS_CONTENT_TYPE, install_logging, render_metrics
+from schemas.messages import SCHEMA_VERSION, ScanRequestMessage
+from sqs_client import create_sqs_client
+
+
+class SqsScanRequester:
+    """The API's one queue call: ask this service's own worker to scan for a user.
+
+    A user who registers *after* an event must still see that event's
+    photographs, and the message this sends is what asks for them: the worker
+    reads a ``scan_request`` off the same queue it takes event-photo jobs from,
+    matches the user's stored vector against every stored event face, and
+    publishes a presence for each photograph it finds them in
+    (``indexer/retroactive.py``, ``indexer/presence.py``).
+
+    **It is send-only, and that is the whole of the API's queue surface.** No
+    consumer, no results-queue client, no polling, no retry: one
+    ``send_message`` per registration, taken off ``app.state`` by a provider and
+    handed to the signup flow. A retry loop here would be a second, quieter
+    consumer of the same failure the flow already answers — the registration
+    stands whether the message was sent or not (``api.signup._request_scan``) —
+    and a client that also read the queue would be a second worker in the
+    process that answers probes.
+
+    The body is the contract's own serialisation, as it is everywhere in this
+    service: ``ScanRequestMessage`` carries the type, the version, the user and
+    the moment, and nothing else — no embedding, no image, no name. The moment
+    is set here, when the registration is recorded, rather than by the worker
+    when the scan runs, so a redelivery describes the same request it did the
+    first time.
+
+    A failure propagates. On this path the caller is ``api.signup``, which logs
+    it and answers 201 regardless; a client that swallowed it here would take
+    that decision away from the flow that owns it.
+    """
+
+    def __init__(self, *, client: Any, queue_url: str) -> None:
+        """Hold the process's SQS client and the job queue's URL.
+
+        Both are the process's, not this object's: the client is built once by
+        the lifespan and closed with it — one client per event loop, the rule
+        ``worker.py`` follows — and the URL is the configured
+        ``sqs_job_queue_url``, read where every other setting is read.
+        """
+        self._client = client
+        self._queue_url = queue_url
+
+    async def __call__(self, user_id: UUID) -> None:
+        """Ask for ``user_id``'s retroactive scan, or raise — the caller decides what that means."""
+        request = ScanRequestMessage(
+            message_type="scan_request",
+            schema_version=SCHEMA_VERSION,
+            user_id=user_id,
+            requested_at=int(time.time()),
+        )
+        await self._client.send_message(
+            QueueUrl=self._queue_url, MessageBody=request.model_dump_json()
+        )
 
 
 @asynccontextmanager
@@ -28,6 +88,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     service starts, and a request that needs it will fail then. Loading the face
     model is the opposite — it happens now, so a broken dlib install stops the
     process at startup rather than the user's first registration.
+
+    **The queue client is the exception to that reading, and it is built here
+    because a request needs it.** It is send-only (``SqsScanRequester``) and it
+    signs nothing until a registration asks for a scan, so building it opens no
+    connection — but aiobotocore resolves the credential chain *while*
+    constructing it, and what that costs depends on how the chain fails. A chain
+    that raises — a broken ``credential_process``, a profile that is not there, a
+    login provider whose dependency is missing — aborts this function before the
+    yield, so the process never starts. A chain that merely finds nothing does
+    not raise at all: the client is built, the process serves, and the failure
+    arrives at signing time as ``NoCredentialsError`` — inside the send
+    ``api.signup`` logs and swallows by design, so every registration is answered
+    201 while every scan is lost, with one WARNING to say so.
+
+    **That second case is why this process needs credentials of its own.** A
+    deployment supplies them the way the worker's are supplied — a task role, or
+    the ``AWS_*`` pair the local compose file gives the worker — because "the
+    chain found nothing" is not a startup failure here: it is a feature that is
+    inert with nothing failing. The worker's own client has the same property,
+    which is what the comment on the ``api`` service in ``docker-compose.yml``
+    has to be read against.
 
     Object storage is not built here at all. The API never fetches an object:
     the upload arrives on the request, and the bucket is read by the worker
@@ -48,10 +129,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.face_engine = face_engine
     app.state.jwks = JWKSProvider(str(config.jwks_url))
 
-    yield
+    # The client's block spans the yield, because it has to: every request may
+    # send through it, so it is closed when serving stops rather than when
+    # startup finishes. The two releases below are written inside it rather than
+    # after it for that reason alone — a client whose `__aexit__` ran first would
+    # be a shutdown that closed the queue out from under a registration still in
+    # flight — and the order between the three does not matter, since none of
+    # them closes anything another uses.
+    async with create_sqs_client(config) as client:
+        app.state.scan_requester = SqsScanRequester(
+            client=client, queue_url=str(config.sqs_job_queue_url)
+        )
 
-    await app.state.jwks.aclose()
-    await app.state.engine.dispose()
+        yield
+
+        await app.state.jwks.aclose()
+        await app.state.engine.dispose()
 
 
 # This process's records, in the format the service writes — JSON, with the job

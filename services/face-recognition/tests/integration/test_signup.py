@@ -45,6 +45,13 @@ the upload is closed on every path, the status-per-failure-type table, and the
 token cases that belong to verification itself (expiry, ``alg`` confusion,
 key rotation). The tokens here are about this endpoint's behaviour when the
 gate refuses one.
+
+The queue the API now sends its scan request on is real here too, in the one
+place it is read: the job queue is LocalStack's, the client is the process's own
+(``main.SqsScanRequester``), and the queue is named for the test that reads it
+rather than shared with the stack — every other test in this module is wired
+with a stub, because what they assert is about the registration and not about a
+message none of them looks at.
 """
 
 from __future__ import annotations
@@ -65,7 +72,7 @@ import httpx2 as httpx
 import jwt
 import numpy as np
 import pytest
-from conftest import upgrade_to_head
+from conftest import StubScanRequester, create_queue, drain_queue, upgrade_to_head
 from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import delete, func, select
 
@@ -75,6 +82,7 @@ from config import config
 from database.models import UserFaceEmbedding
 from database.session import create_engine, create_session_factory
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceEngine, InferenceError
+from schemas.messages import ScanRequestMessage, parse_job_queue_message
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -433,7 +441,11 @@ def app(
     has no entry here because the lifespan builds none — the API never fetches
     an object, and a path that reached for one would be reaching for something
     that does not exist in this process; the B2 probe does not depend on it,
-    because the factory it spies on is the one every adapter goes through.
+    because the factory it spies on is the one every adapter goes through. The
+    queue client is the stub by default for the same kind of reason: it is a
+    real entry the lifespan does build, and only the one test that reads a queue
+    can use it — the rest would need LocalStack to answer for a message none of
+    them looks at.
     """
     for name, value in {
         "config": config,
@@ -441,6 +453,7 @@ def app(
         "session_factory": create_session_factory(db_engine),
         "face_engine": stub_engine,
         "jwks": jwks,
+        "scan_requester": StubScanRequester(),
     }.items():
         monkeypatch.setattr(main.app.state, name, value, raising=False)
     return main.app
@@ -1303,3 +1316,86 @@ def test_the_privacy_probes_can_see_a_leak(caplog: pytest.LogCaptureFixture) -> 
 
     row = {"user_id": uuid4(), "model_name": data.hex(), "embedding": [0.5] * EMBEDDING_DIM}
     assert _leaks([_serialise_row(row)], data) != []
+
+
+# ── The scan request a registration leaves behind ─────────────────────────────
+
+# LocalStack's endpoint and sentinel credentials, in the shape every integration
+# module that owns a queue uses them: reading the developer's real ones would
+# make this suite depend on their shell.
+_SQS_ENDPOINT = "http://localhost:4566"
+_AWS_KWARGS = {
+    "region_name": "us-east-1",
+    "endpoint_url": _SQS_ENDPOINT,
+    "aws_access_key_id": "test",
+    "aws_secret_access_key": "test",
+}
+
+
+@pytest.fixture
+async def sqs() -> AsyncIterator[Any]:
+    """LocalStack's SQS client, made and closed inside the test's own event loop."""
+    session = aiobotocore.session.get_session()
+    async with session.create_client("sqs", **_AWS_KWARGS) as client:
+        yield client
+
+
+@pytest.fixture
+async def scan_queue(sqs: Any) -> AsyncIterator[str]:
+    """A job queue this test alone owns, created for it and deleted after it.
+
+    Unique name and a teardown delete for the reason ``test_retroactive.py``'s
+    queues fixture gives: LocalStack's volume outlives a run. What matters more
+    here is what the name buys — the message this test reads has to be the one
+    *this* registration left, and a queue shared with the rest of the stack
+    carries other services' messages too.
+    """
+    url = await create_queue(sqs, f"signup-scan-{uuid4().hex[:12]}")
+    try:
+        yield url
+    finally:
+        await sqs.delete_queue(QueueUrl=url)
+
+
+async def test_a_registration_leaves_one_scan_request_for_its_user_on_the_job_queue(
+    real_app: Any,
+    client: httpx.AsyncClient,
+    sqs: Any,
+    scan_queue: str,
+    portrait: bytes,
+    token: Callable[..., str],
+    user_ids: list[UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The API's half of retroactive matching, read back off a real queue.
+
+    A user who registers after an event sees that event's photographs only
+    because the worker is asked to look for them, and this message is the
+    asking. The registration goes through the real route, the real flow and the
+    real engine, and what it left is read off a real queue — the process's own
+    client class, over a queue named for this test.
+
+    The body is parsed by the dispatcher the worker itself enters by
+    (``parse_job_queue_message``) rather than read field by field, so a body the
+    worker would refuse cannot pass here. The moment is asserted to be unix
+    seconds at the moment of registration and not of the scan: the field is a
+    second, and a stamp in milliseconds — or at zero — is one no consumer can
+    act on.
+    """
+    user_id = _a_user(user_ids)
+    monkeypatch.setattr(
+        main.app.state,
+        "scan_requester",
+        main.SqsScanRequester(client=sqs, queue_url=scan_queue),
+    )
+    before = int(time.time())
+
+    response = await _post(client, image=portrait, token=token(user_id))
+
+    assert response.status_code == 201
+    messages = await drain_queue(sqs, scan_queue)
+    assert len(messages) == 1, "one registration asks for exactly one scan"
+    message = parse_job_queue_message(messages[0]["Body"])
+    assert isinstance(message, ScanRequestMessage)
+    assert message.user_id == user_id
+    assert before <= message.requested_at <= int(time.time())

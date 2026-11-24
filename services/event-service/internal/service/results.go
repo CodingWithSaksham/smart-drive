@@ -94,6 +94,70 @@ func (s *EventService) ApplyResult(ctx context.Context, result contract.Result) 
 	return nil
 }
 
+// ApplyPresence stores the one match a retroactive scan found in a photo.
+//
+// It is the results queue's other message, and it is not a result: it answers no
+// job, so there is no key to correlate and no ledger entry to claim, and the
+// photo it is about is one the message names itself rather than one this service
+// resolves. What it says is that a user who registered after the photo was
+// processed appears in it — the scan probed the faces stored when the photo was
+// ingested — so applying one adds a row to a photo that is already finished
+// rather than re-deciding anything about that photo.
+//
+// The order of the steps mirrors ApplyResult's, and where it stops is the
+// design:
+//
+//  1. Find the photo by the id the message carries. A photo this service holds
+//     no row for is not retryable: the row is written before its job is
+//     published, so a presence naming one that is not there is naming a row that
+//     is gone — the event was deleted and the photo with it — and redelivering
+//     cannot bring it back.
+//  2. Cross-check the event id. It is the peer's copy of what this service
+//     stored, so a message naming a photo of another event is forged or
+//     corrupt, and applying it would attach a match to a photo — and so to an
+//     event — the user has nothing to do with.
+//  3. Add the match, and stop. The write is additive and idempotent by
+//     construction: it upserts on (photo_id, user_id), so a redelivery corrects
+//     a distance rather than adding a second row for the pair, and it touches no
+//     other row of the photo.
+//
+// What it does not do is as much of the design as what it does. It claims no
+// ledger entry, because processed_results is keyed on job_key and a presence has
+// none: a claim under the empty string, or under any invented key, is a row the
+// ledger's own staleness guard then argues with — and the delivery that costs is
+// a real result's, since a result whose key was claimed by a presence reads as a
+// stale duplicate and is acknowledged without being applied, so its outcome
+// would vanish with no error anywhere. It moves no status, because the additive
+// row is the whole write: a photo the forward path failed stays failed, and one
+// still in flight simply gains a row. And it never replaces the photo's matches,
+// because a replace deletes the rows its input does not name — and this input
+// names one user, so every other match the photo holds, the result's own among
+// them, would be erased by it.
+func (s *EventService) ApplyPresence(ctx context.Context, presence contract.Presence) error {
+	photo, err := s.photos.FindByID(ctx, presence.PhotoID)
+	if err != nil {
+		if errors.Is(err, interfaces.ErrPhotoNotFound) {
+			return refusal("unknown_photo", "photo_id")
+		}
+		return fmt.Errorf("find photo %s for a presence: %w", presence.PhotoID, err)
+	}
+
+	if photo.EventID != presence.EventID {
+		log.Printf("presence: photo %s belongs to event %s, but the presence names event %s",
+			presence.PhotoID, photo.EventID, presence.EventID)
+		return refusal("identifier_mismatch", "photo_id")
+	}
+
+	if err := s.faces.AddMatch(ctx, photo.ID, photo.EventID, models.Match{
+		UserID:   presence.UserID,
+		Distance: presence.Distance,
+	}); err != nil {
+		return fmt.Errorf("add match to photo %s: %w", photo.ID, err)
+	}
+
+	return nil
+}
+
 // applyOutcome moves the photo to the state its result describes.
 func (s *EventService) applyOutcome(ctx context.Context, photo *models.Photo, result contract.Result) error {
 	switch result.Status {

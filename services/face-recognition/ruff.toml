@@ -52,9 +52,6 @@ ignore = [
     "ANN",    # skip annotations in test files
     "SIM",    # simplification hints noisy in fixtures
 ]
-"shared/config.py" = [
-    "N802",   # uppercase field names OK in Config dataclass
-]
 
 [lint.mccabe]
 max-complexity = 12

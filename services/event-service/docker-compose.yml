@@ -71,15 +71,15 @@ services:
       SQS_WAIT_TIME_SECONDS: "${SQS_WAIT_TIME_SECONDS:-20}"
       SQS_VISIBILITY_TIMEOUT: "${SQS_VISIBILITY_TIMEOUT:-60s}"
 
-  # Full suite: unit plus anything that can reach the stack below. `make test`
-  # runs the same thing without a container.
+  # Full suite: unit plus anything that can reach the stack below. A host run is
+  # the same `go test ./...` without a container.
   #
   # `-p 1` runs one package at a time on purpose: `cmd/api`, `tests/integration`
   # and `tests/smoke` all open the database below and all AutoMigrate it, so two
   # packages starting together race on the same CREATE — the loser dies with a
   # duplicate key on `pg_type_typname_nsp_index`, intermittently, which is worse
   # than slow. A host run with DATABASE_URL set has to pass the same flag, and
-  # README.md has that command: `make test-go` does not carry it.
+  # README.md's command carries it.
   event-test:
     build:
       context: .
@@ -204,7 +204,7 @@ services:
       timeout: 10s
       retries: 20
 
-  # ---- shared dependency: postgres (identical copy in auth/payment compose files) ----
+  # ---- shared dependency: postgres (identical copy in auth-service's compose file) ----
   postgres:
     image: postgres:18-alpine
     environment:

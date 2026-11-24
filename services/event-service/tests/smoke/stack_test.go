@@ -112,8 +112,8 @@ type bootResult struct {
 // and waiting for none of the background work New starts.
 //
 // It skips rather than fails when the environment does not have what the boot
-// needs, which is how `make test-go` runs it on a host with no stack up and how
-// CI runs it with one.
+// needs, which is how a bare `go test ./...` runs it on a host with no stack up
+// and how CI runs it with one.
 func startStack(t *testing.T) *stack {
 	t.Helper()
 

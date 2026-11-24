@@ -10,11 +10,12 @@
 // Consuming is where the failure taxonomy lives, and the whole of it is about
 // not losing a photo quietly:
 //
-//   - A body that does not parse is not a result at all. A result carries
-//     job_key, event_id and photo_id as required fields, so a body that failed
-//     validation holds none of them: there is nothing to correlate and nobody
-//     to tell. Nothing is published, the message is not deleted, and its
-//     bounded code is logged while the message stays for redrive.
+//   - A body that does not parse is not a message at all. Either type carries
+//     event_id and photo_id as required fields, so a body that failed validation
+//     holds none of them in a form this service may trust: there is nothing to
+//     correlate and nobody to tell. Nothing is published, the message is not
+//     deleted, and its bounded code is logged while the message stays for
+//     redrive.
 //   - A body that parses and is applied, or whose handler returns a permanent
 //     *contract.Error, is acknowledged — the message is done with.
 //   - A transient failure is left on the queue. Redrive decides what happens
@@ -76,7 +77,7 @@ const (
 )
 
 // fallbackCode is what an unparseable body is logged and counted under when the
-// refusal does not name a code of its own. contract.DecodeResult always returns
+// refusal does not name a code of its own. contract.DecodeMessage always returns
 // a *contract.Error, so this is a guard rather than a path — but a nil code in
 // a log line would make an operator's grep miss exactly the message that
 // needed finding.
@@ -130,14 +131,19 @@ type Delivery struct {
 	ReceiveCount  int
 }
 
-// ResultHandler applies one result. Returning nil means it was applied; a
-// *contract.Error with Permanent set means it can never be applied; anything
-// else is transient and the message must be redelivered.
+// ResultHandler applies one message off the results queue. Returning nil means
+// it was applied; a *contract.Error with Permanent set means it can never be
+// applied; anything else is transient and the message must be redelivered.
+//
+// The message is whichever of the queue's two types its body declared — a result
+// or a presence — and the transport acts on none of that difference: both are
+// deliveries this package acknowledges or leaves for redrive by the same rule,
+// and only the handler knows what applying one means.
 //
 // The delivery is passed in because the handler is the only thing that knows
 // what to do with a message on its last attempt — the taxonomy above says what
 // the outcome means, not what should be published for it.
-type ResultHandler func(ctx context.Context, result contract.Result, delivery Delivery) error
+type ResultHandler func(ctx context.Context, message contract.Message, delivery Delivery) error
 
 // sqsAPI is the four calls this package makes, and nothing else. It exists so a
 // test can drive the loop with a hand-written double: the SDK client is a
@@ -159,13 +165,14 @@ var _ sqsAPI = (*sqs.Client)(nil)
 type Client struct {
 	api sqsAPI
 
-	// decode reads one message body as a result. It is contract.DecodeResult
-	// everywhere but in a test, which hands in a decoder that panics: no body in
-	// hand makes the real decoder panic — finding one is what internal/contract's
-	// fuzzer is for — and the guard readResult puts around this step is what
-	// stands between bytes this process did not write and a process that dies on
-	// them, so it is not left untested until such a body turns up.
-	decode func([]byte) (contract.Result, error)
+	// decode reads one message body as the envelope of the type it declares. It
+	// is contract.DecodeMessage everywhere but in a test, which hands in a decoder
+	// that panics: no body in hand makes the real decoder panic — finding one is
+	// what internal/contract's fuzzer is for — and the guard readMessage puts
+	// around this step is what stands between bytes this process did not write and
+	// a process that dies on them, so it is not left untested until such a body
+	// turns up.
+	decode func([]byte) (contract.Message, error)
 
 	jobQueueURL     string
 	resultsQueueURL string
@@ -234,7 +241,7 @@ func newWithAPI(settings Settings, api sqsAPI) (*Client, error) {
 	}
 	return &Client{
 		api:             api,
-		decode:          contract.DecodeResult,
+		decode:          contract.DecodeMessage,
 		jobQueueURL:     settings.JobQueueURL,
 		resultsQueueURL: settings.ResultsQueueURL,
 		waitTimeSeconds: int32(settings.WaitTimeSeconds),
@@ -312,7 +319,7 @@ that silently never fires.
 Args:
 
 	ctx (context.Context): Cancelling it stops the loop and returns
-	handle (ResultHandler): Applies one result
+	handle (ResultHandler): Applies one message off the results queue
 
 Returns:
 
@@ -375,23 +382,23 @@ func (c *Client) ConsumeResults(ctx context.Context, handle ResultHandler) error
 	}
 }
 
-// applyResult runs one message to its decision: publish nothing and keep it,
-// apply it and acknowledge it, or leave it for redrive.
-func (c *Client) applyResult(ctx context.Context, message types.Message, handle ResultHandler) {
+// applyResult runs one delivery off the results queue to its decision: publish
+// nothing and keep it, apply it and acknowledge it, or leave it for redrive.
+func (c *Client) applyResult(ctx context.Context, raw types.Message, handle ResultHandler) {
 	delivery := Delivery{
-		MessageID:     aws.ToString(message.MessageId),
-		ReceiptHandle: aws.ToString(message.ReceiptHandle),
-		ReceiveCount:  receiveCount(message.Attributes),
+		MessageID:     aws.ToString(raw.MessageId),
+		ReceiptHandle: aws.ToString(raw.ReceiptHandle),
+		ReceiveCount:  receiveCount(raw.Attributes),
 	}
 
-	result, err := c.readResult(aws.ToString(message.Body))
+	message, err := c.readMessage(aws.ToString(raw.Body))
 	if err != nil {
-		// A body that never parsed carries none of job_key, event_id or
-		// photo_id, so there is nothing to correlate a result with and nobody to
-		// tell. The refusal's own code is bounded by construction — a field name
-		// and a version echo, or the fallback when a decoder panicked before it
-		// could name anything — so this is the one failure whose shape may reach a
-		// log, and the message is left where redrive can collect it.
+		// A body that never parsed holds none of the ids a message is correlated
+		// by, so there is nothing to correlate and nobody to tell. The refusal's own
+		// code is bounded by construction — a field name and a version echo, or the
+		// fallback when a decoder panicked before it could name anything — so this is
+		// the one failure whose shape may reach a log, and the message is left where
+		// redrive can collect it.
 		code := refusalCode(err)
 		log.Printf("queue: a result was refused and left for redrive (code=%s, message_id=%s, receive_count=%d)",
 			code, delivery.MessageID, delivery.ReceiveCount)
@@ -400,13 +407,13 @@ func (c *Client) applyResult(ctx context.Context, message types.Message, handle 
 	}
 
 	// Guarded per message rather than around the consuming goroutine. A handler
-	// that panics on one result must not end the consumer — a goroutine that
+	// that panics on one message must not end the consumer — a goroutine that
 	// exits leaves the service answering /healthz while processing nothing — and
 	// it must not take the process down either. The panic becomes an ordinary
 	// error here, so everything below treats it as one: not permanent, so the
 	// message is redelivered and eventually dead-lettered rather than lost.
 	handleErr := utils.Guard("queue: applying a result", func() error {
-		return handle(ctx, result, delivery)
+		return handle(ctx, message, delivery)
 	})
 	outcome := outcomeOf(handleErr)
 
@@ -414,31 +421,31 @@ func (c *Client) applyResult(ctx context.Context, message types.Message, handle 
 	//
 	// The redrive limit is a rule about failures: contracts.md excepts one
 	// delivery from the delete "in either polarity", and the two polarities it
-	// names are permanent failure and transient failure. Applying a result is
+	// names are permanent failure and transient failure. Applying a message is
 	// durable — the matches are stored and the photo has moved — so deleting it
 	// loses nothing, while keeping it would file a successful message in the
 	// dead-letter queue, which is where an operator looks for poison and would
 	// now find noise.
 	if handleErr == nil {
 		log.Printf("queue: a result was applied and acknowledged (job_key=%s, photo_id=%s, receive_count=%d)",
-			result.JobKey, result.PhotoID, delivery.ReceiveCount)
+			message.JobKey(), message.PhotoID(), delivery.ReceiveCount)
 		c.delete(ctx, delivery)
 		return
 	}
 
-	// From here the result could not be applied. The delivery redrive will not
+	// From here the message could not be applied. The delivery redrive will not
 	// repeat is never acknowledged: acknowledging it would drop the message with
 	// nothing to show for it, and leaving it hands the payload to the dead-letter
 	// queue, which is the only place an operator can see it.
 	if c.isLastDelivery(delivery) {
 		log.Printf("queue: a delivery at the redrive limit is going to the dead-letter queue (code=%s, job_key=%s, photo_id=%s, receive_count=%d, message_id=%s)",
-			outcome, result.JobKey, result.PhotoID, delivery.ReceiveCount, delivery.MessageID)
+			outcome, message.JobKey(), message.PhotoID(), delivery.ReceiveCount, delivery.MessageID)
 		return
 	}
 
 	if isPermanent(handleErr) {
 		log.Printf("queue: a result can never be applied and was acknowledged (code=%s, job_key=%s, photo_id=%s, receive_count=%d)",
-			outcome, result.JobKey, result.PhotoID, delivery.ReceiveCount)
+			outcome, message.JobKey(), message.PhotoID(), delivery.ReceiveCount)
 		c.delete(ctx, delivery)
 		return
 	}
@@ -447,12 +454,13 @@ func (c *Client) applyResult(ctx context.Context, message types.Message, handle 
 	// logged — it was raised underneath this service and carries caller text of
 	// any shape — only its type and the job it belonged to.
 	log.Printf("queue: a result could not be applied and is left for redelivery (type=%s, job_key=%s, photo_id=%s, receive_count=%d)",
-		outcome, result.JobKey, result.PhotoID, delivery.ReceiveCount)
+		outcome, message.JobKey(), message.PhotoID(), delivery.ReceiveCount)
 }
 
-// readResult reads one message body as a result, with the decoder under the
-// guard the handler already sits behind. A body that was not read comes back
-// zeroed, and the error is the contract's refusal or the guard's panic.
+// readMessage reads one message body off the results queue, as the envelope of
+// whichever of its two types the body declared, with the decoder under the guard
+// the handler already sits behind. A body that was not read comes back zeroed,
+// and the error is the contract's refusal or the guard's panic.
 //
 // The body is bytes this process did not write and the decoder is the first
 // thing to touch them, so the guard has to start here rather than at the
@@ -468,14 +476,14 @@ func (c *Client) applyResult(ctx context.Context, message types.Message, handle 
 // code, which is what the refusal line logs — a panic value is whatever the
 // decoder happened to be holding when it broke, and the reason a message was
 // refused is a bounded code.
-func (c *Client) readResult(body string) (contract.Result, error) {
-	var result contract.Result
+func (c *Client) readMessage(body string) (contract.Message, error) {
+	var message contract.Message
 	err := utils.Guard("queue: decoding a result", func() error {
 		decoded, err := c.decode([]byte(body))
-		result = decoded
+		message = decoded
 		return err
 	})
-	return result, err
+	return message, err
 }
 
 // delete acknowledges one message, or reports that the queue would not take it.

@@ -99,6 +99,7 @@ func (m *AuthMiddleware) RequireAuth() fiber.Handler {
 
 		// Store user in context
 		c.Locals("user", user)
+		c.Locals("user_id", user.ID)
 
 		return c.Next()
 	}

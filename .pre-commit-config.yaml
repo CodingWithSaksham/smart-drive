@@ -34,29 +34,14 @@ repos:
         args:
           - --fix # auto-fix safe violations
           - --exit-non-zero-on-fix # fail if fixes were applied (forces re-stage)
-          - --select=E,W,F,I,UP,B,S,N,C90,RUF
-            # E/W  pycodestyle errors/warnings
-            # F    pyflakes (undefined names, unused imports)
-            # I    isort (import order)
-            # UP   pyupgrade (modern Python syntax)
-            # B    bugbear (common bugs and design issues)
-            # S    bandit security rules
-            # N    pep8-naming
-            # C90  McCabe complexity
-            # RUF  ruff-specific rules
-          - --ignore=S101,S104,S603,S607,B905,E501,N806,B008,S301
-            # S101 assert in tests is fine
-            # S603/S607 subprocess in scripts is fine
           - --line-length=100
         types: [python]
-        exclude: "proto/.*_pb2.*\\.py$" # skip generated protobuf files
 
       # Formatter (black-compatible)
       - id: ruff-format
         name: ruff format
         args: [--line-length=100]
         types: [python]
-        exclude: "proto/.*_pb2.*\\.py$"
 
   # Commit citizen for good commit message habbits
   - repo: https://github.com/commitizen-tools/commitizen
@@ -64,32 +49,6 @@ repos:
     hooks:
       - id: commitizen
         stages: [commit-msg]
-
-  # Pytest
-  # Uses pytest-xdist (-n auto) for parallelism as configured in pytest.ini.
-  # Runs ONLY unit tests (no integration tag) so the hook is fast.
-  # Integration tests should run in CI, not pre-commit.
-
-  - repo: local
-    hooks:
-      - id: pytest
-        name: pytest
-        language: system
-        entry: python -m pytest
-        args:
-          - services/model/tests/
-          - -m=not integration # skip tests marked @pytest.mark.integration
-          - --ignore=service/model/tests/test_pipeline.py # integration test file
-          - -n=2 # parallel workers (overrides pytest.ini for safety)
-          - --dist=loadscope # keep async tests in same worker
-          - --timeout=60 # kill any test hanging > 60s
-          - -q # quiet output in pre-commit context
-          - --no-header
-          - --tb=short
-        pass_filenames: false
-        always_run: false # only runs when Python files change
-        types: [python]
-        stages: [pre-commit]
 
   - repo: local
     hooks:
