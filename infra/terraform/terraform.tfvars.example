@@ -1,0 +1,19 @@
+# Copy to terraform.tfvars (gitignored) and fill in. Everything not listed here
+# has a default in variables.tf.
+domain_name = "example.com"
+
+ghcr_user  = "your-github-login"
+ghcr_token = "ghp_..." # read:packages
+
+smtp_host     = "smtp.gmail.com"
+smtp_user     = "you@example.com"
+smtp_password = "..."
+from_email    = "SmartDrive <you@example.com>"
+
+google_client_id     = "....apps.googleusercontent.com"
+google_client_secret = "..."
+
+b2_endpoint_url      = "https://s3.us-west-004.backblazeb2.com"
+b2_region            = "us-west-004"
+b2_access_key_id     = "..."
+b2_secret_access_key = "..."

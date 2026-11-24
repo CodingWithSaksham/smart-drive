@@ -156,3 +156,9 @@ go.work.sum
 # whatever the end-to-end test uploaded into the repository, and would conflict
 # on every machine that runs the stack.
 volume/
+
+# Terraform (state and tfvars hold every production secret)
+infra/terraform/.terraform/
+infra/terraform/*.tfstate*
+infra/terraform/*.tfvars
+!infra/terraform/terraform.tfvars.example

@@ -1,0 +1,210 @@
+# Two auto scaling groups, one launch template each. Instances are cattle: all
+# configuration arrives through user-data (files) and SSM (secrets), and a change
+# to either (image_tag, a new AMI, the compose file) rolls the group.
+
+data "aws_ssm_parameter" "ami" {
+  for_each = {
+    app = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+    # NVIDIA driver, Docker and nvidia-container-toolkit preinstalled.
+    gpu = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id"
+  }
+  name = each.value
+}
+
+data "aws_ami" "tier" {
+  for_each = data.aws_ssm_parameter.ami
+  owners   = ["amazon"]
+  filter {
+    name   = "image-id"
+    values = [nonsensitive(each.value.value)]
+  }
+}
+
+locals {
+  tier = {
+    app = {
+      instance_type = var.app_instance_type
+      min           = var.app_min
+      max           = var.app_max
+      disk_gb       = 30
+      grace         = 300
+    }
+    gpu = {
+      instance_type = var.gpu_instance_type
+      min           = var.gpu_min
+      max           = var.gpu_max
+      disk_gb       = 150 # the CUDA image is several GB
+      grace         = 900 # pulling it and loading the model on a cold instance
+    }
+  }
+}
+
+data "cloudinit_config" "tier" {
+  for_each      = local.tier
+  gzip          = true
+  base64_encode = true
+
+  part {
+    content_type = "text/cloud-config"
+    content = "#cloud-config\n${yamlencode({
+      write_files = [
+        {
+          path    = "/opt/smartdrive/docker-compose.prod.yml"
+          content = file("${path.module}/../../docker-compose.prod.yml")
+        },
+        {
+          path    = "/opt/smartdrive/Caddyfile"
+          content = file("${path.module}/../../caddy/Caddyfile")
+        },
+        {
+          path        = "/opt/smartdrive/.env"
+          permissions = "0600"
+          content     = "IMAGE_TAG=${var.image_tag}\nGHCR_OWNER=${local.ghcr_owner}\nTRUSTED_PROXY_RANGES=${var.vpc_cidr}\n"
+        },
+        {
+          path    = "/opt/smartdrive/boot.env"
+          content = "TIER=${each.key}\nAWS_REGION=${var.region}\nSSM_PREFIX=${local.ssm_prefix}\nCOMPOSE_VERSION=v5.7.1\n"
+        },
+      ]
+    })}"
+  }
+
+  part {
+    content_type = "text/x-shellscript"
+    content      = file("${path.module}/templates/boot.sh")
+  }
+}
+
+resource "aws_launch_template" "tier" {
+  for_each      = local.tier
+  name_prefix   = "smartdrive-${each.key}-"
+  image_id      = data.aws_ami.tier[each.key].id
+  instance_type = each.value.instance_type
+  user_data     = data.cloudinit_config.tier[each.key].rendered
+
+  vpc_security_group_ids = [aws_security_group.tier[each.key].id]
+
+  iam_instance_profile {
+    arn = aws_iam_instance_profile.tier[each.key].arn
+  }
+
+  # IMDSv2 only; hop limit 2 so containers (one bridge hop away) reach the role.
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
+  block_device_mappings {
+    device_name = data.aws_ami.tier[each.key].root_device_name
+    ebs {
+      volume_size = each.value.disk_gb
+      volume_type = "gp3"
+      encrypted   = true
+    }
+  }
+
+  tag_specifications {
+    resource_type = "instance"
+    tags          = { Name = "smartdrive-${each.key}" }
+  }
+
+  # The secrets must exist before the first instance asks for them.
+  depends_on = [aws_ssm_parameter.boot]
+}
+
+resource "aws_autoscaling_group" "tier" {
+  for_each                  = local.tier
+  name                      = "smartdrive-${each.key}"
+  min_size                  = each.value.min
+  max_size                  = each.value.max
+  vpc_zone_identifier       = aws_subnet.public[*].id
+  target_group_arns         = [aws_lb_target_group.tier[each.key].arn]
+  health_check_type         = "ELB"
+  health_check_grace_period = each.value.grace
+  enabled_metrics           = ["GroupInServiceInstances"]
+
+  launch_template {
+    id      = aws_launch_template.tier[each.key].id
+    version = aws_launch_template.tier[each.key].latest_version
+  }
+
+  # A new launch template version rolls the group, starting each replacement
+  # before stopping the old one, so a min-1 group never drops to zero.
+  instance_refresh {
+    strategy = "Rolling"
+    preferences {
+      min_healthy_percentage = 100
+      max_healthy_percentage = 200
+      instance_warmup        = each.value.grace
+    }
+  }
+
+  lifecycle {
+    # Scaling policies own the running count.
+    ignore_changes = [desired_capacity]
+  }
+}
+
+resource "aws_autoscaling_policy" "app_cpu" {
+  name                   = "smartdrive-app-cpu"
+  autoscaling_group_name = aws_autoscaling_group.tier["app"].name
+  policy_type            = "TargetTrackingScaling"
+
+  target_tracking_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ASGAverageCPUUtilization"
+    }
+    target_value = 60
+  }
+}
+
+# AWS's recommended SQS pattern: backlog per instance, as metric math, no custom metric.
+resource "aws_autoscaling_policy" "gpu_backlog" {
+  name                   = "smartdrive-gpu-backlog"
+  autoscaling_group_name = aws_autoscaling_group.tier["gpu"].name
+  policy_type            = "TargetTrackingScaling"
+
+  target_tracking_configuration {
+    target_value = var.gpu_backlog_per_instance
+
+    customized_metric_specification {
+      metrics {
+        id          = "visible"
+        return_data = false
+        metric_stat {
+          stat = "Sum"
+          metric {
+            namespace   = "AWS/SQS"
+            metric_name = "ApproximateNumberOfMessagesVisible"
+            dimensions {
+              name  = "QueueName"
+              value = aws_sqs_queue.main["job"].name
+            }
+          }
+        }
+      }
+      metrics {
+        id          = "instances"
+        return_data = false
+        metric_stat {
+          stat = "Average"
+          metric {
+            namespace   = "AWS/AutoScaling"
+            metric_name = "GroupInServiceInstances"
+            dimensions {
+              name  = "AutoScalingGroupName"
+              value = aws_autoscaling_group.tier["gpu"].name
+            }
+          }
+        }
+      }
+      metrics {
+        id          = "backlog"
+        label       = "Job backlog per GPU instance"
+        expression  = "visible / instances"
+        return_data = true
+      }
+    }
+  }
+}
