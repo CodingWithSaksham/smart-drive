@@ -21,8 +21,10 @@ account=$(jq -r .accountId <<<"$auth")
 
 call() { curl -fsS -H "Authorization: $token" -d "$2" "$api/b2api/v3/$1"; }
 
-current=$(call b2_list_buckets "$(jq -nc --arg a "$account" --arg b "$B2_BUCKET_ID" '{accountId:$a,bucketId:$b}')" |
-	jq '.buckets[0].corsRules')
+bucket=$(call b2_list_buckets "$(jq -nc --arg a "$account" --arg b "$B2_BUCKET_ID" '{accountId:$a,bucketId:$b}')" |
+	jq '.buckets[0]')
+current=$(jq '.corsRules' <<<"$bucket")
+revision=$(jq '.revision' <<<"$bucket")
 echo "current rules:"
 jq . <<<"$current"
 
@@ -40,7 +42,7 @@ updated=$(jq --arg o "$origin" '
 	else map(
 		# A wildcard rule ("*", or "https" for every https origin) already covers the
 		# origin, and B2 refuses a wildcard alongside other entries.
-		(if (.allowedOrigins | any(. == "*" or . == "https")) then . else .allowedOrigins |= (. + [$o] | unique) end)
+		(if (.allowedOrigins | any(. == "*" or (. == "https" and ($o | startswith("https://"))))) then . else .allowedOrigins |= (. + [$o] | unique) end)
 		| with_entries(select(.value != null))
 	) end' <<<"$current")
 echo "updated rules:"
@@ -50,5 +52,7 @@ if [ "$apply" != --apply ]; then
 	echo "dry run: pass --apply to write them"
 	exit 0
 fi
+# ifRevisionIs: B2 refuses the write if the bucket changed since it was read, so
+# a concurrent edit is never overwritten by this older snapshot. Rerun to merge.
 call b2_update_bucket "$(jq -nc --arg a "$account" --arg b "$B2_BUCKET_ID" --argjson r "$updated" \
-	'{accountId:$a,bucketId:$b,corsRules:$r}')" | jq '.corsRules'
+	--argjson rev "$revision" '{accountId:$a,bucketId:$b,corsRules:$r,ifRevisionIs:$rev}')" | jq '.corsRules'
