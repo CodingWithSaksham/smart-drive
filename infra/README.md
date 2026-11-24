@@ -95,6 +95,8 @@ for the ALB, app instance, RDS, ElastiCache and public IPv4s. There is no NAT ga
   placeholder, 0.078, which was chosen against HOG. Production runs the CNN detector,
   so set it from evaluation data. Switching detectors (`FACE_DETECTION_MODEL`) later
   means every user registers their face again, so settle it before launch.
+  `RETROACTIVE_MAX_DISTANCE` (`retroactive_max_distance`) has the same placeholder and
+  needs its own calibration: it compares a new registration against every stored face.
 - **Concurrency is one job per GPU instance** (`WORKER_CONCURRENCY=1`), because
   concurrent dlib CUDA calls from one process are unverified. Raise it after a load
   test on the instance.

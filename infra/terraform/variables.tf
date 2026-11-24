@@ -147,3 +147,9 @@ variable "match_max_distance" {
   type        = number
   default     = 0.078
 }
+
+variable "retroactive_max_distance" {
+  description = "Cosine distance tolerance for matching a new registration against every stored event face. Kept apart from match_max_distance because its false-accept rate grows with the table; 0.078 is the same uncalibrated placeholder."
+  type        = number
+  default     = 0.078
+}

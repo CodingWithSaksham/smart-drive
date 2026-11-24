@@ -4,10 +4,11 @@
 locals {
   tiers = toset(["app", "gpu"])
 
-  # Which queue each tier produces to and which it consumes.
+  # Which queues each tier produces to and which it consumes. The face api sends
+  # a scan request to the job queue when a user registers.
   queue_roles = {
-    app = { send = "job", consume = "results" }
-    gpu = { send = "results", consume = "job" }
+    app = { send = ["job"], consume = "results" }
+    gpu = { send = ["job", "results"], consume = "job" }
   }
 }
 
@@ -39,7 +40,7 @@ data "aws_iam_policy_document" "tier" {
 
   statement {
     actions   = ["sqs:SendMessage"]
-    resources = [aws_sqs_queue.main[local.queue_roles[each.key].send].arn]
+    resources = [for q in local.queue_roles[each.key].send : aws_sqs_queue.main[q].arn]
   }
   statement {
     actions = [

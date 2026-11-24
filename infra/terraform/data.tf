@@ -1,6 +1,6 @@
 # One Postgres for all three services, in the one database `smartdrive`: their
 # tables do not overlap (auth: users, refresh_tokens; events: events, photos,
-# its own goose table; faces: user_face_embeddings, processed_jobs, alembic_version).
+# its own goose table; faces: user_face_embeddings, event_faces, processed_jobs, alembic_version).
 # The master user is rds_superuser, which face-recognition's first migration
 # needs for CREATE EXTENSION vector.
 

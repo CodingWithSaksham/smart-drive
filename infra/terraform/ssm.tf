@@ -13,28 +13,29 @@ resource "tls_private_key" "jwt" {
 
 locals {
   env_vars = {
-    region               = var.region
-    site_url             = local.site_url
-    db_host              = aws_db_instance.main.address
-    db_name              = aws_db_instance.main.db_name
-    db_user              = aws_db_instance.main.username
-    db_password          = random_password.db.result
-    redis_host           = aws_elasticache_replication_group.main.primary_endpoint_address
-    job_queue_url        = aws_sqs_queue.main["job"].url
-    results_queue_url    = aws_sqs_queue.main["results"].url
-    google_client_id     = var.google_client_id
-    google_client_secret = var.google_client_secret
-    smtp_host            = var.smtp_host
-    smtp_port            = var.smtp_port
-    smtp_user            = var.smtp_user
-    smtp_password        = var.smtp_password
-    from_email           = var.from_email
-    b2_endpoint_url      = var.b2_endpoint_url
-    b2_region            = var.b2_region
-    b2_bucket            = var.b2_bucket
-    b2_access_key_id     = var.b2_access_key_id
-    b2_secret_access_key = var.b2_secret_access_key
-    match_max_distance   = var.match_max_distance
+    region                   = var.region
+    site_url                 = local.site_url
+    db_host                  = aws_db_instance.main.address
+    db_name                  = aws_db_instance.main.db_name
+    db_user                  = aws_db_instance.main.username
+    db_password              = random_password.db.result
+    redis_host               = aws_elasticache_replication_group.main.primary_endpoint_address
+    job_queue_url            = aws_sqs_queue.main["job"].url
+    results_queue_url        = aws_sqs_queue.main["results"].url
+    google_client_id         = var.google_client_id
+    google_client_secret     = var.google_client_secret
+    smtp_host                = var.smtp_host
+    smtp_port                = var.smtp_port
+    smtp_user                = var.smtp_user
+    smtp_password            = var.smtp_password
+    from_email               = var.from_email
+    b2_endpoint_url          = var.b2_endpoint_url
+    b2_region                = var.b2_region
+    b2_bucket                = var.b2_bucket
+    b2_access_key_id         = var.b2_access_key_id
+    b2_secret_access_key     = var.b2_secret_access_key
+    match_max_distance       = var.match_max_distance
+    retroactive_max_distance = var.retroactive_max_distance
   }
 
   parameters = {
