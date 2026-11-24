@@ -1,6 +1,6 @@
 # Two auto scaling groups, one launch template each. Instances are cattle: all
 # configuration arrives through user-data (files) and SSM (secrets), and a change
-# to either (image_tag, a new AMI, the compose file) rolls the group.
+# to either (image_tag, a secret, a new AMI, the compose file) rolls the group.
 
 data "aws_ssm_parameter" "ami" {
   for_each = {
@@ -39,6 +39,15 @@ locals {
   }
 }
 
+locals {
+  # A hash reveals nothing, so it can leave the sensitive values it is made of.
+  config_hash = {
+    for t in keys(local.tier) : t => nonsensitive(sha256(jsonencode([
+      for k, v in local.parameters : v if startswith(k, "${t}/") || startswith(k, "shared/")
+    ])))
+  }
+}
+
 data "cloudinit_config" "tier" {
   for_each      = local.tier
   gzip          = true
@@ -62,8 +71,10 @@ data "cloudinit_config" "tier" {
           content     = "IMAGE_TAG=${var.image_tag}\nGHCR_OWNER=${local.ghcr_owner}\nTRUSTED_PROXY_RANGES=${var.vpc_cidr}\n"
         },
         {
-          path    = "/opt/smartdrive/boot.env"
-          content = "TIER=${each.key}\nAWS_REGION=${var.region}\nSSM_PREFIX=${local.ssm_prefix}\nCOMPOSE_VERSION=v5.7.1\n"
+          path = "/opt/smartdrive/boot.env"
+          # CONFIG_HASH is never read: it changes the launch template whenever a
+          # parameter this tier boots from changes, so the group rolls onto it.
+          content = "TIER=${each.key}\nAWS_REGION=${var.region}\nSSM_PREFIX=${local.ssm_prefix}\nCOMPOSE_VERSION=v5.7.1\nCONFIG_HASH=${local.config_hash[each.key]}\n"
         },
       ]
     })}"

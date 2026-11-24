@@ -26,8 +26,8 @@ current=$(call b2_list_buckets "$(jq -nc --arg a "$account" --arg b "$B2_BUCKET_
 echo "current rules:"
 jq . <<<"$current"
 
-# The origin joins every existing rule; a bucket with none gets the one the app needs
-# (cover uploads always sign x-amz-checksum-sha256, which "*" admits).
+# The origin joins every explicit-origin rule; a bucket with none gets the one the
+# app needs (cover uploads always sign x-amz-checksum-sha256, which "*" admits).
 updated=$(jq --arg o "$origin" '
 	if length == 0 then [{
 		corsRuleName: "smartdrive-browser",
@@ -37,7 +37,12 @@ updated=$(jq --arg o "$origin" '
 		exposeHeaders: ["ETag"],
 		maxAgeSeconds: 3000
 	}]
-	else map(.allowedOrigins |= (. + [$o] | unique) | with_entries(select(.value != null))) end' <<<"$current")
+	else map(
+		# A wildcard rule ("*", or "https" for every https origin) already covers the
+		# origin, and B2 refuses a wildcard alongside other entries.
+		(if (.allowedOrigins | any(. == "*" or . == "https")) then . else .allowedOrigins |= (. + [$o] | unique) end)
+		| with_entries(select(.value != null))
+	) end' <<<"$current")
 echo "updated rules:"
 jq . <<<"$updated"
 
