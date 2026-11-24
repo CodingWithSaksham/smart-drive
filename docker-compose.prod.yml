@@ -1,0 +1,91 @@
+# Production stack for one EC2 instance of either tier, behind the AWS ALB.
+#
+#   docker compose -f docker-compose.prod.yml --profile app up -d   # caddy, frontend, auth, events
+#   docker compose -f docker-compose.prod.yml --profile gpu up -d   # caddy, face api, face worker
+#
+# Instances get this file, the Caddyfile, `.env` (IMAGE_TAG, GHCR_OWNER,
+# TRUSTED_PROXY_RANGES) and `<tier>.env` from infra/terraform's user-data; the
+# per-tier env files are rendered by Terraform into SSM. Nothing is built here,
+# and only Caddy publishes a port: TLS ends at the ALB, which is the only
+# security-group source allowed to reach :80.
+
+x-service: &service
+  restart: unless-stopped
+  networks: [smartdrive]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  caddy:
+    <<: *service
+    image: caddy:2.11.4-alpine
+    profiles: [app, gpu]
+    networks:
+      smartdrive:
+        # Pinned because it is auth-service's TRUSTED_PROXIES, which takes exact
+        # addresses only. The network is created with this ipam from the start,
+        # so the recreate-with-endpoints failure PRE-DEPLOY.md warns of does not arise.
+        ipv4_address: 172.30.0.10
+    ports:
+      - "80:80"
+    environment:
+      SITE_ADDRESS: ":80"
+      TRUSTED_PROXY_RANGES: ${TRUSTED_PROXY_RANGES:?the VPC CIDR the ALB lives in}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+
+  frontend:
+    <<: *service
+    image: ghcr.io/${GHCR_OWNER:?}/sat-drive-frontend:${IMAGE_TAG:-latest}
+    profiles: [app]
+
+  auth-service:
+    <<: *service
+    image: ghcr.io/${GHCR_OWNER:?}/sat-drive-auth-service:${IMAGE_TAG:-latest}
+    profiles: [app]
+    env_file: app.env
+    environment:
+      ENV: production # auth reads ENV (not ENVIRONMENT); it marks the OAuth cookies Secure
+      PORT: "8081"
+      TRUSTED_PROXIES: 172.30.0.10
+      JWT_PRIVATE_KEY_PATH: /keys/private.pem
+      JWT_PUBLIC_KEY_PATH: /keys/public.pem
+    volumes:
+      - ./keys:/keys:ro
+
+  event-service:
+    <<: *service
+    image: ghcr.io/${GHCR_OWNER:?}/sat-drive-event-service:${IMAGE_TAG:-latest}
+    profiles: [app]
+    env_file: app.env
+    environment:
+      ENVIRONMENT: production
+      PORT: "8084"
+      JWKS_URL: http://auth-service:8081/.well-known/jwks.json
+
+  api:
+    <<: *service
+    image: ghcr.io/${GHCR_OWNER:?}/sat-drive-face-recognition:${IMAGE_TAG:-latest}
+    profiles: [gpu]
+    env_file: gpu.env
+    deploy: &gpu
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  worker:
+    <<: *service
+    image: ghcr.io/${GHCR_OWNER:?}/sat-drive-face-recognition:${IMAGE_TAG:-latest}
+    profiles: [gpu]
+    command: ["python", "worker.py"]
+    env_file: gpu.env
+    # Lets a job in hand finish (JOB_TIMEOUT_SECONDS is 120) before SIGKILL.
+    stop_grace_period: 150s
+    deploy: *gpu
+
+networks:
+  smartdrive:
+    driver: bridge
+    ipam:
+      config: [{ subnet: 172.30.0.0/24 }]
