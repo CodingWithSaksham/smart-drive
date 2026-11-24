@@ -94,28 +94,6 @@ variable "cache_node_type" {
 
 # --- Third parties ------------------------------------------------------
 
-variable "smtp_host" {
-  type = string
-}
-
-variable "smtp_port" {
-  type    = number
-  default = 587
-}
-
-variable "smtp_user" {
-  type = string
-}
-
-variable "smtp_password" {
-  type      = string
-  sensitive = true
-}
-
-variable "from_email" {
-  type = string
-}
-
 variable "google_client_id" {
   type = string
 }

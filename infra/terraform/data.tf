@@ -38,7 +38,7 @@ resource "aws_db_instance" "main" {
   skip_final_snapshot        = true
 }
 
-# Shared by every app instance: OTPs, OAuth exchange codes, the profile cache
+# Shared by every app instance: OAuth exchange codes, the profile cache
 # and the rate limiter live here, so a per-instance Redis would break sign-in.
 # Cluster mode off: both Go services use a single-node client.
 resource "aws_elasticache_subnet_group" "main" {

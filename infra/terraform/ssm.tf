@@ -24,11 +24,6 @@ locals {
     results_queue_url        = aws_sqs_queue.main["results"].url
     google_client_id         = var.google_client_id
     google_client_secret     = var.google_client_secret
-    smtp_host                = var.smtp_host
-    smtp_port                = var.smtp_port
-    smtp_user                = var.smtp_user
-    smtp_password            = var.smtp_password
-    from_email               = var.from_email
     b2_endpoint_url          = var.b2_endpoint_url
     b2_region                = var.b2_region
     b2_bucket                = var.b2_bucket
