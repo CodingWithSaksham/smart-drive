@@ -19,6 +19,18 @@
 # https://localhost (Caddy's local CA) and a deploy is `<server-ip>.sslip.io`,
 # for which Caddy gets a Let's Encrypt certificate on its own — no `tls` line.
 
+{
+	servers {
+		# Behind the AWS load balancer the peer is the ALB, so its X-Forwarded-For
+		# is believed only from the VPC range (TRUSTED_PROXY_RANGES), and read
+		# right to left: the client's own address is the last one no trusted hop
+		# wrote, so a header the client forges cannot pick its own rate-limit
+		# bucket. Dev trusts nothing but loopback, which is no one.
+		trusted_proxies static {$TRUSTED_PROXY_RANGES:127.0.0.1/32}
+		trusted_proxies_strict
+	}
+}
+
 {$SITE_ADDRESS:localhost} {
 	encode gzip
 
@@ -55,7 +67,11 @@
 
 	# Auth service
 	handle_path /api/auth/* {
-		reverse_proxy auth-service:8081
+		reverse_proxy auth-service:8081 {
+			# One address, the one the trusted_proxies walk settled on, so auth
+			# (which trusts only this Caddy) keys its limiter on the real client.
+			header_up X-Forwarded-For {client_ip}
+		}
 	}
 
 	# Event service
