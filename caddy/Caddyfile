@@ -6,8 +6,6 @@
 #
 # Routes (prefix stripped, as nginx did via `rewrite ^/api/X/(.*) /$1`):
 #   /api/auth/       -> auth-service:8081
-#   /api/payments/   -> payment-service:8082
-#   /api/av/         -> anti-virus-service:8083
 #   /api/events/     -> event-service:8084   (prefix stripped; the service serves
 #                                             its API under /v1, so an event answers
 #                                             at /api/events/v1/{eventID})
@@ -58,19 +56,6 @@
 	# Auth service
 	handle_path /api/auth/* {
 		reverse_proxy auth-service:8081
-	}
-
-	# Payment service
-	handle_path /api/payments/* {
-		reverse_proxy payment-service:8082
-	}
-
-	# Anti-virus service
-	handle_path /api/av/* {
-		request_body {
-			max_size 100MB
-		}
-		reverse_proxy anti-virus-service:8083
 	}
 
 	# Event service
