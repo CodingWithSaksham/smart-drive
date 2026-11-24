@@ -6,7 +6,7 @@
 #
 # Uses B2's native API because the rule was made in the B2 dashboard, and B2
 # refuses CORS changes through the S3 API on such a bucket. The key needs the
-# writeBuckets capability. Browsers PUT uploads straight to B2, so the site's
+# listBuckets and writeBuckets capabilities. Browsers PUT uploads straight to B2, so the site's
 # origin must be on the rule or every upload fails at the preflight.
 set -euo pipefail
 
