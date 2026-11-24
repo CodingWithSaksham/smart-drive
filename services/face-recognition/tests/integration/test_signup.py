@@ -96,6 +96,7 @@ SERVICE_ROOT = Path(__file__).resolve().parents[2]
 ARTIFACT = SERVICE_ROOT / "tests" / "data" / "sample_face.jpg"
 
 _PATH = "/faces/register"
+_ME_PATH = "/faces/me"
 _BYTES_PER_MB = 1024 * 1024
 
 # The four fields a 201 carries (issue #4), kept as a set so a failed
@@ -783,6 +784,52 @@ async def test_a_second_registration_replaces_the_stored_embedding(
     # The same row it always was: replaced in place, not deleted and re-inserted.
     assert after["created_at"] == before["created_at"]
     assert after["updated_at"] >= before["updated_at"]
+
+
+# ── The lookup: GET /faces/me ─────────────────────────────────────────────────
+
+
+async def test_me_answers_404_not_registered_before_any_registration(
+    app: Any,
+    client: httpx.AsyncClient,
+    token: Callable[..., str],
+    user_ids: list[UUID],
+) -> None:
+    """A signed-in user with no row is told so with a code the client can switch on."""
+    user_id = _a_user(user_ids)
+
+    response = await client.get(_ME_PATH, headers={"Authorization": f"Bearer {token(user_id)}"})
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "not_registered"
+    assert response.json()["detail"]
+    assert set(response.json()).isdisjoint(_SUCCESS_FIELDS)
+
+
+async def test_me_answers_the_stored_registration_after_one(
+    real_app: Any,
+    client: httpx.AsyncClient,
+    token: Callable[..., str],
+    user_ids: list[UUID],
+    portrait: bytes,
+) -> None:
+    """The lookup names the same identity the registration answered with, and no vector."""
+    user_id = _a_user(user_ids)
+    bearer = token(user_id)
+    registered = await _post(client, image=portrait, token=bearer)
+    assert registered.status_code == 201
+
+    response = await client.get(_ME_PATH, headers={"Authorization": f"Bearer {bearer}"})
+
+    assert response.status_code == 200
+    assert response.json()["user_id"] == str(user_id)
+    assert response.json() == registered.json()
+
+
+async def test_me_refuses_a_request_without_a_token(app: Any, client: httpx.AsyncClient) -> None:
+    response = await client.get(_ME_PATH)
+
+    assert response.status_code == 401
 
 
 # ── The two face policies, with the real detector ─────────────────────────────

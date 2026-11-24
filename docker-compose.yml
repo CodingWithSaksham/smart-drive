@@ -2,12 +2,17 @@ services:
   caddy:
     image: caddy:2.11.4-alpine
     restart: unless-stopped
+    # On the network the services share, so it reaches auth-service, the
+    # frontend and the rest by name.
+    networks: [smartdrive]
     ports:
       - "80:80"
       - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data # certs (tls internal), config
+      - caddy-data:/data # local CA / ACME certs, config
 
   # Dev Tools (profile: tools)
   #

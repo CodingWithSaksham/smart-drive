@@ -27,6 +27,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/contract"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/objectkey"
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/service"
 
 	"github.com/google/uuid"
@@ -237,11 +238,33 @@ type FakeEvents struct {
 	Keys       []string
 	KeysErr    error
 	DeleteErr  error
+	// CoverObjects is the cover_objects table, keyed by id. CoverUploadTTLs records
+	// the lifetime each upload was created with, and DueLimits the bound each sweep
+	// asked for.
+	CoverObjects    map[uuid.UUID]models.CoverObject
+	CoverUploadTTLs []time.Duration
+	DueLimits       []int
+	// CoverRowErr fails every statement on cover_objects outside the promotion, and
+	// PromoteErr fails the promotion. Promotions records those that committed.
+	CoverRowErr error
+	PromoteErr  error
+	// DeferErr fails holding a row back after a failed delete.
+	DeferErr   error
+	Promotions []uuid.UUID
+	// OnListDue runs at the start of each sweep, on the sweeper's goroutine.
+	OnListDue func()
+	// OnFindCoverUpload runs before an upload is looked up, which is how a test
+	// lands another request between a completion's two reads.
+	OnFindCoverUpload func()
 
 	Created     []*models.Event
 	DeletedIDs  []uuid.UUID
 	LastListLim int
 	LastListOff int
+	// The name filter each read was asked for, recorded for the same reason as
+	// the visibility filter below: this fake holds a number, not rows to search.
+	LastListQuery  string
+	LastCountQuery string
 
 	// What each read was asked to narrow to, recorded rather than applied.
 	//
@@ -318,8 +341,9 @@ func (f *FakeEvents) Exists(_ context.Context, id uuid.UUID) (bool, error) {
 	return held, nil
 }
 
-func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
+func (f *FakeEvents) List(_ context.Context, query string, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error) {
 	f.LastListLim, f.LastListOff = limit, offset
+	f.LastListQuery = query
 	f.LastListVisibleTo = visibleTo
 	if f.ListErr != nil {
 		return nil, f.ListErr
@@ -334,8 +358,9 @@ func (f *FakeEvents) List(_ context.Context, limit, offset int, visibleTo *uuid.
 // narrow. A test that wants a filtered total states that total, and reads back
 // what it asked for through LastListLim/LastListOff — the listing tests do
 // exactly that to prove the page and the total were given the same window.
-func (f *FakeEvents) Count(_ context.Context, visibleTo *uuid.UUID) (int64, error) {
+func (f *FakeEvents) Count(_ context.Context, query string, visibleTo *uuid.UUID) (int64, error) {
 	f.LastCountVisibleTo = visibleTo
+	f.LastCountQuery = query
 	// Its own error field, so a test can fail the count without failing the
 	// page — the listing reads one and then the other, and only a separate
 	// failure tells the two paths apart.
@@ -348,9 +373,182 @@ func (f *FakeEvents) Count(_ context.Context, visibleTo *uuid.UUID) (int64, erro
 	return f.Total, nil
 }
 
-func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID) error {
+func (f *FakeEvents) Delete(_ context.Context, id uuid.UUID, retention time.Duration) (interfaces.ObjectRef, error) {
 	f.DeletedIDs = append(f.DeletedIDs, id)
-	return f.DeleteErr
+	if f.DeleteErr != nil {
+		return interfaces.ObjectRef{}, f.DeleteErr
+	}
+	event, held := f.row(id)
+	if !held {
+		return interfaces.ObjectRef{}, interfaces.ErrEventNotFound
+	}
+	delete(f.Events, id)
+	if f.Event != nil && f.Event.ID == id {
+		f.Event = nil
+	}
+	if event.CoverKey != "" {
+		f.PutCoverObject(models.CoverObject{
+			ID: uuid.New(), EventID: id, Bucket: event.CoverBucket, ObjectKey: event.CoverKey,
+			DeleteAfter: time.Now().Add(retention),
+		})
+	}
+	return interfaces.ObjectRef{Bucket: event.CoverBucket, Key: event.CoverKey}, nil
+}
+
+// CreateCoverUpload stores the row with the lifetime applied to this process's
+// clock, where the real insert uses the database's.
+func (f *FakeEvents) CreateCoverUpload(_ context.Context, upload models.CoverObject, ttl time.Duration) error {
+	if f.CoverRowErr != nil {
+		return f.CoverRowErr
+	}
+	f.CoverUploadTTLs = append(f.CoverUploadTTLs, ttl)
+	upload.DeleteAfter = time.Now().Add(ttl)
+	f.PutCoverObject(upload)
+	return nil
+}
+
+// PutCoverObject stores a row as it is given, which is how a test seeds one.
+func (f *FakeEvents) PutCoverObject(row models.CoverObject) {
+	if f.CoverObjects == nil {
+		f.CoverObjects = map[uuid.UUID]models.CoverObject{}
+	}
+	f.CoverObjects[row.ID] = row
+}
+
+// pendingCover applies the WHERE every read of an upload shares: this id, this
+// event, and not yet due.
+func (f *FakeEvents) pendingCover(eventID, uploadID uuid.UUID) (models.CoverObject, bool) {
+	row, held := f.CoverObjects[uploadID]
+	return row, held && row.EventID == eventID && row.DeleteAfter.After(time.Now())
+}
+
+func (f *FakeEvents) FindCoverUpload(_ context.Context, eventID, uploadID uuid.UUID) (*models.CoverObject, error) {
+	if f.OnFindCoverUpload != nil {
+		f.OnFindCoverUpload()
+	}
+	if f.CoverRowErr != nil {
+		return nil, f.CoverRowErr
+	}
+	row, held := f.pendingCover(eventID, uploadID)
+	if !held {
+		return nil, interfaces.ErrCoverUploadNotFound
+	}
+	return &row, nil
+}
+
+func (f *FakeEvents) RefuseCoverUpload(_ context.Context, eventID, uploadID uuid.UUID) error {
+	if f.CoverRowErr != nil {
+		return f.CoverRowErr
+	}
+	if row, held := f.pendingCover(eventID, uploadID); held {
+		delete(f.CoverObjects, uploadID)
+		row.ID = uuid.New()
+		f.PutCoverObject(row)
+	}
+	return nil
+}
+
+// PromoteCover restates the repository's transaction, in the same order.
+func (f *FakeEvents) PromoteCover(_ context.Context, eventID, uploadID uuid.UUID, retention time.Duration) error {
+	if f.PromoteErr != nil {
+		return f.PromoteErr
+	}
+	event, held := f.row(eventID)
+	if !held {
+		return interfaces.ErrEventNotFound
+	}
+	if event.CoverKey == objectkey.Cover(eventID, uploadID) {
+		return nil
+	}
+	upload, held := f.pendingCover(eventID, uploadID)
+	if !held {
+		return interfaces.ErrCoverUploadNotFound
+	}
+
+	previousBucket, previousKey := event.CoverBucket, event.CoverKey
+	event.CoverBucket, event.CoverKey = upload.Bucket, upload.ObjectKey
+	if _, inTable := f.Events[eventID]; inTable {
+		f.Events[eventID] = event
+	}
+	if f.Event != nil && f.Event.ID == eventID {
+		*f.Event = event
+	}
+	delete(f.CoverObjects, uploadID)
+	if previousKey != "" {
+		f.PutCoverObject(models.CoverObject{
+			ID: uuid.New(), EventID: eventID, Bucket: previousBucket, ObjectKey: previousKey,
+			DeleteAfter: time.Now().Add(retention),
+		})
+	}
+	f.Promotions = append(f.Promotions, uploadID)
+	return nil
+}
+
+func (f *FakeEvents) ListDueCoverObjects(_ context.Context, limit int) ([]models.CoverObject, error) {
+	if f.OnListDue != nil {
+		f.OnListDue()
+	}
+	f.DueLimits = append(f.DueLimits, limit)
+	if f.CoverRowErr != nil {
+		return nil, f.CoverRowErr
+	}
+	due := make([]models.CoverObject, 0, len(f.CoverObjects))
+	for _, row := range f.CoverObjects {
+		heldBack := row.RetryAfter != nil && row.RetryAfter.After(time.Now())
+		if !row.DeleteAfter.After(time.Now()) && !heldBack {
+			due = append(due, row)
+		}
+	}
+	queuedAt := func(row models.CoverObject) time.Time {
+		if row.RetryAfter != nil {
+			return *row.RetryAfter
+		}
+		return row.DeleteAfter
+	}
+	slices.SortFunc(due, func(a, b models.CoverObject) int { return queuedAt(a).Compare(queuedAt(b)) })
+	return due[:min(limit, len(due))], nil
+}
+
+func (f *FakeEvents) DeferCoverObject(ctx context.Context, id uuid.UUID, delay time.Duration) error {
+	if f.DeferErr != nil {
+		return f.DeferErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if row, held := f.CoverObjects[id]; held {
+		retry := time.Now().Add(delay)
+		row.RetryAfter = &retry
+		f.PutCoverObject(row)
+	}
+	return nil
+}
+
+func (f *FakeEvents) CheckDueCoverObject(_ context.Context, id uuid.UUID) (bool, bool, error) {
+	if f.CoverRowErr != nil {
+		return false, false, f.CoverRowErr
+	}
+	row, held := f.CoverObjects[id]
+	if !held || row.DeleteAfter.After(time.Now()) {
+		return false, false, nil
+	}
+	if f.Event != nil && f.Event.CoverKey == row.ObjectKey {
+		return true, true, nil
+	}
+	for _, event := range f.Events {
+		if event.CoverKey == row.ObjectKey {
+			return true, true, nil
+		}
+	}
+	return true, false, nil
+}
+
+func (f *FakeEvents) DeleteCoverObject(_ context.Context, id uuid.UUID) error {
+	if f.CoverRowErr != nil {
+		return f.CoverRowErr
+	}
+	delete(f.CoverObjects, id)
+	return nil
 }
 
 func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interfaces.ObjectRef, error) {
@@ -371,7 +569,9 @@ func (f *FakeEvents) ListObjectKeys(_ context.Context, _ uuid.UUID) ([]interface
 type FakePhotos struct {
 	BatchErr error
 	FindErr  error
-	Photo    *models.Photo
+	// HashesErr fails FindByHashes.
+	HashesErr error
+	Photo     *models.Photo
 	// Photos is the table this fake answers a lookup from, keyed the way the
 	// real one is: by id, with the job key a column on the row. Photo is the row
 	// a test that holds exactly one writes, and it is resolved under its own id
@@ -402,8 +602,18 @@ type FakePhotos struct {
 	Completed       []uuid.UUID
 	FacesDetected   int
 	Queued          []uuid.UUID
-	ThumbnailErr    error
-	Thumbnails      map[uuid.UUID]string
+	// Touched is every TouchPending call, in order. BeforeTouch runs as one
+	// starts, so a test can land a sweep's claim between the lookup and the touch.
+	Touched     []uuid.UUID
+	BeforeTouch func()
+	// AfterStaleClaim runs after FailStalePending wins, so a test can end the
+	// sweep's pass between the claim and the deletes.
+	AfterStaleClaim func()
+	// StaleClaimErr fails FailStalePending for chosen rows, so one claim can fail
+	// while the rest of the sweep goes on.
+	StaleClaimErr map[uuid.UUID]error
+	ThumbnailErr  error
+	Thumbnails    map[uuid.UUID]string
 
 	// the reconciler's work queue
 	Stale            []models.Photo
@@ -512,6 +722,40 @@ func (f *FakePhotos) FindByJobKey(_ context.Context, jobKey string) (*models.Pho
 		return nil, interfaces.ErrPhotoNotFound
 	}
 	return &photo, nil
+}
+
+func (f *FakePhotos) photoID() uuid.UUID {
+	if f.Photo == nil {
+		return uuid.Nil
+	}
+	return f.Photo.ID
+}
+
+// FindByHashes applies the filter the real query does, over every row the fake
+// holds: the event, the hash set, and not failed.
+func (f *FakePhotos) FindByHashes(_ context.Context, eventID uuid.UUID, hashes []string) ([]models.Photo, error) {
+	// Empty input is answered before the injected error, as the repository
+	// answers it before touching the database.
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	if f.HashesErr != nil {
+		return nil, f.HashesErr
+	}
+	rows := make([]models.Photo, 0, len(f.Photos)+1)
+	for _, photo := range f.Photos {
+		rows = append(rows, photo)
+	}
+	if _, dup := f.Photos[f.photoID()]; f.Photo != nil && !dup {
+		rows = append(rows, *f.Photo)
+	}
+	var found []models.Photo
+	for _, photo := range rows {
+		if photo.EventID == eventID && photo.Status != models.PhotoStatusFailed && slices.Contains(hashes, photo.ContentSHA256) {
+			found = append(found, photo)
+		}
+	}
+	return found, nil
 }
 
 // ListByEvent returns the rows a test configured, without applying the event
@@ -718,12 +962,93 @@ func (f *FakePhotos) MarkFailed(_ context.Context, id uuid.UUID, code string) er
 	})
 }
 
+// FailPending mirrors the guarded UPDATE, `WHERE id = ? AND status = 'pending'`:
+// a row that is missing or not pending, in the table or held singly, is left
+// alone and reported as not claimed.
+func (f *FakePhotos) FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error) {
+	if f.MarkErr != nil {
+		return false, f.MarkErr
+	}
+	if photo, held := f.row(id); !held || photo.Status != models.PhotoStatusPending {
+		return false, nil
+	}
+	return true, f.MarkFailed(ctx, id, code)
+}
+
+// update writes a change to the row id names, wherever the fake holds it.
+func (f *FakePhotos) update(id uuid.UUID, change func(*models.Photo)) {
+	if photo, held := f.Photos[id]; held {
+		change(&photo)
+		f.Photos[id] = photo
+		return
+	}
+	if f.Photo != nil && f.Photo.ID == id {
+		change(f.Photo)
+	}
+}
+
+// TouchPending records the touch and moves updated_at on a held pending row, as
+// `UPDATE … WHERE id = ? AND status = 'pending'` does, reporting whether it did.
+func (f *FakePhotos) TouchPending(_ context.Context, id uuid.UUID) (bool, error) {
+	if f.BeforeTouch != nil {
+		f.BeforeTouch()
+	}
+	if f.MarkErr != nil {
+		return false, f.MarkErr
+	}
+	f.Touched = append(f.Touched, id)
+	touched := false
+	f.update(id, func(photo *models.Photo) {
+		if photo.Status == models.PhotoStatusPending {
+			photo.UpdatedAt = time.Now()
+			touched = true
+		}
+	})
+	return touched, nil
+}
+
+// FailStalePending mirrors `WHERE id = ? AND status = 'pending' AND updated_at <
+// cutoff` against the held row, not the Stale snapshot, so a touch after the
+// listing makes the claim lose.
+func (f *FakePhotos) FailStalePending(_ context.Context, id uuid.UUID, cutoff time.Time, code string) (bool, error) {
+	if f.MarkErr != nil {
+		return false, f.MarkErr
+	}
+	if err := f.StaleClaimErr[id]; err != nil {
+		return false, err
+	}
+	photo, held := f.row(id)
+	if !held || photo.Status != models.PhotoStatusPending || !photo.UpdatedAt.Before(cutoff) {
+		return false, nil
+	}
+	if f.Failed == nil {
+		f.Failed = map[uuid.UUID]string{}
+	}
+	f.Failed[id] = code
+	f.update(id, func(photo *models.Photo) {
+		now := time.Now()
+		photo.Status = models.PhotoStatusFailed
+		photo.FailureCode = code
+		photo.CompletedAt = &now
+		photo.UpdatedAt = now
+	})
+	if f.AfterStaleClaim != nil {
+		f.AfterStaleClaim()
+	}
+	return true, nil
+}
+
 type FakeBlobs struct {
-	StatSize   int64
-	StatErr    error
-	Prefix     []byte
-	PrefixErr  error
-	DeleteErr  error
+	StatSize  int64
+	StatErr   error
+	Prefix    []byte
+	PrefixErr error
+	DeleteErr error
+	// DeleteErrOnKey fails the delete of chosen keys, so a test can fail one object
+	// in a sweep without failing the rest.
+	DeleteErrOnKey map[string]error
+	// OnDelete runs as a single object's delete starts.
+	OnDelete   func()
 	PresignErr error
 
 	StatCalls       int
@@ -741,16 +1066,34 @@ type FakeBlobs struct {
 	PrefixOnCall func(call int, key string) ([]byte, bool)
 	PrefixCalls  int
 
+	// Hash is what SHA256 reports for every object. HashCalls counts the reads
+	// so a test can prove the whole-object download was never paid for.
+	Hash            string
+	HashErr         error
+	HashCalls       int
+	HashHadDeadline bool
+	// HashTimeLeft is how long the last SHA256 call had before its deadline.
+	HashTimeLeft time.Duration
+
 	PresignedSizes []int64
-	Deleted        []string
-	DeletedFrom    map[string][]string
+	// PresignedChecksums is the checksum of every upload signed, in signing order,
+	// with "" for an upload that carries none.
+	PresignedChecksums []string
+	// SignedBuckets is the bucket of every URL signed, uploads and downloads alike.
+	SignedBuckets []string
+	Deleted       []string
+	DeletedFrom   map[string][]string
+	// DeleteManyCalls counts the batches, so a test can tell one from several.
+	DeleteManyCalls int
 }
 
-func (f *FakeBlobs) PresignUpload(_ context.Context, _, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+func (f *FakeBlobs) PresignUpload(_ context.Context, bucket, objectKey string, contentLength int64, checksumSHA256 string) (*interfaces.PresignedUpload, error) {
 	if f.PresignErr != nil {
 		return nil, f.PresignErr
 	}
+	f.SignedBuckets = append(f.SignedBuckets, bucket)
 	f.PresignedSizes = append(f.PresignedSizes, contentLength)
+	f.PresignedChecksums = append(f.PresignedChecksums, checksumSHA256)
 	return &interfaces.PresignedUpload{
 		URL:     "https://storage.test/upload/" + objectKey,
 		Method:  http.MethodPut,
@@ -759,6 +1102,7 @@ func (f *FakeBlobs) PresignUpload(_ context.Context, _, objectKey string, conten
 }
 
 func (f *FakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []string) error {
+	f.DeleteManyCalls++
 	f.Deleted = append(f.Deleted, objectKeys...)
 	if f.DeletedFrom == nil {
 		f.DeletedFrom = map[string][]string{}
@@ -767,12 +1111,13 @@ func (f *FakeBlobs) DeleteMany(_ context.Context, bucket string, objectKeys []st
 	return f.DeleteErr
 }
 
-func (f *FakeBlobs) PresignDownload(_ context.Context, _, objectKey string, _ time.Duration) (string, error) {
+func (f *FakeBlobs) PresignDownload(_ context.Context, bucket, objectKey string, _ time.Duration) (string, error) {
 	// It honours presignErr like PresignUpload does. A double that can only
 	// succeed cannot stand in for code whose whole job is to handle a failure.
 	if f.PresignErr != nil {
 		return "", f.PresignErr
 	}
+	f.SignedBuckets = append(f.SignedBuckets, bucket)
 	return "https://storage.test/download/" + objectKey, nil
 }
 
@@ -805,8 +1150,30 @@ func (f *FakeBlobs) ReadPrefix(_ context.Context, _, key string, _ int) ([]byte,
 	return f.Prefix, f.PrefixErr
 }
 
-func (f *FakeBlobs) Delete(_ context.Context, _, objectKey string) error {
+func (f *FakeBlobs) SHA256(ctx context.Context, _, _ string) (string, error) {
+	deadline, hasDeadline := ctx.Deadline()
+	f.HashHadDeadline = hasDeadline
+	f.HashTimeLeft = time.Until(deadline)
+	f.HashCalls++
+	return f.Hash, f.HashErr
+}
+
+func (f *FakeBlobs) Delete(ctx context.Context, bucket, objectKey string) error {
+	if f.OnDelete != nil {
+		f.OnDelete()
+	}
+	// A real delete on a done context fails before it reaches storage.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := f.DeleteErrOnKey[objectKey]; err != nil {
+		return err
+	}
 	f.Deleted = append(f.Deleted, objectKey)
+	if f.DeletedFrom == nil {
+		f.DeletedFrom = map[string][]string{}
+	}
+	f.DeletedFrom[bucket] = append(f.DeletedFrom[bucket], objectKey)
 	return f.DeleteErr
 }
 

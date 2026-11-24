@@ -1,8 +1,8 @@
 // Package storage talks to the S3-compatible object store that holds event
 // photos — Backblaze B2 in production, LocalStack in development.
 //
-// Uploads never pass through this service: the browser POSTs the bytes straight
-// to a presigned form, and this package only hands out the signature, reads an
+// Uploads never pass through this service: the browser PUTs the bytes straight
+// to a presigned URL, and this package only hands out the signature, reads an
 // object's head, and deletes. A separate face-recognition service reads the
 // same bucket, so the job contract carries a bare bucket name and a bare object
 // key — never a URL and never credentials.
@@ -13,6 +13,8 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +31,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/creative-computing-society/smartdrive/services/event-service/internal/interfaces"
+	"github.com/creative-computing-society/smartdrive/services/event-service/internal/utils"
 )
 
 // ErrObjectNotFound is the contract's sentinel, re-exported so a caller that
@@ -39,7 +42,11 @@ var ErrObjectNotFound = interfaces.ErrObjectNotFound
 // environment so the package stays testable and the config layer stays the only
 // place that reads env vars.
 type Settings struct {
-	Endpoint        string // B2_ENDPOINT_URL; empty means the AWS default chain
+	Endpoint string // B2_ENDPOINT_URL; empty means the AWS default chain
+	// PublicEndpoint is B2_PUBLIC_ENDPOINT_URL: the host presigned URLs are
+	// signed for when the browser cannot reach Endpoint (development, where
+	// Endpoint is a compose-internal name). Empty means presign with Endpoint.
+	PublicEndpoint  string
 	Region          string // B2_REGION
 	AccessKeyID     string // empty means the SDK credential chain (LocalStack/tests)
 	SecretAccessKey string
@@ -108,16 +115,28 @@ func New(ctx context.Context, settings Settings) (*Store, error) {
 		}
 	})
 
+	// The host is part of the signature, so the URL has to be signed for the
+	// host the browser will send it to; rewriting it afterwards would break it.
+	var presignOptions []func(*s3.PresignOptions)
+	if settings.PublicEndpoint != "" {
+		presignOptions = append(presignOptions, func(o *s3.PresignOptions) {
+			o.ClientOptions = append(o.ClientOptions, func(c *s3.Options) {
+				c.BaseEndpoint = aws.String(settings.PublicEndpoint)
+				c.UsePathStyle = true
+			})
+		})
+	}
+
 	return &Store{
 		client:         client,
-		presign:        s3.NewPresignClient(client),
+		presign:        s3.NewPresignClient(client, presignOptions...),
 		uploadURLTTL:   settings.UploadURLTTL,
 		maxUploadBytes: settings.MaxUploadBytes,
 	}, nil
 }
 
 /*
-PresignUpload returns a presigned POST the browser uploads to directly.
+PresignUpload returns a presigned PUT the browser uploads to directly.
 
 The size is signed into the request, so the storage service itself refuses a
 body of any other length — that is the only bound that applies before the bytes
@@ -128,18 +147,23 @@ has no policy document that could carry a size range instead.
 A client that lies small gets a failed upload; one that lies large is caught by
 the size check on the object that actually landed.
 
+A checksum is signed the same way, as a header the client has to replay, so the
+storage service refuses a body with any other SHA-256 and stores nothing. It only
+holds because an upload is one PUT: a multipart upload has no whole-body checksum.
+
 Args:
 
 	ctx (context.Context): Context for the presign call
 	objectKey (string): Destination key, events/<event_id>/<photo_id>.<ext>
 	contentLength (int64): Exact number of bytes the upload will carry
+	checksumSHA256 (string): Standard base64 of the body's SHA-256; empty for none
 
 Returns:
 
 	*PresignedUpload: URL, method and the headers the client must send
 	error: Presign failure
 */
-func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64) (*interfaces.PresignedUpload, error) {
+func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64, checksumSHA256 string) (*interfaces.PresignedUpload, error) {
 	if objectKey == "" {
 		return nil, errors.New("presign upload: object key is required")
 	}
@@ -150,14 +174,22 @@ func (s *Store) PresignUpload(ctx context.Context, bucket, objectKey string, con
 		return nil, fmt.Errorf("presign upload: %d bytes exceeds the %d byte limit", contentLength, s.maxUploadBytes)
 	}
 
-	presigned, err := s.presign.PresignPutObject(ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 		// Set so the presigner signs it: the storage service then rejects any
 		// body whose length differs, which is what bounds an upload before it
 		// lands rather than after.
 		ContentLength: aws.Int64(contentLength),
-	}, func(o *s3.PresignOptions) {
+	}
+	if checksumSHA256 != "" {
+		if !utils.ValidSHA256(checksumSHA256) {
+			return nil, errors.New("presign upload: checksum must be the standard base64 of a SHA-256 digest")
+		}
+		input.ChecksumSHA256 = aws.String(checksumSHA256)
+	}
+
+	presigned, err := s.presign.PresignPutObject(ctx, input, func(o *s3.PresignOptions) {
 		o.Expires = s.uploadURLTTL
 	})
 	if err != nil {
@@ -288,6 +320,46 @@ func (s *Store) ReadPrefix(ctx context.Context, bucket, objectKey string, n int)
 	}
 
 	return prefix, nil
+}
+
+/*
+SHA256 returns the standard base64 SHA-256 of the whole object. The body is
+streamed through the hash, never held in memory, so a photo at the size limit
+costs a download and not an allocation.
+
+Args:
+
+	ctx (context.Context): Context for the request; it bounds the whole download
+	bucket (string): Bucket holding the object
+	objectKey (string): Key of the object to hash
+
+Returns:
+
+	string: Base64 of the 32 byte digest
+	error: ErrObjectNotFound if the object is gone, otherwise the request error
+*/
+func (s *Store) SHA256(ctx context.Context, bucket, objectKey string) (string, error) {
+	if objectKey == "" {
+		return "", errors.New("sha256: object key is required")
+	}
+
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(objectKey),
+	})
+	if err != nil {
+		return "", wrapError("sha256", objectKey, err)
+	}
+	defer func() { _ = out.Body.Close() }()
+
+	hash := sha256.New()
+	// A body cut short is an error from Copy, which must not be mistaken for the
+	// digest of a shorter object.
+	if _, err := io.Copy(hash, out.Body); err != nil {
+		return "", wrapError("sha256", objectKey, err)
+	}
+
+	return base64.StdEncoding.EncodeToString(hash.Sum(nil)), nil
 }
 
 /*

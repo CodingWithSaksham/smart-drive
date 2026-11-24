@@ -36,6 +36,24 @@ const (
 	// work — a full batch against a healthy database — because it is a backstop
 	// against a hang, not a budget for the pass.
 	reconcilePassTimeout = 2 * time.Minute
+
+	// coverSweepRetryDelay is how long a cover object whose delete failed waits
+	// before the sweep tries it again.
+	coverSweepRetryDelay = 30 * time.Minute
+	// coverDeferTimeout bounds recording that delay. It has its own budget because
+	// the delete that failed may have used up what was left of the pass.
+	coverDeferTimeout = 5 * time.Second
+
+	// pendingAbandonAfter is how long a pending photo can go without a request or
+	// a relink before the sweep fails it and deletes whatever bytes it has. The
+	// sweep waits for UPLOAD_URL_TTL plus an hour instead when that is longer
+	// (the TTL may be up to 7 days): a PUT through a link still valid after the
+	// sweep would land bytes on a failed row that nothing deletes.
+	pendingAbandonAfter = 24 * time.Hour
+	// abandonedDeleteTimeout bounds deleting a claimed upload's two objects. It has
+	// its own budget because the claim already failed the row: deletes cut off by
+	// the pass deadline would orphan the keys, and no later pass would find them.
+	abandonedDeleteTimeout = 2 * storageTimeout
 )
 
 // StartReconciler sweeps until ctx is cancelled, and returns a join handle: a
@@ -117,6 +135,39 @@ func (s *EventService) StartReconciler(ctx context.Context) func() {
 				case recovered > 0:
 					log.Printf("reconcile: republished %d photos that had been left unqueued", recovered)
 				}
+
+				// Guarded on its own, so a failed photo pass still sweeps the covers.
+				if ctx.Err() != nil {
+					return
+				}
+				var swept int
+				err = utils.Guard("reconcile: a cover sweep", func() error {
+					var passErr error
+					swept, passErr = s.SweepCoverObjects(ctx)
+					return passErr
+				})
+				switch {
+				case err != nil:
+					log.Printf("reconcile: cover sweep failed: %v", err)
+				case swept > 0:
+					log.Printf("reconcile: removed %d cover objects", swept)
+				}
+
+				if ctx.Err() != nil {
+					return
+				}
+				var abandoned int
+				err = utils.Guard("reconcile: an abandoned-upload sweep", func() error {
+					var passErr error
+					abandoned, passErr = s.SweepAbandonedUploads(ctx)
+					return passErr
+				})
+				switch {
+				case err != nil:
+					log.Printf("reconcile: abandoned-upload sweep failed: %v", err)
+				case abandoned > 0:
+					log.Printf("reconcile: failed %d abandoned uploads", abandoned)
+				}
 			}
 		}
 	}()
@@ -171,6 +222,105 @@ func (s *EventService) ReconcileOnce(ctx context.Context) (int, error) {
 	}
 
 	return recovered, nil
+}
+
+// SweepCoverObjects removes one bounded batch of cover objects that are due, and
+// reports how many it removed. One object's failure holds its row back for a while
+// and does not stop the rest. Keys are never reused, so two instances sweeping the
+// same row delete the same dead object twice, which is harmless.
+func (s *EventService) SweepCoverObjects(ctx context.Context) (int, error) {
+	ctx, cancelPass := context.WithTimeout(ctx, reconcilePassTimeout)
+	defer cancelPass()
+
+	due, err := s.events.ListDueCoverObjects(ctx, reconcileBatch)
+	if err != nil {
+		return 0, fmt.Errorf("list due cover objects: %w", err)
+	}
+
+	swept := 0
+	for _, row := range due {
+		if err := ctx.Err(); err != nil {
+			return swept, err
+		}
+
+		removed, err := s.sweepCoverObject(ctx, row)
+		switch {
+		case err != nil:
+			log.Printf("reconcile: cover object %s could not be removed: %v", row.ID, err)
+		case removed:
+			swept++
+		}
+	}
+	return swept, nil
+}
+
+// SweepAbandonedUploads fails one bounded batch of photos left pending for
+// pendingAbandonAfter and deletes their objects, and reports how many it failed.
+//
+// Each row is claimed against the same cutoff it was listed with, and only a won
+// claim deletes: a relink between the listing and the claim moves updated_at, so
+// the claim loses and the client keeps the row it was just handed URLs for.
+func (s *EventService) SweepAbandonedUploads(ctx context.Context) (int, error) {
+	ctx, cancelPass := context.WithTimeout(ctx, reconcilePassTimeout)
+	defer cancelPass()
+
+	cutoff := time.Now().Add(-max(pendingAbandonAfter, s.settings.UploadURLTTL+time.Hour))
+	abandoned, err := s.photos.ListStale(ctx,
+		[]models.PhotoStatus{models.PhotoStatusPending}, cutoff, reconcileBatch)
+	if err != nil {
+		return 0, fmt.Errorf("list abandoned uploads: %w", err)
+	}
+
+	swept := 0
+	for _, photo := range abandoned {
+		if err := ctx.Err(); err != nil {
+			return swept, err
+		}
+
+		claimed, err := s.photos.FailStalePending(ctx, photo.ID, cutoff, FailureUploadAbandoned)
+		switch {
+		case err != nil:
+			log.Printf("reconcile: abandoned upload %s could not be failed: %v", photo.ID, err)
+		case claimed:
+			deleteCtx, cancelDelete := context.WithTimeout(context.WithoutCancel(ctx), abandonedDeleteTimeout)
+			s.deleteUploadObjects(deleteCtx, &photo, "reconcile: delete abandoned object")
+			cancelDelete()
+			swept++
+		}
+	}
+	return swept, nil
+}
+
+// sweepCoverObject removes one object and then its row, so a failed delete leaves
+// the row to try again once its delay has passed.
+func (s *EventService) sweepCoverObject(ctx context.Context, row models.CoverObject) (bool, error) {
+	due, live, err := s.events.CheckDueCoverObject(ctx, row.ID)
+	if err != nil || !due {
+		return false, err
+	}
+	if live {
+		// The event owns this object now, and replacing the cover or deleting the
+		// event removes it. Only the stale row goes.
+		log.Printf("reconcile: cover object %s names a live cover; keeping the object", row.ID)
+		return false, s.events.DeleteCoverObject(ctx, row.ID)
+	}
+
+	deleteCtx, cancelDelete := storageCtx(ctx)
+	err = s.blobs.Delete(deleteCtx, row.Bucket, row.ObjectKey)
+	cancelDelete()
+	if err != nil && !errors.Is(err, interfaces.ErrObjectNotFound) {
+		deferCtx, cancelDefer := context.WithTimeout(context.WithoutCancel(ctx), coverDeferTimeout)
+		defer cancelDefer()
+		if deferErr := s.events.DeferCoverObject(deferCtx, row.ID, coverSweepRetryDelay); deferErr != nil {
+			log.Printf("reconcile: cover object %s could not be held back: %v", row.ID, deferErr)
+		}
+		return false, fmt.Errorf("delete object %q: %w", row.ObjectKey, err)
+	}
+
+	if err := s.events.DeleteCoverObject(ctx, row.ID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // requeue republishes one photo's job, or reports that it should be left alone.

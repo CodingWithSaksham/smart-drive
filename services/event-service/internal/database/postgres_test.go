@@ -1,14 +1,12 @@
 package database
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +20,8 @@ import (
 // them needs a database that understands SQL; the rest need a peer that speaks
 // the protocol, which fakePostgres below does. That is what makes the failures
 // assertable: each one is a step that did not happen, and the error has to say
-// which.
+// which. A migration that succeeds needs a real database, so that path is
+// tests/integration/migrate_test.go's.
 
 func TestNewPostgresDBRejectsAMalformedDSN(t *testing.T) {
 	tests := []struct {
@@ -204,61 +203,6 @@ func TestNewPostgresDBReportsADatabaseItCannotReach(t *testing.T) {
 	}
 }
 
-func TestNewPostgresDBReturnsAHandleWhenTheSchemaMigrates(t *testing.T) {
-	server := newFakePostgres(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	db, err := NewPostgresDB(ctx, server.dsn())
-	if err != nil {
-		t.Fatalf("NewPostgresDB() error = %v, want nil", err)
-	}
-	if db == nil {
-		t.Fatal("NewPostgresDB() = nil, want a database")
-	}
-
-	// Registered before the close below, so it runs after it: cleanups are LIFO,
-	// and nothing can have reached the server until the pool is shut.
-	//
-	// This is the success path's half of what the failed-migration test above
-	// pins. A handle that goes out of scope without Close leaves the pool holding
-	// its idle connection, and the fake's handler stays parked in readMessage with
-	// a socket to a listener this test has already stopped listening on — a leaked
-	// goroutine and a live connection per run, with the caller having done
-	// everything right as the excuse. Only the handle can close it, so the handle
-	// has to be closed.
-	t.Cleanup(func() {
-		if !server.awaitHangup(2 * time.Second) {
-			t.Error("the pool was never closed: the server is still parked in its read loop, so the handle went out of scope with a live connection in it")
-		}
-	})
-
-	// The migration is the reason this call exists: the models it is handed are
-	// the schema history, and a table dropped from that list is a table no
-	// deployment will ever create — a mistake nothing else in this service would
-	// notice. Against a real server the statements are invisible, so what the
-	// migration sent is asserted here.
-	statements := server.statements()
-	for _, table := range []string{"events", "photos", "photo_faces", "processed_results"} {
-		created := slices.ContainsFunc(statements, func(statement string) bool {
-			return strings.HasPrefix(statement, "CREATE TABLE") && strings.Contains(statement, `"`+table+`"`)
-		})
-		if !created {
-			t.Errorf("the migration never created %q; it sent %v", table, statements)
-		}
-	}
-
-	// The handle is what a caller is given, and closing it is what a caller does
-	// with it. It is registered after the check above so that check, which runs
-	// last of all, has this close to see.
-	t.Cleanup(func() {
-		sqlDB, err := db.DB()
-		if err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-}
-
 func TestNewPostgresDBReportsAFailedMigration(t *testing.T) {
 	server := newFakePostgres(t)
 	server.refusing.Store(true)
@@ -326,20 +270,15 @@ func TestNewPostgresDBClosesThePoolWhenItFails(t *testing.T) {
 	}
 }
 
-// fakePostgres answers the startup handshake and then the conversation
-// NewPostgresDB has with a connection: the ping, and the migration.
+// fakePostgres answers the startup handshake and the ping, and can refuse every
+// statement after it.
 //
-// It is not a database and it executes nothing. It answers the way an empty one
-// would — the migration's introspection finds no table, and a statement that
-// creates one succeeds — and records what it was asked, so a test can assert
-// what the migration sent rather than only that a fake agreed. The handshake is
-// the minimum pgx needs to call a connection open, and the messages below are
-// the ones gorm's two calls produce.
+// It is not a database and it executes nothing: it is the peer a failed
+// migration needs, one that let the ping through and then refused the first
+// statement goose sent. The handshake is the minimum pgx needs to call a
+// connection open.
 type fakePostgres struct {
 	listener net.Listener
-
-	mu   sync.Mutex
-	seen []string
 
 	// hangup is closed the first time a client stops talking on a connection,
 	// which is what closing a pool looks like from this side. A pool that was
@@ -381,14 +320,6 @@ func (f *fakePostgres) serve() {
 // did not arrange.
 func (f *fakePostgres) dsn() string {
 	return fmt.Sprintf("postgres://user:secret@%s/events?sslmode=disable", f.listener.Addr())
-}
-
-// statements returns the queries the server was sent, in order.
-func (f *fakePostgres) statements() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return append([]string(nil), f.seen...)
 }
 
 // awaitHangup reports whether a client stopped talking within the deadline.
@@ -452,7 +383,7 @@ func (f *fakePostgres) handle(conn net.Conn) {
 			}
 
 			statement := strings.TrimSuffix(string(payload), "\x00")
-			if f.refused(conn, statement, false) {
+			if f.refused(conn, false) {
 				continue
 			}
 			_ = writeMessage(conn, 'C', []byte(commandTag(statement)+"\x00"))
@@ -460,7 +391,7 @@ func (f *fakePostgres) handle(conn net.Conn) {
 		case 'P':
 			// Parse. The migration's introspection comes through here, cached by
 			// pgx under a name of its own making.
-			if f.refused(conn, parseStatement(payload), true) {
+			if f.refused(conn, true) {
 				continue
 			}
 			_ = writeMessage(conn, '1', nil) // ParseComplete
@@ -481,16 +412,12 @@ func (f *fakePostgres) handle(conn net.Conn) {
 	}
 }
 
-// refused records a statement and reports whether the server is refusing it. A
-// refusal is answered here so the arms above stay about the protocol: an error,
+// refused reports whether the server is refusing statements. A refusal is
+// answered here so the arms above stay about the protocol: an error,
 // then the rest of the batch discarded, then the ReadyForQuery that leaves the
 // connection open — which is what makes the caller see a failed statement
 // rather than a broken connection.
-func (f *fakePostgres) refused(conn net.Conn, statement string, inBatch bool) bool {
-	f.mu.Lock()
-	f.seen = append(f.seen, statement)
-	f.mu.Unlock()
-
+func (f *fakePostgres) refused(conn net.Conn, inBatch bool) bool {
 	if !f.refusing.Load() {
 		return false
 	}
@@ -503,16 +430,6 @@ func (f *fakePostgres) refused(conn net.Conn, statement string, inBatch bool) bo
 	}
 	writeReadyForQuery(conn)
 	return true
-}
-
-// parseStatement pulls the query out of a Parse message, which carries the
-// statement's name and then its text.
-func parseStatement(payload []byte) string {
-	parts := bytes.SplitN(payload, []byte{0}, 3)
-	if len(parts) < 2 {
-		return ""
-	}
-	return string(parts[1])
 }
 
 // commandTag is what a server reports it has done: the verb the statement

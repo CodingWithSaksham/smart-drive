@@ -244,7 +244,7 @@ func TestPresignUploadReturnsAPutWithASignedLength(t *testing.T) {
 	store := newTestStore(t, testEndpoint)
 	const contentLength = int64(5 << 20)
 
-	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, contentLength)
+	upload, err := store.PresignUpload(context.Background(), testBucket, testKey, contentLength, "")
 	if err != nil {
 		t.Fatalf("PresignUpload: %v", err)
 	}
@@ -281,12 +281,53 @@ func TestPresignUploadReturnsAPutWithASignedLength(t *testing.T) {
 	}
 }
 
+func TestPresignUsesThePublicEndpointWhenSet(t *testing.T) {
+	const publicEndpoint = "http://localhost:4566"
+
+	for _, tc := range []struct {
+		name, public, wantPrefix string
+	}{
+		{"public endpoint set", publicEndpoint, publicEndpoint + "/"},
+		{"public endpoint empty", "", testEndpoint + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := New(context.Background(), Settings{
+				Endpoint:       testEndpoint,
+				PublicEndpoint: tc.public,
+				Region:         testRegion,
+				AccessKeyID:    "test-access-key", SecretAccessKey: "test-secret-key",
+				UploadURLTTL:   15 * time.Minute,
+				MaxUploadBytes: 10 << 20,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			upload, err := store.PresignUpload(context.Background(), testBucket, testKey, 1024, "")
+			if err != nil {
+				t.Fatalf("PresignUpload: %v", err)
+			}
+			if !strings.HasPrefix(upload.URL, tc.wantPrefix) {
+				t.Errorf("upload URL = %q, want prefix %q", upload.URL, tc.wantPrefix)
+			}
+
+			download, err := store.PresignDownload(context.Background(), testBucket, testKey, time.Minute)
+			if err != nil {
+				t.Fatalf("PresignDownload: %v", err)
+			}
+			if !strings.HasPrefix(download, tc.wantPrefix) {
+				t.Errorf("download URL = %q, want prefix %q", download, tc.wantPrefix)
+			}
+		})
+	}
+}
+
 func TestPresignUploadRefusesALengthAboveTheLimit(t *testing.T) {
 	store := newTestStore(t, testEndpoint)
 
 	// The store is configured for 10 MiB; nothing larger may be signed, because
 	// a signed length is the only thing stopping it from being stored.
-	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 10<<20+1); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 10<<20+1, ""); err == nil {
 		t.Fatal("PresignUpload above the configured limit returned no error")
 	}
 }
@@ -294,13 +335,13 @@ func TestPresignUploadRefusesALengthAboveTheLimit(t *testing.T) {
 func TestPresignUploadRejectsBadArguments(t *testing.T) {
 	store := &Store{uploadURLTTL: time.Minute}
 
-	if _, err := store.PresignUpload(context.Background(), testBucket, "", 1024); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, "", 1024, ""); err == nil {
 		t.Fatal("PresignUpload with an empty key returned no error")
 	}
-	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 0); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, 0, ""); err == nil {
 		t.Fatal("PresignUpload with a zero length returned no error")
 	}
-	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, -1); err == nil {
+	if _, err := store.PresignUpload(context.Background(), testBucket, testKey, -1, ""); err == nil {
 		t.Fatal("PresignUpload with a negative length returned no error")
 	}
 }
@@ -390,6 +431,41 @@ func TestReadPrefixNotFound(t *testing.T) {
 	_, err := store.ReadPrefix(context.Background(), testBucket, "events/evt-1/missing.jpg", 12)
 	if !errors.Is(err, ErrObjectNotFound) {
 		t.Fatalf("ReadPrefix of a missing object error = %v, want ErrObjectNotFound", err)
+	}
+}
+
+func TestSHA256HashesTheWholeObject(t *testing.T) {
+	store, server := newStoreWithServer(t, fakeS3Objects(testKey, []byte("abc")))
+
+	got, err := store.SHA256(context.Background(), testBucket, testKey)
+	if err != nil {
+		t.Fatalf("SHA256: %v", err)
+	}
+
+	if want := "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="; got != want {
+		t.Fatalf("SHA256 = %q, want %q", got, want)
+	}
+	// The whole object, not a prefix: a ranged read would hash the head and
+	// accept any tail.
+	if got := server.lastRange(); got != "" {
+		t.Fatalf("SHA256 sent Range %q, want a full read", got)
+	}
+}
+
+func TestSHA256NotFound(t *testing.T) {
+	store, _ := newStoreWithServer(t, nil)
+
+	_, err := store.SHA256(context.Background(), testBucket, "events/evt-1/missing.jpg")
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("SHA256 of a missing object error = %v, want ErrObjectNotFound", err)
+	}
+}
+
+func TestSHA256RejectsAnEmptyKey(t *testing.T) {
+	store, _ := newStoreWithServer(t, nil)
+
+	if _, err := store.SHA256(context.Background(), testBucket, ""); err == nil {
+		t.Fatal("SHA256 with no key succeeded")
 	}
 }
 

@@ -60,20 +60,21 @@ Pre-commit runs ruff (lint+fix+format), commitizen, pytest unit-only (`-n 2`), a
 
 ## Architecture
 
-Polyglot monorepo: **Go 1.26 microservices** (`services/auth-service`, `services/event-service` — each its own module) + **Python services** (`services/face-recognition`, face registration and event-photo matching — requires-python ≥3.11). The Caddyfile routes `/api/model/*` to `model-gateway:8000`, which no service in this repository provides yet — those requests answer 502.
+Polyglot monorepo: **Go 1.26 microservices** (`services/auth-service`, `services/event-service` — each its own module) + **Python services** (`services/face-recognition`, face registration and event-photo matching — requires-python ≥3.11).
 
 ### Request flow
 
-Clients → **Caddy** (`caddy/Caddyfile`, host `api.smartdrive.app`, `tls internal`) → services by path prefix:
+Clients → **Caddy** (`caddy/Caddyfile`, site address `{$SITE_ADDRESS:localhost}` — dev is https://localhost, a deploy is `<ip>.sslip.io` until a domain exists) → services by path prefix:
 
-- `/api/auth/*` → auth-service:8081 · `/api/events/*` → event-service:8084 · `/api/model/*` → model-gateway:8000 · `/api/faces/*` → face-recognition's API (`api:8000`, two processes from one image)
+- `/api/auth/*` → auth-service:8081 · `/api/events/*` → event-service:8084 · `/api/faces/*` (incl. `/me` and `/register`) → face-recognition's API (`api:8000`, two processes from one image)
+- Unknown `/api/*` → JSON 404 (there is no `/api/model/*`); every non-API path → `frontend:3000`
 
 ### Go services
 
-- Fiber v3 + GORM. **No migration files** — `AutoMigrate` in `internal/database/postgres.go` IS the schema history (use the `create-migration` skill for schema changes). Layering: `handlers → service → repository → models`, interfaces in `internal/interfaces`.
+- Fiber v3 + GORM. Schema changes use the `create-migration` skill. auth-service has **no migration files** — `AutoMigrate` in `internal/database/postgres.go` IS its schema history. event-service uses embedded goose SQL files in `migrations/` (`000NN_<snake_name>.sql`, applied on boot by `database.Migrate`); `TestTheModelsMatchTheMigrations` fails if its GORM tags drift from them. Layering: `handlers → service → repository → models`, interfaces in `internal/interfaces`.
 - auth-service: JWT (access + rotating refresh tokens in Redis), Google OAuth2, JWKS endpoint (`/.well-known/jwks.json`).
 - Tests, auth-service: `tests/unit` (testify mocks of interfaces, httptest + fiber) vs `tests/integration` (testcontainers postgres/redis). Use the `gen-test` skill.
-- Tests, event-service — a deliberate departure, documented in its README: stdlib `testing` only, in the folder of the thing under test (`internal/**/*_test.go`), with hand-written fakes in `internal/testutil`. There is no mocking framework and `go.mod` carries neither testify nor testcontainers — do not add them. Integration lives in `tests/integration` and needs `DATABASE_URL` (the compose Postgres; production is RDS); `tests/smoke` runs the service as a service and skips tiers whose dependencies are absent. `-p 1` is mandatory whenever a database is up — three packages `AutoMigrate` the same one.
+- Tests, event-service — a deliberate departure, documented in its README: stdlib `testing` only, in the folder of the thing under test (`internal/**/*_test.go`), with hand-written fakes in `internal/testutil`. There is no mocking framework and `go.mod` carries neither testify nor testcontainers — do not add them. Integration lives in `tests/integration` and needs `DATABASE_URL` (the compose Postgres; production is RDS); `tests/smoke` runs the service as a service and skips tiers whose dependencies are absent. `-p 1` is mandatory whenever a database is up — three packages migrate the same one.
 
 ### Python conventions
 

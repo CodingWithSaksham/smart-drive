@@ -66,7 +66,7 @@ func TestReadsAreScopedByRole(t *testing.T) {
 		events := &testutil.FakeEvents{}
 		svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-		if _, _, err := svc.List(ctx, ordinary, service.Page{}); err != nil {
+		if _, _, err := svc.List(ctx, ordinary, "", service.Page{}); err != nil {
 			t.Fatalf("List: %v", err)
 		}
 		wantFilter(t, "List", events.LastListVisibleTo, &ordinaryID)
@@ -76,7 +76,7 @@ func TestReadsAreScopedByRole(t *testing.T) {
 		events := &testutil.FakeEvents{}
 		svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-		if _, _, err := svc.List(ctx, admin, service.Page{}); err != nil {
+		if _, _, err := svc.List(ctx, admin, "", service.Page{}); err != nil {
 			t.Fatalf("List: %v", err)
 		}
 		wantFilter(t, "List", events.LastListVisibleTo, nil)
@@ -86,7 +86,7 @@ func TestReadsAreScopedByRole(t *testing.T) {
 		events := &testutil.FakeEvents{}
 		svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-		if _, _, err := svc.List(ctx, ordinary, service.Page{}); err != nil {
+		if _, _, err := svc.List(ctx, ordinary, "", service.Page{}); err != nil {
 			t.Fatalf("List: %v", err)
 		}
 		// A total over the whole catalogue beside a page of one leaves the
@@ -180,7 +180,7 @@ func TestUploadsForAMissingEventIsANotFound(t *testing.T) {
 	// No Event on the fake, so the repository answers "not there".
 	svc := newVisibilityService(t, &testutil.FakeEvents{}, &testutil.FakePhotos{})
 
-	_, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024}})
+	_, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024, SHA256: hashOf("a")}})
 	if !errors.Is(err, service.ErrEventNotFound) {
 		t.Errorf("err = %v, want ErrEventNotFound", err)
 	}
@@ -199,7 +199,7 @@ func TestUploadsAskWhetherTheEventExistsRatherThanReadingIt(t *testing.T) {
 	events := &testutil.FakeEvents{Event: &models.Event{ID: eventID, Name: "Convocation"}}
 	svc := newVisibilityService(t, events, &testutil.FakePhotos{})
 
-	if _, err := svc.RequestUploads(context.Background(), eventID, []service.UploadRequest{{SizeBytes: 1024}}); err != nil {
+	if _, err := svc.RequestUploads(context.Background(), eventID, []service.UploadRequest{{SizeBytes: 1024, SHA256: hashOf("a")}}); err != nil {
 		t.Fatalf("RequestUploads: %v", err)
 	}
 	if events.ExistsCalls == 0 {
@@ -216,7 +216,7 @@ func TestUploadsAskWhetherTheEventExistsRatherThanReadingIt(t *testing.T) {
 	// The refusal the comparison exists for. An id naming no event reaches the
 	// database as a foreign-key violation otherwise, which comes back a 500 for
 	// what is really a 404.
-	_, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024}})
+	_, err := svc.RequestUploads(context.Background(), uuid.New(), []service.UploadRequest{{SizeBytes: 1024, SHA256: hashOf("a")}})
 	if !errors.Is(err, service.ErrEventNotFound) {
 		t.Errorf("an upload batch for an event that is not there = %v, want %v", err, service.ErrEventNotFound)
 	}

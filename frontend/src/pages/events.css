@@ -1,0 +1,62 @@
+/* events list, event photos, lightbox */
+.page-head {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+  gap: 18px 32px; margin-bottom: 34px;
+}
+.page-head p { margin: 6px 0 0; }
+.search {
+  flex: 0 1 420px; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 12px 22px;
+  background: #121c2a73; border: 1px solid rgba(238, 229, 200, 0.4); border-radius: 999px;
+}
+.search:focus-within { border-color: var(--gold); }
+.search svg { flex: none; stroke: var(--paper); opacity: 0.7; }
+.search input {
+  flex: 1; min-width: 0; padding: 0; border: 0; background: none; outline: none;
+  color: var(--cream); font: 18px var(--serif);
+}
+.search input::placeholder { color: var(--paper); opacity: 0.6; }
+
+.events { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); gap: 40px 28px; }
+.event { display: flex; flex-direction: column; text-decoration: none; color: inherit; }
+.event .cover {
+  aspect-ratio: 4 / 5; margin-bottom: 14px; overflow: hidden; border-radius: 999px 999px 20px 20px;
+  border: 1px solid rgba(255, 215, 158, 0.25);
+  /* placeholder until the event has a cover photo: a dimmed ti-logo on a navy glow */
+  background: linear-gradient(#0d1a4a8c, #0d1a4a8c), url("../assets/ti-logo.png") center / 30% auto no-repeat,
+    radial-gradient(circle at 50% 30%, var(--ink), var(--navy-2));
+  transition: border-color 0.3s, transform 0.4s var(--ease);
+}
+.event .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.event:hover .cover, .event:focus-visible .cover { border-color: var(--gold); transform: translateY(-4px); }
+.event strong { font: 600 23px/1.25 var(--display); }
+.event span { font-size: 16px; }
+
+.back { display: inline-block; margin-bottom: 14px; font-size: 16px; text-decoration: none; }
+.back:hover { color: var(--gold); opacity: 1; }
+/* even grid, not CSS columns: columns leave trailing columns empty when an event has few photos */
+.photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 12px; }
+.photos button { display: block; padding: 0; border: 0; border-radius: 14px; overflow: hidden; background: var(--navy-2); cursor: zoom-in; }
+.photos img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; } /* fixed ratio: a tile holds its place before its lazy image loads */
+
+dialog { max-width: min(92vw, 1100px); padding: 0; border: 0; border-radius: 16px; background: var(--navy); color: var(--cream); }
+dialog::backdrop { background: rgba(1, 5, 22, 0.8); }
+dialog img { display: block; max-width: 100%; max-height: 80vh; margin: 0 auto; }
+dialog form { display: flex; gap: 16px; justify-content: flex-end; padding: 12px 18px; }
+dialog a, dialog button { color: var(--gold); font: 18px var(--serif); background: none; border: 0; cursor: pointer; }
+
+@media (max-width: 520px) {
+  /* one 300px-wide arch per row makes a phone scroll forever; two smaller ones read as a gallery */
+  .events { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 16px; }
+  .event .cover { margin-bottom: 10px; }
+  .event strong { font-size: 18px; }
+  .event span { font-size: 14px; }
+  .photos { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .photos button { border-radius: 10px; }
+}
+
+/* face registration preview */
+.face-preview { display: block; width: min(280px, 100%); aspect-ratio: 1; margin-top: 24px; object-fit: cover; border-radius: 999px; border: 1px solid rgba(255, 215, 158, 0.25); }
+/* visually hidden but focusable, so keyboard users can open the picker; the label shows the focus ring */
+.file-pick input { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.file-pick { position: relative; }
+.file-pick:focus-within { outline: 2px solid var(--gold); outline-offset: 4px; }

@@ -39,6 +39,15 @@ type Event struct {
 	// GORM happens to scan last.
 	PhotoCount int `json:"photo_count" gorm:"->;-:migration"`
 
+	// CoverBucket and CoverKey locate the confirmed cover image; empty means the
+	// event has none. Clearing them needs a map update, because GORM skips zero
+	// values in a struct.
+	CoverBucket string `json:"-" gorm:"type:text;not null;default:''"`
+	CoverKey    string `json:"-" gorm:"type:text;not null;default:'';index:idx_events_cover_key,where:cover_key <> ''"`
+	// CoverURL is signed per response and never stored. The tag is `-`, not the
+	// `->` PhotoCount needs, because no query selects a value into it.
+	CoverURL string `json:"cover_url,omitempty" gorm:"-"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }

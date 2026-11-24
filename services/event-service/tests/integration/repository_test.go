@@ -3,6 +3,8 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -138,7 +140,7 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 		}
 	})
 
-	f.photo(t, models.PhotoStatusPending, 3)
+	f.photo(t, models.PhotoStatusUploaded, 3)
 
 	t.Run("the count is the photos that exist", func(t *testing.T) {
 		found, err := f.events.FindByID(ctx, f.event.ID, nil)
@@ -151,7 +153,7 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 	})
 
 	t.Run("the listing carries it too", func(t *testing.T) {
-		events, err := f.events.List(ctx, 100, 0, nil)
+		events, err := f.events.List(ctx, "", 100, 0, nil)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -161,6 +163,42 @@ func TestEventRepositoryCountsPhotos(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A pending photo may never arrive and a failed one never will, so neither is a
+// photo the event holds.
+func TestPhotoCountExcludesPendingAndFailed(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	for _, status := range models.AllStatuses() {
+		f.photo(t, status, 1)
+	}
+
+	found, err := f.events.FindByID(ctx, f.event.ID, nil)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if found.PhotoCount != 3 {
+		t.Errorf("photo_count = %d, want 3", found.PhotoCount)
+	}
+
+	events, err := f.events.List(ctx, f.event.Name, 100, 0, nil)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	listed := false
+	for _, event := range events {
+		if event.ID == f.event.ID {
+			listed = true
+			if event.PhotoCount != 3 {
+				t.Errorf("listed photo_count = %d, want 3", event.PhotoCount)
+			}
+		}
+	}
+	if !listed {
+		t.Error("the event is missing from the listing")
+	}
 }
 
 func TestEventRepositoryListPages(t *testing.T) {
@@ -178,7 +216,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		}
 	})
 
-	first, err := f.events.List(ctx, 1, 0, nil)
+	first, err := f.events.List(ctx, "", 1, 0, nil)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -186,7 +224,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		t.Fatalf("a limit of one returned %d rows", len(first))
 	}
 
-	second, err := f.events.List(ctx, 1, 1, nil)
+	second, err := f.events.List(ctx, "", 1, 1, nil)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -194,7 +232,7 @@ func TestEventRepositoryListPages(t *testing.T) {
 		t.Error("the second page repeated the first page's row")
 	}
 
-	total, err := f.events.Count(ctx, nil)
+	total, err := f.events.Count(ctx, "", nil)
 	if err != nil {
 		t.Fatalf("Count: %v", err)
 	}
@@ -265,7 +303,7 @@ func TestEventRepositoryVisibility(t *testing.T) {
 	})
 
 	t.Run("the listing is narrowed and the total with it", func(t *testing.T) {
-		visible, err := f.events.List(ctx, 100, 0, &appears)
+		visible, err := f.events.List(ctx, "", 100, 0, &appears)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -273,7 +311,7 @@ func TestEventRepositoryVisibility(t *testing.T) {
 			t.Fatalf("a user matched in one event was listed %d events, want just that one", len(visible))
 		}
 
-		total, err := f.events.Count(ctx, &appears)
+		total, err := f.events.Count(ctx, "", &appears)
 		if err != nil {
 			t.Fatalf("Count: %v", err)
 		}
@@ -286,7 +324,7 @@ func TestEventRepositoryVisibility(t *testing.T) {
 	})
 
 	t.Run("a user in nothing is listed nothing", func(t *testing.T) {
-		visible, err := f.events.List(ctx, 100, 0, &absent)
+		visible, err := f.events.List(ctx, "", 100, 0, &absent)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -294,6 +332,83 @@ func TestEventRepositoryVisibility(t *testing.T) {
 			t.Errorf("a user matched in no event was listed %d", len(visible))
 		}
 	})
+}
+
+// TestEventRepositorySearch covers the name filter: a case-insensitive substring
+// match whose user-supplied wildcards are literal, counted with the same filter,
+// and applied together with visibility rather than instead of it.
+func TestEventRepositorySearch(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// A token no other row in a shared database carries, so each search below is
+	// narrowed to this test's rows.
+	token := uuid.New().String()
+	appears := uuid.New()
+
+	names := []string{
+		token + " Convocation 100% Day",
+		token + " Convocation 1000 Day",
+		token + " Farewell_Party",
+		token + " FarewellXParty",
+		token + ` back\slash`,
+	}
+	// The fixture's own event is the first, and the only one `appears` is in.
+	if err := f.db.Model(&f.event).Update("name", names[0]).Error; err != nil {
+		t.Fatalf("rename the fixture event: %v", err)
+	}
+	for _, name := range names[1:] {
+		event := models.Event{ID: uuid.New(), OwnerID: uuid.New(), Name: name}
+		if err := f.events.Create(ctx, &event); err != nil {
+			t.Fatalf("create %q: %v", name, err)
+		}
+		t.Cleanup(func() { f.db.Exec("DELETE FROM events WHERE id = ?", event.ID) })
+	}
+	photo := f.photo(t, models.PhotoStatusCompleted, 1)[0]
+	if err := f.faces.ReplaceMatches(ctx, photo.ID, f.event.ID, []models.Match{{UserID: appears, Distance: 0.1}}); err != nil {
+		t.Fatalf("record a match: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		query     string
+		visibleTo *uuid.UUID
+		want      []string
+	}{
+		{"case-insensitive substring", token + " convocation", nil, names[:2]},
+		{"percent is literal", "100% day", nil, names[:1]},
+		{"underscore is literal", token + " farewell_party", nil, names[2:3]},
+		{"backslash is literal", `back\slash`, nil, names[4:]},
+		{"no match", token + " nothing", nil, nil},
+		{"the filter and visibility apply together", token + " convocation", &appears, names[:1]},
+		{"visibility still hides a match", token + " farewell", &appears, nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := f.events.List(ctx, test.query, 100, 0, test.visibleTo)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			gotNames := []string{}
+			for _, event := range got {
+				gotNames = append(gotNames, event.Name)
+			}
+			want := append([]string{}, test.want...)
+			sort.Strings(gotNames)
+			sort.Strings(want)
+			if !reflect.DeepEqual(gotNames, want) {
+				t.Errorf("List(%q) = %q, want %q", test.query, gotNames, want)
+			}
+
+			total, err := f.events.Count(ctx, test.query, test.visibleTo)
+			if err != nil {
+				t.Fatalf("Count: %v", err)
+			}
+			if int(total) != len(want) {
+				t.Errorf("Count(%q) = %d, want %d", test.query, total, len(want))
+			}
+		})
+	}
 }
 
 // TestEventRepositoryListsBothObjectsOfAPhoto covers the key a delete has to
@@ -431,7 +546,7 @@ func TestEventRepositoryDeleteCascades(t *testing.T) {
 		t.Fatalf("ReplaceMatches: %v", err)
 	}
 
-	if err := f.events.Delete(ctx, f.event.ID); err != nil {
+	if _, err := f.events.Delete(ctx, f.event.ID, time.Hour); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
@@ -453,7 +568,7 @@ func TestEventRepositoryDeleteCascades(t *testing.T) {
 	}
 
 	t.Run("deleting it twice is a not-found", func(t *testing.T) {
-		if err := f.events.Delete(ctx, f.event.ID); !errors.Is(err, interfaces.ErrEventNotFound) {
+		if _, err := f.events.Delete(ctx, f.event.ID, time.Hour); !errors.Is(err, interfaces.ErrEventNotFound) {
 			t.Errorf("err = %v, want ErrEventNotFound", err)
 		}
 	})
@@ -995,6 +1110,198 @@ func TestPhotoFaceRepositoryReplacesRatherThanAppends(t *testing.T) {
 			t.Errorf("distance = %v, want the better of the two", faces[0].Distance)
 		}
 	})
+}
+
+// ---- photo content hash ----
+
+// hashed inserts one photo carrying a content hash into the fixture's event.
+func (f *fixture) hashed(t *testing.T, eventID uuid.UUID, hash string, status models.PhotoStatus) (models.Photo, error) {
+	t.Helper()
+
+	id := uuid.New()
+	batch := uuid.New()
+	photo := models.Photo{
+		ID:            id,
+		EventID:       eventID,
+		Bucket:        "photo-bucket",
+		ObjectKey:     "events/" + eventID.String() + "/" + id.String() + ".jpg",
+		Status:        status,
+		ContentSHA256: hash,
+		BatchID:       &batch,
+	}
+	return photo, f.photos.CreateBatch(context.Background(), []models.Photo{photo})
+}
+
+// otherEvent is a second event, removed with everything it owns.
+func (f *fixture) otherEvent(t *testing.T) uuid.UUID {
+	t.Helper()
+
+	event := models.Event{ID: uuid.New(), OwnerID: f.owner, Name: "repo-test-" + uuid.New().String()}
+	if err := f.db.Create(&event).Error; err != nil {
+		t.Fatalf("create the second event: %v", err)
+	}
+	t.Cleanup(func() { f.db.Exec("DELETE FROM events WHERE id = ?", event.ID) })
+	return event.ID
+}
+
+func TestPhotoHashIsUniquePerEvent(t *testing.T) {
+	f := newFixture(t)
+
+	if _, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	_, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending)
+	if !errors.Is(err, gorm.ErrDuplicatedKey) {
+		t.Fatalf("second insert error = %v, want gorm.ErrDuplicatedKey", err)
+	}
+}
+
+func TestPhotoHashMayRepeatAcrossEvents(t *testing.T) {
+	f := newFixture(t)
+
+	if _, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("insert in the first event: %v", err)
+	}
+	if _, err := f.hashed(t, f.otherEvent(t), "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("insert in the second event: %v", err)
+	}
+}
+
+func TestLegacyPhotosWithoutAHashDoNotCollide(t *testing.T) {
+	f := newFixture(t)
+
+	for range 2 {
+		if _, err := f.hashed(t, f.event.ID, "", models.PhotoStatusPending); err != nil {
+			t.Fatalf("insert without a hash: %v", err)
+		}
+	}
+}
+
+func TestAFailedPhotoReleasesItsHash(t *testing.T) {
+	f := newFixture(t)
+
+	first, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending)
+	if err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	if err := f.photos.MarkFailed(context.Background(), first.ID, "boom"); err != nil {
+		t.Fatalf("MarkFailed: %v", err)
+	}
+	if _, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("re-insert after failure: %v", err)
+	}
+}
+
+func TestFindByHashesSkipsFailedAndOtherEvents(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	kept, err := f.hashed(t, f.event.ID, "h1", models.PhotoStatusPending)
+	if err != nil {
+		t.Fatalf("seed h1: %v", err)
+	}
+	if _, err := f.hashed(t, f.event.ID, "h2", models.PhotoStatusFailed); err != nil {
+		t.Fatalf("seed h2: %v", err)
+	}
+	if _, err := f.hashed(t, f.otherEvent(t), "h1", models.PhotoStatusPending); err != nil {
+		t.Fatalf("seed h1 elsewhere: %v", err)
+	}
+
+	got, err := f.photos.FindByHashes(ctx, f.event.ID, []string{"h1", "h2"})
+	if err != nil {
+		t.Fatalf("FindByHashes: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != kept.ID {
+		t.Fatalf("FindByHashes = %+v, want only the pending h1 row %s", got, kept.ID)
+	}
+	if got[0].ContentSHA256 != "h1" || got[0].BatchID == nil || *got[0].BatchID != *kept.BatchID {
+		t.Errorf("hash and batch id not read back: %+v", got[0])
+	}
+
+	none, err := f.photos.FindByHashes(ctx, f.event.ID, nil)
+	if err != nil || none != nil {
+		t.Errorf("FindByHashes(nil) = %v, %v, want nil, nil", none, err)
+	}
+}
+
+func TestPhotoRepositoryFailPendingClaimsOnlyAPendingRow(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	pending := f.photo(t, models.PhotoStatusPending, 1)[0]
+	uploaded := f.photo(t, models.PhotoStatusUploaded, 1)[0]
+
+	claimed, err := f.photos.FailPending(ctx, pending.ID, "hash_mismatch")
+	if err != nil || !claimed {
+		t.Fatalf("FailPending(pending) = %v, %v, want true, nil", claimed, err)
+	}
+	got, err := f.photos.FindByID(ctx, pending.ID)
+	if err != nil || got.Status != models.PhotoStatusFailed || got.FailureCode != "hash_mismatch" {
+		t.Errorf("claimed row = %+v, %v, want failed with hash_mismatch", got, err)
+	}
+
+	// A peer's confirmation got there first: the row must not be touched, and
+	// the caller must be told so it leaves the peer's objects alone.
+	claimed, err = f.photos.FailPending(ctx, uploaded.ID, "hash_mismatch")
+	if err != nil || claimed {
+		t.Fatalf("FailPending(uploaded) = %v, %v, want false, nil", claimed, err)
+	}
+	got, err = f.photos.FindByID(ctx, uploaded.ID)
+	if err != nil || got.Status != models.PhotoStatusUploaded || got.FailureCode != "" {
+		t.Errorf("unclaimed row = %+v, %v, want it left uploaded", got, err)
+	}
+}
+
+func TestFailStalePendingIsGuarded(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	pending := f.photo(t, models.PhotoStatusPending, 1)[0]
+	uploaded := f.photo(t, models.PhotoStatusUploaded, 1)[0]
+	later := time.Now().Add(time.Hour)
+
+	claimed, err := f.photos.FailStalePending(ctx, uploaded.ID, later, "upload_abandoned")
+	if err != nil || claimed {
+		t.Fatalf("FailStalePending(uploaded) = %v, %v, want false, nil", claimed, err)
+	}
+	touched, err := f.photos.TouchPending(ctx, uploaded.ID)
+	if err != nil || touched {
+		t.Fatalf("TouchPending(uploaded) = %v, %v, want false, nil", touched, err)
+	}
+
+	// Read back so the cutoff carries the stored precision.
+	row, err := f.photos.FindByID(ctx, pending.ID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	claimed, err = f.photos.FailStalePending(ctx, pending.ID, row.UpdatedAt, "upload_abandoned")
+	if err != nil || claimed {
+		t.Fatalf("FailStalePending(updated_at == cutoff) = %v, %v, want false, nil", claimed, err)
+	}
+
+	// A relink moves updated_at past a cutoff the row was older than.
+	if err := f.db.Exec("UPDATE photos SET updated_at = now() - interval '2 days' WHERE id = ?", pending.ID).Error; err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	if touched, err := f.photos.TouchPending(ctx, pending.ID); err != nil || !touched {
+		t.Fatalf("TouchPending(pending) = %v, %v, want true, nil", touched, err)
+	}
+	claimed, err = f.photos.FailStalePending(ctx, pending.ID, cutoff, "upload_abandoned")
+	if err != nil || claimed {
+		t.Fatalf("FailStalePending(touched) = %v, %v, want false, nil", claimed, err)
+	}
+
+	claimed, err = f.photos.FailStalePending(ctx, pending.ID, later, "upload_abandoned")
+	if err != nil || !claimed {
+		t.Fatalf("FailStalePending(stale pending) = %v, %v, want true, nil", claimed, err)
+	}
+	got, err := f.photos.FindByID(ctx, pending.ID)
+	if err != nil || got.Status != models.PhotoStatusFailed || got.FailureCode != "upload_abandoned" {
+		t.Errorf("claimed row = %+v, %v, want failed with upload_abandoned", got, err)
+	}
+	got, err = f.photos.FindByID(ctx, uploaded.ID)
+	if err != nil || got.Status != models.PhotoStatusUploaded {
+		t.Errorf("unclaimed row = %+v, %v, want it left uploaded", got, err)
+	}
 }
 
 // TestPhotoFaceRepositoryKeepsARowItDidNotWrite is the guard that lets a

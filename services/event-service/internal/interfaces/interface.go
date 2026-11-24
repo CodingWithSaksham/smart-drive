@@ -21,6 +21,9 @@ var (
 	ErrEventNotFound = errors.New("event not found")
 	// ErrPhotoNotFound reports that no photo with that id exists.
 	ErrPhotoNotFound = errors.New("photo not found")
+	// ErrCoverUploadNotFound reports that this event has no unexpired cover upload
+	// with that id.
+	ErrCoverUploadNotFound = errors.New("cover upload not found")
 	// ErrObjectNotFound reports that an object is not in storage. It is a fact
 	// about the request rather than about the store — the client confirmed an
 	// upload that never landed — so a caller answers it as a client error.
@@ -62,23 +65,57 @@ type EventRepository interface {
 	// List returns events newest first. The limit is required rather than
 	// optional so an unbounded table scan cannot be requested by leaving a
 	// parameter out. A non-nil visibleTo narrows the page to the events the
-	// named user appears in.
-	List(ctx context.Context, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error)
+	// named user appears in. A non-empty query narrows it further to events
+	// whose name contains it, ignoring case; the text is matched literally, so
+	// `%` and `_` in it are not wildcards.
+	List(ctx context.Context, query string, limit, offset int, visibleTo *uuid.UUID) ([]models.Event, error)
 
-	// Count takes the same filter as List, so the total and the page can never
+	// Count takes the same filters as List, so the total and the page can never
 	// disagree about what is being counted.
-	Count(ctx context.Context, visibleTo *uuid.UUID) (int64, error)
+	Count(ctx context.Context, query string, visibleTo *uuid.UUID) (int64, error)
 
 	// Exists reports whether an event with this id is there, reading nothing
 	// else about it.
 	//
 	// It is deliberately not FindByID with the result thrown away. That one
-	// computes photo_count in the same statement — a count over every photo the
-	// event holds — so asking it "does this exist?" costs one aggregate per
+	// computes photo_count in the same statement — a count over the event's
+	// uploaded, queued and completed photos — so asking it "does this exist?" costs one aggregate per
 	// photo, on the paths that only need to know the row is there.
 	Exists(ctx context.Context, id uuid.UUID) (bool, error)
 
-	Delete(ctx context.Context, id uuid.UUID) error
+	// Delete removes the event and returns the cover it held at that moment, which
+	// an earlier read could not promise: a completion can commit between the two.
+	// That cover also gets a cleanup row due after retention, because its upload
+	// link can write the object again until then.
+	Delete(ctx context.Context, id uuid.UUID, retention time.Duration) (ObjectRef, error)
+
+	// CreateCoverUpload records a pending upload that falls due ttl from now by the
+	// database clock.
+	CreateCoverUpload(ctx context.Context, upload models.CoverObject, ttl time.Duration) error
+	// FindCoverUpload returns this event's unexpired upload, or
+	// ErrCoverUploadNotFound.
+	FindCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) (*models.CoverObject, error)
+	// RefuseCoverUpload stops this event's upload from ever being confirmed. Its row
+	// keeps its deadline, because the upload's link can still write the object.
+	RefuseCoverUpload(ctx context.Context, eventID, uploadID uuid.UUID) error
+	// PromoteCover makes the upload the event's cover and schedules the previous
+	// cover for deletion after retention, in one transaction. Promoting the live
+	// cover again is a no-op. It answers ErrEventNotFound, or ErrCoverUploadNotFound
+	// for an upload that is gone or expired.
+	PromoteCover(ctx context.Context, eventID, uploadID uuid.UUID, retention time.Duration) error
+	// ListDueCoverObjects returns up to limit rows the sweep may act on: those past
+	// delete_after and not held back by a failed delete. A retried row queues by its
+	// retry time, so failures cannot keep newer rows from being reached.
+	ListDueCoverObjects(ctx context.Context, limit int) ([]models.CoverObject, error)
+	// DeferCoverObject holds a row back from the sweep for delay. delete_after is
+	// left alone.
+	DeferCoverObject(ctx context.Context, id uuid.UUID, delay time.Duration) error
+	// CheckDueCoverObject waits for any promotion holding the row, then reports
+	// whether the row is still due and whether its key is some event's live cover.
+	// A row found due stays due, so it can no longer be promoted.
+	CheckDueCoverObject(ctx context.Context, id uuid.UUID) (due, live bool, err error)
+	// DeleteCoverObject removes the row, and is a no-op for one already gone.
+	DeleteCoverObject(ctx context.Context, id uuid.UUID) error
 
 	// ListObjectKeys returns every object an event owns, so storage can be
 	// cleaned up after the rows are gone.
@@ -90,6 +127,11 @@ type PhotoRepository interface {
 	CreateBatch(ctx context.Context, photos []models.Photo) error
 	FindByID(ctx context.Context, id uuid.UUID) (*models.Photo, error)
 	FindByJobKey(ctx context.Context, jobKey string) (*models.Photo, error)
+	// FindByHashes returns the event's photos whose content hash is in hashes.
+	// It excludes failed photos, matching the unique index. The order is
+	// unspecified, so match results back by hash. Empty input answers nil
+	// without a query.
+	FindByHashes(ctx context.Context, eventID uuid.UUID, hashes []string) ([]models.Photo, error)
 
 	// ListByEvent narrows to one user's photos when userID is set.
 	ListByEvent(ctx context.Context, eventID uuid.UUID, userID *uuid.UUID, limit, offset int) ([]models.Photo, error)
@@ -115,6 +157,17 @@ type PhotoRepository interface {
 	MarkQueued(ctx context.Context, id uuid.UUID) error
 	MarkCompleted(ctx context.Context, id uuid.UUID, facesDetected int) error
 	MarkFailed(ctx context.Context, id uuid.UUID, code string) error
+	// FailPending fails a photo only while it is still pending and reports
+	// whether it did. A rejection claims the row with it before deleting
+	// objects, so a peer's confirmation that got there first keeps its objects.
+	FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error)
+	// TouchPending moves updated_at to now while the photo is still pending, so a
+	// relinked upload restarts the abandoned-upload clock, and reports whether it
+	// did. False means the row left pending, typically to the sweep's claim.
+	TouchPending(ctx context.Context, id uuid.UUID) (bool, error)
+	// FailStalePending is FailPending that also refuses a row touched at or after
+	// cutoff, so a relink that landed after the sweep listed the row wins.
+	FailStalePending(ctx context.Context, id uuid.UUID, cutoff time.Time, code string) (bool, error)
 }
 
 // PhotoFaceRepository stores the matches a photo holds, from the two paths that
@@ -188,7 +241,11 @@ type Blobs interface {
 	// service itself refuse a body of any other size — a presigned PUT carries no
 	// policy document, so this is the only bound that applies before the bytes
 	// land. It is why a caller has to know each upload's size up front.
-	PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64) (*PresignedUpload, error)
+	//
+	// A non-empty checksumSHA256, the standard base64 of the body's SHA-256, is
+	// signed in as well, so the storage service refuses any other bytes at the PUT.
+	// Empty means no checksum.
+	PresignUpload(ctx context.Context, bucket, objectKey string, contentLength int64, checksumSHA256 string) (*PresignedUpload, error)
 	// PresignDownload returns a short-lived GET URL for a private object.
 	PresignDownload(ctx context.Context, bucket, objectKey string, ttl time.Duration) (string, error)
 	// Stat returns an object's size without reading it.
@@ -196,6 +253,10 @@ type Blobs interface {
 	// ReadPrefix returns at most n leading bytes, so a format check does not
 	// pay for the whole photo.
 	ReadPrefix(ctx context.Context, bucket, objectKey string, n int) ([]byte, error)
+	// SHA256 streams the whole object through a hash and returns the standard
+	// base64 digest, the form a client declares. It reads every byte, so a caller
+	// runs it after the checks that are cheaper.
+	SHA256(ctx context.Context, bucket, objectKey string) (string, error)
 	// Delete removes an object, and DeleteMany removes a batch of them in one
 	// request per thousand rather than one per object.
 	Delete(ctx context.Context, bucket, objectKey string) error

@@ -80,6 +80,13 @@ still there before republishing the same job key. It deliberately does not sweep
 photo whose result was lost cannot be recovered by republishing, because the peer acknowledges a job
 key it has already recorded.
 
+The same reconciler fails photos left `pending` for 24 hours with `upload_abandoned` and deletes the
+original and thumbnail keys. If `UPLOAD_URL_TTL` plus an hour is longer, it waits that long instead,
+so no URL outlives the sweep. The claim is `UPDATE … WHERE status = 'pending' AND updated_at <
+cutoff`, and relinking a pending hash through `/uploads` touches `updated_at`. So a client that was
+just handed URLs for the row wins over a sweep that listed it a moment earlier. If the sweep claimed
+the row first, the relink answers 409 `upload_conflict`, and the retry gets a fresh row.
+
 **Still outstanding:** queue-depth and processing counters, and integration tests against LocalStack
 for the storage and queue paths. `ROADMAP.md` tracks both.
 
@@ -94,11 +101,14 @@ published at `/api/events/healthz` and `/api/events/health`.
 | Method | Path | Who | What |
 |---|---|---|---|
 | POST | `/` | **admin** | create an event; the caller is recorded as its owner |
-| GET | `/` | authenticated | list events, newest first (`?limit`, `?offset`) — an admin sees all of them, a user only the ones they appear in |
+| GET | `/` | authenticated | list events, newest first (`?limit`, `?offset`, `?q`) — an admin sees all of them, a user only the ones they appear in. `q` is a case-insensitive substring match on the name (`%` and `_` are literal; at most 200 bytes, else 400), and `total` counts the filtered set |
+| GET | `/limits` | **admin** | the upload limits (`max_upload_bytes`, `max_upload_batch`) the admin page checks files against |
 | GET | `/:eventID` | authenticated | one event, on the same terms |
 | DELETE | `/:eventID` | **admin** | delete any event, its photos and their objects |
 | POST | `/:eventID/uploads` | **admin** | create a batch of photos in any event and return one presigned upload each |
 | POST | `/:eventID/photos/:photoID/complete` | **admin** | confirm an upload landed and passed the format gate |
+| POST | `/:eventID/cover` | **admin** | return one presigned upload for the event's cover image |
+| POST | `/:eventID/cover/complete` | **admin** | confirm the cover landed and passed the format gate, and record it on the event |
 | GET | `/:eventID/photos` | authenticated | list photos — an admin sees all of them, a user only their own; `?mine=true` narrows anyone to their own |
 | GET | `/:eventID/photos/stale` | **admin** | photos changed since a cursor, for progress polling |
 | GET | `/healthz` | none | liveness: is the process serving, checked against nothing else |
@@ -111,7 +121,7 @@ which is either `admin` or `user`, and it is the whole of the difference.
 
 **That claim is not issued yet.** It and this enforcement are one contract shipping from two services,
 and the half that writes it belongs to auth-service's RBAC work, which is on an unmerged branch. Until
-it lands, no token carries a role, every caller reads as an ordinary user, and the four writes below
+it lands, no token carries a role, every caller reads as an ordinary user, and the six writes below
 answer **403** — correctly, because nothing has said anyone is an administrator, and uselessly, until
 the other half arrives. Nothing here is relaxed to cover the gap: reading a missing role as
 administrative would hand this service's only authorization boundary to every signed-in account.
@@ -140,8 +150,8 @@ costs the platform its only authorization boundary.
 ```jsonc
 // POST /api/events/v1/{eventID}/uploads
 {"photos": [
-  {"size_bytes": 5242880},
-  {"size_bytes": 4194304, "thumbnail_size_bytes": 81920}
+  {"size_bytes": 5242880, "sha256": "<base64 SHA-256 of the file>"},
+  {"size_bytes": 4194304, "sha256": "<...>", "thumbnail_size_bytes": 81920}
 ]}
 ```
 
@@ -150,15 +160,99 @@ not support browser uploads to a presigned POST, and a PUT carries no policy doc
 length is signed into the URL instead — it is the only bound enforced before the bytes land. The size
 is checked again against the object that actually arrives.
 
-The response carries one `{photo_id, object_key, upload:{url, method, headers}}` per photo — plus a
-`thumbnail` and `thumbnail_key` for any photo that declared a thumbnail size. Send the bytes with
-exactly that method and those headers; they are part of the signature.
+The response is `{batch_id, event_id, expires_in_seconds, uploads}`, where `expires_in_seconds` is how long the presigned URLs stay valid, and `uploads` is index-aligned with the request. A
+new photo gets `{photo_id, object_key, upload:{url, method, headers}}` — plus a `thumbnail` and
+`thumbnail_key` if it declared a thumbnail size. Send the bytes with exactly that method and those
+headers; they are part of the signature.
+
+**`sha256` is required**: the standard base64 of the SHA-256 of the original's bytes (32 bytes, one
+spelling), distinct within the batch. The event keeps one photo per hash, enforced by a unique index
+that does not count failed photos. A hash the event already holds is therefore not created again:
+
+- still `pending` (a batch whose upload never landed): the same shape as a new photo, with the
+  **existing** `photo_id` and fresh upload URLs;
+- already `uploaded`, `queued` or `completed`: `{photo_id, "duplicate": true, "status": "..."}` with
+  no `upload` — there is nothing to send;
+- previously `failed`: treated as new.
+
+`/complete` re-hashes the stored object and answers **422** `upload_rejected` with reason
+`hash_mismatch` if it is not the declared one; the photo is failed and its objects deleted, and
+re-requesting the same file gets a fresh row.
+
+**Storage-verified hash.** With `UPLOAD_CHECKSUM_SIGNING=true` (default `false`), a new photo's upload
+link is signed with `x-amz-checksum-sha256`, returned in `headers` like every other signed header.
+Storage then refuses any other bytes at the PUT, and `/complete` skips the whole-object download for
+that row. Its size and format checks still run. Thumbnails are never signed. Covers always are,
+whatever this setting says.
+
+Tested against Backblaze B2 on 2026-11-18 (region `eu-central-003`, s3 SDK v1.114.3, 1 MB objects):
+matching bytes answered 200; one flipped byte answered 400 `BadDigest` and stored no object; the link
+signed exactly `content-length`, `host` and `x-amz-checksum-sha256`. Objects near `MAX_IMAGE_SIZE_MB`
+were not part of that test.
+
+- **Before turning it on**, the bucket's CORS rule must allow the `x-amz-checksum-sha256` request
+  header, or every browser PUT fails at the preflight. Cover uploads need that rule with the setting
+  off too.
+- **The setting gates new rows only.** Whether a row is signed is recorded once, in
+  `photos.checksum_signed`, when the row is created. A relink of a pending row follows that column
+  whatever the setting says, so turning the setting off never issues an unsigned link for a row
+  `/complete` will not re-hash.
+- **Backing out.** Turn the setting off first. If signed rows still pending then fail at the PUT, run
+  `UPDATE photos SET checksum_signed = false WHERE status = 'pending'`; those rows are re-hashed at
+  `/complete` instead. In that order, so no new signed row is created after the update.
+
+If two requests store the same content at once, the loser is answered **409** `upload_conflict`;
+ask again and the first one's row is what comes back.
 
 `thumbnail_size_bytes` is optional and is the client's call: it already holds a decoded image after
 converting a HEIC, so a downscaled copy is nearly free to produce there and it is what keeps a grid
 view from downloading full-size photos. A photo without one is complete and lists against its
 original. The thumbnail's key is derived from the photo's ids, never supplied — a key a client picks
 is what lets one upload overwrite another photo's object.
+
+### Event covers
+
+```jsonc
+// POST /api/events/v1/{eventID}/cover
+{"size_bytes": 5242880, "sha256": "<standard base64 of the SHA-256>"}
+// 200
+{"upload_id": "<uuid>", "upload": {"url": "...", "method": "PUT", "headers": {"...": "..."}}}
+
+// POST /api/events/v1/{eventID}/cover/complete
+{"upload_id": "<uuid>"}
+// 200: the event, including cover_url
+```
+
+Every upload has its own key, `events/<event_id>/covers/<upload_id>.jpg`, and a key is never reused.
+Viewers keep the current cover until a new one is confirmed, and an upload that is never confirmed is
+never shown. The hash is always signed into the link, so storage refuses any other bytes at the PUT.
+
+**400** `invalid_cover` answers a size outside 1 to the maximum upload size, a hash that is not the
+canonical 44-character base64 of 32 bytes, or a missing or malformed `upload_id`. **404**
+`event_not_found` answers an unknown event. Confirming an upload that is already the cover answers
+**200** and changes nothing, so a retry is safe. When two uploads are confirmed at once, the last to
+commit is the cover.
+
+A cover passes the same gate as a photo, and a refusal is **422** `upload_rejected` with the reason in
+`message`:
+
+- `not_uploaded`: this event has no unexpired upload with that id, or nothing has landed yet. In the
+  second case the same link can be retried.
+- `too_large` or `unsupported_format`: the upload is refused and the previous cover, if any, stays in
+  place.
+
+`GET /` and `GET /:eventID` add a short-lived signed `cover_url` to each event that has a cover, and
+omit the field otherwise. Anyone who can see the event can see its cover, whoever is in the picture.
+
+`cover_objects` names every cover object no event is serving. The reconciler removes up to 100 due
+objects per tick. A rejected or abandoned upload falls due ten minutes after its link expires. Replacing
+a cover or deleting its event starts a new wait of the link's lifetime plus ten minutes, so a link that
+is still valid cannot write the object back after it is gone. Deleting an event also tries to delete its
+live cover from storage straight away. A delete that fails is tried again 30 minutes later. Rows are
+taken in order of their retry time, or of `delete_after` for a row that has not failed.
+
+One limit remains: the bucket's CORS rule must
+allow `x-amz-checksum-sha256`, or browser cover uploads fail at the preflight.
 
 ### Polling for progress
 
@@ -205,12 +299,22 @@ Copy `.env.example` to `.env` for the full variable list. Five are required and 
 to start without them: `DATABASE_URL`, `JWKS_URL`, `B2_BUCKET`,
 `SQS_JOB_QUEUE_URL` and `SQS_RESULTS_QUEUE_URL`.
 
+`B2_PUBLIC_ENDPOINT_URL` is optional and for development: presigned upload and download URLs are
+signed for it instead of `B2_ENDPOINT_URL`, because the browser sends them and cannot resolve
+LocalStack's compose-internal name (compose sets it to `http://localhost:4566`). Leave it empty in
+production.
+
 ### Schema
 
-`AutoMigrate` in `internal/database/postgres.go` **is** the schema history — there are no migration
-files. It cannot rename a column or drop a table, so a database created by an earlier revision is not
-migrated by starting the service. `ROADMAP.md` has the reset and what a database with real data would
-need.
+The schema history is the goose SQL files in `migrations/`, embedded in the binary and applied on
+boot by `database.Migrate` (called from `NewPostgresDB`) under a Postgres session advisory lock, so
+replicas starting together take turns. Each change is the next numbered file,
+`000NN_<snake_name>.sql`, with `-- +goose Up` and `-- +goose Down` sections.
+
+`00001_baseline.sql` is what `AutoMigrate` used to build, written with `IF NOT EXISTS` throughout, so
+a database `AutoMigrate` created adopts it without change. The GORM tags on the models still have to
+agree with the files: `TestTheModelsMatchTheMigrations` runs `AutoMigrate` over a migrated schema and
+fails on any `CREATE` or `ALTER` it would issue.
 
 ## Tests
 
@@ -218,11 +322,13 @@ need.
 cd services/event-service && go test ./... -race -count=1 -p 1
 ```
 
-`-p 1` runs one package at a time, and with `DATABASE_URL` set it is not optional: `cmd/api`,
-`tests/integration` and `tests/smoke` all open that database and all `AutoMigrate` it, so two packages
-starting together race on the same `CREATE` and the loser dies on `pg_type_typname_nsp_index` —
-intermittently, which is worse than slow. Without `DATABASE_URL` the integration and smoke tests skip
-and the flag only costs time.
+`-p 1` runs one package at a time, and with `DATABASE_URL` set keep it: `cmd/api`,
+`tests/integration` and `tests/smoke` all open and migrate that one database. The advisory lock now
+serialises the migrations themselves, but the suite has only been verified with the flag. Without
+`DATABASE_URL` the integration and smoke tests skip and the flag only costs time.
+
+The migration tests in `tests/integration/migrate_test.go` each build a throwaway schema of their own
+and drop it after, never `public`: the compose test profile points at the dev `smartdrive` database.
 
 The compose test profile carries the flag itself. A host run has to pass it too, which is why the
 command above carries it: this is the only service whose suite opens one database from more than one
@@ -254,6 +360,10 @@ The probes tier needs the same five variables the service refuses to start witho
 queue URLs are names, not dependencies: nothing under `/healthz` or `/health` reads a bucket or
 publishes a job, so the probes tier runs against a real Postgres and Redis with no LocalStack
 anywhere. The golden tier is the one that needs somewhere for those names to point.
+
+`TestTheStoreEnforcesASignedChecksum` sits outside the tiers. It boots nothing and needs only
+`B2_ENDPOINT_URL` and `B2_BUCKET`, then puts matching and altered bytes through whichever store those
+name, using `B2_ACCESS_KEY_ID` and `B2_SECRET_ACCESS_KEY` if they are set.
 
 Stdlib `testing` only — table-driven, with hand-written fakes that implement the `internal/interfaces`
 contracts. There is no mocking framework, and new tests should not add one.

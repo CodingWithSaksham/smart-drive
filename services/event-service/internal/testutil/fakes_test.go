@@ -696,7 +696,7 @@ func TestListingsAnswerAnEmptyPageRatherThanNil(t *testing.T) {
 		{
 			name: "an event listing",
 			list: func() (any, error) {
-				return (&testutil.FakeEvents{}).List(context.Background(), 50, 0, nil)
+				return (&testutil.FakeEvents{}).List(context.Background(), "", 50, 0, nil)
 			},
 		},
 		{
@@ -729,6 +729,41 @@ func TestListingsAnswerAnEmptyPageRatherThanNil(t *testing.T) {
 			}
 			if string(body) != "[]" {
 				t.Errorf("an empty page encodes as %s, want []", body)
+			}
+		})
+	}
+}
+
+// TestFailPendingClaimsOnlyAPendingRowItHolds pins the guard of the real
+// UPDATE, `WHERE id = ? AND status = 'pending'`: a missing row and a row that
+// has moved on both change nothing, wherever the fake holds the row.
+func TestFailPendingClaimsOnlyAPendingRowItHolds(t *testing.T) {
+	pending := models.Photo{ID: uuid.New(), Status: models.PhotoStatusPending}
+	queued := models.Photo{ID: uuid.New(), Status: models.PhotoStatusQueued}
+	single := models.Photo{ID: uuid.New(), Status: models.PhotoStatusUploaded}
+
+	photos := &testutil.FakePhotos{
+		Photo:  &single,
+		Photos: map[uuid.UUID]models.Photo{pending.ID: pending, queued.ID: queued},
+	}
+
+	tests := map[string]struct {
+		id          uuid.UUID
+		wantClaimed bool
+	}{
+		"a pending row in the table":   {id: pending.ID, wantClaimed: true},
+		"a queued row in the table":    {id: queued.ID},
+		"the single row, not pending":  {id: single.ID},
+		"a row the fake does not hold": {id: uuid.New()},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			claimed, err := photos.FailPending(context.Background(), tt.id, "hash_mismatch")
+			if err != nil || claimed != tt.wantClaimed {
+				t.Fatalf("FailPending = %v, %v, want %v, nil", claimed, err, tt.wantClaimed)
+			}
+			if _, recorded := photos.Failed[tt.id]; recorded != tt.wantClaimed {
+				t.Errorf("failure recorded = %v, want %v", recorded, tt.wantClaimed)
 			}
 		})
 	}

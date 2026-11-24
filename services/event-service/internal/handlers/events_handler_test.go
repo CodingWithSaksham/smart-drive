@@ -96,14 +96,17 @@ func newRoleEventsFixture(t *testing.T, userID string, admin bool) *eventsFixtur
 		}
 		return c.Next()
 	})
-	// The real guard, on the same five routes the real router puts it on. Spelled
+	// The real guard, on the same seven routes the real router puts it on. Spelled
 	// out rather than assumed, so a test that reaches a write has reached it the
 	// way a request does — through the middleware, not around it.
 	api.Post("/", middleware.RequireAdmin(), handler.Create)
 	api.Get("/", handler.List)
+	api.Get("/limits", middleware.RequireAdmin(), handler.Limits)
 	api.Get("/:eventID", handler.Get)
 	api.Delete("/:eventID", middleware.RequireAdmin(), handler.Delete)
 	api.Post("/:eventID/uploads", middleware.RequireAdmin(), handler.RequestUploads)
+	api.Post("/:eventID/cover", middleware.RequireAdmin(), handler.RequestCover)
+	api.Post("/:eventID/cover/complete", middleware.RequireAdmin(), handler.CompleteCover)
 	api.Post("/:eventID/photos/:photoID/complete", middleware.RequireAdmin(), handler.CompleteUpload)
 	api.Get("/:eventID/photos", handler.ListPhotos)
 	api.Get("/:eventID/photos/stale", middleware.RequireAdmin(), handler.StalePhotos)
@@ -287,7 +290,7 @@ func TestRequestUploads(t *testing.T) {
 	}{
 		{
 			name:        "an administrator gets one presigned upload per declared size",
-			body:        `{"photos":[{"size_bytes":1024},{"size_bytes":524288}]}`,
+			body:        `{"photos":[{"size_bytes":1024,"sha256":"ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="},{"size_bytes":524288,"sha256":"PiPoFgA5WUoziU9lZOGxNIu9egCI1CxKy3PurtWcAJ0="}]}`,
 			wantStatus:  fiber.StatusCreated,
 			wantUploads: 2,
 			wantSizes:   []int64{1024, 524288},
@@ -298,7 +301,7 @@ func TestRequestUploads(t *testing.T) {
 			// 403 and not the 404 a service-side refusal would have produced.
 			name:       "an ordinary user cannot add photos",
 			asUser:     true,
-			body:       `{"photos":[{"size_bytes":1024}]}`,
+			body:       `{"photos":[{"size_bytes":1024,"sha256":"ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="}]}`,
 			wantStatus: fiber.StatusForbidden,
 			wantCode:   "forbidden",
 		},
@@ -367,6 +370,9 @@ func TestRequestUploads(t *testing.T) {
 			if len(batch.Uploads) != test.wantUploads {
 				t.Fatalf("uploads = %d, want %d", len(batch.Uploads), test.wantUploads)
 			}
+			if want := int(testutil.EventsSettings().UploadURLTTL.Seconds()); batch.ExpiresInSeconds != want {
+				t.Errorf("expires_in_seconds = %d, want %d", batch.ExpiresInSeconds, want)
+			}
 			if batch.BatchID == uuid.Nil || batch.EventID != eventID {
 				t.Errorf("batch id = %s, event id = %s, want a batch id and %s", batch.BatchID, batch.EventID, eventID)
 			}
@@ -412,6 +418,83 @@ func TestRequestUploads(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The hash is the client's claim about the bytes it is about to send, so it has
+// to survive the trip from the body to the row the service writes.
+func TestRequestUploadsCarriesTheHashToTheService(t *testing.T) {
+	const hash = "ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="
+	eventID := uuid.New()
+	fixture := newEventsFixture(t, callerID.String())
+	fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+
+	response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads",
+		`{"photos":[{"size_bytes":1024,"sha256":"`+hash+`"}]}`)
+	if response.StatusCode != fiber.StatusCreated {
+		t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusCreated)
+	}
+
+	if len(fixture.photos.Batches) != 1 || fixture.photos.Batches[0][0].ContentSHA256 != hash {
+		t.Fatalf("batches = %+v, want one row carrying %q", fixture.photos.Batches, hash)
+	}
+}
+
+func TestRequestUploadsMapsDuplicatesAndConflicts(t *testing.T) {
+	const hash = "ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="
+	eventID := uuid.New()
+	body := `{"photos":[{"size_bytes":1024,"sha256":"` + hash + `"}]}`
+
+	t.Run("a hash already stored is reported in place, not refused", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+		existing := models.Photo{
+			ID: uuid.New(), EventID: eventID, ContentSHA256: hash, Status: models.PhotoStatusCompleted,
+		}
+		fixture.photos.Photos = map[uuid.UUID]models.Photo{existing.ID: existing}
+
+		response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads", body)
+		if response.StatusCode != fiber.StatusCreated {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusCreated)
+		}
+
+		var batch map[string]any
+		decodeResponse(t, response, &batch)
+		target := batch["uploads"].([]any)[0].(map[string]any)
+		if target["photo_id"] != existing.ID.String() || target["duplicate"] != true || target["status"] != "completed" {
+			t.Errorf("target = %v, want a completed duplicate of %s", target, existing.ID)
+		}
+		if _, present := target["upload"]; present {
+			t.Errorf("a duplicate carries an upload: %v", target)
+		}
+	})
+
+	t.Run("a racing insert is a 409 upload_conflict", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+		fixture.photos.BatchErr = gorm.ErrDuplicatedKey
+
+		response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads", body)
+		if response.StatusCode != fiber.StatusConflict {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusConflict)
+		}
+		if code := errorBody(t, response).Error; code != "upload_conflict" {
+			t.Errorf("error code = %q, want upload_conflict", code)
+		}
+	})
+
+	t.Run("a missing hash is a 400 that names sha256", func(t *testing.T) {
+		fixture := newEventsFixture(t, callerID.String())
+		fixture.events.Event = &models.Event{ID: eventID, OwnerID: callerID, Name: "Convocation"}
+
+		response := send(t, fixture.app, http.MethodPost, "/events/"+eventID.String()+"/uploads",
+			`{"photos":[{"size_bytes":1024}]}`)
+		if response.StatusCode != fiber.StatusBadRequest {
+			t.Fatalf("status = %d, want %d", response.StatusCode, fiber.StatusBadRequest)
+		}
+		if message := errorBody(t, response).Message; !strings.Contains(message, "sha256") {
+			t.Errorf("message = %q, want it to mention sha256", message)
+		}
+	})
 }
 
 func TestCompleteUpload(t *testing.T) {
@@ -756,6 +839,10 @@ func TestCompleteUpload(t *testing.T) {
 				if reason := fixture.photos.Failed[photoID]; reason != test.wantReason {
 					t.Errorf("failure code = %q, want %q", reason, test.wantReason)
 				}
+				// A *rejected* upload must not be recorded as uploaded.
+				if len(fixture.photos.Uploaded) != 0 {
+					t.Errorf("a rejected upload marked %v uploaded", fixture.photos.Uploaded)
+				}
 				return
 			}
 
@@ -801,33 +888,20 @@ func TestCompleteUpload(t *testing.T) {
 			if len(fixture.photos.Failed) != 0 {
 				t.Errorf("a photo was marked failed %v without being rejected", fixture.photos.Failed)
 			}
-			// A *rejected* upload must not be recorded as uploaded. Keyed on
-			// wantDelete rather than on the status, because not every non-200 is
-			// a rejection: a failure after the bytes validated — the thumbnail
-			// could not be recorded, say — leaves a photo that really is
-			// uploaded, and marking it is correct.
-			if test.wantDelete && len(fixture.photos.Uploaded) != 0 {
-				t.Errorf("a rejected upload marked %v uploaded", fixture.photos.Uploaded)
-			}
 		})
 	}
 }
 
-// TestTheRetryPathSniffsAThumbnailBeforeRecordingIt covers the second of the two
-// places a confirmation writes a thumbnail key.
-//
-// The retry is reachable by anyone still holding a presigned PUT they have not
-// used: confirm with no thumbnail and let that succeed, then PUT whatever they
-// like at the derived key and send the same confirmation again. `MarkUploaded`
-// refuses the second attempt — the photo is already uploaded — and the retry
-// path then finishes the confirmation off by recording the thumbnail the first
-// attempt did not get to. Read without sniffing it, that is the one format check
-// in the pipeline a client skips by sending the same request twice, and bytes
-// the README says are decided by sniffing end up stored and served.
+// TestTheLostRacePathSniffsAThumbnailBeforeRecordingIt covers a confirmation that
+// read the photo pending and then lost the race to a peer's: `MarkUploaded`
+// refuses it, after the thumbnail was already recorded. Recorded without sniffing
+// it, that is the one format check in the pipeline a client skips by sending the
+// same request twice at once, and bytes the README says are decided by sniffing
+// end up stored and served.
 //
 // The passing case is here so the first cannot be satisfied by refusing every
-// thumbnail the retry path is offered.
-func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
+// thumbnail this path is offered.
+func TestTheLostRacePathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
 	tests := []struct {
 		name         string
 		thumbnail    []byte
@@ -844,12 +918,11 @@ func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
 			thumbnailKey := objectkey.Thumbnail(eventID, photoID)
 
 			fixture := newEventsFixture(t, callerID.String())
-			// Already uploaded with nothing recorded against the thumbnail: the
-			// state a client leaves behind when its first confirmation succeeded
-			// and the response never reached it.
+			// Read as pending, with the write refused below as a peer's
+			// confirmation having moved the row first.
 			fixture.photos.Photo = &models.Photo{
 				ID: photoID, EventID: eventID, Bucket: "test-bucket",
-				ObjectKey: objectKey, Status: models.PhotoStatusUploaded,
+				ObjectKey: objectKey, Status: models.PhotoStatusPending,
 			}
 			fixture.photos.UploadErr = interfaces.ErrIllegalTransition
 			fixture.blobs.StatSize = 1024
@@ -867,7 +940,7 @@ func TestTheRetryPathSniffsAThumbnailBeforeRecordingIt(t *testing.T) {
 				fmt.Sprintf("/events/%s/photos/%s/complete", eventID, photoID), "")
 
 			if response.StatusCode != fiber.StatusOK {
-				t.Fatalf("status = %d, want %d — a lost response is not a failure the client can act on",
+				t.Fatalf("status = %d, want %d — a lost race is not a failure the client can act on",
 					response.StatusCode, fiber.StatusOK)
 			}
 
@@ -1149,6 +1222,7 @@ func TestDeleteEvent(t *testing.T) {
 				newFixture = newUserEventsFixture
 			}
 			fixture := newFixture(t, test.userID)
+			fixture.events.Event = &models.Event{ID: eventID}
 			fixture.events.Keys = keys
 			fixture.events.KeysErr = test.keysErr
 			fixture.blobs.DeleteErr = test.deleteErr
@@ -1173,9 +1247,6 @@ func TestDeleteEvent(t *testing.T) {
 			if !reflect.DeepEqual(fixture.events.DeletedIDs, []uuid.UUID{eventID}) {
 				t.Errorf("deleted ids = %v, want [%s]", fixture.events.DeletedIDs, eventID)
 			}
-			if !reflect.DeepEqual(fixture.blobs.Deleted, keys) {
-				t.Errorf("deleted objects = %v, want %v", fixture.blobs.Deleted, keys)
-			}
 
 			// From the bucket each photo was stored against, not the configured
 			// one. The two differ here on purpose: reading configuration would
@@ -1184,8 +1255,10 @@ func TestDeleteEvent(t *testing.T) {
 			if got := fixture.blobs.DeletedFrom[testutil.PhotoBucket]; !reflect.DeepEqual(got, keys) {
 				t.Errorf("deleted from %q: %v, want %v", testutil.PhotoBucket, got, keys)
 			}
+			// Nothing else: the event has no cover, and an upload that was never
+			// confirmed is the sweep's to remove.
 			if got := fixture.blobs.DeletedFrom[testutil.EventsSettings().Bucket]; len(got) != 0 {
-				t.Errorf("deleted from the configured bucket %q: %v — the objects live in the photo's own", testutil.EventsSettings().Bucket, got)
+				t.Errorf("deleted from the configured bucket %q: %v, want nothing", testutil.EventsSettings().Bucket, got)
 			}
 		})
 	}
@@ -1376,7 +1449,22 @@ func TestListEvents(t *testing.T) {
 		wantCode   string
 		wantLimit  int
 		wantOffset int
+		wantQuery  string
 	}{
+		{
+			// Trimmed, and handed to the page and to the total alike.
+			name:       "a search is trimmed and passed through",
+			target:     "/events?q=%20Conv%20",
+			wantStatus: fiber.StatusOK,
+			wantLimit:  50,
+			wantQuery:  "Conv",
+		},
+		{
+			name:       "a search longer than a name can be is refused",
+			target:     "/events?q=" + strings.Repeat("a", 201),
+			wantStatus: fiber.StatusBadRequest,
+			wantCode:   "validation_error",
+		},
 		{
 			name:       "a page of events with the total",
 			target:     "/events",
@@ -1461,6 +1549,10 @@ func TestListEvents(t *testing.T) {
 				t.Errorf("the repository was asked for limit=%d offset=%d, want %d/%d",
 					fixture.events.LastListLim, fixture.events.LastListOff, test.wantLimit, test.wantOffset)
 			}
+			if fixture.events.LastListQuery != test.wantQuery || fixture.events.LastCountQuery != test.wantQuery {
+				t.Errorf("the page was searched for %q and the total for %q, want %q for both",
+					fixture.events.LastListQuery, fixture.events.LastCountQuery, test.wantQuery)
+			}
 		})
 	}
 }
@@ -1529,4 +1621,48 @@ func TestGetEvent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLimitsReportsTheConfiguredValues(t *testing.T) {
+	settings := testutil.EventsSettings()
+	settings.MaxUploadBytes = 25 << 20
+	settings.MaxBatchSize = 40
+	newApp := func(admin bool) *fiber.App {
+		eventService, err := service.NewEventService(&testutil.FakeEvents{}, &testutil.FakePhotos{}, &testutil.FakeFaces{},
+			&testutil.FakeResults{}, &testutil.FakeBlobs{}, &testutil.FakeJobs{}, settings)
+		if err != nil {
+			t.Fatalf("NewEventService: %v", err)
+		}
+		handler := handlers.NewEventHandler(eventService)
+		app := fiber.New()
+		api := app.Group("/events", func(c fiber.Ctx) error {
+			c.Locals("user_id", callerID.String())
+			c.Locals("is_admin", admin)
+			return c.Next()
+		})
+		// Before /:eventID, or "limits" would be read as an event id.
+		api.Get("/limits", middleware.RequireAdmin(), handler.Limits)
+		api.Get("/:eventID", handler.Get)
+		return app
+	}
+
+	t.Run("an administrator reads them", func(t *testing.T) {
+		response := send(t, newApp(true), http.MethodGet, "/events/limits", "")
+		if response.StatusCode != fiber.StatusOK {
+			t.Fatalf("status = %d, want 200", response.StatusCode)
+		}
+		var got map[string]int64
+		decodeResponse(t, response, &got)
+		want := map[string]int64{"max_upload_bytes": 26214400, "max_upload_batch": 40}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("body = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("a non-administrator is refused", func(t *testing.T) {
+		response := send(t, newApp(false), http.MethodGet, "/events/limits", "")
+		if response.StatusCode != fiber.StatusForbidden {
+			t.Fatalf("status = %d, want 403", response.StatusCode)
+		}
+	})
 }

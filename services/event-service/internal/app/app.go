@@ -228,6 +228,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	blobs, err := storage.New(bootCtx, storage.Settings{
 		Endpoint:        cfg.B2EndpointURL,
+		PublicEndpoint:  cfg.B2PublicEndpointURL,
 		Region:          cfg.B2Region,
 		AccessKeyID:     cfg.B2AccessKeyID,
 		SecretAccessKey: cfg.B2SecretAccessKey,
@@ -268,12 +269,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 		repository.NewProcessedResultRepository(db),
 		blobs,
 		queues,
-		service.ServiceSettings{
-			Bucket:         cfg.B2Bucket,
-			MaxUploadBytes: int64(cfg.MaxImageSizeMB) << 20,
-			UploadURLTTL:   cfg.UploadURLTTL,
-			MaxBatchSize:   cfg.MaxUploadBatch,
-		},
+		serviceSettings(cfg),
 	)
 	if err != nil {
 		app.Close()
@@ -329,6 +325,17 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 	app.trackLoop(eventService.StartReconciler(app.loopCtx))
 
 	return app, nil
+}
+
+// serviceSettings is the event service's slice of the configuration.
+func serviceSettings(cfg *config.Config) service.ServiceSettings {
+	return service.ServiceSettings{
+		Bucket:                cfg.B2Bucket,
+		MaxUploadBytes:        int64(cfg.MaxImageSizeMB) << 20,
+		UploadURLTTL:          cfg.UploadURLTTL,
+		MaxBatchSize:          cfg.MaxUploadBatch,
+		UploadChecksumSigning: cfg.UploadChecksumSigning,
+	}
 }
 
 // ResultsHandler builds the consumer's handler: it turns one message off the
@@ -469,9 +476,13 @@ func NewRouter(cfg *config.Config, deps RouterDeps) *fiber.App {
 	// service narrows what it returns.
 	api.Post("/", middleware.RequireAdmin(), deps.Events.Create)
 	api.Get("/", deps.Events.List)
+	// Before /:eventID, or "limits" would be read as an event id.
+	api.Get("/limits", middleware.RequireAdmin(), deps.Events.Limits)
 	api.Get("/:eventID", deps.Events.Get)
 	api.Delete("/:eventID", middleware.RequireAdmin(), deps.Events.Delete)
 	api.Post("/:eventID/uploads", middleware.RequireAdmin(), deps.Events.RequestUploads)
+	api.Post("/:eventID/cover", middleware.RequireAdmin(), deps.Events.RequestCover)
+	api.Post("/:eventID/cover/complete", middleware.RequireAdmin(), deps.Events.CompleteCover)
 	// Static segments before the dynamic photo id, so "stale" is never read as
 	// one.
 	api.Get("/:eventID/photos", deps.Events.ListPhotos)

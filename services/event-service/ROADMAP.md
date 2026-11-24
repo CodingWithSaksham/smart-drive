@@ -60,9 +60,16 @@ Legend: **done** = implemented and covered by a test that fails if the behaviour
   same `job_key` by design, so "have I seen this key" would refuse exactly the result that should be
   applied. The ledger advances only when `processed_at` is newer, which handles duplicates, replays
   and genuine reprocesses with one rule.
-- **No upload dedup.** A SHA of the first 100 bytes — the original design — is mostly SOI, JFIF and
-  the head of EXIF, so it is near-identical across photos from one camera: it would miss real
-  duplicates and collide unrelated photos. Dedup, if it is wanted, belongs on a full-object checksum.
+- **Upload dedup is by full-object hash, declared by the client.** A SHA of the first 100 bytes — the
+  original design — is mostly SOI, JFIF and the head of EXIF, so it is near-identical across photos
+  from one camera: it would miss real duplicates and collide unrelated photos. The client sends the
+  base64 SHA-256 of the whole file with each upload request, and `photos` carries a partial unique
+  index on `(event_id, content_sha256)` that ignores failed rows, so the same bytes can be retried
+  after a failure. `RequestUploads` looks the batch's hashes up once: a pending row is re-linked
+  with fresh URLs, a row past the upload is reported as a duplicate, and an insert that loses a race
+  to the index is a 409. The hash is the client's claim until `/complete`, which streams the stored
+  object through SHA-256 and fails the photo as `hash_mismatch` if the bytes differ, so a stored hash
+  is always the real one.
 
 ## Outside this service
 
@@ -120,9 +127,10 @@ that can decode a HEIC at all.
 
 ## Schema change — read before deploying
 
-`AutoMigrate` cannot rename a column, change a column's type, or drop a table. This branch renames
-`uploads` to `photos` and re-keys `photo_faces` from a string `photo_name` to a UUID `photo_id`, so a
-database created by the previous revision will not be migrated by starting the service.
+The schema is built by goose migrations (`migrations/`, applied at startup), not by `AutoMigrate`; the
+`create-migration` skill covers adding one. The baseline starts from the `photos` schema, so a database
+that still has the earlier `uploads` table and a string-keyed `photo_faces` (`photo_name`, not a UUID
+`photo_id`) is not renamed or re-keyed by starting the service.
 
 On a development database with no data worth keeping:
 
@@ -130,9 +138,9 @@ On a development database with no data worth keeping:
 DROP TABLE IF EXISTS photo_faces, uploads, photos, events, processed_results CASCADE;
 ```
 
-Then start the service and let `AutoMigrate` build the current schema.
+Then start the service and let the migrations build the current schema.
 
 **Anywhere with data to keep needs a hand-written migration** — the column rename, the
 `confidence`→`distance` change (and the inversion of meaning that comes with it) and the backfill of
-`photo_id` from `photo_name` are not derivable by the ORM. This has not been written, because no
+`photo_id` from `photo_name` are not derivable mechanically. This has not been written, because no
 such database exists yet.

@@ -53,6 +53,20 @@ func (r *PhotoRepository) FindByJobKey(ctx context.Context, jobKey string) (*mod
 	return &photo, nil
 }
 
+// FindByHashes returns the event's photos that already hold one of the hashes.
+// Failed photos are left out to match the unique index, which lets a failed
+// photo's hash be uploaded again.
+func (r *PhotoRepository) FindByHashes(ctx context.Context, eventID uuid.UUID, hashes []string) ([]models.Photo, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	var photos []models.Photo
+	err := r.db.WithContext(ctx).
+		Where("event_id = ? AND content_sha256 IN ? AND status <> ?", eventID, hashes, models.PhotoStatusFailed).
+		Find(&photos).Error
+	return photos, err
+}
+
 // ListByEvent returns an event's photos.
 //
 // When userID is set the result narrows to the photos that user appears in,
@@ -181,6 +195,49 @@ func (r *PhotoRepository) MarkFailed(ctx context.Context, id uuid.UUID, code str
 		"completed_at": time.Now(),
 		"failure_code": code,
 	})
+}
+
+/*
+FailPending is MarkFailed for a rejection: it only fails a row that is still
+pending, and reports whether it did.
+
+The caller deletes the row's objects when this returns true. A row that has
+moved on means a concurrent confirmation verified those objects, so the guard
+is what keeps a stale rejection from deleting them.
+*/
+func (r *PhotoRepository) FailPending(ctx context.Context, id uuid.UUID, code string) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("id = ? AND status = ?", id, models.PhotoStatusPending).
+		Updates(map[string]any{
+			"status":       models.PhotoStatusFailed,
+			"completed_at": time.Now(),
+			"failure_code": code,
+		})
+	return result.RowsAffected > 0, result.Error
+}
+
+// TouchPending restarts the abandoned-upload clock of a photo still pending.
+func (r *PhotoRepository) TouchPending(ctx context.Context, id uuid.UUID) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("id = ? AND status = ?", id, models.PhotoStatusPending).
+		Update("updated_at", time.Now())
+	return result.RowsAffected > 0, result.Error
+}
+
+// FailStalePending claims an abandoned upload for the sweep. The updated_at guard
+// is in the UPDATE so a relink between the listing and the claim keeps its row.
+func (r *PhotoRepository) FailStalePending(ctx context.Context, id uuid.UUID, cutoff time.Time, code string) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Model(&models.Photo{}).
+		Where("id = ? AND status = ? AND updated_at < ?", id, models.PhotoStatusPending, cutoff).
+		Updates(map[string]any{
+			"status":       models.PhotoStatusFailed,
+			"completed_at": time.Now(),
+			"failure_code": code,
+		})
+	return result.RowsAffected > 0, result.Error
 }
 
 // mark moves a photo to `to`, refusing unless the row is in one of the states

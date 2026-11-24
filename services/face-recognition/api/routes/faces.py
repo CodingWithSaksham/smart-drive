@@ -18,6 +18,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, UploadFile, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 
 # Imported at runtime on purpose: FastAPI resolves a route's annotations when it
 # builds the app, so these aliases in a type-checking block would leave every
@@ -45,6 +46,7 @@ from api.exceptions import (
 from api.schemas.faces import ErrorResponse, RegistrationResponse
 from api.signup import register_face
 from config import config
+from database.models import UserFaceEmbedding
 
 router = APIRouter(prefix="/faces", tags=["faces"])
 
@@ -202,6 +204,60 @@ async def register(
         model_name=registration.model_name,
         model_version=registration.model_version,
         preprocessing_version=registration.preprocessing_version,
+    )
+
+
+@router.get(
+    "/me",
+    response_model=RegistrationResponse,
+    summary="Look up the authenticated user's face registration",
+    description="""
+Answer whether the authenticated user has a face registered, and under which
+model: the same `user_id`, `model_name`, `model_version` and
+`preprocessing_version` a registration answers with. The embedding is never
+returned. A client uses this after sign-in to send a user without a stored face
+to registration.
+
+An `Authorization: Bearer <access token>` header is required; the user id comes
+from the token's `sub` claim.
+""",
+    responses={
+        401: {
+            "description": "No token, an expired or invalid one, a refresh token, or one whose "
+            "`sub` names no user id — refused by the auth gate or by the identity it leaves "
+            "behind, with FastAPI's `detail` body.",
+        },
+        404: {
+            "model": ErrorResponse,
+            "description": "`not_registered` — this user has no stored face.",
+        },
+    },
+)
+async def me(user_id: CurrentUserIdDep, session: SessionDep) -> RegistrationResponse | JSONResponse:
+    """The token's user's stored registration, or a 404 saying there is none."""
+    # Only the identity columns: the 128-float vector is never needed to answer.
+    row = (
+        await session.execute(
+            select(
+                UserFaceEmbedding.user_id,
+                UserFaceEmbedding.model_name,
+                UserFaceEmbedding.model_version,
+                UserFaceEmbedding.preprocessing_version,
+            ).where(UserFaceEmbedding.user_id == user_id)
+        )
+    ).one_or_none()
+    if row is None:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content=ErrorResponse(
+                code="not_registered", detail="No face is registered for this user."
+            ).model_dump(),
+        )
+    return RegistrationResponse(
+        user_id=row.user_id,
+        model_name=row.model_name,
+        model_version=row.model_version,
+        preprocessing_version=row.preprocessing_version,
     )
 
 

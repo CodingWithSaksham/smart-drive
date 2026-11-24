@@ -1,0 +1,15 @@
+# The web app, served by Bun. Caddy proxies everything outside /api/* here
+# (see caddy/Caddyfile), so the app and the API share one origin.
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks: [smartdrive]
+
+networks:
+  # Declared here as the sibling service files declare it, so a multi-file
+  # run resolves to a single instance.
+  smartdrive:
+    driver: bridge

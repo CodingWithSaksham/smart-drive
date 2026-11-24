@@ -49,6 +49,10 @@ services:
       # Object storage. LocalStack stands in for Backblaze B2, and the AWS_*
       # pair is what the SDK's credential chain falls back to when B2_* is unset.
       B2_ENDPOINT_URL: http://event-service-localstack:4566
+      # The browser, not this container, PUTs to the presigned URL, and it cannot
+      # resolve the internal name above (nor would it allow http from an https
+      # page, except for localhost). Sign for the published port instead.
+      B2_PUBLIC_ENDPOINT_URL: http://localhost:4566
       B2_REGION: us-east-1
       B2_BUCKET: smartdrive-event-photos
       AWS_ACCESS_KEY_ID: test
@@ -56,6 +60,7 @@ services:
       MAX_IMAGE_SIZE_MB: "${MAX_IMAGE_SIZE_MB:-20}"
       UPLOAD_URL_TTL: "${UPLOAD_URL_TTL:-15m}"
       MAX_UPLOAD_BATCH: "${MAX_UPLOAD_BATCH:-100}"
+      UPLOAD_CHECKSUM_SIGNING: "${UPLOAD_CHECKSUM_SIGNING:-false}"
       SQS_REGION: "${SQS_REGION:-us-east-1}"
       SQS_ENDPOINT_URL: "${SQS_ENDPOINT_URL:-http://event-service-localstack:4566}"
       # Pinned rather than interpolated: these name this stack's own queue
@@ -125,11 +130,8 @@ services:
   # `localstack`, and its suite refuses a name two files in one project both
   # declare. Its Postgres is `face-recognition-postgres` for the same reason.
   #
-  # Presigned URLs are handed to the BROWSER, so the host in them has to resolve
-  # from the developer's machine, not just from inside the compose network. Add
-  # `127.0.0.1 event-service-localstack` to /etc/hosts — the same trick the
-  # Caddyfile asks for with api.smartdrive.app. Without it uploads fail with a
-  # DNS error rather than anything that points at the cause.
+  # Presigned URLs are handed to the BROWSER, which reaches LocalStack through
+  # B2_PUBLIC_ENDPOINT_URL=http://localhost:4566, so no /etc/hosts entry is needed.
   # Pinned to the 4.x line on purpose, and it must not be bumped casually.
   #
   # LocalStack consolidated localstack/localstack and -pro into one image on

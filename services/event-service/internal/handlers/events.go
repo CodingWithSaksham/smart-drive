@@ -69,6 +69,21 @@ type requestedUpload struct {
 	// a grid view from downloading full-size photos — but it is not required,
 	// and a client that omits it gets URLs for the original alone.
 	ThumbnailBytes int64 `json:"thumbnail_size_bytes,omitempty"`
+	// SHA256 is the base64 SHA-256 of the original, which is how the service
+	// recognises a photo the event already holds.
+	SHA256 string `json:"sha256"`
+}
+
+// requestCoverRequest is the body of POST /:eventID/cover. The size and the hash are
+// declared because both are signed into the presigned PUT.
+type requestCoverRequest struct {
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+}
+
+// completeCoverRequest is the body of POST /:eventID/cover/complete.
+type completeCoverRequest struct {
+	UploadID string `json:"upload_id"`
 }
 
 // eventListResponse is the body of GET /.
@@ -134,7 +149,7 @@ func (h *EventHandler) Create(c fiber.Ctx) error {
 }
 
 // List handles GET / — events newest first, one page at a time, narrowed to the
-// ones this caller may see.
+// ones this caller may see and, with q, to those whose name contains it.
 func (h *EventHandler) List(c fiber.Ctx) error {
 	caller, err := callerFrom(c)
 	if err != nil {
@@ -146,7 +161,7 @@ func (h *EventHandler) List(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	events, total, err := h.events.List(c.Context(), caller, page)
+	events, total, err := h.events.List(c.Context(), caller, c.Query("q"), page)
 	if err != nil {
 		return mapServiceError(c, err)
 	}
@@ -172,6 +187,11 @@ func (h *EventHandler) Get(c fiber.Ctx) error {
 	}
 
 	return c.Status(fiber.StatusOK).JSON(event)
+}
+
+// Limits handles GET /limits — the upload limits the admin page checks against.
+func (h *EventHandler) Limits(c fiber.Ctx) error {
+	return c.Status(fiber.StatusOK).JSON(h.events.Limits())
 }
 
 // Delete handles DELETE /:eventID — an administrator removes the event and its
@@ -212,6 +232,7 @@ func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
 		sizes = append(sizes, service.UploadRequest{
 			SizeBytes:      photo.SizeBytes,
 			ThumbnailBytes: photo.ThumbnailBytes,
+			SHA256:         photo.SHA256,
 		})
 	}
 
@@ -242,6 +263,57 @@ func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
 	}
 
 	return c.Status(fiber.StatusOK).JSON(photo)
+}
+
+// RequestCover handles POST /:eventID/cover — a presigned upload for a new cover
+// image. Administrator, by the route's RequireAdmin.
+func (h *EventHandler) RequestCover(c fiber.Ctx) error {
+	eventID, err := pathID(c, "eventID")
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	var request requestCoverRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return mapServiceError(c, service.ErrInvalidCover)
+	}
+
+	cover, err := h.events.RequestCover(c.Context(), eventID, request.SizeBytes, request.SHA256)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return c.Status(fiber.StatusOK).JSON(cover)
+}
+
+// CompleteCover handles POST /:eventID/cover/complete — an administrator confirms
+// one upload landed and passes the format gate.
+func (h *EventHandler) CompleteCover(c fiber.Ctx) error {
+	eventID, err := pathID(c, "eventID")
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	var request completeCoverRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return invalidUploadID(c)
+	}
+	uploadID, err := uuid.Parse(request.UploadID)
+	if err != nil || uploadID == uuid.Nil {
+		return invalidUploadID(c)
+	}
+
+	event, err := h.events.CompleteCover(c.Context(), eventID, uploadID)
+	if err != nil {
+		return mapServiceError(c, err)
+	}
+
+	return c.Status(fiber.StatusOK).JSON(event)
+}
+
+// invalidUploadID refuses a /cover/complete body, whose only field is upload_id.
+func invalidUploadID(c fiber.Ctx) error {
+	return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_cover", "upload_id must be a uuid")
 }
 
 // ListPhotos handles GET /:eventID/photos — the photos of an event this caller
@@ -453,11 +525,17 @@ func mapServiceError(c fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrInvalidName):
 		return utils.ValidationError(c, "name must be a non-empty string of at most 200 bytes and must not contain '/'")
 
+	case errors.Is(err, service.ErrInvalidQuery):
+		return utils.ValidationError(c, "q must be at most 200 bytes")
+
 	case errors.Is(err, service.ErrInvalidPage):
 		return utils.ValidationError(c, "limit and offset must be non-negative integers")
 
 	case errors.Is(err, service.ErrInvalidBatch):
-		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size, and the batch must not be empty or larger than the maximum batch")
+		return utils.ValidationError(c, "photos must carry a size_bytes between 1 and the maximum upload size and a distinct base64 sha256 of 32 bytes, and the batch must not be empty or larger than the maximum batch")
+
+	case errors.Is(err, service.ErrInvalidCover):
+		return utils.ErrorResponse(c, fiber.StatusBadRequest, "invalid_cover", "size_bytes must be between 1 and the maximum upload size and sha256 the base64 of 32 bytes")
 
 	// The row is in a state that refuses the move — a photo whose upload was
 	// rejected, say, or one deleted while the request was in flight. A retried
@@ -465,6 +543,9 @@ func mapServiceError(c fiber.Ctx, err error) error {
 	// already has, because the state it reached is the one the caller wanted.
 	case errors.Is(err, interfaces.ErrIllegalTransition):
 		return utils.ConflictError(c, "illegal_transition", "the photo is not in a state that allows this")
+
+	case errors.Is(err, service.ErrUploadConflict):
+		return utils.ConflictError(c, "upload_conflict", "another upload of the same content was stored first; request the upload again")
 
 	case errors.Is(err, service.ErrEventExists):
 		return utils.ConflictError(c, "event_exists", "an event with that name already exists")

@@ -61,8 +61,10 @@ from .exceptions import (
     ImageTooManyPixelsError,
     InvalidEmbeddingError,
     InvalidImageError,
-    PipelineError,
     UnknownImageSizeError,
+)
+from .exceptions import (
+    PipelineError as PipelineError,  # re-exported: indexer.sqs and tests import it from here
 )
 
 if TYPE_CHECKING:

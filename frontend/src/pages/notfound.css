@@ -1,0 +1,18 @@
+/* The arc lives only in the bottom padding, so it can never sit under the text. */
+.lost {
+  --arc: clamp(110px, 24svh, 240px);
+  position: relative; isolation: isolate; overflow: hidden;
+  min-height: 100svh;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 110px 20px calc(var(--arc) + 24px);
+  text-align: center;
+}
+.lost::before {
+  content: ""; position: absolute; z-index: -1; bottom: 0; left: -25%; right: -25%; height: var(--arc);
+  border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+  background: linear-gradient(#fffbf0, #f8d5ab 18%, #f3a867 40%, #f6c758 72%, #f9d95d);
+}
+/* lining-nums: Playfair's default oldstyle 4s descend into the heading below */
+.lost-num { font: 700 clamp(110px, 26vw, 300px)/1 var(--display); font-variant-numeric: lining-nums; letter-spacing: -0.04em; color: var(--cream); }
+.lost h1 { margin: 12px 0 0; font: 700 clamp(24px, 3vw, 36px)/1.2 var(--display); }
+.lost p { margin: 10px auto 0; max-width: 36ch; }

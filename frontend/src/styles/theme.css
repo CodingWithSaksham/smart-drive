@@ -1,0 +1,95 @@
+:root {
+  --navy: #020b35;
+  --navy-2: #0d1a4a;
+  --ink: #223b57;
+  --paper: #eee5c8;
+  --cream: #f7f0de;
+  --gold: #ffd79e;
+  --serif: "Amiri", "Playfair Display", Georgia, serif;
+  --display: "Playfair Display", "Ambroise Francois", Georgia, serif; /* Ambroise (saturnalia.in) is commercial; Playfair is the closest Google face */
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  min-width: 320px;
+  overflow-x: hidden;
+  background: var(--navy);
+  color: var(--cream);
+  font-family: var(--serif);
+  font-size: 18px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
+
+/* ---- navbar: Saturnalia's curved bar ---- */
+.navbar {
+  position: fixed; top: 0; left: 50%; z-index: 1000;
+  width: min(1080px, calc(100% - 56px)); height: 55px;
+  display: flex; align-items: flex-start; justify-content: center; gap: 38px;
+  padding: 7px 40px 14px; transform: translateX(-50%);
+  color: var(--cream);
+}
+.navbar-shape {
+  position: absolute; inset: 0; z-index: -1; width: 100%; height: 100%;
+  fill: var(--navy); filter: drop-shadow(0 5px 5px rgba(0, 0, 0, 0.24)); pointer-events: none;
+}
+.navbar-logo img { width: 31px; height: 37px; object-fit: contain; display: block; }
+.navbar-links { display: flex; align-items: center; gap: 44px; }
+.navbar-links a, .navbar-links button {
+  position: relative; color: inherit; background: none; border: 0; cursor: pointer; padding: 0;
+  font: 700 20px/32px "Arial Narrow", Arial, sans-serif; letter-spacing: -0.01em;
+  text-transform: uppercase; text-decoration: none; white-space: nowrap;
+  transition: color 0.18s ease, transform 0.18s ease;
+}
+.navbar-links a:not(.pill)::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 4px; height: 1px;
+  background: currentColor; transform: scaleX(0); transform-origin: right; transition: transform 0.18s ease;
+}
+.navbar-links a:hover, .navbar-links button:hover, .navbar-links a.active { color: var(--gold); transform: translateY(-1px); }
+.navbar-links a.active::after, .navbar-links a:not(.pill):hover::after { transform: scaleX(1); transform-origin: left; }
+.navbar .pill {
+  min-width: 105px; height: 32px; margin-left: -12px; padding: 0 16px; line-height: 28px; text-align: center;
+  border: 1px solid rgba(247, 240, 222, 0.7); border-radius: 999px; box-shadow: inset 0 0 0 1px #ffffff14;
+}
+.navbar .pill:hover { background: var(--cream); color: var(--navy); transform: none; }
+.navbar-toggle { display: none; }
+@media (max-width: 920px) {
+  .navbar { width: calc(100% - 28px); gap: 25px; padding-inline: 30px; }
+  .navbar-links { gap: 25px; }
+  .navbar-links a, .navbar-links button { font-size: 16px; }
+}
+@media (max-width: 720px) {
+  /* inset past the bar's curved ends (~16% of its width each side) so logo and toggle sit on the navy */
+  .navbar { justify-content: space-between; height: 60px; align-items: center; padding: 3px max(28px, 15vw) 12px; }
+  .navbar-toggle { display: block; background: none; border: 0; color: inherit; font-size: 26px; line-height: 1; padding: 4px 6px; cursor: pointer; }
+  /* tucked under the bar (z-index -2 < the svg's -1) so its top fills the curved corners */
+  .navbar-links {
+    display: none; position: absolute; z-index: -2; top: 30px; left: 0; right: 0; flex-direction: column;
+    gap: 6px; padding: 44px 0 22px; background: var(--navy); border-radius: 0 0 28px 28px;
+    box-shadow: 0 10px 24px #0006;
+  }
+  .navbar-links.open { display: flex; }
+}
+
+/* ---- inner pages ---- */
+.page { max-width: 1120px; margin: 0 auto; padding: 120px 28px 80px; min-height: 100vh; }
+.page h1 { margin: 0 0 8px; font: 700 clamp(28px, 4vw, 48px)/1.1 var(--display); }
+.muted { color: var(--paper); opacity: 0.75; }
+.notice { padding: 40px 0; opacity: 0.85; }
+.error { color: #ffb4a8; }
+
+/* frosted pill button, saturnalia.in's BEGIN button */
+.glass-btn {
+  display: inline-flex; align-items: center; gap: 12px; margin-top: 34px; padding: 14px 36px;
+  border: 1px solid rgba(238, 229, 200, 0.4); border-radius: 9999px; background: #121c2a73;
+  color: var(--paper); font: 700 15px var(--serif); letter-spacing: 0.25em; text-transform: uppercase;
+  text-decoration: none; cursor: pointer; backdrop-filter: blur(12px); box-shadow: 0 8px 32px #00000040;
+  transition: all 0.35s var(--ease);
+}
+.glass-btn:hover { background: #223b57bf; border-color: #eee5c8d9; color: #fff; transform: scale(1.04); }
+

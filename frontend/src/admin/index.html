@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Saturnalia Photos admin</title>
+    <style>
+      /* Function over form: plain, but usable down to 360px. */
+      html { color-scheme: light; }
+      body { margin: 0; background: #fff; color: #1b1f24; font: 15px/1.5 system-ui, sans-serif; }
+      main { max-width: 860px; margin: 0 auto; padding: 16px 16px 80px; }
+      header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #ddd; }
+      h1 { font-size: 22px; } h2 { font-size: 17px; margin: 28px 0 10px; }
+      label { display: grid; gap: 4px; margin-bottom: 12px; font-weight: 600; }
+      label.inline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-weight: 400; }
+      input, button { font: inherit; max-width: 100%; }
+      input[type=text] { padding: 8px 10px; border: 1px solid #aaa; border-radius: 6px; width: 100%; max-width: 420px; box-sizing: border-box; }
+      button { padding: 7px 14px; border: 1px solid #555; border-radius: 6px; background: #f2f2f2; cursor: pointer; }
+      :focus-visible { outline: 3px solid #1a5fb4; outline-offset: 2px; }
+      .drop { border: 2px dashed #999; border-radius: 8px; padding: 16px; margin: 4px 0 14px; background: #fafafa; }
+      .drop p { margin: 0; }
+      progress { width: 100%; }
+      .tablewrap { overflow-x: auto; }
+      table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+      td, th { text-align: left; padding: 5px 8px; border-bottom: 1px solid #eee; white-space: nowrap; }
+      .fail { color: #b00020; }
+      ul { list-style: none; padding: 0; margin: 0; }
+      li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #eee; }
+      li img, .nocover { width: 44px; height: 44px; object-fit: cover; border-radius: 6px; }
+      .nocover { background: #eee; display: grid; place-items: center; font-size: 11px; color: #555; }
+      .evname { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

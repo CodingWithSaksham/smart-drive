@@ -56,11 +56,15 @@ type Config struct {
 	// Object storage. S3-compatible, so the same settings reach Backblaze B2 in
 	// production and LocalStack locally; the names mirror the face-recognition
 	// service's so one deployment describes both.
-	B2EndpointURL     string
-	B2Region          string
-	B2Bucket          string
-	B2AccessKeyID     string
-	B2SecretAccessKey string
+	B2EndpointURL string
+	// B2PublicEndpointURL, when set, is the endpoint presigned URLs are signed
+	// for instead of B2EndpointURL — development only, where the browser cannot
+	// resolve the compose-internal host. Empty in production.
+	B2PublicEndpointURL string
+	B2Region            string
+	B2Bucket            string
+	B2AccessKeyID       string
+	B2SecretAccessKey   string
 	// MaxImageSizeMB bounds a single upload. It is handed to the storage service
 	// as a presign policy condition, so the size check happens before the bytes
 	// land rather than after.
@@ -69,6 +73,10 @@ type Config struct {
 	UploadURLTTL time.Duration
 	// MaxUploadBatch bounds one batch of presigned URLs.
 	MaxUploadBatch int
+	// UploadChecksumSigning signs each new photo's SHA-256 into its presigned PUT,
+	// so storage refuses other bytes and /complete need not download the object.
+	// It decides new rows only: a row keeps what it was created with.
+	UploadChecksumSigning bool
 
 	// Queues. The peer service reads these under the same names, so one
 	// deployment can describe both sides of the contract.
@@ -122,6 +130,11 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	uploadChecksumSigning, err := getEnvBool("UPLOAD_CHECKSUM_SIGNING", false)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		Port:                getEnv("PORT", "8084"),
 		Environment:         getEnv("ENVIRONMENT", "development"),
@@ -133,14 +146,17 @@ func Load() (*Config, error) {
 		JWKSRefreshInterval: refreshInterval,
 		FrontendURL:         getEnv("FRONTEND_URL", "http://localhost:5173"),
 
-		B2EndpointURL:     getEnv("B2_ENDPOINT_URL", ""),
-		B2Region:          getEnv("B2_REGION", "us-east-1"),
-		B2Bucket:          getEnv("B2_BUCKET", ""),
-		B2AccessKeyID:     getEnv("B2_ACCESS_KEY_ID", ""),
-		B2SecretAccessKey: getEnv("B2_SECRET_ACCESS_KEY", ""),
-		MaxImageSizeMB:    maxImageSizeMB,
-		UploadURLTTL:      uploadTTL,
-		MaxUploadBatch:    maxUploadBatch,
+		B2EndpointURL:       getEnv("B2_ENDPOINT_URL", ""),
+		B2PublicEndpointURL: getEnv("B2_PUBLIC_ENDPOINT_URL", ""),
+		B2Region:            getEnv("B2_REGION", "us-east-1"),
+		B2Bucket:            getEnv("B2_BUCKET", ""),
+		B2AccessKeyID:       getEnv("B2_ACCESS_KEY_ID", ""),
+		B2SecretAccessKey:   getEnv("B2_SECRET_ACCESS_KEY", ""),
+		MaxImageSizeMB:      maxImageSizeMB,
+		UploadURLTTL:        uploadTTL,
+		MaxUploadBatch:      maxUploadBatch,
+
+		UploadChecksumSigning: uploadChecksumSigning,
 
 		SQSJobQueueURL:       getEnv("SQS_JOB_QUEUE_URL", ""),
 		SQSResultsQueueURL:   getEnv("SQS_RESULTS_QUEUE_URL", ""),
@@ -178,6 +194,13 @@ func (c *Config) validate() error {
 
 	if c.JWKSRefreshInterval <= 0 {
 		return fmt.Errorf("invalid JWKS_REFRESH_INTERVAL: must be positive")
+	}
+
+	if err := validateEndpoint("B2_ENDPOINT_URL", c.B2EndpointURL); err != nil {
+		return err
+	}
+	if err := validateEndpoint("B2_PUBLIC_ENDPOINT_URL", c.B2PublicEndpointURL); err != nil {
+		return err
 	}
 
 	if c.B2Bucket == "" {
@@ -239,11 +262,37 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// validateEndpoint refuses a set endpoint that is not an absolute http(s) URL
+// with a host. The value is left out of the error, and so is the parser's own
+// message, which quotes it: an endpoint can carry credentials.
+func validateEndpoint(name, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	endpoint, err := url.Parse(raw)
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" {
+		return fmt.Errorf("invalid %s: must be an absolute http or https URL with a host", name)
+	}
+	return nil
+}
+
 func getEnv(key, defaultValue string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
 	}
 	return defaultValue
+}
+
+func getEnvBool(key string, defaultValue bool) (bool, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return defaultValue, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return value, nil
 }
 
 func getEnvInt(key string, defaultValue int) (int, error) {

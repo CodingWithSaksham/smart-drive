@@ -37,7 +37,7 @@ type PhotoFace struct {
 	// produced before a user registered cannot name them, so a delete over the
 	// whole photo removes a match the result had no way to report — and nothing
 	// puts it back: the scan that found it has already run, and the registration
-	// it came from happens once. The default is what lets AutoMigrate add the
+	// it came from happens once. The default is what lets migration 00008 add the
 	// column to a table that already has rows: everything written before it
 	// existed was written by a result.
 	Source string `json:"source" gorm:"not null;default:result"`

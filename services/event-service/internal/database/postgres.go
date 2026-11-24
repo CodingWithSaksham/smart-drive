@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/creative-computing-society/smartdrive/services/event-service/internal/models"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -13,10 +12,9 @@ import (
 // NewPostgresDB follows auth-service/internal/database/postgres.go: it opens,
 // pings, configures, and migrates the event-service database.
 //
-// The AutoMigrate argument list is the schema history. It cannot rename a
-// column, change a column's type, or drop a table, so the rename from the
-// string-keyed `uploads` table to the UUID-keyed `photos` table is not
-// something this call performs — see the note in README.md.
+// The schema history is the goose files in migrations/, applied by Migrate.
+// The GORM tags on the models must still agree with them, which
+// TestTheModelsMatchTheMigrations checks.
 //
 // The context bounds the whole call. Every step here talks to a host this
 // service is about to depend on, and none of them carries a deadline of its own:
@@ -59,12 +57,7 @@ func NewPostgresDB(ctx context.Context, databaseURL string) (*gorm.DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
-	if err := db.WithContext(ctx).AutoMigrate(
-		&models.Event{},
-		&models.Photo{},
-		&models.PhotoFace{},
-		&models.ProcessedResult{},
-	); err != nil {
+	if err := Migrate(ctx, sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("failed to migrate tables: %w", err)
 	}

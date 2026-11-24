@@ -85,7 +85,7 @@ func AllStatuses() []PhotoStatus {
 // a configuration change and so a failed photo still points at its object.
 type Photo struct {
 	ID      uuid.UUID `json:"id"       gorm:"type:uuid;primaryKey"`
-	EventID uuid.UUID `json:"event_id" gorm:"type:uuid;not null;index"`
+	EventID uuid.UUID `json:"event_id" gorm:"type:uuid;not null;index;index:idx_photos_event_sha256,unique,priority:1"`
 	Event   *Event    `json:"-"        gorm:"foreignKey:EventID;references:ID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;"`
 
 	// Bucket is a bare bucket name and ObjectKey a bare key — no URL, no scheme.
@@ -93,6 +93,23 @@ type Photo struct {
 	// peer's parser refuses one.
 	Bucket    string `json:"-"           gorm:"not null;size:255"`
 	ObjectKey string `json:"object_key"  gorm:"not null"`
+
+	// ContentSHA256 is the base64 SHA-256 of the file, kept so a re-upload of
+	// the same file to the same event is recognised. Empty on photos that
+	// predate it. It is not part of the API: it is a lookup key, not a fact the
+	// client needs back. The unique index is partial — a failed photo releases
+	// its hash — and priority 2 puts it after event_id.
+	ContentSHA256 string `json:"-" gorm:"type:varchar(44);not null;default:'';index:idx_photos_event_sha256,unique,priority:2,where:content_sha256 <> '' AND status <> 'failed'"`
+
+	// ChecksumSigned records that every upload link this row was ever given had
+	// ContentSHA256 signed in, so storage has already verified the bytes. Written
+	// when the row is created and never after: flipping it later would vouch for
+	// an unsigned link that is still valid.
+	ChecksumSigned bool `json:"-" gorm:"not null;default:false"`
+
+	// BatchID groups the photos created by one upload request. Nil on photos
+	// that predate it.
+	BatchID *uuid.UUID `json:"batch_id,omitempty" gorm:"type:uuid"`
 
 	// ThumbnailKey is set when the client uploaded a downscaled copy alongside
 	// the original, so a grid view does not download full-size photos.
@@ -122,7 +139,8 @@ type Photo struct {
 	// them oldest first. The index is partial on that one status, so it holds the
 	// rows the sweep is looking for — normally none — rather than one entry per
 	// photo ever uploaded, and it carries them in the order the sweep wants them.
-	UpdatedAt time.Time `json:"updated_at" gorm:"index:idx_photos_reconcile_sweep,where:status = 'uploaded'"`
+	// idx_photos_pending_sweep does the same for the sweep of pending photos.
+	UpdatedAt time.Time `json:"updated_at" gorm:"index:idx_photos_reconcile_sweep,where:status = 'uploaded';index:idx_photos_pending_sweep,where:status = 'pending'"`
 }
 
 func (Photo) TableName() string { return "photos" }
