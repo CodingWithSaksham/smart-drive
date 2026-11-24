@@ -2,7 +2,7 @@
 
 ```
 Cloudflare (codingwithsaksham.me) -NS-> Route 53 (smartdrive.…) -> ALB :443, ACM cert (:80 redirects)
-  /api/faces/*  -> gpu group: g4dn.xlarge, Caddy :80 -> face api + face worker
+  /api/faces/*  -> face group: c7i.large (CPU, dlib HOG; GPU optional), Caddy :80 -> face api + face worker
   everything    -> app group: t3.small,    Caddy :80 -> frontend, auth-service, event-service
 RDS Postgres 17 + ElastiCache Valkey (private subnets) · SQS job/results queues + DLQs
 Images: GitHub Actions -> GHCR · boot config and secrets: user-data + SSM Parameter Store
@@ -13,13 +13,19 @@ state of its own: Postgres and Redis are shared, so either group can scale out
 or be replaced, and a change to the launch template rolls the group,
 starting each new instance before the old one stops.
 
-Rough cost on demand, us-east-1: ~$384/mo for the always-on GPU instance, plus ~$75
-for the ALB, app instance, RDS, ElastiCache and public IPv4s. There is no NAT gateway.
+Rough cost on demand, us-east-1 (approximate): c7i.large is ~$0.09/h, ~$65/mo, plus
+~$75 for the ALB, app instance, RDS, ElastiCache and public IPv4s: about $140/mo while
+running. The GPU option (`face_gpu = true`, g4dn.xlarge) adds about $320/mo. There is
+no NAT gateway.
+
+The face tier runs on CPU by default (the HOG detector). `face_gpu = true` switches it
+to a g4dn.xlarge with the CUDA image and the CNN detector. The detector is part of the
+embedding identity, so switching later means every user registers their face again.
 
 ## First deploy
 
-1. **Ask for GPU quota first.** Approval can take days. In the Service Quotas
-   console (EC2), raise *Running On-Demand G and VT instances*
+1. **Only if `face_gpu = true`: ask for GPU quota first.** Approval can take days. In
+   the Service Quotas console (EC2), raise *Running On-Demand G and VT instances*
    (`L-DB2E81BA`) to at least 4 vCPUs, one g4dn.xlarge.
 2. **Delegate the site's subdomain to Route 53.** The parent domain stays on
    Cloudflare. Create the zone on its own first, so its nameservers are known before
@@ -81,35 +87,46 @@ for the ALB, app instance, RDS, ElastiCache and public IPv4s. There is no NAT ga
 - **Deploy a build:** `terraform apply -var image_tag=<commit sha>`. The changed
   launch template rolls both groups. Using `latest` deploys whatever `main` last built,
   but only on instances that boot after it. To force that without a template change,
-  run `aws autoscaling start-instance-refresh --auto-scaling-group-name smartdrive-<app|gpu>`.
+  run `aws autoscaling start-instance-refresh --auto-scaling-group-name smartdrive-<app|face>`.
 - **Shell on an instance:** use Session Manager (`aws ssm start-session --target <id>`).
   There is no SSH and port 22 is closed. Everything is in `/opt/smartdrive`, and
   `docker compose -f docker-compose.prod.yml --profile <tier> logs -f` shows the logs.
 - **Scaling:**
   - The app group tracks 60% CPU.
-  - The GPU group tracks job-queue backlog per instance (`gpu_backlog_per_instance`,
+  - The face group tracks job-queue backlog per instance (`face_backlog_per_instance`,
     50 by default). That's AWS's SQS pattern, done as metric math.
-  - The GPU group keeps one instance, because face registration is answered by the
-    GPU tier.
-- **A face migration** runs from the GPU tier's boot script (`alembic upgrade head`)
+  - The face group keeps one instance, because face registration is answered by the
+    face tier.
+- **A face migration** runs from the face tier's boot script (`alembic upgrade head`)
   before the containers start.
   - auth-service applies its schema itself (AutoMigrate), and so does event-service
     (goose, under an advisory lock).
 
+## Tear down
+
+```sh
+cd infra/terraform
+terraform destroy
+```
+
+Then delete the `smartdrive` NS records in Cloudflare. The GHCR packages and the B2
+bucket are not Terraform's and stay as they are. RDS has no deletion protection and
+takes no final snapshot, so its data and automated backups go with it.
+
 ## Known limits
 
 - **`MATCH_MAX_DISTANCE` is uncalibrated.** It defaults to the repository's
-  placeholder, 0.078, which was chosen against HOG. Production runs the CNN detector,
-  so set it from evaluation data. Switching detectors (`FACE_DETECTION_MODEL`) later
+  placeholder, 0.078, which was chosen against HOG, the CPU default. With
+  `face_gpu = true` the CNN detector runs, so set it from evaluation data. Switching detectors (`FACE_DETECTION_MODEL`) later
   means every user registers their face again, so settle it before launch.
   `RETROACTIVE_MAX_DISTANCE` (`retroactive_max_distance`) has the same placeholder and
   needs its own calibration: it compares a new registration against every stored face.
-- **Concurrency is one job per GPU instance** (`WORKER_CONCURRENCY=1`), because
-  concurrent dlib CUDA calls from one process are unverified. Raise it after a load
-  test on the instance.
+- **Concurrency is two jobs per CPU instance** (`WORKER_CONCURRENCY=2`, c7i.large has
+  2 vCPUs). With `face_gpu = true` it is one per instance, because concurrent dlib CUDA
+  calls from one process are unverified. Raise it after a load test on the instance.
 - **State is local** (`terraform.tfstate`). Move it to an S3 backend before a
   second person runs Terraform.
-- **The face migration is unguarded.** It is safe while GPU instances boot one at a
+- **The face migration is unguarded.** It is safe while face instances boot one at a
   time, but not if several boot together onto a new migration.
 - **A new AMI rolls the groups.** The AMIs come from AWS's "latest" SSM parameters,
   so an apply after AWS publishes a new one also rolls the groups.

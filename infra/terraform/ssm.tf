@@ -1,6 +1,6 @@
 # Everything an instance needs at boot, as SecureStrings under /smartdrive:
 #   app/env, app/jwt_private_key, app/jwt_public_key   (app role only)
-#   gpu/env                                            (gpu role only)
+#   face/env                                           (face role only)
 #   shared/ghcr_user, shared/ghcr_token                (both)
 
 # One signing keypair for every auth-service instance: the JWKS `kid` is derived
@@ -40,7 +40,7 @@ locals {
 
   parameters = {
     "app/env"             = templatefile("${path.module}/templates/app.env.tftpl", local.env_vars)
-    "gpu/env"             = templatefile("${path.module}/templates/gpu.env.tftpl", local.env_vars)
+    "face/env"            = templatefile("${path.module}/templates/face.env.tftpl", merge(local.env_vars, { face_gpu = var.face_gpu }))
     "app/jwt_private_key" = tls_private_key.jwt.private_key_pem_pkcs8
     "app/jwt_public_key"  = tls_private_key.jwt.public_key_pem
     "shared/ghcr_user"    = var.ghcr_user

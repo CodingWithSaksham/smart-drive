@@ -81,7 +81,7 @@ resource "aws_security_group" "alb" {
 # One group per tier. Both admit only the ALB on :80 (Caddy); there is no SSH,
 # shell access is Session Manager.
 resource "aws_security_group" "tier" {
-  for_each = toset(["app", "gpu"])
+  for_each = toset(["app", "face"])
   name     = "smartdrive-${each.key}"
   vpc_id   = aws_vpc.main.id
 

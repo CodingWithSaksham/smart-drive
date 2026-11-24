@@ -44,9 +44,16 @@ variable "app_instance_type" {
   default = "t3.small"
 }
 
-variable "gpu_instance_type" {
-  type    = string
-  default = "g4dn.xlarge"
+variable "face_gpu" {
+  description = "Run the face tier on a GPU (dlib CNN detector, CUDA image). Off: CPU instances with the HOG detector. Needs G-instance vCPU quota, and switching it changes the embeddings, so every user registers again."
+  type        = bool
+  default     = false
+}
+
+variable "face_instance_type" {
+  description = "Face tier instance type. Defaults to c7i.large, or g4dn.xlarge when face_gpu is true."
+  type        = string
+  default     = null
 }
 
 variable "app_min" {
@@ -59,18 +66,18 @@ variable "app_max" {
   default = 3
 }
 
-variable "gpu_min" {
+variable "face_min" {
   type    = number
   default = 1
 }
 
-variable "gpu_max" {
+variable "face_max" {
   type    = number
   default = 3
 }
 
-variable "gpu_backlog_per_instance" {
-  description = "Target job-queue backlog per GPU instance: acceptable latency (s) divided by seconds per photo."
+variable "face_backlog_per_instance" {
+  description = "Target job-queue backlog per face instance: acceptable latency (s) divided by seconds per photo."
   type        = number
   default     = 50
 }

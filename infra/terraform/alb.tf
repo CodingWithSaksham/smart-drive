@@ -46,8 +46,8 @@ locals {
   # Paths through Caddy. /api/events/health needs Postgres, Redis and a JWKS key
   # from auth-service; /api/faces/ready needs the loaded model and pgvector.
   health_paths = {
-    app = "/api/events/health"
-    gpu = "/api/faces/ready"
+    app  = "/api/events/health"
+    face = "/api/faces/ready"
   }
 }
 
@@ -102,7 +102,7 @@ resource "aws_lb_listener_rule" "faces" {
 
   action {
     type             = "forward"
-    target_group_arn = aws_lb_target_group.tier["gpu"].arn
+    target_group_arn = aws_lb_target_group.tier["face"].arn
   }
   condition {
     path_pattern {

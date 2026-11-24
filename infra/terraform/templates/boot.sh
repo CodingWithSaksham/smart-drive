@@ -5,10 +5,10 @@
 set -euo pipefail
 cd /opt/smartdrive
 # shellcheck source=/dev/null
-. ./boot.env # TIER, AWS_REGION, SSM_PREFIX, COMPOSE_VERSION
+. ./boot.env # TIER, AWS_REGION, SSM_PREFIX, COMPOSE_VERSION, FACE_GPU
 
-# Docker ships on the GPU AMI with the NVIDIA runtime already wired; Amazon Linux
-# 2023 (app tier) needs it installed. Neither ships the compose plugin for sure.
+# Docker ships on the GPU AMI (face_gpu) with the NVIDIA runtime already wired; Amazon Linux
+# 2023 (app tier, and the face tier on CPU) needs it installed. Neither ships the compose plugin for sure.
 if ! command -v docker >/dev/null; then
 	command -v dnf >/dev/null || {
 		echo "boot: no docker on this AMI, and no dnf to install it" >&2
@@ -46,10 +46,13 @@ fi
 
 param shared/ghcr_token | docker login ghcr.io -u "$(param shared/ghcr_user)" --password-stdin
 
-compose() { docker compose -f docker-compose.prod.yml --profile "$TIER" "$@"; }
+# The NVIDIA device reservation fails on a host without the runtime, so it is an override.
+files=(-f docker-compose.prod.yml)
+[ "$FACE_GPU" = true ] && files+=(-f docker-compose.gpu.yml)
+compose() { docker compose "${files[@]}" --profile "$TIER" "$@"; }
 compose pull
-if [ "$TIER" = gpu ]; then
-	# shortcut: unguarded (alembic takes no lock). Safe while GPU instances boot one
+if [ "$TIER" = face ]; then
+	# shortcut: unguarded (alembic takes no lock). Safe while face instances boot one
 	# at a time: min 1, and instance refresh launches the new one before stopping
 	# the old. Wrap it in pg_advisory_lock if several can boot at once on a new
 	# migration.

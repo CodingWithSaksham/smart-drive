@@ -1,0 +1,12 @@
+# GPU override for the face tier (face_gpu = true), added with
+#   docker compose -f docker-compose.prod.yml -f docker-compose.gpu.yml --profile face up -d
+# Kept out of the base file because the reservation fails on a host without the
+# NVIDIA container runtime.
+services:
+  api:
+    deploy: &gpu
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+  worker:
+    deploy: *gpu

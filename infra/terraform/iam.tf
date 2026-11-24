@@ -2,13 +2,13 @@
 # credential chain, so the containers use these through IMDS (hop limit 2).
 
 locals {
-  tiers = toset(["app", "gpu"])
+  tiers = toset(["app", "face"])
 
   # Which queues each tier produces to and which it consumes. The face api sends
   # a scan request to the job queue when a user registers.
   queue_roles = {
-    app = { send = ["job"], consume = "results" }
-    gpu = { send = ["job", "results"], consume = "job" }
+    app  = { send = ["job"], consume = "results" }
+    face = { send = ["job", "results"], consume = "job" }
   }
 }
 

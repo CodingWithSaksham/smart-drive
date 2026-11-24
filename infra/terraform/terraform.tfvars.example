@@ -17,3 +17,6 @@ b2_endpoint_url      = "https://s3.us-west-004.backblazeb2.com"
 b2_region            = "us-west-004"
 b2_access_key_id     = "..."
 b2_secret_access_key = "..."
+
+# Optional: run the face tier on a GPU (needs G-instance vCPU quota; see infra/README.md).
+# face_gpu = true
