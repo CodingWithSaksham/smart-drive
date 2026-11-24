@@ -67,12 +67,12 @@ services:
     # integration half run instead of skipping.
     command: go test ./... -race -count=1
 
-  # A realistic environment for the service to assemble itself in: the six
+  # A realistic environment for the service to assemble itself in: the three
   # variables config.Load() refuses to start without, and the two signing keys.
-  # auth-test supplies only the first of the six, because the integration tests
+  # auth-test supplies only the first of the three, because the integration tests
   # build config directly and never call Load(), so the refusal it implements is
   # never exercised there. A placeholder that is merely non-empty is enough
-  # here, since only a real SMTP send or a Google round-trip would use them.
+  # here, since only a Google round-trip would use the Google pair.
   auth-smoke:
     build:
       context: .
@@ -87,9 +87,6 @@ services:
       # Logical db 2: the smoke stack's own, so the count it keeps of its own
       # requests cannot collide with the integration suite's db 1 or dev's db 0.
       REDIS_URL: redis://redis:6379/2
-      SMTP_HOST: localhost
-      SMTP_USER: smoke
-      SMTP_PASSWORD: smoke
       GOOGLE_CLIENT_ID: smoke-client-id
       GOOGLE_CLIENT_SECRET: smoke-client-secret
       # keys/ is gitignored and absent in a fresh clone, so the compile-time

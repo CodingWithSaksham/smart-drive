@@ -7,12 +7,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/redis/go-redis/v9"
 )
 
 // cacheKeyPrefix mirrors handlers.userCachePrefix, which is unexported: it is the
 // key the handler writes when a session starts and must delete when it ends.
 const cacheKeyPrefix = "user_profile:"
+
+// primeProfileCache reads /me with the session's access token, which caches the
+// profile, and returns the key it was cached under.
+func primeProfileCache(t *testing.T, env *testEnv, auth models.AuthResponse) string {
+	t.Helper()
+
+	mustBe(t, http.StatusOK, get(t, env, "/v1/me", auth.AccessToken).StatusCode)
+
+	key := cacheKeyPrefix + auth.User.ID.String()
+	if err := env.redis.Get(context.Background(), key).Err(); err != nil {
+		t.Fatalf("/me should have cached %s: %v", key, err)
+	}
+	return key
+}
 
 // TestLogoutEvictsTheCachedProfile is the end-to-end half of the logout-eviction
 // fix. The handler's unit test proves it deletes the key it is handed; this one
@@ -23,14 +38,11 @@ func TestLogoutEvictsTheCachedProfile(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 
-	auth := registerAndVerify(t, env, "logout-cache@example.com", "securepass1")
+	auth := signIn(t, env, "logout-cache@example.com")
 
-	// /verify-otp primes the cache, so the entry exists before the logout and a
+	// /me primes the cache, so the entry exists before the logout and a
 	// passing assertion below cannot be an accident of an empty Redis.
-	key := cacheKeyPrefix + auth.User.ID.String()
-	if err := env.redis.Get(ctx, key).Err(); err != nil {
-		t.Fatalf("verify-otp should have primed %s: %v", key, err)
-	}
+	key := primeProfileCache(t, env, auth)
 
 	resp := post(t, env, "/v1/logout", map[string]string{
 		"refresh_token": auth.RefreshToken,
@@ -56,12 +68,9 @@ func TestLogoutEvictsTheCachedProfileForATokenTheValidatorRefuses(t *testing.T) 
 	env := newTestEnv(t)
 	ctx := context.Background()
 
-	auth := registerAndVerify(t, env, "logout-refused@example.com", "securepass1")
+	auth := signIn(t, env, "logout-refused@example.com")
 
-	key := cacheKeyPrefix + auth.User.ID.String()
-	if err := env.redis.Get(ctx, key).Err(); err != nil {
-		t.Fatalf("verify-otp should have primed %s: %v", key, err)
-	}
+	key := primeProfileCache(t, env, auth)
 
 	// Well-formed, signed by the fixture key, and already expired. Its row is
 	// what /logout revokes and what names the user; the token text itself is

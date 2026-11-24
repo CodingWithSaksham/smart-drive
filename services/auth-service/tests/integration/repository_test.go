@@ -136,13 +136,6 @@ func TestFindByIDUnknownUser(t *testing.T) {
 	if user != nil {
 		t.Errorf("FindByID(unknown) returned a user: %+v", user)
 	}
-
-	// UpdateEmailVerified has no such lookup: it reports absence only as zero
-	// rows affected, which is the one place a caller could mistake "no such
-	// user" for "done".
-	if err := users.UpdateEmailVerified("nobody@example.com", true); !errors.Is(err, repository.ErrUserNotFound) {
-		t.Errorf("UpdateEmailVerified(unknown) error = %v, want ErrUserNotFound", err)
-	}
 }
 
 // TestRepositoriesReportDatabaseFailuresAsErrors drives every method against a
@@ -181,7 +174,6 @@ func TestRepositoriesReportDatabaseFailuresAsErrors(t *testing.T) {
 		{"UserRepository.FindByEmail", errOf(users.FindByEmail("closed@example.com")), repository.ErrUserNotFound},
 		{"UserRepository.FindByID", errOf(users.FindByID(id)), repository.ErrUserNotFound},
 		{"UserRepository.FindByOAuth", errOf(users.FindByOAuth("google", "x")), repository.ErrUserNotFound},
-		{"UserRepository.UpdateEmailVerified", users.UpdateEmailVerified("closed@example.com", true), repository.ErrUserNotFound},
 		{"TokenRepository.Create", tokens.Create(&models.RefreshToken{ID: id, UserID: id}), repository.ErrTokenNotFound},
 		{"TokenRepository.FindByTokenHash", errOf(tokens.FindByTokenHash("closed")), repository.ErrTokenNotFound},
 		{"TokenRepository.Revoke", errOf(tokens.Revoke("closed")), repository.ErrTokenNotFound},
@@ -213,7 +205,7 @@ func TestRepositoriesReportDatabaseFailuresAsErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init JWT service: %v", err)
 	}
-	authService := service.NewAuthService(users, tokens, jwtService, nil, nil, nil)
+	authService := service.NewAuthService(users, tokens, jwtService, nil, nil)
 
 	if _, err := authService.Logout(context.Background(), "any-token"); err == nil {
 		t.Error("Logout() against a closed pool reported success")

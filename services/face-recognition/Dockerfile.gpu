@@ -1,0 +1,89 @@
+#  Face-recognition service, GPU variant — same two stages as Dockerfile, with
+#  dlib compiled against CUDA + cuDNN. For the AWS GPU host (T4 / g4dn, driver
+#  535+); run it with the NVIDIA container runtime. Dockerfile stays the dev image.
+#
+#  builder — cudnn-devel has nvcc and the cuDNN headers. uv installs Python
+#            3.11 (Ubuntu 22.04 ships 3.10) and resolves uv.lock.
+#  runtime — cudnn-runtime has the CUDA/cuBLAS/cuDNN shared libraries.
+#
+#  One image runs both processes: the API by the CMD below, the worker through
+#  the command override in docker-compose.yml.
+
+FROM nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04 AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  build-essential \
+  cmake \
+  git \
+  ca-certificates \
+  libopenblas-dev \
+  liblapack-dev \
+  libx11-dev \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:0.11.11 /uv /uvx /bin/
+
+# The interpreter lives under /opt so the runtime stage can copy it; the venv's
+# python symlink points here.
+ENV UV_COMPILE_BYTECODE=1 \
+  UV_LINK_MODE=copy \
+  UV_PYTHON_INSTALL_DIR=/opt/python \
+  UV_PYTHON_PREFERENCE=only-managed \
+  UV_PYTHON_DOWNLOADS=automatic
+
+# dlib's setup.py forwards every DLIB_* env var to CMake. CUDAARCHS pins the
+# architectures (7.5 T4, 8.6 A10G, 8.9 L4): dlib's default is `native`, which
+# needs a GPU at build time and there is none under `docker build`.
+ENV DLIB_USE_CUDA=ON \
+  CUDAARCHS="75;86;89" \
+  CMAKE_BUILD_PARALLEL_LEVEL=8
+
+RUN uv python install 3.11
+
+WORKDIR /app
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-default-groups
+
+# dlib's CMake silently falls back to a CPU build when it cannot find cuDNN or
+# nvcc, and importing it here would not prove otherwise without a GPU driver.
+# So check the compiled extension links the CUDA libraries.
+RUN so="$(find /app/.venv -name '_dlib_pybind11*.so' | head -n1)" \
+  && ldd "$so" | tee /dev/stderr | grep -q libcudnn \
+  && ldd "$so" | grep -q libcublas
+
+
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04 AS runtime
+
+# OpenBLAS and the OpenMP runtime dlib links against, libX11 because the dlib
+# sdist builds its GUI sources, and libpq because psycopg's pure-Python
+# implementation loads it with ctypes.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  libopenblas0 \
+  libgomp1 \
+  libx11-6 \
+  libpq5 \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 appuser
+WORKDIR /app
+# WORKDIR creates /app root-owned, and COPY --chown sets the ownership of what
+# it copies, not of the directory it copies into.
+RUN chown appuser:appuser /app
+
+COPY --chown=appuser:appuser . .
+# Same paths as in the builder, so the venv's python symlink and pyvenv.cfg stay valid.
+COPY --from=builder /opt/python /opt/python
+COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
+
+ENV PATH="/app/.venv/bin:$PATH" \
+  PYTHONUNBUFFERED=1 \
+  PYTHONPATH=/app \
+  NVIDIA_VISIBLE_DEVICES=all \
+  NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+USER appuser
+
+# The API. `python worker.py` overrides this for the worker container.
+EXPOSE 8000
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

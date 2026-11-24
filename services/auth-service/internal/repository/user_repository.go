@@ -113,29 +113,3 @@ func (r *UserRepository) FindByOAuth(provider, oauthID string) (*models.User, er
 	}
 	return &user, nil
 }
-
-/*
-UpdateEmailVerified sets the email_verified flag for the user with the given email.
-
-Args:
-
-	email    (string): The user's email address.
-	verified (bool):   The new verification status.
-
-Returns:
-
-	error: ErrUserNotFound when no rows are updated, or a wrapped database error.
-*/
-func (r *UserRepository) UpdateEmailVerified(email string, verified bool) error {
-	result := r.db.Model(&models.User{}).
-		Where("email = ?", email).
-		Update("email_verified", verified)
-
-	if result.Error != nil {
-		return fmt.Errorf("failed to update email verified: %w", result.Error)
-	}
-	if result.RowsAffected == 0 {
-		return ErrUserNotFound
-	}
-	return nil
-}

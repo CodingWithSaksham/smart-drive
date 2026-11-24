@@ -21,18 +21,11 @@ type AuthService struct {
 	userRepo     *repository.UserRepository
 	tokenRepo    *repository.TokenRepository
 	jwtService   *JWTService
-	emailService EmailSender
 	oauthService *OAuthService
 	redisClient  *redis.Client
 }
 
 const (
-	otpPrefix        = "otp:"
-	otpAttemptPrefix = "otp_attempt:"
-	otpExpiry        = 5 * time.Minute
-	maxOTPAttempts   = 3
-	otpAttemptWindow = 15 * time.Minute
-
 	// OAuth callbacks hand the frontend a single-use code instead of the token
 	// pair, so tokens never appear in a URL. The code lives just long enough
 	// for the browser to land on the callback page and POST it back.
@@ -56,7 +49,6 @@ Args:
 	userRepo (*repository.UserRepository): User repository
 	tokenRepo (*repository.TokenRepository): Token repository
 	jwtService (*JWTService): JWT service
-	emailService (*EmailService): Email service
 	oauthService (*OAuthService): OAuth service
 	redisClient (*redis.Client): Redis client
 
@@ -68,7 +60,6 @@ func NewAuthService(
 	userRepo *repository.UserRepository,
 	tokenRepo *repository.TokenRepository,
 	jwtService *JWTService,
-	emailService EmailSender,
 	oauthService *OAuthService,
 	redisClient *redis.Client,
 ) *AuthService {
@@ -76,238 +67,9 @@ func NewAuthService(
 		userRepo:     userRepo,
 		tokenRepo:    tokenRepo,
 		jwtService:   jwtService,
-		emailService: emailService,
 		oauthService: oauthService,
 		redisClient:  redisClient,
 	}
-}
-
-/*
-Register new user with email/password (sends OTP)
-
-Args:
-
-	ctx (context.Context): Request context
-	email (string): User email
-	password (string): User password
-
-Returns:
-
-	error: Registration error if failed
-
-Sends OTP email for verification. User must verify OTP before account is active.
-*/
-func (s *AuthService) Register(ctx context.Context, email, password string) error {
-	if err := utils.ValidateEmail(email); err != nil {
-		return err
-	}
-	if err := utils.ValidatePassword(password); err != nil {
-		return err
-	}
-
-	existingUser, err := s.userRepo.FindByEmail(email)
-	if err != nil && err != repository.ErrUserNotFound {
-		return fmt.Errorf("failed to check existing user: %w", err)
-	}
-	if existingUser != nil {
-		return fmt.Errorf("email already registered")
-	}
-
-	passwordHash, err := utils.HashPassword(password)
-	if err != nil {
-		return fmt.Errorf("failed to hash password: %w", err)
-	}
-
-	user := &models.User{
-		ID:            uuid.New(),
-		Email:         email,
-		PasswordHash:  &passwordHash,
-		EmailVerified: false,
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-	}
-
-	if err := s.userRepo.Create(user); err != nil {
-		return fmt.Errorf("failed to create user: %w", err)
-	}
-
-	otp, err := utils.GenerateOTP()
-	if err != nil {
-		return fmt.Errorf("failed to generate OTP: %w", err)
-	}
-
-	otpKey := otpPrefix + email
-	if err := s.redisClient.Set(ctx, otpKey, otp, otpExpiry).Err(); err != nil {
-		return fmt.Errorf("failed to store OTP: %w", err)
-	}
-
-	if err := s.emailService.SendOTPEmail(email, otp); err != nil {
-		return fmt.Errorf("failed to send OTP email: %w", err)
-	}
-
-	return nil
-}
-
-/*
-Verify OTP and activate user account
-
-Args:
-
-	ctx (context.Context): Request context
-	email (string): User email
-	otp (string): 6-digit OTP code
-
-Returns:
-
-	*models.AuthResponse: JWT tokens and user info
-	error: Verification error if OTP is invalid
-
-After successful verification, issues JWT tokens
-*/
-func (s *AuthService) VerifyOTP(ctx context.Context, email, otp string) (*models.AuthResponse, error) {
-	if err := utils.ValidateEmail(email); err != nil {
-		return nil, err
-	}
-	if err := utils.ValidateOTP(otp); err != nil {
-		return nil, err
-	}
-
-	attemptKey := otpAttemptPrefix + email
-	attempts, err := s.redisClient.Incr(ctx, attemptKey).Result()
-	if err != nil {
-		return nil, fmt.Errorf("failed to track OTP attempts: %w", err)
-	}
-
-	if attempts == 1 {
-		s.redisClient.Expire(ctx, attemptKey, otpAttemptWindow)
-	}
-
-	if attempts > maxOTPAttempts {
-		return nil, fmt.Errorf("too many failed attempts, please request a new OTP")
-	}
-
-	otpKey := otpPrefix + email
-	storedOTP, err := s.redisClient.Get(ctx, otpKey).Result()
-	if err == redis.Nil {
-		return nil, fmt.Errorf("OTP expired or not found")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve OTP: %w", err)
-	}
-
-	if storedOTP != otp {
-		return nil, fmt.Errorf("invalid OTP")
-	}
-
-	s.redisClient.Del(ctx, otpKey)
-	s.redisClient.Del(ctx, attemptKey)
-
-	if err := s.userRepo.UpdateEmailVerified(email, true); err != nil {
-		return nil, fmt.Errorf("failed to verify email: %w", err)
-	}
-
-	user, err := s.userRepo.FindByEmail(email)
-	if err != nil {
-		return nil, fmt.Errorf("failed to find user: %w", err)
-	}
-
-	return s.generateTokens(ctx, user)
-}
-
-/*
-Resend OTP email
-
-Args:
-
-	ctx (context.Context): Request context
-	email (string): User email
-
-Returns:
-
-	error: Resend error if failed
-*/
-func (s *AuthService) ResendOTP(ctx context.Context, email string) error {
-	if err := utils.ValidateEmail(email); err != nil {
-		return err
-	}
-
-	user, err := s.userRepo.FindByEmail(email)
-	if err == repository.ErrUserNotFound {
-		return fmt.Errorf("user not found")
-	}
-	if err != nil {
-		return fmt.Errorf("failed to find user: %w", err)
-	}
-
-	if user.EmailVerified {
-		return fmt.Errorf("email already verified")
-	}
-
-	otp, err := utils.GenerateOTP()
-	if err != nil {
-		return fmt.Errorf("failed to generate OTP: %w", err)
-	}
-
-	otpKey := otpPrefix + email
-	if err := s.redisClient.Set(ctx, otpKey, otp, otpExpiry).Err(); err != nil {
-		return fmt.Errorf("failed to store OTP: %w", err)
-	}
-
-	attemptKey := otpAttemptPrefix + email
-	s.redisClient.Del(ctx, attemptKey)
-
-	if err := s.emailService.SendOTPEmail(email, otp); err != nil {
-		return fmt.Errorf("failed to send OTP email: %w", err)
-	}
-
-	return nil
-}
-
-/*
-Login user with email/password (NO OTP required)
-
-Args:
-
-	ctx (context.Context): Request context
-	email (string): User email
-	password (string): User password
-
-Returns:
-
-	*models.AuthResponse: JWT tokens and user info
-	error: Login error if credentials invalid
-
-Direct login without OTP verification
-*/
-func (s *AuthService) Login(ctx context.Context, email, password string) (*models.AuthResponse, error) {
-	if err := utils.ValidateEmail(email); err != nil {
-		return nil, err
-	}
-	if err := utils.ValidatePassword(password); err != nil {
-		return nil, err
-	}
-
-	user, err := s.userRepo.FindByEmail(email)
-	if err == repository.ErrUserNotFound {
-		return nil, fmt.Errorf("invalid email or password")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to find user: %w", err)
-	}
-
-	if user.PasswordHash == nil {
-		return nil, fmt.Errorf("invalid email or password")
-	}
-
-	if !utils.CheckPasswordHash(password, *user.PasswordHash) {
-		return nil, fmt.Errorf("invalid email or password")
-	}
-
-	if !user.EmailVerified {
-		return nil, fmt.Errorf("email not verified, please verify your email first")
-	}
-
-	return s.generateTokens(ctx, user)
 }
 
 /*
@@ -341,7 +103,7 @@ func (s *AuthService) GoogleOAuthLogin(ctx context.Context, code string) (*model
 		}
 
 		if existingUser != nil {
-			return nil, fmt.Errorf("email already registered with password login")
+			return nil, fmt.Errorf("email already registered with another account")
 		}
 
 		provider := "google"

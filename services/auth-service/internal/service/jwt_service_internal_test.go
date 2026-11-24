@@ -119,7 +119,7 @@ func jwksKid(t *testing.T, svc *JWTService) string {
 // TestKeyIDNamesTheKeyTheConstructorLoaded pins that the id is worked out once,
 // at construction, rather than on every mint and every JWKS fetch — a full
 // PKIX marshal, SHA-256 and base64 for a value that cannot change while the
-// process runs, on the path of every login, OTP verification and refresh.
+// process runs, on the path of every token issue, validation and refresh.
 //
 // Replacing the key the service holds is what makes the difference visible: an
 // id computed per read follows the new key, and a cached one does not. That is

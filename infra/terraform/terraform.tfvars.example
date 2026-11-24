@@ -1,0 +1,17 @@
+# Copy to terraform.tfvars (gitignored) and fill in. Everything not listed here
+# has a default in variables.tf.
+domain_name = "smartdrive.codingwithsaksham.me"
+
+ghcr_user  = "your-github-login"
+ghcr_token = "ghp_..." # read:packages
+
+google_client_id     = "....apps.googleusercontent.com"
+google_client_secret = "..."
+
+b2_endpoint_url      = "https://s3.us-west-004.backblazeb2.com"
+b2_region            = "us-west-004"
+b2_access_key_id     = "..."
+b2_secret_access_key = "..."
+
+# Optional: run the face tier on a GPU (needs G-instance vCPU quota; see infra/README.md).
+# face_gpu = true

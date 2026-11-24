@@ -38,7 +38,7 @@ func TestLogoutRevokesTokensItCannotRead(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 
-	auth := registerAndVerify(t, env, "logout-tokens@example.com", "securepass1")
+	auth := signIn(t, env, "logout-tokens@example.com")
 	userID := auth.User.ID
 
 	// The row's owner, which is not the token's: nothing checks the two against
@@ -49,7 +49,7 @@ func TestLogoutRevokesTokensItCannotRead(t *testing.T) {
 		name string
 		// token is what the request body carries.
 		token string
-		// seeded is false for the token verify-otp already stored.
+		// seeded is false for the token signIn already stored.
 		seeded bool
 		// owner is the user the seeded row belongs to, and so the id Logout
 		// must report. The zero value means the token's own owner.

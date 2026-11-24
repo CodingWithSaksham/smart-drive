@@ -15,11 +15,9 @@ func TestUserModel(t *testing.T) {
 	t.Run("creates user with required fields", func(t *testing.T) {
 		t.Parallel()
 
-		passwordHash := "hashedpassword"
 		user := &models.User{
 			ID:            uuid.New(),
 			Email:         "test@example.com",
-			PasswordHash:  &passwordHash,
 			EmailVerified: false,
 			CreatedAt:     time.Now(),
 			UpdatedAt:     time.Now(),
@@ -36,11 +34,9 @@ func TestUserModel(t *testing.T) {
 	t.Run("user JSON serialization", func(t *testing.T) {
 		t.Parallel()
 
-		passwordHash := "secret"
 		user := &models.User{
 			ID:            uuid.New(),
 			Email:         "test@example.com",
-			PasswordHash:  &passwordHash,
 			EmailVerified: true,
 		}
 
@@ -49,43 +45,8 @@ func TestUserModel(t *testing.T) {
 			t.Fatalf("JSON marshal failed: %v", err)
 		}
 
-		// PasswordHash should not be in JSON (json:"-" tag)
 		if string(data) == "" {
 			t.Error("JSON serialization failed")
-		}
-	})
-}
-
-func TestRegisterRequest(t *testing.T) {
-	t.Parallel()
-
-	t.Run("valid register request", func(t *testing.T) {
-		t.Parallel()
-
-		req := &models.RegisterRequest{
-			Email:    "test@example.com",
-			Password: "password123",
-		}
-
-		if req.Email == "" || req.Password == "" {
-			t.Error("RegisterRequest fields should not be empty")
-		}
-	})
-}
-
-func TestVerifyOTPRequest(t *testing.T) {
-	t.Parallel()
-
-	t.Run("valid OTP request", func(t *testing.T) {
-		t.Parallel()
-
-		req := &models.VerifyOTPRequest{
-			Email: "test@example.com",
-			OTP:   "123456",
-		}
-
-		if req.Email == "" || req.OTP == "" {
-			t.Error("VerifyOTPRequest fields should not be empty")
 		}
 	})
 }

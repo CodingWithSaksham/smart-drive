@@ -19,11 +19,6 @@ func minimalValidConfig() *Config {
 			Issuer:   "auth-service",
 			Audience: "smartdrive",
 		},
-		Email: EmailConfig{
-			SMTPHost:     "smtp.test.com",
-			SMTPUser:     "test@test.com",
-			SMTPPassword: "testpass",
-		},
 		OAuth: OAuthConfig{
 			GoogleClientID:     "test-id",
 			GoogleClientSecret: "test-secret",

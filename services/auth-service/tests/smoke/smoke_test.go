@@ -5,8 +5,8 @@
 //
 // What it adds over the integration suite is the deployment contract. That
 // suite builds a config by hand, so nothing there ever runs Load() and its
-// validate(): the six settings the process refuses to start without are, to it,
-// a six-line struct literal. Here they are the environment the service is
+// validate(): the settings the process refuses to start without are, to it, a
+// struct literal. Here they are the environment the service is
 // actually given, and a service that cannot read that environment does not
 // serve at all — which is the failure a deploy sees. It also runs the app's own
 // assembly under that environment rather than a partial config, so the CORS
@@ -28,7 +28,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +35,7 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/config"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/database"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 
@@ -59,10 +59,14 @@ const (
 	wantAudience = "smartdrive"
 
 	// The accounts the journey signs in as. They are seeded directly because
-	// register sends its OTP over SMTP and this stack has no mail catcher.
+	// the Google round trip needs Google; the sign-in that follows, from the
+	// exchange route on, is the real one.
 	userEmail  = "smoke-user@example.com"
 	adminEmail = "smoke-admin@example.com"
-	userPass   = "smoke-password-1"
+
+	// bindingValue is the secret the exchange code is bound to, which the
+	// browser would carry in the oauth_binding cookie.
+	bindingValue = "smoke-binding"
 )
 
 // TestSmoke is the whole group. It is one journey rather than independent tests
@@ -73,7 +77,7 @@ func TestSmoke(t *testing.T) {
 	}
 
 	// Load, not a struct literal: this is the deployment's own environment, and
-	// the six settings validate() requires are the ones the compose service
+	// the settings validate() requires are the ones the compose service
 	// supplies. A missing one fails the service here, as it would in a deploy.
 	cfg, err := config.Load()
 	if err != nil {
@@ -96,18 +100,10 @@ func TestSmoke(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = redisClient.Close() })
 
-	// The real sender, built from the real config — the one dependency a test
-	// substituting it never constructs. Nothing here sends mail: the journey
-	// signs in to seeded accounts, so the sender is only ever held.
-	sender := service.NewEmailService(cfg)
-	if sender == nil {
-		t.Fatal("NewEmailService returned nothing for the deployment's own config")
-	}
-
 	// The limiter is the production one, ten requests a minute per client
 	// address, unsubstituted. The counters are cleared between the phases that
 	// would otherwise meet it.
-	fiberApp, err := app.New(cfg, app.Deps{DB: db, Redis: redisClient, Emailer: sender})
+	fiberApp, err := app.New(cfg, app.Deps{DB: db, Redis: redisClient})
 	if err != nil {
 		t.Fatalf("app.New(): %v", err)
 	}
@@ -115,9 +111,18 @@ func TestSmoke(t *testing.T) {
 	seedUsers(t, db)
 	clearRateLimits(t, redisClient)
 
+	// The service a sign-in is issued by. Only the Google round trip is
+	// replaced; the exchange route that hands the tokens over is the real one.
+	jwtService, err := service.NewJWTService(cfg)
+	if err != nil {
+		t.Fatalf("service.NewJWTService(): %v", err)
+	}
+	userRepo, tokenRepo := repository.NewUserRepository(db), repository.NewTokenRepository(db)
+	authService := service.NewAuthService(userRepo, tokenRepo, jwtService, nil, redisClient)
+
 	// do is the only way this test reaches the service: the real app, real
 	// middleware, real route table.
-	do := func(reqT *testing.T, method, path, token string, body any) (int, []byte) {
+	do := func(reqT *testing.T, method, path, token string, body any, cookies ...*http.Cookie) (int, []byte) {
 		reqT.Helper()
 
 		var reader io.Reader
@@ -136,6 +141,9 @@ func TestSmoke(t *testing.T) {
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
 
 		resp, err := fiberApp.Test(req, fiber.TestConfig{Timeout: 60 * time.Second})
 		if err != nil {
@@ -148,6 +156,56 @@ func TestSmoke(t *testing.T) {
 			reqT.Fatalf("read %s %s: %v", method, path, err)
 		}
 		return resp.StatusCode, raw
+	}
+
+	// signIn issues a session for the seeded account the way a Google sign-in
+	// ends — a token pair parked behind an exchange code — and redeems it
+	// through the route the frontend uses.
+	signIn := func(reqT *testing.T, email string) models.AuthResponse {
+		reqT.Helper()
+
+		user, err := userRepo.FindByEmail(email)
+		if err != nil {
+			reqT.Fatalf("find %s: %v", email, err)
+		}
+		access, err := jwtService.GenerateAccessToken(user)
+		if err != nil {
+			reqT.Fatalf("mint access token: %v", err)
+		}
+		refresh, err := jwtService.GenerateRefreshToken(user)
+		if err != nil {
+			reqT.Fatalf("mint refresh token: %v", err)
+		}
+		if err := tokenRepo.Create(&models.RefreshToken{
+			ID:        uuid.New(),
+			UserID:    user.ID,
+			TokenHash: utils.HashToken(refresh),
+			ExpiresAt: time.Now().Add(cfg.JWT.RefreshTokenExpiry),
+			CreatedAt: time.Now(),
+		}); err != nil {
+			reqT.Fatalf("store refresh token: %v", err)
+		}
+		code, err := authService.CreateOAuthExchangeCode(context.Background(), &models.AuthResponse{
+			AccessToken: access, RefreshToken: refresh, TokenType: "Bearer", User: user,
+		}, bindingValue)
+		if err != nil {
+			reqT.Fatalf("create exchange code: %v", err)
+		}
+
+		status, body := do(reqT, http.MethodPost, "/v1/oauth/exchange", "",
+			map[string]string{"code": code},
+			&http.Cookie{Name: "oauth_binding", Value: bindingValue})
+		if status != http.StatusOK {
+			reqT.Fatalf("exchange: status %d, want 200 (%s)", status, body)
+		}
+		var tokens models.AuthResponse
+		if err := json.Unmarshal(body, &tokens); err != nil {
+			reqT.Fatalf("decode exchange body %s: %v", body, err)
+		}
+		if tokens.AccessToken == "" || tokens.RefreshToken == "" {
+			reqT.Fatalf("exchange returned no token pair: %s", body)
+		}
+		return tokens
 	}
 
 	t.Run("the probes answer from the real router", func(t *testing.T) {
@@ -167,25 +225,13 @@ func TestSmoke(t *testing.T) {
 
 	var userAccess, userRefresh, refreshedAccess string
 
-	t.Run("login, me, refresh and logout through the real routes", func(t *testing.T) {
-		status, body := do(t, http.MethodPost, "/v1/login", "", map[string]string{
-			"email": userEmail, "password": userPass,
-		})
-		if status != http.StatusOK {
-			t.Fatalf("login: status %d, want 200 (%s)", status, body)
-		}
-		var tokens models.AuthResponse
-		if err := json.Unmarshal(body, &tokens); err != nil {
-			t.Fatalf("decode login body %s: %v", body, err)
-		}
-		if tokens.AccessToken == "" || tokens.RefreshToken == "" {
-			t.Fatalf("login returned no token pair: %s", body)
-		}
+	t.Run("exchange, me, refresh and logout through the real routes", func(t *testing.T) {
+		tokens := signIn(t, userEmail)
 		userAccess, userRefresh = tokens.AccessToken, tokens.RefreshToken
 
 		// /me is the one route behind the real RequireAuth — the middleware the
 		// integration suite used to reimplement rather than run.
-		status, body = do(t, http.MethodGet, "/v1/me", userAccess, nil)
+		status, body := do(t, http.MethodGet, "/v1/me", userAccess, nil)
 		if status != http.StatusOK {
 			t.Fatalf("me: status %d, want 200 (%s)", status, body)
 		}
@@ -195,9 +241,6 @@ func TestSmoke(t *testing.T) {
 		}
 		if me.Email != userEmail {
 			t.Errorf("me: email %q, want %q", me.Email, userEmail)
-		}
-		if strings.Contains(string(body), "password_hash") {
-			t.Errorf("me leaked a password hash: %s", body)
 		}
 
 		// A refresh token is not an access token, and the real middleware is
@@ -339,50 +382,34 @@ func TestSmoke(t *testing.T) {
 			t.Errorf("the ordinary account's access token carries role %v, want %q", claims["role"], models.RoleUser)
 		}
 
-		status, body := do(t, http.MethodPost, "/v1/login", "", map[string]string{
-			"email": adminEmail, "password": userPass,
-		})
-		if status != http.StatusOK {
-			t.Fatalf("admin login: status %d, want 200 (%s)", status, body)
-		}
-		var admin models.AuthResponse
-		if err := json.Unmarshal(body, &admin); err != nil {
-			t.Fatalf("decode admin login body %s: %v", body, err)
-		}
+		admin := signIn(t, adminEmail)
 
 		if _, claims := splitToken(t, admin.AccessToken); claims["role"] != models.RoleAdmin {
 			t.Errorf("the seeded admin's access token carries role %v, want %q", claims["role"], models.RoleAdmin)
 		}
 
-		status, body = do(t, http.MethodGet, "/v1/me", admin.AccessToken, nil)
+		status, body := do(t, http.MethodGet, "/v1/me", admin.AccessToken, nil)
 		if status != http.StatusOK {
 			t.Fatalf("admin me: status %d, want 200 (%s)", status, body)
 		}
 	})
 }
 
-// seedUsers writes the two accounts the journey signs in as. Registration and
-// OTP verification are deliberately not on this path: register sends its code
-// over SMTP and this stack has no mail catcher, so the rows are written the way
-// an operator's own statement would write them — and the administrator's role
-// is set by the documented UPDATE, because no endpoint can set a role.
+// seedUsers writes the two accounts the journey signs in as. The Google round
+// trip that would create them needs Google, so the rows are written the way the
+// callback writes them — and the administrator's role is set by the documented
+// UPDATE, because no endpoint can set a role.
 func seedUsers(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
-	hash, err := utils.HashPassword(userPass)
-	if err != nil {
-		t.Fatalf("hash the seeded password: %v", err)
-	}
-
 	for _, email := range []string{userEmail, adminEmail} {
 		err := db.Exec(`
-			INSERT INTO users (id, email, password_hash, email_verified, role, created_at, updated_at)
-			VALUES (?, ?, ?, true, ?, now(), now())
+			INSERT INTO users (id, email, email_verified, role, oauth_provider, oauth_id, created_at, updated_at)
+			VALUES (?, ?, true, ?, 'google', ?, now(), now())
 			ON CONFLICT (email) DO UPDATE
-			SET password_hash = EXCLUDED.password_hash,
-			    email_verified = true,
+			SET email_verified = true,
 			    role = EXCLUDED.role`,
-			uuid.New(), email, hash, models.RoleUser).Error
+			uuid.New(), email, models.RoleUser, "smoke-"+email).Error
 		if err != nil {
 			t.Fatalf("seed %s: %v", email, err)
 		}

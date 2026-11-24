@@ -34,7 +34,7 @@ import (
 // X-RateLimit-Remaining is asserted with it because it is the client-visible
 // half of the same number: the second pass overwrites the first's "9" with "8",
 // so a client half-way through its window is told it has less than it does — and
-// the next /v1/login on the same address can then be refused early.
+// the next /v1/refresh on the same address can then be refused early.
 func TestTheLimiterCountsAnOAuthRequestOnce(t *testing.T) {
 	env := newTestEnv(t)
 

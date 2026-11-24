@@ -1,0 +1,85 @@
+name: Images
+
+# Builds the five production images and pushes them to GHCR, tagged with the
+# commit SHA and `latest`. Deploying one is `terraform apply -var image_tag=<sha>`
+# (infra/README.md), which rolls the auto scaling groups onto it.
+on:
+  push:
+    branches: [main]
+  # A pull request that touches an image builds it without pushing, so a broken
+  # Dockerfile (the CUDA one above all) fails before it reaches main.
+  pull_request:
+    paths:
+      - "**/Dockerfile*"
+      - .github/workflows/images.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false # a half-pushed set of tags is worse than a queued run
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: auth-service
+            context: services/auth-service
+            dockerfile: services/auth-service/Dockerfile
+          - name: event-service
+            context: services/event-service
+            dockerfile: services/event-service/Dockerfile
+          - name: frontend
+            context: frontend
+            dockerfile: frontend/Dockerfile
+          # dlib compiles from source in both; the CPU one is the default face tier.
+          - name: face-recognition
+            context: services/face-recognition
+            dockerfile: services/face-recognition/Dockerfile
+          # The CUDA build of dlib, for face_gpu = true.
+          - name: face-recognition-gpu
+            context: services/face-recognition
+            dockerfile: services/face-recognition/Dockerfile.gpu
+    steps:
+      - uses: actions/checkout@v7
+
+      # The CUDA devel base alone is several GB; the stock runner's free disk is
+      # not enough for it plus the dlib build.
+      - name: Free disk space
+        if: matrix.name == 'face-recognition-gpu'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # GHCR names must be lowercase; the owner may not be.
+      - id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sat-drive-${{ matrix.name }}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          # `latest` only from main: a manual run on a feature branch must not
+          # become what newly booted instances pull.
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.sha }}
+            ${{ github.ref == 'refs/heads/main' && format('{0}:latest', steps.image.outputs.name) || '' }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max

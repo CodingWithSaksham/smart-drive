@@ -1,6 +1,6 @@
 # auth-service roadmap
 
-auth-service is the identity service of the platform: it registers accounts, verifies email, signs the
+auth-service is the identity service of the platform: it creates accounts from Google sign-ins, signs the
 access and refresh tokens every other service trusts, and publishes the public half of its signing key
 as a JWKS. Clients reach it through Caddy at `/api/auth/*`.
 
@@ -23,7 +23,7 @@ else. No permission list, no scope, no per-resource grant.
 
 | Role | What does it allow? |
 |---|---|
-| `user` | Everything this service serves: register, verify, sign in, refresh, sign out, read your own profile. Nothing here is denied to an ordinary user. |
+| `user` | Everything this service serves: sign in with Google, refresh, sign out, read your own profile. Nothing here is denied to an ordinary user. |
 | `admin` | The same list, plus the administrator bit a downstream service reads off the token. Inside auth-service itself it grants nothing extra — see [what `admin` does not grant](#admin-grants-nothing-inside-this-service). |
 
 ### Every account is `user` until an operator says otherwise
@@ -33,9 +33,8 @@ lives in a `role` column on `users` that is `NOT NULL` with `user` as its defaul
 in the table when the column arrives read `user` without a backfill statement, and every row inserted
 afterwards is `user` unless someone deliberately writes something else.
 
-**No flow can produce an account that starts as anything else.** Registration builds the row from the
-email and the password hash; an account created through Google is built from the provider's profile
-and the fields this service derives from it. Both constructors take a fixed field list with no role in
+**No flow can produce an account that starts as anything else.** An account is created only through Google, and is built from the provider's profile
+and the fields this service derives from it. The constructor takes a fixed field list with no role in
 it, so there is no account type, no signup option and no query parameter that yields an administrator.
 A role changes only when someone with database access changes it — the ops step below — and that
 change is a promotion of an account that already exists, never the creation of a special one.
@@ -50,8 +49,7 @@ here, it reads a role from the account row rather than taking one from the reque
 
 | Way in | Can it set a role? | Why not |
 |---|---|---|
-| `POST /api/auth/v1/register` | **no** | the body is `{email, password}`, decoded into a struct with exactly those fields. An extra `"role":"admin"` is dropped by the decoder before any code sees it — which is why the test for this asserts on the stored row and on the issued token rather than on a `4xx`: there is no rejection to observe, only an absence. |
-| `POST …/login`, `…/verify-otp`, `…/refresh` | **no** | each reads the account named by the credentials it was given and mints from that row. The role in a refreshed access token comes from the row as it is at that moment, never from the token that was presented. |
+| `POST …/refresh` | **no** | reads the account named by the refresh token it was given and mints from that row. The role in a refreshed access token comes from the row as it is at that moment, never from the token that was presented. |
 | `GET …/oauth/google/callback`, `POST …/oauth/exchange` | **no** | the provider's profile is `{id, email, name, picture}` and carries no role; an account created this way can only arrive with the column's default. |
 | a hand-edited token | **no** | the claim is inside the signed payload. Editing it invalidates the signature, and every verifier — this service and each sibling — rejects the token outright. |
 | an operator with database access | **yes** | this is the only writer. It is deliberate, and it is the next section but one. |
@@ -98,10 +96,10 @@ neither is per-account; a per-account one is a separate piece of work, not a det
 created by an administrator. That chicken-and-egg is what settles the mechanism: an ops step against
 the database, taken by whoever already holds the credentials it needs.
 
-**The step is a promotion of an account that already exists** — registration is the only thing that
+**The step is a promotion of an account that already exists** — a first Google sign-in is the only thing that
 creates accounts, and it creates ordinary users:
 
-1. The person registers through the ordinary flow and (for a password account) verifies their email.
+1. The person signs in with Google once, which creates their account.
 2. An operator runs the statement below, naming that account by email — the identifier an operator
    has, and the one the account is addressed by everywhere else in this service.
 3. The operator confirms the result. `UPDATE 1` is the success case; `UPDATE 0` means no account
@@ -235,8 +233,7 @@ shared validator must therefore not require it, or every refresh token would fai
 ### These rules are pinned by tests
 
 Stating a rule is not the same as keeping one, so the rules above are covered by tests that fail if
-any of them changes: a registration body carrying a role must leave the stored row at `user` (register
-issues no token, so the row is the whole of that one); an OAuth login and a refresh must each leave the
+any of them changes: an OAuth login and a refresh must each leave the
 row and the claim `user` — the refresh test promoting the row and demoting it again between two
 refreshes, so what it shows is the claim being re-read from the row each time; a hand-edited `role`
 claim must fail signature verification; an account that predates the column must read `user`; and a
@@ -252,24 +249,24 @@ criteria met · **todo** = not started.
 | # | Title | Status | Where it stands |
 |---|---|---|---|
 | 49 | Document auth and identity boundaries | **done** | `README.md` states the scope and the boundary, the token contract a consumer codes against, the probe semantics and the OAuth flow; this document states the roles. Contract facts that lived only in code — the `Claims` shape, the JWKS, the probe bodies — are written down for the first time. |
-| 50 | Secure user registration | **partial** | Validation before the hash, bcrypt at cost 12, a unique index on `email`, the hash never serialized, and the one-account-under-a-race case covered by a test. Still open: a lost registration race surfaces the unique violation as a **500** rather than the 409 it is, and the email is never normalized. (A malformed field used to answer 500 too; that is a **400** as of this branch, for the email, the password and the OTP alike — `utils.IsInvalidInput`, `internal/utils/validation.go`.) |
-| 51 | Login and credential verification | **done** | One message, `"invalid email or password"`, for an unknown account, a wrong password and an OAuth-only account alike (`internal/service/auth_service.go:290-303`); an unverified account is a 403; the negative cases are covered in `tests/unit/handler_test.go`. |
+| 50 | Secure user registration | **removed** | Password sign-in was taken out of this service; Google is the only way in, so there is nothing left to build here. |
+| 51 | Login and credential verification | **removed** | Password sign-in was taken out of this service; Google is the only way in, so there is nothing left to build here. |
 | 52 | Signed access tokens with stable `user_id` | **done** | Closed on this branch. `sub` plus an explicit `user_id`, `iss`, `aud`, `iat`, `exp`, `jti`, a `kid` in the header matching the published JWKS, and a validator that pins RS256 and requires `exp` and `sub` (`internal/service/jwt_service.go`). `README.md` states the contract and the validator's strictness. |
 | 53 | Shared token-validation contract | **partial** | The key set is served at the standard discovery path, every token names the key that signed it, so a verifier selects by `kid` instead of guessing, and the rules a consumer must hold are written down in `README.md`. Still open: no **shared** clock-skew policy — event-service allows 30 seconds, this service and the Python verifier allow none, so the same token can be live for one consumer and expired for another. |
 | 54 | Refresh-token lifecycle and revocation | **partial** | Rotation on use, the hash and nothing else stored, revocation checked on the read, expiry enforced, replay and logout covered by tests — and now documented for the first time. Still open: the rotation is not atomic (below), and there is no reuse detection or family revocation. |
 | 55 | Logout and active-session invalidation | **done** | Revokes the refresh token, maps a repeat to 401, with refresh-after-logout and double-logout covered — and the cached profile is evicted for every revoked token, from the owner the revoke reads back out of the row it updated (`internal/repository/token_repository.go`). That eviction used to be dead code; it is covered now, including for a token the validator refuses. |
-| 56 | Password reset with single-use tokens | **todo** | Not built, deliberately: the plan of record is that password sign-in is removed rather than extended, so a reset flow for a credential being retired is work that may be deleted. The pieces a reset would reuse — the secure-token helper, the OTP TTL/attempt pattern — exist and are unused. |
-| 57 | Password and credential security policy | **partial** | bcrypt at cost 12, an 8-character minimum, a 72-byte maximum refused by the validator as a **400** rather than by bcrypt as a 500 (`internal/utils/validation.go`), and tests asserting no plaintext is stored or returned. Still open: the cost is a hardcoded constant rather than configuration, and there is no rehash-on-login path. |
+| 56 | Password reset with single-use tokens | **removed** | Password sign-in was taken out of this service; Google is the only way in, so there is nothing left to build here. |
+| 57 | Password and credential security policy | **removed** | Password sign-in was taken out of this service; Google is the only way in, so there is nothing left to build here. |
 | 58 | Unique identities and DB integrity | **partial** | The unique index on `email` is what makes an account unique, and it is covered under a race. Still open: no normalization, so `Foo@x.com` and `foo@x.com` are two accounts; a unique violation is not mapped to a controlled 409; and the provider/id pair the OAuth lookup reads has no constraint behind it. |
 | 59 | Authorization checks for user-owned resources | **partial** | The caller is identified only from a verified token, and `/me` takes no id from the request, so there is no cross-user surface to attack. That is all of it, because this service holds no user-owned resource besides the account itself: there is no profile-update route to authorize, and the service-call story is #70. |
-| 60 | Role and permission management | **done** | Closed on this branch. The semantics above were written before the code; the column is `NOT NULL DEFAULT 'user'` with a `CHECK` constraint, the claim rides in access tokens only, and every escalation attempt — a registration body, an OAuth login, a refresh, a hand-edited claim — is pinned by a test. |
-| 61 | Rate limiting and abuse protection | **partial** | A fixed-window Redis limiter that runs once per request on every `/v1` route, keyed on the client address the trusted-proxy configuration resolves, with `Retry-After` and the counters exposed, plus the OTP's own 3-attempt/15-minute lockout. Covered now by unit and integration tests that drive it over HTTP, and run unsubstituted — counters cleared between phases — by the smoke group. Still open: the limits are constants rather than configuration, it fails open when Redis is unreachable, and how much "per client" it manages behind the edge is only as true as `TRUSTED_PROXIES` — an entry that no longer matches the proxy silently collapses every caller into one bucket, with nothing reporting it (README). |
-| 62 | Account verification flow | **done** | The flow is complete and covered — a crypto/rand 6-digit code, 5-minute TTL, single use, 3 attempts, a resend that resets the counter, and a login that refuses an unverified account — and it is now documented, which was the criterion outstanding. Worth knowing: the code is stored in Redis in clear rather than hashed. |
+| 60 | Role and permission management | **done** | Closed on this branch. The semantics above were written before the code; the column is `NOT NULL DEFAULT 'user'` with a `CHECK` constraint, the claim rides in access tokens only, and every escalation attempt — an OAuth login, a refresh, a hand-edited claim — is pinned by a test. |
+| 61 | Rate limiting and abuse protection | **partial** | A fixed-window Redis limiter that runs once per request on every `/v1` route, keyed on the client address the trusted-proxy configuration resolves, with `Retry-After` and the counters exposed. Covered now by unit and integration tests that drive it over HTTP, and run unsubstituted — counters cleared between phases — by the smoke group. Still open: the limits are constants rather than configuration, it fails open when Redis is unreachable, and how much "per client" it manages behind the edge is only as true as `TRUSTED_PROXIES` — an entry that no longer matches the proxy silently collapses every caller into one bucket, with nothing reporting it (README). |
+| 62 | Account verification flow | **removed** | Password sign-in was taken out of this service; Google is the only way in, so there is nothing left to build here. An account is verified when Google says its email is. |
 | 63 | Account deletion and personal-data lifecycle | **todo** | Not built: no route, no soft-delete column and no downstream notification. `RevokeAllForUser` and `DeleteExpired` exist with no callers, which is as far as it got. |
 | 64 | Structured audit events | **todo** | Not built — the request logger and the boot lines are all there is. The related leak is closed: a handler's 500 carries a constant body, and readiness never named a dependency (below). |
 | 65 | Health, readiness, dependency checks | **done** | Closed on this branch. Liveness touches nothing and always answers 200; readiness probes both stores with a 2-second bound each and answers 503 without naming them; `/health` is the same handler. Covered by unit tests that fail each dependency in turn and an integration test that closes the real pool. |
 | 66 | Auth API schema and error contract | **partial** | The route table and the error shape are documented in `README.md` for the first time, and the routes are versioned. Still open: no machine-readable schema (no OpenAPI), and the envelope has two vocabularies — a handler error names its code, a framework-raised one carries the status number. |
-| 67 | Unit + integration tests for register/login | **done** | Unit tests over the handlers with mocks, integration tests against a real Postgres and Redis covering duplicate registration, malformed bodies, lockout and the concurrent case, run by CI in the compose test profile with no secrets. The integration half now serves the app `internal/app` assembles — the same one a deployment runs, real `RequireAuth` included — and the smoke group beside it drives the deployment contract over the assembled app; one caveat worth knowing is that the suite owns a separate `smartdrive_test` database. |
+| 67 | Unit + integration tests for sign-in | **done** | Unit tests over the handlers with mocks, integration tests against a real Postgres and Redis covering malformed bodies, token rotation, logout and the role rules, run by CI in the compose test profile with no secrets. The integration half now serves the app `internal/app` assembles — the same one a deployment runs, real `RequireAuth` included — and the smoke group beside it drives the deployment contract over the assembled app; one caveat worth knowing is that the suite owns a separate `smartdrive_test` database. |
 | 68 | Token validation and session lifecycle tests | **done** | Closed on this branch. Every rejection path has its own test — expired, malformed, wrong signature, wrong issuer, wrong audience, wrong algorithm, missing subject — plus the header/published-JWKS match, `jti` uniqueness, rotation, replay and logout. |
 | 69 | Local dev, secrets, deployment docs | **done** | Closed by this branch: `.env.example` covers every setting the config reads with the reasoning for each, `README.md` carries the routes, the probes, the token contract, the key pair and the two test invocations, and `.dockerignore` keeps the environment file out of the build context. |
 | 70 | Service-to-service authentication | **todo** | Not built: no client credentials, no service claim, no mTLS — only user tokens are issued. The mechanism a service identity would build on is already here (a signed token and a published key set), which is why this reads as a design question rather than a hole in the contract. |

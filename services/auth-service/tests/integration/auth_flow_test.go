@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,52 +21,26 @@ import (
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/models"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/repository"
 	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/service"
+	"github.com/creative-computing-society/smartdrive/services/auth-service/internal/utils"
 	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// captureEmailSender records every OTP email instead of sending it over SMTP.
-// Tests read the captured OTP to simulate what the user would receive.
-type captureEmailSender struct {
-	mu   sync.Mutex
-	sent []capturedEmail
-}
-
-type capturedEmail struct {
-	To  string
-	OTP string
-}
-
-func (c *captureEmailSender) SendOTPEmail(toEmail, otp string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.sent = append(c.sent, capturedEmail{To: toEmail, OTP: otp})
-	return nil
-}
-
-// lastOTPFor returns the most recently captured OTP for the given email.
-// Returns "" if no email was captured for that address.
-func (c *captureEmailSender) lastOTPFor(email string) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for i := len(c.sent) - 1; i >= 0; i-- {
-		if c.sent[i].To == email {
-			return c.sent[i].OTP
-		}
-	}
-	return ""
-}
-
 // testEnv holds everything the tests need, initialised once per suite.
 type testEnv struct {
 	app     *fiber.App
-	emailer *captureEmailSender
 	db      *gorm.DB
 	redis   *redis.Client
 	authSvc *service.AuthService
+	// jwt, tokens and cfg let signIn mint the token pair a completed Google
+	// sign-in ends in; the Google round trip itself cannot run here.
+	jwt    *service.JWTService
+	tokens *repository.TokenRepository
+	cfg    *config.Config
 }
 
 // testDBName is the database the integration suite owns. It is separate from the
@@ -241,8 +214,7 @@ func newTestEnvTrusting(t *testing.T, trustedProxies []string) *testEnv {
 	// interchangeable.
 	userRepo := repository.NewUserRepository(db)
 	tokenRepo := repository.NewTokenRepository(db)
-	emailer := &captureEmailSender{}
-	authSvc := service.NewAuthService(userRepo, tokenRepo, jwtSvc, emailer, nil, redisClient)
+	authSvc := service.NewAuthService(userRepo, tokenRepo, jwtSvc, nil, redisClient)
 
 	// The app under test is the service's own, assembled by the constructor
 	// cmd/api calls — not a second one built here. The routes, the prefixes and
@@ -253,22 +225,19 @@ func newTestEnvTrusting(t *testing.T, trustedProxies []string) *testEnv {
 	// address, so the helpers clear the counters instead of the ceiling being
 	// raised — see clearRateLimits.
 	fiberApp, err := app.New(cfg, app.Deps{
-		DB:      db,
-		Redis:   redisClient,
-		Emailer: emailer,
+		DB:    db,
+		Redis: redisClient,
 	})
 	if err != nil {
 		t.Fatalf("assemble the app: %v", err)
 	}
 
-	return &testEnv{app: fiberApp, emailer: emailer, db: db, redis: redisClient, authSvc: authSvc}
+	return &testEnv{app: fiberApp, db: db, redis: redisClient, authSvc: authSvc, jwt: jwtSvc, tokens: tokenRepo, cfg: cfg}
 }
 
 // requestTimeout caps a single virtual request. The cap turns a wedged request
-// into a failure; it does not assert latency. /register hashes the password
-// with bcrypt cost 12, which measures ~5s under -race on a fast box, and
-// TestConcurrentRegistrations fires ten of those at once on a CI runner with a
-// handful of vCPUs — 10s was tight enough to trip there, and a tripped request
+// into a failure; it does not assert latency. It is generous because a CI
+// runner with a handful of vCPUs under -race is slow, and a tripped request
 // used to deadlock the whole package (see postRaw).
 const requestTimeout = 120 * time.Second
 
@@ -344,447 +313,71 @@ func mustBe(t *testing.T, want, got int) {
 	}
 }
 
-// registerAndVerify is the shared setup: register a user, capture the OTP the
-// real service stored in Redis, submit it to verify the account. Returns the
-// AuthResponse from VerifyOTP.
-func registerAndVerify(t *testing.T, env *testEnv, email, password string) models.AuthResponse {
+// createGoogleUser stores a verified account the way GoogleOAuthLogin writes
+// one: a provider, an id, and nothing else. The Google round trip itself needs
+// Google, so it cannot run here; everything after it is the real thing.
+func createGoogleUser(t *testing.T, env *testEnv, email string) *models.User {
 	t.Helper()
 
-	r1 := post(t, env, "/v1/register", map[string]string{
-		"email": email, "password": password,
-	})
-	mustBe(t, http.StatusOK, r1.StatusCode)
-
-	otp := env.emailer.lastOTPFor(email)
-	if otp == "" {
-		t.Fatal("OTP was not captured — emailer not receiving calls")
+	provider, oauthID := "google", "google-"+uuid.NewString()
+	user := &models.User{
+		ID:            uuid.New(),
+		Email:         email,
+		EmailVerified: true,
+		OAuthProvider: &provider,
+		OAuthID:       &oauthID,
+		CreatedAt:     time.Now(),
+		UpdatedAt:     time.Now(),
+	}
+	if err := env.db.Create(user).Error; err != nil {
+		t.Fatalf("create user %s: %v", email, err)
 	}
 
-	r2 := post(t, env, "/v1/verify-otp", map[string]string{
-		"email": email, "otp": otp,
-	})
-	mustBe(t, http.StatusOK, r2.StatusCode)
-
-	var auth models.AuthResponse
-	decodeJSON(t, r2, &auth)
-	return auth
+	// Reload so the column defaults (role) are on the struct the tokens are
+	// minted from, as they are for a user the service reads back.
+	var stored models.User
+	if err := env.db.First(&stored, "id = ?", user.ID).Error; err != nil {
+		t.Fatalf("reload user %s: %v", email, err)
+	}
+	return &stored
 }
 
-// Register
+// newSession mints the token pair a Google sign-in ends in for user and stores
+// the refresh token's row, as AuthService does after the provider says yes.
+func newSession(t *testing.T, env *testEnv, user *models.User) models.AuthResponse {
+	t.Helper()
 
-func TestRegister(t *testing.T) {
-	env := newTestEnv(t)
+	access, err := env.jwt.GenerateAccessToken(user)
+	if err != nil {
+		t.Fatalf("mint access token: %v", err)
+	}
+	refresh, err := env.jwt.GenerateRefreshToken(user)
+	if err != nil {
+		t.Fatalf("mint refresh token: %v", err)
+	}
+	if err := env.tokens.Create(&models.RefreshToken{
+		ID:        uuid.New(),
+		UserID:    user.ID,
+		TokenHash: utils.HashToken(refresh),
+		ExpiresAt: time.Now().Add(env.cfg.JWT.RefreshTokenExpiry),
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("store refresh token: %v", err)
+	}
 
-	t.Run("new user — 200 and OTP stored in real Redis", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/register", map[string]string{
-			"email": "alice@example.com", "password": "securepass1",
-		})
-		mustBe(t, http.StatusOK, resp.StatusCode)
-
-		// OTP must be in Redis (real service stores it there)
-		otp := env.emailer.lastOTPFor("alice@example.com")
-		if otp == "" {
-			t.Fatal("OTP not captured")
-		}
-		stored, err := env.redis.Get(context.Background(), "otp:alice@example.com").Result()
-		if err != nil {
-			t.Fatalf("OTP not found in Redis: %v", err)
-		}
-		if stored != otp {
-			t.Errorf("Redis OTP %q != captured OTP %q", stored, otp)
-		}
-	})
-
-	t.Run("duplicate email — 409", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "bob@example.com", "password": "securepass1",
-		})
-		resp := post(t, env, "/v1/register", map[string]string{
-			"email": "bob@example.com", "password": "securepass1",
-		})
-		mustBe(t, http.StatusConflict, resp.StatusCode)
-	})
-
-	t.Run("invalid email format — 400 from real validator", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/register", map[string]string{
-			"email": "not-an-email", "password": "securepass1",
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-	})
-
-	t.Run("password too short — 400 from real validator", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/register", map[string]string{
-			"email": "short@example.com", "password": "abc",
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-	})
-
-	// bcrypt refuses anything over 72 bytes, so before the validator capped it
-	// the only thing standing between this request and a 500 was the hash
-	// function's own error. The row asserts the refusal happens before the
-	// write, which a 500 from the hasher would also have produced — the tell is
-	// that nothing is left in Postgres.
-	t.Run("password over bcrypt's 72-byte limit — 400 and no user written", func(t *testing.T) {
-		t.Parallel()
-		const email = "toolong@example.com"
-		resp := post(t, env, "/v1/register", map[string]string{
-			"email": email, "password": strings.Repeat("a", 73),
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-
-		var count int64
-		if err := env.db.Model(&models.User{}).Where("email = ?", email).Count(&count).Error; err != nil {
-			t.Fatalf("count user: %v", err)
-		}
-		if count != 0 {
-			t.Errorf("a refused registration left %d user row(s) behind", count)
-		}
-	})
-
-	// The limit is 72 bytes, not 72 characters: 25 three-byte runes are 75
-	// bytes. A rune-counting cap passes this request through to bcrypt, which
-	// counts bytes and answers 500.
-	t.Run("password of 25 three-byte characters (75 bytes) — 400", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/register", map[string]string{
-			"email": "multibyte@example.com", "password": strings.Repeat("€", 25),
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-	})
-
-	t.Run("user record written to real Postgres", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "dbcheck@example.com", "password": "securepass1",
-		})
-		var user models.User
-		if err := env.db.Where("email = ?", "dbcheck@example.com").First(&user).Error; err != nil {
-			t.Fatalf("user not in DB: %v", err)
-		}
-		if user.EmailVerified {
-			t.Error("newly registered user must not be email_verified yet")
-		}
-		if user.PasswordHash == nil || *user.PasswordHash == "securepass1" {
-			t.Error("password must be hashed, not stored in plaintext")
-		}
-	})
+	return models.AuthResponse{
+		AccessToken:  access,
+		RefreshToken: refresh,
+		TokenType:    "Bearer",
+		ExpiresIn:    int64(env.cfg.JWT.AccessTokenExpiry.Seconds()),
+		User:         user,
+	}
 }
 
-// VerifyOTP
-
-func TestVerifyOTP(t *testing.T) {
-	env := newTestEnv(t)
-
-	t.Run("correct OTP — 200 with real JWT tokens", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "verify1@example.com", "password": "securepass1",
-		})
-		otp := env.emailer.lastOTPFor("verify1@example.com")
-		resp := post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "verify1@example.com", "otp": otp,
-		})
-		mustBe(t, http.StatusOK, resp.StatusCode)
-
-		var auth models.AuthResponse
-		decodeJSON(t, resp, &auth)
-		if auth.AccessToken == "" || auth.RefreshToken == "" {
-			t.Fatal("tokens must be present")
-		}
-		if auth.TokenType != "Bearer" {
-			t.Errorf("want Bearer, got %q", auth.TokenType)
-		}
-		if !auth.User.EmailVerified {
-			t.Error("user must be email_verified after OTP verification")
-		}
-	})
-
-	t.Run("correct OTP — email_verified flag set in Postgres", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "verify2@example.com", "password": "securepass1",
-		})
-		otp := env.emailer.lastOTPFor("verify2@example.com")
-		post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "verify2@example.com", "otp": otp,
-		})
-
-		var user models.User
-		env.db.Where("email = ?", "verify2@example.com").First(&user)
-		if !user.EmailVerified {
-			t.Error("email_verified not updated in DB after OTP verification")
-		}
-	})
-
-	t.Run("wrong OTP — 400", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "verify3@example.com", "password": "securepass1",
-		})
-		resp := post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "verify3@example.com", "otp": "000000",
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-	})
-
-	t.Run("OTP consumed — second attempt with same OTP fails", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "verify4@example.com", "password": "securepass1",
-		})
-		otp := env.emailer.lastOTPFor("verify4@example.com")
-		post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "verify4@example.com", "otp": otp,
-		})
-		// Second attempt with the same OTP
-		resp := post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "verify4@example.com", "otp": otp,
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-	})
-
-	t.Run("3 wrong attempts then 429", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "lockout@example.com", "password": "securepass1",
-		})
-		for i := 0; i < 3; i++ {
-			post(t, env, "/v1/verify-otp", map[string]string{
-				"email": "lockout@example.com", "otp": "000000",
-			})
-		}
-		resp := post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "lockout@example.com", "otp": "000000",
-		})
-		mustBe(t, http.StatusTooManyRequests, resp.StatusCode)
-	})
-
-	t.Run("correct OTP — OTP deleted from Redis after use", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "verify5@example.com", "password": "securepass1",
-		})
-		otp := env.emailer.lastOTPFor("verify5@example.com")
-		post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "verify5@example.com", "otp": otp,
-		})
-		_, err := env.redis.Get(context.Background(), "otp:verify5@example.com").Result()
-		if err != redis.Nil {
-			t.Error("OTP key must be deleted from Redis after successful verification")
-		}
-	})
-
-	t.Run("returned access token is a valid RSA-signed JWT", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "jwtcheck@example.com", "password": "securepass1",
-		})
-		otp := env.emailer.lastOTPFor("jwtcheck@example.com")
-		resp := post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "jwtcheck@example.com", "otp": otp,
-		})
-		var auth models.AuthResponse
-		decodeJSON(t, resp, &auth)
-
-		// A real JWT has 3 dot-separated segments
-		parts := strings.Split(auth.AccessToken, ".")
-		if len(parts) != 3 {
-			t.Errorf("access token must be a 3-part JWT, got %d parts", len(parts))
-		}
-	})
-}
-
-// ResendOTP
-
-func TestResendOTP(t *testing.T) {
-	env := newTestEnv(t)
-
-	t.Run("resend replaces old OTP in Redis with a new value", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "resend1@example.com", "password": "securepass1",
-		})
-		firstOTP := env.emailer.lastOTPFor("resend1@example.com")
-
-		resp := post(t, env, "/v1/resend-otp", map[string]string{
-			"email": "resend1@example.com",
-		})
-		mustBe(t, http.StatusOK, resp.StatusCode)
-
-		secondOTP := env.emailer.lastOTPFor("resend1@example.com")
-		if secondOTP == "" {
-			t.Fatal("resend did not capture a new OTP")
-		}
-		// Real utils.GenerateOTP() uses crypto/rand — OTPs will differ with
-		// overwhelming probability (1 in 10^6 chance of collision).
-		if firstOTP == secondOTP {
-			t.Errorf("resend must issue a fresh OTP (got same %q twice — unlikely collision or bug)", firstOTP)
-		}
-
-		// New OTP must be in Redis
-		stored, err := env.redis.Get(context.Background(), "otp:resend1@example.com").Result()
-		if err != nil {
-			t.Fatalf("new OTP not in Redis: %v", err)
-		}
-		if stored != secondOTP {
-			t.Errorf("Redis has %q but capturer has %q", stored, secondOTP)
-		}
-	})
-
-	t.Run("resend resets attempt counter in Redis", func(t *testing.T) {
-		t.Parallel()
-		post(t, env, "/v1/register", map[string]string{
-			"email": "resend2@example.com", "password": "securepass1",
-		})
-		// Burn 3 attempts
-		for i := 0; i < 3; i++ {
-			post(t, env, "/v1/verify-otp", map[string]string{
-				"email": "resend2@example.com", "otp": "000000",
-			})
-		}
-		// Now locked out
-		lockResp := post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "resend2@example.com", "otp": "000000",
-		})
-		mustBe(t, http.StatusTooManyRequests, lockResp.StatusCode)
-
-		// Resend clears the counter
-		post(t, env, "/v1/resend-otp", map[string]string{
-			"email": "resend2@example.com",
-		})
-		newOTP := env.emailer.lastOTPFor("resend2@example.com")
-
-		// Should be able to try again
-		retryResp := post(t, env, "/v1/verify-otp", map[string]string{
-			"email": "resend2@example.com", "otp": newOTP,
-		})
-		mustBe(t, http.StatusOK, retryResp.StatusCode)
-	})
-
-	t.Run("resend for unknown email — 404", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/resend-otp", map[string]string{
-			"email": "nobody@example.com",
-		})
-		mustBe(t, http.StatusNotFound, resp.StatusCode)
-	})
-
-	t.Run("resend for already-verified user — 400", func(t *testing.T) {
-		t.Parallel()
-		registerAndVerify(t, env, "resend3@example.com", "securepass1")
-		resp := post(t, env, "/v1/resend-otp", map[string]string{
-			"email": "resend3@example.com",
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-		var body map[string]string
-		decodeJSON(t, resp, &body)
-		if body["error"] != "already_verified" {
-			t.Errorf("want already_verified, got %q", body["error"])
-		}
-	})
-}
-
-// Login
-
-func TestLogin(t *testing.T) {
-	env := newTestEnv(t)
-
-	const email = "login@example.com"
-	const password = "securepass1"
-	registerAndVerify(t, env, email, password)
-
-	t.Run("correct credentials — 200 with real JWT pair", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		mustBe(t, http.StatusOK, resp.StatusCode)
-		var auth models.AuthResponse
-		decodeJSON(t, resp, &auth)
-		if auth.AccessToken == "" || auth.RefreshToken == "" {
-			t.Fatal("tokens must be present")
-		}
-	})
-
-	t.Run("wrong password — 401", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": "wrongpassword",
-		})
-		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
-	})
-
-	t.Run("unknown email — 401 (same as wrong password, no enumeration)", func(t *testing.T) {
-		resp := post(t, env, "/v1/login", map[string]string{
-			"email": "noone@example.com", "password": password,
-		})
-		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
-	})
-
-	// The account exists and is verified, so the refusal cannot be the
-	// credentials: the password is malformed, and the answer has to say so
-	// rather than dress it up as a wrong password (401) or a service fault
-	// (500). bcrypt only refuses the length when hashing, so before the
-	// validator carried the cap this request reached the comparison path.
-	t.Run("password over bcrypt's 72-byte limit — 400 validation_error", func(t *testing.T) {
-		t.Parallel()
-		resp := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": strings.Repeat("a", 73),
-		})
-		mustBe(t, http.StatusBadRequest, resp.StatusCode)
-
-		var body map[string]string
-		decodeJSON(t, resp, &body)
-		if body["error"] != "validation_error" {
-			t.Errorf("want validation_error, got %q (message %q)", body["error"], body["message"])
-		}
-	})
-
-	t.Run("login before email verification — 403", func(t *testing.T) {
-		post(t, env, "/v1/register", map[string]string{
-			"email": "unverified@example.com", "password": password,
-		})
-		resp := post(t, env, "/v1/login", map[string]string{
-			"email": "unverified@example.com", "password": password,
-		})
-		mustBe(t, http.StatusForbidden, resp.StatusCode)
-		var body map[string]string
-		decodeJSON(t, resp, &body)
-		if body["error"] != "email_not_verified" {
-			t.Errorf("want email_not_verified, got %q", body["error"])
-		}
-	})
-
-	t.Run("login stores new refresh token in Postgres", func(t *testing.T) {
-		resp := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		var auth models.AuthResponse
-		decodeJSON(t, resp, &auth)
-
-		var count int64
-		env.db.Model(&models.RefreshToken{}).
-			Joins("JOIN users ON users.id = refresh_tokens.user_id").
-			Where("users.email = ? AND refresh_tokens.revoked = false", email).
-			Count(&count)
-		if count == 0 {
-			t.Error("active refresh token must exist in DB after login")
-		}
-	})
-
-	t.Run("response contains no password hash", func(t *testing.T) {
-		resp := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		body := rawJSON(t, resp)
-		if strings.Contains(body, "password_hash") {
-			t.Errorf("password_hash must not appear in login response: %s", body)
-		}
-	})
+// signIn is the shared setup: a new Google account and its first session.
+func signIn(t *testing.T, env *testEnv, email string) models.AuthResponse {
+	t.Helper()
+	return newSession(t, env, createGoogleUser(t, env, email))
 }
 
 // ─── RefreshToken ─────────────────────────────────────────────────────────────
@@ -792,19 +385,12 @@ func TestLogin(t *testing.T) {
 func TestRefreshToken(t *testing.T) {
 	env := newTestEnv(t)
 
-	const email = "refresh@example.com"
-	const password = "securepass1"
-	registerAndVerify(t, env, email, password)
-
-	loginResp := post(t, env, "/v1/login", map[string]string{
-		"email": email, "password": password,
-	})
-	var loginTokens models.AuthResponse
-	decodeJSON(t, loginResp, &loginTokens)
+	user := createGoogleUser(t, env, "refresh@example.com")
+	first := newSession(t, env, user)
 
 	t.Run("valid refresh token — 200 with new JWT pair", func(t *testing.T) {
 		resp := post(t, env, "/v1/refresh", map[string]string{
-			"refresh_token": loginTokens.RefreshToken,
+			"refresh_token": first.RefreshToken,
 		})
 		mustBe(t, http.StatusOK, resp.StatusCode)
 		var auth models.AuthResponse
@@ -815,32 +401,22 @@ func TestRefreshToken(t *testing.T) {
 	})
 
 	t.Run("token rotation — old token is revoked in Postgres after refresh", func(t *testing.T) {
-		// Get a fresh login to avoid consuming loginTokens
-		r := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		var t1 models.AuthResponse
-		decodeJSON(t, r, &t1)
+		t1 := newSession(t, env, user)
 
-		// Refresh
 		post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": t1.RefreshToken,
 		})
 
 		// Old token's hash must be revoked=true in the DB
 		var token models.RefreshToken
-		err := env.db.Where("revoked = true").First(&token).Error
+		err := env.db.Where("token_hash = ? AND revoked = true", utils.HashToken(t1.RefreshToken)).First(&token).Error
 		if err != nil {
 			t.Fatal("old token must be marked revoked in DB after rotation")
 		}
 	})
 
 	t.Run("reuse of rotated token — 401 (real revocation check)", func(t *testing.T) {
-		r := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		var t1 models.AuthResponse
-		decodeJSON(t, r, &t1)
+		t1 := newSession(t, env, user)
 
 		// First refresh succeeds
 		post(t, env, "/v1/refresh", map[string]string{
@@ -855,11 +431,7 @@ func TestRefreshToken(t *testing.T) {
 	})
 
 	t.Run("access token used as refresh token — 401 (wrong type claim)", func(t *testing.T) {
-		r := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		var t1 models.AuthResponse
-		decodeJSON(t, r, &t1)
+		t1 := newSession(t, env, user)
 
 		resp := post(t, env, "/v1/refresh", map[string]string{
 			"refresh_token": t1.AccessToken, // deliberately wrong
@@ -880,16 +452,10 @@ func TestRefreshToken(t *testing.T) {
 func TestLogout(t *testing.T) {
 	env := newTestEnv(t)
 
-	const email = "logout@example.com"
-	const password = "securepass1"
-	registerAndVerify(t, env, email, password)
+	user := createGoogleUser(t, env, "logout@example.com")
 
 	t.Run("valid refresh token — 200 and token revoked in Postgres", func(t *testing.T) {
-		r := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		var auth models.AuthResponse
-		decodeJSON(t, r, &auth)
+		auth := newSession(t, env, user)
 
 		resp := post(t, env, "/v1/logout", map[string]string{
 			"refresh_token": auth.RefreshToken,
@@ -898,18 +464,14 @@ func TestLogout(t *testing.T) {
 
 		// Token must now be revoked in the DB
 		var token models.RefreshToken
-		env.db.Where("revoked = true").First(&token)
+		env.db.Where("token_hash = ?", utils.HashToken(auth.RefreshToken)).First(&token)
 		if !token.Revoked {
 			t.Error("token must be revoked in DB after logout")
 		}
 	})
 
 	t.Run("refresh after logout — 401 (token revoked)", func(t *testing.T) {
-		r := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		var auth models.AuthResponse
-		decodeJSON(t, r, &auth)
+		auth := newSession(t, env, user)
 
 		post(t, env, "/v1/logout", map[string]string{
 			"refresh_token": auth.RefreshToken,
@@ -921,11 +483,7 @@ func TestLogout(t *testing.T) {
 	})
 
 	t.Run("double logout — 401 (already revoked)", func(t *testing.T) {
-		r := post(t, env, "/v1/login", map[string]string{
-			"email": email, "password": password,
-		})
-		var auth models.AuthResponse
-		decodeJSON(t, r, &auth)
+		auth := newSession(t, env, user)
 
 		post(t, env, "/v1/logout", map[string]string{"refresh_token": auth.RefreshToken})
 		resp := post(t, env, "/v1/logout", map[string]string{"refresh_token": auth.RefreshToken})
@@ -939,7 +497,7 @@ func TestGetMe(t *testing.T) {
 	env := newTestEnv(t)
 
 	const email = "me@example.com"
-	auth := registerAndVerify(t, env, email, "securepass1")
+	auth := signIn(t, env, email)
 
 	t.Run("valid access token — 200 with correct user", func(t *testing.T) {
 		resp := get(t, env, "/v1/me", auth.AccessToken)
@@ -973,130 +531,63 @@ func TestGetMe(t *testing.T) {
 		resp := get(t, env, "/v1/me", tampered)
 		mustBe(t, http.StatusUnauthorized, resp.StatusCode)
 	})
-
-	t.Run("password hash absent from response", func(t *testing.T) {
-		resp := get(t, env, "/v1/me", auth.AccessToken)
-		body := rawJSON(t, resp)
-		if strings.Contains(body, "password_hash") {
-			t.Errorf("password_hash must not appear: %s", body)
-		}
-	})
 }
 
-// ─── Full user journey ────────────────────────────────────────────────────────
+// ─── Full session lifecycle ───────────────────────────────────────────────────
 
-func TestCompleteUserJourney(t *testing.T) {
+func TestCompleteSessionJourney(t *testing.T) {
 	env := newTestEnv(t)
 
 	const email = "journey@example.com"
-	const password = "securepass1"
 
-	// 1. Register
-	r1 := post(t, env, "/v1/register", map[string]string{
-		"email": email, "password": password,
-	})
-	mustBe(t, http.StatusOK, r1.StatusCode)
+	// 1. Sign in (the Google round trip ends in a token pair)
+	user := createGoogleUser(t, env, email)
+	firstTokens := newSession(t, env, user)
 
-	// 2. Try to login before verifying — must fail
-	r2 := post(t, env, "/v1/login", map[string]string{
-		"email": email, "password": password,
-	})
-	mustBe(t, http.StatusForbidden, r2.StatusCode)
+	// 2. Access protected resource with access token
+	r2 := get(t, env, "/v1/me", firstTokens.AccessToken)
+	mustBe(t, http.StatusOK, r2.StatusCode)
 
-	// 3. Verify OTP
-	otp := env.emailer.lastOTPFor(email)
-	r3 := post(t, env, "/v1/verify-otp", map[string]string{
-		"email": email, "otp": otp,
-	})
-	mustBe(t, http.StatusOK, r3.StatusCode)
-	var firstTokens models.AuthResponse
-	decodeJSON(t, r3, &firstTokens)
-
-	// 4. Access protected resource with access token
-	r4 := get(t, env, "/v1/me", firstTokens.AccessToken)
-	mustBe(t, http.StatusOK, r4.StatusCode)
-
-	// 5. Logout
-	r5 := post(t, env, "/v1/logout", map[string]string{
+	// 3. Logout
+	r3 := post(t, env, "/v1/logout", map[string]string{
 		"refresh_token": firstTokens.RefreshToken,
 	})
-	mustBe(t, http.StatusOK, r5.StatusCode)
+	mustBe(t, http.StatusOK, r3.StatusCode)
 
-	// 6. Login again
-	r6 := post(t, env, "/v1/login", map[string]string{
-		"email": email, "password": password,
+	// 4. The logged-out session cannot be refreshed
+	r4 := post(t, env, "/v1/refresh", map[string]string{
+		"refresh_token": firstTokens.RefreshToken,
+	})
+	mustBe(t, http.StatusUnauthorized, r4.StatusCode)
+
+	// 5. Sign in again
+	secondTokens := newSession(t, env, user)
+
+	// 6. Refresh
+	r6 := post(t, env, "/v1/refresh", map[string]string{
+		"refresh_token": secondTokens.RefreshToken,
 	})
 	mustBe(t, http.StatusOK, r6.StatusCode)
-	var loginTokens models.AuthResponse
-	decodeJSON(t, r6, &loginTokens)
-
-	// 7. Refresh
-	r7 := post(t, env, "/v1/refresh", map[string]string{
-		"refresh_token": loginTokens.RefreshToken,
-	})
-	mustBe(t, http.StatusOK, r7.StatusCode)
 	var refreshedTokens models.AuthResponse
-	decodeJSON(t, r7, &refreshedTokens)
+	decodeJSON(t, r6, &refreshedTokens)
 
-	// 8. Old refresh token is now dead
-	r8 := post(t, env, "/v1/refresh", map[string]string{
-		"refresh_token": loginTokens.RefreshToken,
+	// 7. Old refresh token is now dead
+	r7 := post(t, env, "/v1/refresh", map[string]string{
+		"refresh_token": secondTokens.RefreshToken,
 	})
-	mustBe(t, http.StatusUnauthorized, r8.StatusCode)
+	mustBe(t, http.StatusUnauthorized, r7.StatusCode)
 
-	// 9. Final logout
-	r9 := post(t, env, "/v1/logout", map[string]string{
+	// 8. Final logout
+	r8 := post(t, env, "/v1/logout", map[string]string{
 		"refresh_token": refreshedTokens.RefreshToken,
 	})
-	mustBe(t, http.StatusOK, r9.StatusCode)
+	mustBe(t, http.StatusOK, r8.StatusCode)
 
-	// 10. Confirm all tokens are dead
-	r10 := post(t, env, "/v1/refresh", map[string]string{
+	// 9. Confirm all tokens are dead
+	r9 := post(t, env, "/v1/refresh", map[string]string{
 		"refresh_token": refreshedTokens.RefreshToken,
 	})
-	mustBe(t, http.StatusUnauthorized, r10.StatusCode)
-}
-
-// ─── Concurrent registrations ─────────────────────────────────────────────────
-
-func TestConcurrentRegistrations(t *testing.T) {
-	env := newTestEnv(t)
-
-	const email = "race@example.com"
-	const workers = 10
-	results := make(chan int, workers)
-
-	for range workers {
-		go func() {
-			// Every path must send exactly one value: a worker that returned
-			// without sending would block the collector below forever .
-			// t.Fatalf in a non-test goroutine runs runtime.Goexit, killing the worker before its send).
-			resp, err := postRaw(env, "/v1/register", map[string]string{
-				"email": email, "password": "securepass1",
-			})
-			if err != nil {
-				results <- 0 // 0 is never a real status: the request never completed
-				return
-			}
-			results <- resp.StatusCode
-		}()
-	}
-
-	statuses := make(map[int]int)
-	for range workers {
-		statuses[<-results]++
-	}
-
-	if n := statuses[0]; n > 0 {
-		t.Errorf("%d/%d registrations never completed (request timed out?)", n, workers)
-	}
-	if statuses[http.StatusOK] != 1 {
-		t.Errorf("exactly 1 registration must succeed; got %d successes (Postgres unique constraint)", statuses[http.StatusOK])
-	}
-	total := statuses[0] + statuses[http.StatusConflict] + statuses[http.StatusInternalServerError]
-	if total != workers-1 {
-		t.Errorf("remaining %d must fail; got %d failures", workers-1, total)
-	}
+	mustBe(t, http.StatusUnauthorized, r9.StatusCode)
 }
 
 // ─── JWKS endpoint ────────────────────────────────────────────────────────────
@@ -1130,7 +621,7 @@ func TestJWKSEndpoint(t *testing.T) {
 	})
 
 	t.Run("access token validates against the public key in JWKS", func(t *testing.T) {
-		auth := registerAndVerify(t, env, fmt.Sprintf("jwks%d@example.com", time.Now().UnixNano()), "securepass1")
+		auth := signIn(t, env, fmt.Sprintf("jwks%d@example.com", time.Now().UnixNano()))
 		// If we can call /me with the access token and get 200, the JWT
 		// was signed with the private key that corresponds to the JWKS public key.
 		resp := get(t, env, "/v1/me", auth.AccessToken)

@@ -50,6 +50,14 @@ _ENCODING_MODEL = "small"
 # back where FACE_DETECTION_MODEL=cnn left it.
 _PROBE_IMAGE_PX = 8
 
+# The longest side a photo is shrunk to before detection. dlib's CNN upsamples
+# once by default, so a 12 MP phone photo would run at ~48 MP: out of memory on a
+# 16 GB T4, or past the worker's job timeout, and so retried into the DLQ. At
+# this size a face of ~40 px is still found. It is part of what a stored vector
+# means, so changing it is a new `face_preprocessing_version`.
+# shortcut: one fixed side for every photo; make it a setting if crowd shots lose small faces.
+_MAX_DETECTION_SIDE = 2048
+
 
 class InferenceError(RuntimeError):
     """The one failure type this boundary raises.
@@ -148,7 +156,7 @@ class InferenceEngine:
         behind.
         """
         face_recognition = self._require_initialized()
-        image = _require_rgb_image(image)
+        image = _bound_detection_size(_require_rgb_image(image))
 
         try:
             locations = face_recognition.face_locations(image, model=self._detection_model)
@@ -185,6 +193,24 @@ class InferenceEngine:
         if not self._initialized:
             raise InferenceError("the face engine is not initialized — call initialize() first")
         return self._face_recognition
+
+
+def _bound_detection_size(image: np.ndarray) -> np.ndarray:
+    """``image`` itself, or a copy shrunk so its longest side is the detection bound.
+
+    Detection and encoding both run on the result, so the boxes the detector
+    returns are boxes in the image the encoder reads.
+    """
+    height, width = image.shape[:2]
+    longest = max(height, width)
+    if longest <= _MAX_DETECTION_SIDE:
+        return image
+
+    import cv2  # lazy, like the model: importing this module stays free
+
+    scale = _MAX_DETECTION_SIDE / longest
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))  # cv2 takes (w, h)
+    return cv2.resize(image, size, interpolation=cv2.INTER_AREA)
 
 
 def _require_rgb_image(image: Any) -> np.ndarray:

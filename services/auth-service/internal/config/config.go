@@ -5,7 +5,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +16,6 @@ type Config struct {
 	Database DatabaseConfig
 	Redis    RedisConfig
 	JWT      JWTConfig
-	Email    EmailConfig
 	OAuth    OAuthConfig
 	App      AppConfig
 }
@@ -55,14 +53,6 @@ type JWTConfig struct {
 	Audience string
 }
 
-type EmailConfig struct {
-	SMTPHost     string
-	SMTPPort     int
-	SMTPUser     string
-	SMTPPassword string
-	FromEmail    string
-}
-
 type OAuthConfig struct {
 	GoogleClientID     string
 	GoogleClientSecret string
@@ -94,11 +84,6 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid REFRESH_TOKEN_EXPIRY: %w", err)
 	}
 
-	smtpPort, err := strconv.Atoi(getEnv("SMTP_PORT", "587"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid SMTP_PORT: %w", err)
-	}
-
 	cfg := &Config{
 		Server: ServerConfig{
 			Port:           getEnv("PORT", "3000"),
@@ -118,13 +103,6 @@ func Load() (*Config, error) {
 			RefreshTokenExpiry: refreshTokenExpiry,
 			Issuer:             getEnv("JWT_ISSUER", "auth-service"),
 			Audience:           getEnv("JWT_AUDIENCE", "smartdrive"),
-		},
-		Email: EmailConfig{
-			SMTPHost:     getEnv("SMTP_HOST", ""),
-			SMTPPort:     smtpPort,
-			SMTPUser:     getEnv("SMTP_USER", ""),
-			SMTPPassword: getEnv("SMTP_PASSWORD", ""),
-			FromEmail:    getEnv("FROM_EMAIL", ""),
 		},
 		OAuth: OAuthConfig{
 			GoogleClientID:     getEnv("GOOGLE_CLIENT_ID", ""),
@@ -146,15 +124,6 @@ func Load() (*Config, error) {
 func (c *Config) validate() error {
 	if c.Database.URL == "" {
 		return fmt.Errorf("DATABASE_URL is required")
-	}
-	if c.Email.SMTPHost == "" {
-		return fmt.Errorf("SMTP_HOST is required")
-	}
-	if c.Email.SMTPUser == "" {
-		return fmt.Errorf("SMTP_USER is required")
-	}
-	if c.Email.SMTPPassword == "" {
-		return fmt.Errorf("SMTP_PASSWORD is required")
 	}
 	if c.OAuth.GoogleClientID == "" {
 		return fmt.Errorf("GOOGLE_CLIENT_ID is required")

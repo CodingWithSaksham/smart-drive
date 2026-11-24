@@ -24,8 +24,8 @@ type JWTService struct {
 	publicKey  *rsa.PublicKey
 	// keyID names publicKey above: it is what the JWKS publishes and what every
 	// token stamps in its header. It cannot change while the process runs, so it
-	// is worked out once, in the constructor — it is on the path of every login,
-	// OTP verification and refresh, and deriving it is a PKIX marshal, a SHA-256
+	// is worked out once, in the constructor — it is on the path of every token issue,
+	// validation and refresh, and deriving it is a PKIX marshal, a SHA-256
 	// and a base64 encode.
 	keyID              string
 	accessTokenExpiry  time.Duration
