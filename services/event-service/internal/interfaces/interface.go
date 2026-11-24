@@ -117,9 +117,19 @@ type PhotoRepository interface {
 	MarkFailed(ctx context.Context, id uuid.UUID, code string) error
 }
 
-// PhotoFaceRepository stores the matches a result reported.
+// PhotoFaceRepository stores the matches a photo holds, from the two paths that
+// find them: the forward result and the retroactive scan.
 type PhotoFaceRepository interface {
+	// ReplaceMatches makes a photo's matches exactly the ones a result
+	// reported, except the rows another path wrote. It owns the rows it wrote,
+	// and it may delete only those.
 	ReplaceMatches(ctx context.Context, photoID, eventID uuid.UUID, matches []models.Match) error
+
+	// AddMatch records one match without touching the photo's others. It is the
+	// additive write a presence needs: a user who registered after the photo was
+	// processed is one match, and the result for that photo was produced before
+	// they existed as one.
+	AddMatch(ctx context.Context, photoID, eventID uuid.UUID, match models.Match) error
 }
 
 // ProcessedResultRepository is the at-least-once delivery ledger. Record reports

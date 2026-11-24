@@ -72,14 +72,25 @@ func (f *FakeJobs) PublishJob(_ context.Context, job contract.Job) error {
 	return f.Err
 }
 
-// FakeFaces records what a result asked to store, which is how a test asserts
-// that matches were replaced rather than appended.
+// FakeFaces records both writes a photo's matches take: the replace a result
+// asks for, and the single match a retroactive scan adds.
+//
+// They are recorded apart, each with its own error and call count, because which
+// one the service chose is the behaviour under test: a presence that reached
+// ReplaceMatches would erase the result's rows, and a result that reached
+// AddMatch would leave every user it no longer reported matched.
 type FakeFaces struct {
 	ReplaceErr     error
 	ReplaceCalls   int
 	ReplacePhotoID uuid.UUID
 	ReplaceEventID uuid.UUID
 	Replaced       []models.Match
+
+	AddErr     error
+	AddCalls   int
+	AddPhotoID uuid.UUID
+	AddEventID uuid.UUID
+	Added      []models.Match
 }
 
 func (f *FakeFaces) ReplaceMatches(_ context.Context, photoID, eventID uuid.UUID, matches []models.Match) error {
@@ -90,6 +101,20 @@ func (f *FakeFaces) ReplaceMatches(_ context.Context, photoID, eventID uuid.UUID
 		return f.ReplaceErr
 	}
 	f.Replaced = matches
+	return nil
+}
+
+func (f *FakeFaces) AddMatch(_ context.Context, photoID, eventID uuid.UUID, match models.Match) error {
+	f.AddCalls++
+	f.AddPhotoID = photoID
+	f.AddEventID = eventID
+	if f.AddErr != nil {
+		return f.AddErr
+	}
+	// One per call rather than only the last, because a redelivery is a case
+	// these tests cover: two calls for one pair is a fact about the run, and a
+	// field that remembered the second would hide it.
+	f.Added = append(f.Added, match)
 	return nil
 }
 

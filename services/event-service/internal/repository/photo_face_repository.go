@@ -23,7 +23,7 @@ func NewPhotoFaceRepository(db *gorm.DB) *PhotoFaceRepository { return &PhotoFac
 type Match = models.Match
 
 // ReplaceMatches makes the stored matches for a photo exactly the ones a result
-// reported.
+// reported — of the rows it wrote.
 //
 // It is a replace rather than an append for the reason reprocessing exists: a
 // second run is the authoritative answer, and a user it no longer reports must
@@ -31,6 +31,14 @@ type Match = models.Match
 // ON CONFLICT upsert in upsertMatches — (photo_id, user_id) is the identity of a
 // match and distance is the value a rerun may correct — which is what makes an
 // at-least-once delivery safe to apply twice.
+//
+// What it replaces is its own rows, never the photo's. A user who registers
+// after the photo was processed is matched to it by a later scan, whose finding
+// is stored as a presence row; a result produced before that registration cannot
+// name them, so a delete over every row of the photo would silently remove a
+// match this result never had the information to report — and the scan has
+// already run, so nothing would put it back. `source` is what tells the two
+// apart, and it is why the delete carries `source = 'result'`.
 //
 // The delete and the upsert share one transaction, so a reader never sees a
 // photo with its matches removed and not yet rewritten.
@@ -43,7 +51,11 @@ func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, event
 			keep = append(keep, match.UserID)
 		}
 
-		remove := tx.WithContext(ctx).Where("photo_id = ?", photoID)
+		// The source condition is not an optimisation and must not be dropped: it
+		// is what keeps a row this path does not own, which the list below cannot
+		// name and therefore cannot be said to have omitted. Everything else the
+		// clause holds is about the rows a result did write.
+		remove := tx.WithContext(ctx).Where("photo_id = ?", photoID).Where("source = ?", "result")
 		if len(keep) > 0 {
 			// NOT IN with an empty list matches nothing, which would leave a
 			// photo that now has no matches still carrying its old ones.
@@ -55,6 +67,12 @@ func (r *PhotoFaceRepository) ReplaceMatches(ctx context.Context, photoID, event
 
 		return upsertMatches(tx.WithContext(ctx), photoID, eventID, matches)
 	})
+}
+
+// AddMatch records one match a retroactive scan found, leaving every other row
+// of the photo alone.
+func (r *PhotoFaceRepository) AddMatch(ctx context.Context, photoID, eventID uuid.UUID, match models.Match) error {
+	return upsertMatches(r.db.WithContext(ctx), photoID, eventID, []Match{match}, "presence")
 }
 
 // rankAndDedupeMatches keeps one sighting per user — the best distance the
@@ -103,12 +121,16 @@ func rankAndDedupeMatches(matches []Match) []Match {
 //
 // An empty list is a real answer — the peer saying the photo matched nobody —
 // and Create refuses an empty slice, so it returns before touching the database.
-func upsertMatches(tx *gorm.DB, photoID, eventID uuid.UUID, matches []Match) error {
+func upsertMatches(tx *gorm.DB, photoID, eventID uuid.UUID, matches []Match, source ...string) error {
 	if len(matches) == 0 {
 		return nil
 	}
 
 	now := time.Now()
+	matchSource := "result"
+	if len(source) > 0 {
+		matchSource = source[0]
+	}
 	rows := make([]models.PhotoFace, 0, len(matches))
 	for _, match := range matches {
 		rows = append(rows, models.PhotoFace{
@@ -117,6 +139,7 @@ func upsertMatches(tx *gorm.DB, photoID, eventID uuid.UUID, matches []Match) err
 			EventID:   eventID,
 			UserID:    match.UserID,
 			Distance:  match.Distance,
+			Source:    matchSource,
 			CreatedAt: now,
 			UpdatedAt: now,
 		})

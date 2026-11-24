@@ -34,7 +34,7 @@ from schemas.messages import (
     JobMessage,
     Match,
     ResultMessage,
-    parse_result_message,
+    parse_results_queue_message,
 )
 
 pytestmark = pytest.mark.unit
@@ -92,6 +92,7 @@ def publisher() -> StubPublisher:
 def job() -> JobMessage:
     """A valid job whose three correlation values are all distinct."""
     return JobMessage(
+        message_type="job",
         schema_version="1.0",
         job_key=_JOB_KEY,
         event_id=_EVENT_ID,
@@ -191,6 +192,7 @@ async def test_a_completed_job_is_published_as_the_exact_contract(
     await publish_result(job, faces_detected=1, matches=[match], publisher=publisher)
 
     assert _published(publisher) | {"processed_at": None} == {
+        "message_type": "result",
         "schema_version": SCHEMA_VERSION,
         "job_key": _JOB_KEY,
         "event_id": _EVENT_ID,
@@ -308,7 +310,7 @@ async def test_the_result_correlates_with_the_job_it_answers(
 
     await publish_result(job, faces_detected=1, matches=[], publisher=publisher)
 
-    result = parse_result_message(publisher.bodies[0])
+    result = parse_results_queue_message(publisher.bodies[0])
     assert result.job_key == job.job_key
     assert result.event_id == job.event_id
     assert result.photo_id == job.photo_id
@@ -323,9 +325,9 @@ async def test_the_published_body_parses_back_through_the_contract(
 ) -> None:
     """What this stage publishes is what the contract's own parser accepts.
 
-    ``parse_result_message`` is the consumer's reader, so parsing the published
-    body with it is the round trip: there is no second serialiser to drift from
-    the contract, and the matches survive it with their values intact.
+    ``parse_results_queue_message`` is the consumer's reader, so parsing the
+    published body with it is the round trip: there is no second serialiser to
+    drift from the contract, and the matches survive it with their values intact.
     """
     matches = [Match(user_id=_USER, distance=0.19), Match(user_id=_OTHER_USER, distance=0.42)]
 
@@ -333,8 +335,9 @@ async def test_the_published_body_parses_back_through_the_contract(
 
     (body,) = publisher.bodies
     assert isinstance(body, str), "the publisher is handed the serialised body, not the model"
-    result = parse_result_message(body)
+    result = parse_results_queue_message(body)
     assert result == ResultMessage(
+        message_type="result",
         schema_version=SCHEMA_VERSION,
         job_key=job.job_key,
         event_id=job.event_id,
@@ -437,6 +440,7 @@ async def test_a_signed_url_in_the_jobs_location_never_reaches_the_wire(
     where that is checked, because that is what a consumer would receive.
     """
     job = JobMessage.model_construct(
+        message_type="job",
         schema_version="1.0",
         job_key=_JOB_KEY,
         event_id=_EVENT_ID,
@@ -476,6 +480,7 @@ async def test_extra_context_on_the_job_never_reaches_the_wire(publisher: StubPu
     payload's shape, not a filter over it, is what keeps them out.
     """
     job = _JobWithMoreThanTheContract(
+        message_type="job",
         schema_version="1.0",
         job_key=_JOB_KEY,
         event_id=_EVENT_ID,
@@ -507,6 +512,7 @@ async def test_a_match_publishes_only_the_users_id_and_a_distance(publisher: Stu
     own records.
     """
     job = JobMessage(
+        message_type="job",
         schema_version="1.0",
         job_key=_JOB_KEY,
         event_id=_EVENT_ID,
@@ -542,6 +548,7 @@ async def test_the_payload_is_exactly_the_contract_and_nothing_else(
     field published downstream.
     """
     job = JobMessage(
+        message_type="job",
         schema_version="1.0",
         job_key=_JOB_KEY,
         event_id=_EVENT_ID,

@@ -1,6 +1,6 @@
 ---
 name: create-migration
-description: Use when adding or changing GORM models, database fields, or tables in any SmartDrive Go service (auth-service, payment-service, anti-virus-service), or when a schema change is requested
+description: Use when adding or changing GORM models, database fields, or tables in any SmartDrive Go service (auth-service, event-service), or when a schema change is requested
 ---
 
 # create-migration

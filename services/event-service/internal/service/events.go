@@ -379,11 +379,7 @@ func (s *EventService) List(ctx context.Context, caller Caller, page Page) ([]mo
 // which is what keeps the two answers from being told apart by timing or by
 // anything else.
 func (s *EventService) Get(ctx context.Context, id uuid.UUID, caller Caller) (*models.Event, error) {
-	event, err := s.events.FindByID(ctx, id, caller.visibleTo())
-	if err != nil {
-		return nil, err
-	}
-	return event, nil
+	return s.events.FindByID(ctx, id, caller.visibleTo())
 }
 
 // UploadRequest is one photo a client is about to send.

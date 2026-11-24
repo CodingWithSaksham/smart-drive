@@ -276,7 +276,7 @@ func redrivePolicy(maxReceiveCount string) map[string]string {
 // failedResult is a terminal failure as the peer publishes one: status failed,
 // an empty ranking, and the failure's code in error.
 func failedResult(jobKey string) string {
-	return `{"schema_version":"1.0",` +
+	return `{"message_type":"result","schema_version":"1.0",` +
 		`"job_key":"` + jobKey + `",` +
 		`"event_id":"5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f",` +
 		`"photo_id":"b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",` +
@@ -353,7 +353,10 @@ func draining(fake *fakeSQS) func() bool {
 }
 
 func handleReturning(err error, calls *atomic.Int32) ResultHandler {
-	return func(context.Context, contract.Result, Delivery) error {
+	// The message is ignored: this helper is about the outcome a handler
+	// reports, and the queue's decision is the same whichever arm of the
+	// envelope the body filled.
+	return func(context.Context, contract.Message, Delivery) error {
 		calls.Add(1)
 		return err
 	}
@@ -363,6 +366,7 @@ func handleReturning(err error, calls *atomic.Int32) ResultHandler {
 
 func TestPublishJob(t *testing.T) {
 	job := contract.Job{
+		MessageType:   contract.MessageTypeJob,
 		SchemaVersion: contract.SchemaVersion,
 		JobKey:        validJobKey,
 		EventID:       uuid.MustParse("5f0c1f2e-9a4b-4c3d-8e7f-1a2b3c4d5e6f"),
@@ -550,9 +554,9 @@ func TestConsumeResults(t *testing.T) {
 		}
 		var calls atomic.Int32
 		var status atomic.Value
-		running := start(t, clientFor(t, fake), func(_ context.Context, result contract.Result, _ Delivery) error {
+		running := start(t, clientFor(t, fake), func(_ context.Context, message contract.Message, _ Delivery) error {
 			calls.Add(1)
-			status.Store(result.Status)
+			status.Store(message.Result.Status)
 			return nil
 		})
 
@@ -744,7 +748,7 @@ func TestConsumeResults(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		running := start(t, clientFor(t, fake), func(context.Context, contract.Result, Delivery) error {
+		running := start(t, clientFor(t, fake), func(context.Context, contract.Message, Delivery) error {
 			close(entered)
 			<-release
 			return nil
@@ -950,7 +954,7 @@ func TestConsumeResults(t *testing.T) {
 		}
 		logged := captureLog(t)
 		var calls atomic.Int32
-		running := start(t, clientFor(t, fake), func(context.Context, contract.Result, Delivery) error {
+		running := start(t, clientFor(t, fake), func(context.Context, contract.Message, Delivery) error {
 			if calls.Add(1) == 1 {
 				panic("the handler could not read the result")
 			}
@@ -990,18 +994,18 @@ func TestConsumeResults(t *testing.T) {
 		// A decoder that panics where the real one refuses, which is the shape a
 		// decoder bug takes: a panic inside the reader rather than a body the
 		// contract knows how to reject.
-		client.decode = func(body []byte) (contract.Result, error) {
-			result, err := contract.DecodeResult(body)
+		client.decode = func(body []byte) (contract.Message, error) {
+			message, err := contract.DecodeMessage(body)
 			if err != nil {
 				panic("the decoder could not read the body")
 			}
-			return result, nil
+			return message, nil
 		}
 		var calls atomic.Int32
 		var applied atomic.Value
-		running := start(t, client, func(_ context.Context, result contract.Result, _ Delivery) error {
+		running := start(t, client, func(_ context.Context, message contract.Message, _ Delivery) error {
 			calls.Add(1)
-			applied.Store(result.JobKey)
+			applied.Store(message.JobKey())
 			return nil
 		})
 
@@ -1028,6 +1032,149 @@ func TestConsumeResults(t *testing.T) {
 		// guard around both steps could not say it.
 		if lines := logged.String(); !strings.Contains(lines, "queue: decoding a result: panic:") {
 			t.Fatalf("the decoder's panic was not logged against the decode step; log was:\n%s", lines)
+		}
+	})
+}
+
+// ── consuming: the second message type ────────────────────────────────────────
+
+// TestAConsumedPresenceFollowsTheSameRule covers the presence side of the
+// results queue. The transport acts on none of the difference between the two
+// types — which arm of the envelope a body filled is the handler's business —
+// so every decision a result is put through has to be reached by a presence too,
+// and the lines that report them have to carry what a presence can truthfully
+// say about itself.
+func TestAConsumedPresenceFollowsTheSameRule(t *testing.T) {
+	presence := fixture(t, "presence_valid.json")
+
+	// The photo the fixture names. It is what a presence's log lines correlate
+	// by, where a result's carry the job_key beside it.
+	const presencePhotoID = "b7a1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d"
+
+	t.Run("a presence is delivered to the handler and acknowledged", func(t *testing.T) {
+		fake := &fakeSQS{
+			messages:   []types.Message{message("m1", "rh1", presence, 1)},
+			attributes: redrivePolicy("5"),
+		}
+		var calls atomic.Int32
+		var delivered atomic.Value
+		running := start(t, clientFor(t, fake), func(_ context.Context, message contract.Message, _ Delivery) error {
+			calls.Add(1)
+			delivered.Store(message)
+			return nil
+		})
+
+		waitFor(t, "the message to be acknowledged", func() bool { return len(fake.deleted()) == 1 })
+		running.stop(t)
+
+		if got := fake.deleted(); len(got) != 1 || got[0] != "rh1" {
+			t.Fatalf("deleted %v, want exactly [rh1]", got)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("handler called %d times, want 1", calls.Load())
+		}
+		// What the handler was handed, and never a result read out of a presence
+		// body: the arm is the whole of what tells a handler which of the queue's
+		// two messages it holds. The photo id is answered for either type — every
+		// line on the path to a photo correlates by it — while the job_key is empty,
+		// which is the truthful answer rather than a missing one: a presence answers
+		// no job, and it must never reach the ledger, which is keyed by exactly that
+		// string.
+		got, ok := delivered.Load().(contract.Message)
+		if !ok {
+			t.Fatal("the handler was never handed a message")
+		}
+		if got.Presence == nil || got.Result != nil {
+			t.Fatalf("handler was handed %+v, want the presence arm and no result", got)
+		}
+		if got.Kind() != contract.MessageTypePresence {
+			t.Fatalf("handler was handed a %q, want a %q", got.Kind(), contract.MessageTypePresence)
+		}
+		if got.JobKey() != "" {
+			t.Fatalf("a presence reported job_key %q, want none: there is no job for it to answer", got.JobKey())
+		}
+		if got.PhotoID().String() != presencePhotoID {
+			t.Fatalf("handler was handed photo %s, want %s", got.PhotoID(), presencePhotoID)
+		}
+	})
+
+	t.Run("a permanent refusal from a presence handler is acknowledged", func(t *testing.T) {
+		// The same polarity rule a result is held to: a refusal that cannot
+		// succeed on a retry is done with, and the message is deleted whatever the
+		// delivery count says.
+		fake := &fakeSQS{
+			messages:   []types.Message{message("m1", "rh1", presence, 2)},
+			attributes: redrivePolicy("5"),
+		}
+		var calls atomic.Int32
+		permanent := &contract.Error{Code: "unknown_photo", Permanent: true}
+		running := start(t, clientFor(t, fake), handleReturning(permanent, &calls))
+
+		waitFor(t, "the message to be acknowledged", func() bool { return len(fake.deleted()) == 1 })
+		running.stop(t)
+
+		if got := fake.deleted(); len(got) != 1 || got[0] != "rh1" {
+			t.Fatalf("deleted %v, want exactly [rh1]", got)
+		}
+	})
+
+	t.Run("a transient refusal from a presence handler is left for redelivery", func(t *testing.T) {
+		// The arm the service wires today returns exactly this, because the
+		// presence applier is a task of its own. A transient failure keeps the
+		// message on the queue, where redrive decides and an operator can watch it
+		// accumulate — while a permanent refusal would acknowledge and delete it,
+		// which is the one way a match this service could still store would be lost
+		// with nothing to show for it.
+		fake := &fakeSQS{
+			messages:   []types.Message{message("m1", "rh1", presence, 1)},
+			attributes: redrivePolicy("5"),
+		}
+		logged := captureLog(t)
+		var calls atomic.Int32
+		running := start(t, clientFor(t, fake), handleReturning(errors.New("no applier for a presence yet"), &calls))
+
+		waitFor(t, "the transient failure to be left behind", draining(fake))
+		running.stop(t)
+
+		if calls.Load() != 1 {
+			t.Fatalf("handler called %d times, want 1", calls.Load())
+		}
+		if got := fake.deleted(); len(got) != 0 {
+			t.Fatalf("deleted %v after a transient failure, want nothing", got)
+		}
+		// The rule the result path follows, for the same reason: the failure is
+		// named by its type and never by its text, which was raised underneath this
+		// service and can carry caller data of any shape.
+		if lines := logged.String(); strings.Contains(lines, "no applier for a presence yet") {
+			t.Fatalf("the failure's own text reached the log; log was:\n%s", lines)
+		}
+	})
+
+	t.Run("a presence at the redrive limit is a dead-letter event", func(t *testing.T) {
+		// The same event a result draws, with the two fields a presence can fill:
+		// an empty job_key, which is the truthful answer since there is no job, and
+		// the photo it names. Without the line a presence given up on reaches
+		// nobody — the message leaves for the dead-letter queue and this is the only
+		// thing that says so.
+		fake := &fakeSQS{
+			messages:   []types.Message{message("m1", "rh1", presence, 5)},
+			attributes: redrivePolicy("5"),
+		}
+		logged := captureLog(t)
+		var calls atomic.Int32
+		running := start(t, clientFor(t, fake), handleReturning(errors.New("no applier for a presence yet"), &calls))
+
+		waitFor(t, "the last delivery to be left behind", draining(fake))
+		running.stop(t)
+
+		if calls.Load() != 1 {
+			t.Fatalf("handler called %d times, want 1", calls.Load())
+		}
+		if got := fake.deleted(); len(got) != 0 {
+			t.Fatalf("deleted %v on the last delivery, want nothing: redrive will not repeat it", got)
+		}
+		if lines := logged.String(); !strings.Contains(lines, "going to the dead-letter queue (code=*errors.errorString, job_key=, photo_id="+presencePhotoID+", receive_count=5, message_id=m1)") {
+			t.Fatalf("no dead-letter event was logged for a presence at the redrive limit; log was:\n%s", lines)
 		}
 	})
 }

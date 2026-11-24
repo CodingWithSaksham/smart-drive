@@ -26,7 +26,18 @@ services:
   # the only one that would work: plain `postgres` has no `vector` extension, so a
   # DSN pointing at it connects and then fails every vector query.
   face-recognition-postgres:
-    image: pgvector/pgvector:pg18
+    # An exact version, not the floating `pg18` tag it used to carry. **pgvector
+    # 0.8 is the floor this service needs**: `hnsw.iterative_scan` arrived in
+    # 0.8.0, and the retroactive scan's probe sets it — plus the two settings that
+    # size the walk's budget — to fill a window, so a server without it answers by
+    # truncating rather than by failing. Nothing raises when they are missing:
+    # PostgreSQL accepts a `set_config` for an unknown dotted setting as a
+    # placeholder, which is the failure mode the pin removes (measured against
+    # this image: `SET hnsw.does_not_exist = 5` succeeds and does nothing).
+    # `0.8.7-pg18` is what the bare tag resolved to when this was written — the
+    # same image digest — so the pin changes nothing today and stops a later pull
+    # from moving the extension underneath the scan.
+    image: pgvector/pgvector:0.8.7-pg18
     environment:
       POSTGRES_USER: smartdrive
       POSTGRES_PASSWORD: smartdrive

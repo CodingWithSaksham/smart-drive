@@ -1,12 +1,12 @@
 """``POST /faces/register``: the signup flow, reached over HTTP.
 
 The route is thin on purpose. It takes the user id from the verified token
-rather than from the request, hands the upload, the engine, a session and the
-settings to :func:`api.signup.register_face`, and renders what comes back: a
-201 naming the user and the vector now stored, or the status and
-machine-readable code the failure maps to. It never reads the image, never
-closes the upload and never touches the session's transaction — the flow owns
-all three.
+rather than from the request, hands the upload, the engine, a session, the
+settings and the process's queue client to :func:`api.signup.register_face`, and
+renders what comes back: a 201 naming the user and the vector now stored, or the
+status and machine-readable code the failure maps to. It never reads the image,
+never closes the upload and never touches the session's transaction — the flow
+owns all three.
 
 Failures are mapped by type, never by parsing a message: the class a
 :class:`~api.exceptions.SignupError` is an instance of *is* the status it means.
@@ -22,7 +22,13 @@ from fastapi.responses import JSONResponse
 # Imported at runtime on purpose: FastAPI resolves a route's annotations when it
 # builds the app, so these aliases in a type-checking block would leave every
 # parameter unresolved.
-from api.deps import ConfigDep, CurrentUserIdDep, FaceEngineDep, SessionDep  # noqa: TC001
+from api.deps import (  # noqa: TC001
+    ConfigDep,
+    CurrentUserIdDep,
+    FaceEngineDep,
+    ScanRequesterDep,
+    SessionDep,
+)
 from api.exceptions import (
     DecoderOutOfMemoryError,
     ImageTooLargeError,
@@ -163,6 +169,7 @@ async def register(
     engine: FaceEngineDep,
     session: SessionDep,
     settings: ConfigDep,
+    scan_requester: ScanRequesterDep,
 ) -> RegistrationResponse | JSONResponse:
     """Register the token's user from ``image``, or answer with the reason it was refused.
 
@@ -171,6 +178,12 @@ async def register(
     temporary file makes visible. The flow also commits its own write, so a
     returned result means a durable row and the 201 below is a statement about
     one.
+
+    The queue client is handed over the same way the engine and the session are,
+    and the flow decides what a send that fails means: it asks for the user's
+    retroactive scan after the commit, and a queue that will not take the message
+    leaves the registration a success. Nothing here classifies that failure, and
+    nothing here waits on the scan.
     """
     try:
         registration = await register_face(
@@ -179,6 +192,7 @@ async def register(
             engine=engine,
             session=session,
             settings=settings,
+            scan_requester=scan_requester,
         )
     except SignupError as exc:
         return _error_response(exc)

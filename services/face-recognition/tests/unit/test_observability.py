@@ -61,6 +61,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from conftest import (
     API_IMPORT_PROBE_LOGGER,
     API_IMPORT_PROBE_MESSAGE,
+    StubScanRequester,
     record_from_a_freshly_imported_api,
 )
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -71,12 +72,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import database.repositories
+import indexer.exceptions
 import indexer.inference
-import indexer.pipeline
 import main
 import observability
 import s3.exceptions
 import schemas.messages
+import sqs_client
 import worker
 from api import signup
 from auth.middleware import UNAUTHENTICATED_PATHS
@@ -163,6 +165,7 @@ _SUB = "9f8c1e2a-7b3d-4c5e-8f01-2a3b4c5d6e7f"
 def _job(**overrides: Any) -> JobMessage:
     """A valid job message; the tests that vary a field name it."""
     values: dict[str, Any] = {
+        "message_type": "job",
         "schema_version": SCHEMA_VERSION,
         "job_key": _JOB_KEY,
         "event_id": _EVENT_ID,
@@ -1027,6 +1030,7 @@ def test_no_record_carries_the_token_that_authenticated_a_request_or_the_signup_
     app.state.face_engine = StubEngine([_face(embedding=embedding)])
     app.state.session_factory = StubSessionFactory()
     app.state.jwks = StubJwks(rsa_keys[1])
+    app.state.scan_requester = StubScanRequester()
     # No lifespan: a TestClient entered as a context manager would load dlib and
     # open a database engine, and neither is what this test is about.
     client = TestClient(app)
@@ -1361,7 +1365,7 @@ def _codes(family: type[BaseException]) -> set[str]:
 _FAILURE_MODULES = (
     database.repositories,
     indexer.inference,
-    indexer.pipeline,
+    indexer.exceptions,
     indexer_sqs,
     s3.exceptions,
     schemas.messages,
@@ -1864,7 +1868,7 @@ async def test_a_failure_the_worker_never_anticipated_is_reported_by_type_and_no
     """
     secret = f"sigv4 string-to-sign for {_SIGNED_URL}"
     monkeypatch.setattr(
-        worker.aiobotocore,
+        sqs_client.aiobotocore,
         "session",
         SimpleNamespace(
             get_session=lambda: _RefusingSession(
@@ -1905,7 +1909,7 @@ async def test_a_cancellation_is_not_a_failure_and_the_boundary_does_not_swallow
     it on the path a supervisor's SIGTERM takes.
     """
     monkeypatch.setattr(
-        worker.aiobotocore,
+        sqs_client.aiobotocore,
         "session",
         SimpleNamespace(get_session=lambda: _RefusingSession(asyncio.CancelledError())),
     )

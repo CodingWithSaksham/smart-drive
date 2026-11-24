@@ -29,6 +29,19 @@ type PhotoFace struct {
 	// parser refuses a field by that name for exactly that reason.
 	Distance float64 `json:"distance" gorm:"not null"`
 
+	// Source is the path that wrote the row: "result" for a forward result, the
+	// only writer there has ever been, and "presence" for the retroactive scan
+	// that matched a user who registered after the photo was processed.
+	//
+	// It exists so a replace can delete what it wrote and nothing else. A result
+	// produced before a user registered cannot name them, so a delete over the
+	// whole photo removes a match the result had no way to report — and nothing
+	// puts it back: the scan that found it has already run, and the registration
+	// it came from happens once. The default is what lets AutoMigrate add the
+	// column to a table that already has rows: everything written before it
+	// existed was written by a result.
+	Source string `json:"source" gorm:"not null;default:result"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 

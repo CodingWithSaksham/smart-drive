@@ -7,23 +7,6 @@ import (
 )
 
 /*
-SuccessResponse sends success response with data
-
-Args:
-
-	c (fiber.Ctx): Fiber context
-	statusCode (int): HTTP status code
-	data (any): Response data
-
-Returns:
-
-	error: Fiber error if response fails
-*/
-func SuccessResponse(c fiber.Ctx, statusCode int, data any) error {
-	return c.Status(statusCode).JSON(data)
-}
-
-/*
 ErrorResponse sends error response
 
 Args:

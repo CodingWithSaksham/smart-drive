@@ -58,7 +58,13 @@ from indexer import sqs as indexer_sqs
 from indexer.inference import EMBEDDING_DIM, DetectedFace
 from indexer.sqs import MAX_MESSAGE_BYTES, JobConsumer
 from s3.storage import ObjectNotFound, TransientStorageError
-from schemas.messages import SCHEMA_VERSION, JobMessage, Match, ResultMessage, parse_result_message
+from schemas.messages import (
+    SCHEMA_VERSION,
+    JobMessage,
+    Match,
+    ResultMessage,
+    parse_results_queue_message,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -134,6 +140,7 @@ _MATCHES_PAST_THE_CAP = 4_500
 
 def _job_body(**overrides: Any) -> str:
     values: dict[str, Any] = {
+        "message_type": "job",
         "schema_version": SCHEMA_VERSION,
         "job_key": _JOB_KEY,
         "event_id": _EVENT_ID,
@@ -481,6 +488,7 @@ def _result_for(body: str, matches: list[Match]) -> str:
     """The result body a completed job with these matches would publish."""
     job = JobMessage.model_validate_json(body)
     return ResultMessage(
+        message_type="result",
         schema_version=SCHEMA_VERSION,
         job_key=job.job_key,
         event_id=job.event_id,
@@ -914,7 +922,7 @@ async def test_a_job_is_run_its_result_published_and_its_message_deleted(
 
     published = await _await_message(sqs, queues.results)
     assert published is not None, f"no result reached the results queue: {consumer.counters}"
-    result = parse_result_message(published["Body"])
+    result = parse_results_queue_message(published["Body"])
     assert result.job_key == _JOB_KEY
     assert result.event_id == _EVENT_ID
     assert result.photo_id == _PHOTO_ID
@@ -942,7 +950,7 @@ async def test_a_permanent_failure_publishes_a_terminal_result_and_deletes_the_m
 
     published = await _await_message(sqs, queues.results)
     assert published is not None
-    result = parse_result_message(published["Body"])
+    result = parse_results_queue_message(published["Body"])
     assert result.status == "failed"
     assert result.error == "object_not_found"
 
@@ -1004,7 +1012,7 @@ async def test_a_redelivered_job_is_retried_and_can_succeed(
     published = await _poll_until_published(sqs, queues, consumer)
 
     assert published is not None, "the retry never published a result"
-    assert parse_result_message(published["Body"]).status == "completed"
+    assert parse_results_queue_message(published["Body"]).status == "completed"
     assert await queue_depth(sqs, queues.jobs) == (0, 0)
     assert consumer.counters.published == 1
     assert consumer.counters.retried == 1
@@ -1042,7 +1050,7 @@ async def test_a_database_failure_on_the_last_delivery_still_settles_the_ledger(
 
     published = await _await_message(sqs, queues.results)
     assert published is not None, "the last delivery published no terminal result"
-    result = parse_result_message(published["Body"])
+    result = parse_results_queue_message(published["Body"])
     assert result.status == "failed"
     assert result.error == "database_error"
     assert consumer.counters.dlq_events == 1
@@ -1189,7 +1197,7 @@ async def test_two_deliveries_of_one_job_in_a_batch_produce_one_result(
     assert len(drained) == 1
     # The job that ran succeeded, so what the duplicate was judged against is a
     # completed row rather than a failure this test would otherwise read past.
-    assert parse_result_message(drained[0]["Body"]).status == "completed"
+    assert parse_results_queue_message(drained[0]["Body"]).status == "completed"
 
     await _poll_until_delivered(consumer, 3)
 
@@ -1262,7 +1270,7 @@ async def test_the_last_delivery_publishes_a_terminal_result_but_does_not_delete
 
     published = await _await_message(sqs, queues.results)
     assert published is not None, "the last delivery published no terminal result"
-    result = parse_result_message(published["Body"])
+    result = parse_results_queue_message(published["Body"])
     assert result.status == "failed"
     assert result.error == "transient_storage_error"
     assert consumer.counters.dlq_events == 1

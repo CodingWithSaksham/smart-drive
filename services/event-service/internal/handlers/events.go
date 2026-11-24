@@ -130,7 +130,7 @@ func (h *EventHandler) Create(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusCreated, event)
+	return c.Status(fiber.StatusCreated).JSON(event)
 }
 
 // List handles GET / — events newest first, one page at a time, narrowed to the
@@ -151,7 +151,7 @@ func (h *EventHandler) List(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusOK, eventListResponse{Events: events, Total: total})
+	return c.Status(fiber.StatusOK).JSON(eventListResponse{Events: events, Total: total})
 }
 
 // Get handles GET /:eventID — an event this caller may see.
@@ -171,7 +171,7 @@ func (h *EventHandler) Get(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusOK, event)
+	return c.Status(fiber.StatusOK).JSON(event)
 }
 
 // Delete handles DELETE /:eventID — an administrator removes the event and its
@@ -220,7 +220,7 @@ func (h *EventHandler) RequestUploads(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusCreated, batch)
+	return c.Status(fiber.StatusCreated).JSON(batch)
 }
 
 // CompleteUpload handles POST /:eventID/photos/:photoID/complete — an
@@ -241,7 +241,7 @@ func (h *EventHandler) CompleteUpload(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusOK, photo)
+	return c.Status(fiber.StatusOK).JSON(photo)
 }
 
 // ListPhotos handles GET /:eventID/photos — the photos of an event this caller
@@ -273,7 +273,7 @@ func (h *EventHandler) ListPhotos(c fiber.Ctx) error {
 		return mapServiceError(c, err)
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusOK, photoListResponse{Photos: photos, Total: total})
+	return c.Status(fiber.StatusOK).JSON(photoListResponse{Photos: photos, Total: total})
 }
 
 // StalePhotos handles GET /:eventID/photos/stale — the photos of an event whose
@@ -334,7 +334,7 @@ func (h *EventHandler) StalePhotos(c fiber.Ctx) error {
 		response.NextSince = photos[last].UpdatedAt
 	}
 
-	return utils.SuccessResponse(c, fiber.StatusOK, response)
+	return c.Status(fiber.StatusOK).JSON(response)
 }
 
 // afterQuery reads the ?after parameter, the id half of the progress cursor.

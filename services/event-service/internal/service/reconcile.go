@@ -230,6 +230,7 @@ func (s *EventService) requeue(ctx context.Context, photo models.Photo) (bool, e
 // whole job is photographs nobody is watching.
 func jobFor(photo models.Photo) contract.Job {
 	return contract.Job{
+		MessageType:   contract.MessageTypeJob,
 		SchemaVersion: contract.SchemaVersion,
 		JobKey:        contract.JobKey(photo.EventID, photo.ID),
 		EventID:       photo.EventID,

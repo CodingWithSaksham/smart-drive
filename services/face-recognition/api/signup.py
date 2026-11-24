@@ -22,6 +22,15 @@ id and answers with a :class:`RegistrationResult`, or raises a
 No image, crop or vector is logged, returned or persisted — only the vector
 reaches the repository, and the vector is not the image.
 
+**A registration also asks for the user's retroactive scan**, and that is the
+one thing this flow does about photographs that were taken before it ran: once
+the vector is committed, :class:`ScanRequester` is asked for the user, and the
+worker that reads the request matches it against the event faces already stored.
+The request is not part of the registration's answer — a send that fails, or one
+that is never answered at all, is logged and swallowed, because the user is
+registered either way and a queue outage is neither a reason to tell them their
+photo was refused nor a reason to keep them waiting for the answer.
+
 The upload is closed here, whatever happened: this module is the only thing that
 reads it, so it is the thing that releases it.
 """
@@ -31,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -70,6 +79,34 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# What one registration may spend asking for its scan, whatever the requester
+# does with the call. See :func:`_request_scan` for why it exists and why it is
+# this number rather than a setting.
+_SCAN_REQUEST_TIMEOUT_SECONDS = 5.0
+
+
+class ScanRequester(Protocol):
+    """The one thing this flow needs from the queue: ask for one user's scan.
+
+    A callable taking the user id, and the narrowest form of one — the flow does
+    not build the message, choose the queue or hold a client, so a test hands in
+    a stub and the application hands in the process's send-only requester
+    (``main.SqsScanRequester``, wired through ``api/deps``). ``indexer/results``
+    declares ``Publisher`` the same way and for the same reason: the module that
+    needs something of a queue states exactly what it needs, and neither side
+    gains a registry or a factory to choose between.
+
+    It is the user id rather than a serialised body because the flow knows the
+    user and nothing else about the message: the type, the version and the moment
+    are the sender's, and a flow that assembled them could put anything into
+    them. A failure to send propagates — deciding what it means is the caller's,
+    and this flow's answer is that a registration stands without its scan.
+    """
+
+    async def __call__(self, user_id: UUID) -> None:
+        """Ask for ``user_id``'s retroactive scan, or raise."""
+        ...
+
 
 @dataclass(frozen=True)
 class RegistrationResult:
@@ -98,6 +135,7 @@ async def register_face(
     engine: InferenceEngine,
     session: AsyncSession,
     settings: Config,
+    scan_requester: ScanRequester,
 ) -> RegistrationResult:
     """Register ``user_id``'s face from ``upload`` and return what was stored.
 
@@ -110,6 +148,16 @@ async def register_face(
     written through ``upsert_embedding``, which commits its own write. This flow
     returns only after that write has returned, so a returned
     :class:`RegistrationResult` means a durable row.
+
+    **The registration asks for its retroactive scan, and the answer does not
+    wait on it.** Once the vector is committed — so the worker that reads the
+    request finds a row rather than a race — ``scan_requester`` is asked for this
+    user's scan, and that is the whole of what this flow does about the
+    photographs taken before the registration: the message goes on the job queue
+    and the worker does the rest. A failure to send is logged and swallowed
+    (:func:`_request_scan`), because the user is registered either way — a missed
+    scan is a missed scan, not a failed registration, and the alternative is a
+    user told their photo was rejected when it was stored.
 
     Every failure raises a :class:`SignupError`; the upload is closed on the way
     out either way. ``settings`` is passed in rather than read from the module
@@ -134,12 +182,61 @@ async def register_face(
         await upload.close()
 
     logger.info("stored face embedding for user %s", user_id)
-    return RegistrationResult(
-        user_id=user_id,
-        model_name=settings.face_model_name,
-        model_version=settings.face_model_version,
-        preprocessing_version=settings.recorded_preprocessing_version,
-    )
+    await _request_scan(scan_requester, user_id)
+    return RegistrationResult(user_id=user_id, **settings.identity)
+
+
+async def _request_scan(scan_requester: ScanRequester, user_id: UUID) -> None:
+    """Ask the worker for ``user_id``'s retroactive scan, and never fail over it.
+
+    The vector is committed by the time this runs, so the registration is a fact
+    whatever the queue does next. A send that fails is therefore not a
+    registration that failed: the answer is already the user's, and turning a
+    queue outage into a 500 would tell them their photo was refused when it was
+    stored — a second attempt that has no better chance against the same outage.
+    So the failure is a record and nothing else, and the response stays a 201.
+
+    **A send that is never answered is the same decision applied to latency, and
+    the failure clause alone does not make it.** A client carrying botocore's own
+    defaults waits a minute to connect, a minute to read, and retries on top of
+    both — so an endpoint that accepts the connection and then says nothing holds
+    this call for minutes without raising anything for the clause below to
+    swallow. The bound therefore belongs to this flow rather than to the queue
+    client, because the flow is what has a user waiting on it: whatever the
+    requester does with the call, the registration spends at most
+    ``_SCAN_REQUEST_TIMEOUT_SECONDS`` on it. Five seconds is one attempt of the
+    client the deployment wires in — ``sqs_client`` bounds a connect at two
+    seconds and a read at three — so the flow waits out a send that is still in
+    progress and never a retry, and it is under a twentieth of the 120 seconds a
+    worker gives one job. It is not a setting: no deployment's answer here is a
+    different order of magnitude, and the number decides nothing about who
+    matches whom. The timeout arrives in the clause below as ``TimeoutError``, so
+    it is recorded and answered like any other failure of the send.
+
+    **The record carries the failure's type and never its text.** A queue
+    client's failure renders the request it failed — the endpoint, and for a
+    signing failure the credential scope with it — so what an operator gets is
+    which failure this was, beside the user it was for, and the message the
+    worker never received. Losing a scan is the outcome this whole clause
+    accepts; leaking a credential while losing it is not.
+
+    Nothing counts this failure. The failures counter is the *consumer's* — its
+    categories name what the worker classified a job's failure as, and the
+    vocabulary is a closed set with no code for a registration that could not
+    reach the queue — so a code from here would either be a job's failure
+    relabelled or the ``other`` bucket, and both would make the series claim
+    more than it means. What says "this happened" is the record above.
+    """
+    try:
+        async with asyncio.timeout(_SCAN_REQUEST_TIMEOUT_SECONDS):
+            await scan_requester(user_id)
+    except Exception as exc:
+        logger.warning(
+            "The retroactive scan could not be requested (user_id=%s, type=%s): "
+            "the registration stands without it",
+            user_id,
+            type(exc).__name__,
+        )
 
 
 async def _read_within_limit(upload: UploadFile, settings: Config) -> bytes:
@@ -243,19 +340,12 @@ async def _store(
     transaction would turn the returned success into a promise about a commit
     that has not happened yet.
 
-    The identity written is the same one ``indexer/matching.py`` queries with,
-    both read from the settings: the triple's preprocessing version is the
-    derived ``recorded_preprocessing_version``, so the detector and jitter
-    settings that move the encoding move the recorded identity with them.
+    The identity written is the same one ``indexer/matching.py`` queries with —
+    both pass ``Config.identity``, the one place the three fields are composed —
+    so the detector and jitter settings that move the encoding move the recorded
+    identity with them.
     """
     try:
-        await upsert_embedding(
-            session,
-            user_id,
-            embedding,
-            model_name=settings.face_model_name,
-            model_version=settings.face_model_version,
-            preprocessing_version=settings.recorded_preprocessing_version,
-        )
+        await upsert_embedding(session, user_id, embedding, **settings.identity)
     except SQLAlchemyError as exc:
         raise PersistenceFailedError("the embedding could not be stored") from exc

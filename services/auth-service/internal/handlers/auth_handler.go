@@ -70,7 +70,7 @@ func (h *AuthHandler) evictUser(ctx context.Context, userID string) {
 	if h.cache == nil {
 		return
 	}
-	h.cache.Del(ctx, userCachePrefix+userID)
+	_ = h.cache.Del(ctx, userCachePrefix+userID)
 }
 
 // internalError answers an error this service cannot put at the caller's door:
@@ -321,12 +321,6 @@ func (h *AuthHandler) Logout(c fiber.Ctx) error {
 		}
 		return internalError(c)
 	}
-
-	// The service reads the owner back out of the row it revoked, so a
-	// successful logout always names one; the zero UUID travels only with an
-	// error, and the branch above has already answered that. The guard stays as
-	// the belt to that brace: it is what makes a uuid.Nil here a missing cache
-	// key rather than a lookup of the zero UUID.
 	if userID != uuid.Nil {
 		h.evictUser(c.Context(), userID.String())
 	}
