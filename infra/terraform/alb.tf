@@ -1,7 +1,10 @@
 # TLS ends here (ACM). Both tiers run Caddy on :80 as a plain router, which keeps
 # the prefix stripping the ALB cannot do.
 
-data "aws_route53_zone" "main" {
+# A zone for the site's own subdomain. The parent domain stays at its DNS host
+# (Cloudflare) and delegates just this name with the four NS records in the
+# `name_servers` output, added once (infra/README.md, step 2).
+resource "aws_route53_zone" "main" {
   name = var.domain_name
 }
 
@@ -17,7 +20,7 @@ resource "aws_route53_record" "cert_validation" {
   for_each = {
     for o in aws_acm_certificate.main.domain_validation_options : o.domain_name => o
   }
-  zone_id         = data.aws_route53_zone.main.zone_id
+  zone_id         = aws_route53_zone.main.zone_id
   name            = each.value.resource_record_name
   type            = each.value.resource_record_type
   records         = [each.value.resource_record_value]
@@ -109,7 +112,7 @@ resource "aws_lb_listener_rule" "faces" {
 }
 
 resource "aws_route53_record" "site" {
-  zone_id = data.aws_route53_zone.main.zone_id
+  zone_id = aws_route53_zone.main.zone_id
   name    = var.domain_name
   type    = "A"
   alias {

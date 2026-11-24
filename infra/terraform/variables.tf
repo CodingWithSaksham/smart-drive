@@ -4,7 +4,7 @@ variable "region" {
 }
 
 variable "domain_name" {
-  description = "The site's domain. Its Route 53 hosted zone must already exist (buying it in Route 53 creates one)."
+  description = "The site's hostname, e.g. smartdrive.codingwithsaksham.me. Terraform creates its Route 53 zone; the parent domain delegates it with NS records."
   type        = string
 }
 

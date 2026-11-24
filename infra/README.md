@@ -1,7 +1,7 @@
 # Deploying SmartDrive to AWS
 
 ```
-Route 53 (domain) -> ALB :443, ACM cert (:80 redirects)
+Cloudflare (codingwithsaksham.me) -NS-> Route 53 (smartdrive.…) -> ALB :443, ACM cert (:80 redirects)
   /api/faces/*  -> gpu group: g4dn.xlarge, Caddy :80 -> face api + face worker
   everything    -> app group: t3.small,    Caddy :80 -> frontend, auth-service, event-service
 RDS Postgres 17 + ElastiCache Valkey (private subnets) · SQS job/results queues + DLQs
@@ -21,9 +21,17 @@ for the ALB, app instance, RDS, ElastiCache and public IPv4s. There is no NAT ga
 1. **Ask for GPU quota first.** Approval can take days. In the Service Quotas
    console (EC2), raise *Running On-Demand G and VT instances*
    (`L-DB2E81BA`) to at least 4 vCPUs, one g4dn.xlarge.
-2. **Buy the domain in Route 53.** That also creates its hosted zone, which Terraform
-   looks up by name. A domain bought elsewhere works once its NS records point at a
-   Route 53 hosted zone.
+2. **Delegate the site's subdomain to Route 53.** The parent domain stays on
+   Cloudflare. Create the zone on its own first, so its nameservers are known before
+   the certificate waits on DNS validation:
+   ```sh
+   cd infra/terraform && terraform init
+   terraform apply -target=aws_route53_zone.main
+   terraform output name_servers
+   ```
+   In Cloudflare (codingwithsaksham.me → DNS), add one `NS` record per nameserver,
+   all with the name `smartdrive` (NS records are never proxied). Go on once
+   `dig +short NS smartdrive.codingwithsaksham.me` lists the same four.
 3. **Get the images built.** Merge to `main`, and `Images` (`.github/workflows/images.yml`)
    pushes `ghcr.io/deus0301/sat-drive-*:{<sha>,latest}`. Then create a GitHub PAT
    with `read:packages` for the instances, and prove it can pull before anything
@@ -40,7 +48,6 @@ for the ALB, app instance, RDS, ElastiCache and public IPv4s. There is no NAT ga
 6. **Run Terraform:**
    ```sh
    cd infra/terraform
-   terraform init
    terraform plan -out tfplan
    terraform apply tfplan
    ```

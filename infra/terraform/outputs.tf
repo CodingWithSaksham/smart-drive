@@ -1,3 +1,8 @@
+output "name_servers" {
+  description = "Add each as an NS record for the site's name at the parent domain's DNS (Cloudflare)."
+  value       = aws_route53_zone.main.name_servers
+}
+
 output "site_url" {
   value = local.site_url
 }
