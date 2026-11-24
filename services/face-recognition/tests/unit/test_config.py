@@ -759,7 +759,7 @@ def test_worker_and_model_settings_have_defaults() -> None:
     assert cfg.sqs_visibility_timeout_seconds == 60
     assert cfg.face_model_name == "dlib_face_recognition_resnet_model_v1"
     assert cfg.face_model_version == "1.0"
-    assert cfg.face_preprocessing_version == "1.0"
+    assert cfg.face_preprocessing_version == "1.1"
     assert cfg.face_detection_model == "hog"
     assert cfg.num_jitters == 1
 

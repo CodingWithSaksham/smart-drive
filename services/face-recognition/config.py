@@ -136,7 +136,9 @@ class Config(BaseSettings):
     # The operator's own expression of a preprocessing change. What a row records
     # is `recorded_preprocessing_version` below, which composes this base with the
     # two settings that move the encoding on their own.
-    face_preprocessing_version: str = "1.0"
+    # 1.1: photos are shrunk to a 2048 px longest side before detection
+    # (indexer/inference.py, _MAX_DETECTION_SIDE).
+    face_preprocessing_version: str = "1.1"
     face_detection_model: Literal["hog", "cnn"] = "hog"
     num_jitters: int = Field(default=1, ge=1)
 

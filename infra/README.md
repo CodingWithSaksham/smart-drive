@@ -26,7 +26,14 @@ for the ALB, app instance, RDS, ElastiCache and public IPv4s. There is no NAT ga
    Route 53 hosted zone.
 3. **Get the images built.** Merge to `main`, and `Images` (`.github/workflows/images.yml`)
    pushes `ghcr.io/deus0301/sat-drive-*:{<sha>,latest}`. Then create a GitHub PAT
-   with `read:packages` for the instances.
+   with `read:packages` for the instances, and prove it can pull before anything
+   boots with it. The packages belong to `deus0301`, so a PAT from another account
+   needs access to them, or every instance fails at `compose pull` and the groups
+   keep replacing it:
+   ```sh
+   echo "$PAT" | docker login ghcr.io -u <pat owner> --password-stdin
+   docker pull ghcr.io/deus0301/sat-drive-auth-service:latest
+   ```
 4. **Set up AWS credentials** (`aws configure`, or SSO) for an admin of the target account.
 5. **Fill in `infra/terraform/terraform.tfvars`** from `terraform.tfvars.example`.
    It is gitignored, and so is the state: both hold every production secret.

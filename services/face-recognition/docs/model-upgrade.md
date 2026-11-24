@@ -37,6 +37,13 @@ the deployed identity, so the first jobs holding a face fail permanently with
 `incompatible_vector`, and every user has to register again. Roll this release
 out as **Procedure A** (§6), with the re-registration it requires.
 
+The base is now `1.1`: photos are shrunk to a 2048 px longest side before
+detection (`_MAX_DETECTION_SIDE` in `indexer/inference.py`), so a 12 MP photo
+does not reach dlib's CNN upsampled to ~48 MP. Rows therefore record
+from `"1.1"` to `"1.1+det=hog+jit=1"`, and production, which runs
+`FACE_DETECTION_MODEL=cnn`, records `1.1+det=cnn+jit=1`. The service was never
+deployed under `1.0`, so no stored row changes identity.
+
 ## 2. What "the identity" is
 
 A stored row records what produced its vector:

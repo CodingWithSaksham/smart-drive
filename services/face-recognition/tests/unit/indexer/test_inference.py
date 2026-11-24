@@ -291,6 +291,30 @@ def test_detect_returns_nothing_when_there_is_no_face(
     fr.face_encodings.assert_not_called()
 
 
+def test_detect_shrinks_a_large_photo_before_the_detector_sees_it(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    # A 12 MP photo: CNN detection would run on it upsampled to ~48 MP.
+    _arrange(fr, locations=[_BOX], encodings=[_vector()])
+
+    engine.detect(np.zeros((3000, 4000, 3), dtype=np.uint8))
+
+    detected = fr.face_locations.call_args.args[0]
+    assert detected.shape == (1536, 2048, 3)  # longest side 2048, aspect kept
+    # The boxes are boxes in the shrunk image, so the encoder must read that one.
+    assert fr.face_encodings.call_args.args[0] is detected
+
+
+def test_detect_passes_a_photo_within_the_bound_through_unchanged(
+    engine: InferenceEngine, fr: SimpleNamespace
+) -> None:
+    image = np.zeros((2048, 1000, 3), dtype=np.uint8)
+
+    engine.detect(image)
+
+    assert fr.face_locations.call_args.args[0].shape == (2048, 1000, 3)
+
+
 def test_detect_returns_one_face_per_detection(
     engine: InferenceEngine, fr: SimpleNamespace
 ) -> None:

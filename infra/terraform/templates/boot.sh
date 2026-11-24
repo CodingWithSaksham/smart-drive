@@ -9,7 +9,17 @@ cd /opt/smartdrive
 
 # Docker ships on the GPU AMI with the NVIDIA runtime already wired; Amazon Linux
 # 2023 (app tier) needs it installed. Neither ships the compose plugin for sure.
-command -v docker >/dev/null || dnf install -y docker
+if ! command -v docker >/dev/null; then
+	command -v dnf >/dev/null || {
+		echo "boot: no docker on this AMI, and no dnf to install it" >&2
+		exit 1
+	}
+	dnf install -y docker
+fi
+command -v aws >/dev/null || {
+	echo "boot: no aws cli on this AMI; it reads its secrets from SSM" >&2
+	exit 1
+}
 systemctl enable --now docker
 if ! docker compose version >/dev/null 2>&1; then
 	mkdir -p /usr/local/lib/docker/cli-plugins
