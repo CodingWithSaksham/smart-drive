@@ -1,9 +1,12 @@
-"""The embedding index's two operations, against a live PostgreSQL with pgvector.
+"""The embedding index and the face writer, against a live PostgreSQL with pgvector.
 
 The database is real because the behaviour *is* the database's: one row per user
 is the primary key plus an ``ON CONFLICT`` clause, the ordering is cosine
 distance as pgvector computes it, and "incompatible" is a fact about what is
-stored rather than about what a stub returns.
+stored rather than about what a stub returns. The face writer is the same kind
+of fact one step further on: its delete and its insert are one transaction
+because PostgreSQL says so, and only a database can answer whether a refused
+insert left the photograph the rows it had.
 
 The vectors are picked so every distance from the query ``[1, 0, …, 0]`` is an
 exact fraction: ``[4, 3]`` is at ``1 - 4/5``, ``[3, 4]`` at ``1 - 3/5``,
@@ -23,23 +26,32 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import pytest
 from conftest import build_schema_from_scratch
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DataError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import config
-from database.models import UserFaceEmbedding
-from database.repositories import IncompatibleVectorError, nearest_users, upsert_embedding
+from database.models import EventFace, UserFaceEmbedding
+from database.repositories import (
+    IncompatibleVectorError,
+    nearest_event_faces,
+    nearest_users,
+    replace_event_faces,
+    upsert_embedding,
+)
 from database.session import STATEMENT_TIMEOUT_SECONDS, create_engine, create_session_factory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
+    import numpy as np
+    from numpy.typing import NDArray
+    from sqlalchemy import Row
     from sqlalchemy.ext.asyncio import AsyncEngine
 
 pytestmark = pytest.mark.integration
@@ -85,9 +97,9 @@ async def engine() -> AsyncIterator[AsyncEngine]:
 
 @pytest.fixture
 async def session(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
-    """A session on an empty table, so each test states every row it needs."""
+    """A session on empty tables, so each test states every row it needs."""
     async with create_session_factory(engine)() as session:
-        await session.execute(text("TRUNCATE user_face_embeddings"))
+        await session.execute(text("TRUNCATE user_face_embeddings, event_faces"))
         await session.commit()
         yield session
 
@@ -123,6 +135,63 @@ async def matches(session: AsyncSession, *, k: int = 10, max_distance: float = 2
         k=k,
         max_distance=max_distance,
     )
+
+
+async def scan(session: AsyncSession, *, k: int = 10) -> list[tuple[str, str, float]]:
+    """One probe of the scan, for the identity the tests store faces under."""
+    return await nearest_event_faces(
+        session,
+        QUERY,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+        preprocessing_version=PREPROCESSING_VERSION,
+        k=k,
+    )
+
+
+async def store_faces(
+    session: AsyncSession,
+    photo_id: str,
+    embeddings: Sequence[Sequence[float] | NDArray[np.floating]],
+    *,
+    event_id: str | None = None,
+    model_name: str = MODEL_NAME,
+    model_version: str = MODEL_VERSION,
+    preprocessing_version: str = PREPROCESSING_VERSION,
+) -> None:
+    """One replacement of a photograph's faces, with the identity only the tests that vary it pass.
+
+    ``event_id`` defaults to a fresh one, because most of what is asserted here
+    is about the photograph's rows: the event is denormalised onto them and is
+    not part of what the replacement is scoped by.
+    """
+    await replace_event_faces(
+        session,
+        event_id=str(uuid4()) if event_id is None else event_id,
+        photo_id=photo_id,
+        embeddings=embeddings,
+        model_name=model_name,
+        model_version=model_version,
+        preprocessing_version=preprocessing_version,
+    )
+
+
+async def stored_faces(session: AsyncSession, photo_id: str) -> list[Row[Any]]:
+    """Every row stored for one photograph, ordered by id so two reads compare."""
+    rows = await session.execute(
+        select(
+            EventFace.id,
+            EventFace.event_id,
+            EventFace.embedding,
+            EventFace.model_name,
+            EventFace.model_version,
+            EventFace.preprocessing_version,
+            EventFace.created_at,
+        )
+        .where(EventFace.photo_id == photo_id)
+        .order_by(EventFace.id)
+    )
+    return list(rows.all())
 
 
 @pytest.fixture
@@ -352,6 +421,127 @@ async def test_two_concurrent_registrations_of_one_user_leave_the_second_writer_
     assert await session.scalar(select(func.count()).select_from(UserFaceEmbedding)) == 1
 
 
+# ── replace_event_faces ───────────────────────────────────────────────────────
+
+
+async def test_replace_event_faces_stores_one_row_per_face(session: AsyncSession) -> None:
+    """Two faces in, two rows out, each carrying the values nothing passed.
+
+    The ids are distinct because the column's default is invoked once per row of
+    a multi-row insert — one value shared between the rows would collide on the
+    primary key — and ``created_at`` is set because the column's server default
+    filled it. Neither value is in the writer's statement, which is what leaves
+    both defaults exercised.
+    """
+    event_id, photo_id = str(uuid4()), str(uuid4())
+
+    await store_faces(session, photo_id, [IDENTICAL, ORTHOGONAL], event_id=event_id)
+
+    rows = await stored_faces(session, photo_id)
+    assert len(rows) == 2
+    assert {row.event_id for row in rows} == {event_id}
+    assert {row.model_name for row in rows} == {MODEL_NAME}
+    assert {row.model_version for row in rows} == {MODEL_VERSION}
+    assert {row.preprocessing_version for row in rows} == {PREPROCESSING_VERSION}
+    assert len({row.id for row in rows}) == 2
+    assert all(row.created_at is not None for row in rows)
+    # The two vectors that were handed in, and not a mixture of them.
+    assert sorted(row.embedding[0] for row in rows) == pytest.approx([0.0, 1.0])
+
+
+async def test_a_second_call_replaces_the_photos_rows(session: AsyncSession) -> None:
+    """The replacement is wholesale: the first write's rows are gone, not added to.
+
+    Asserted on the ids rather than on the count alone, because a writer that
+    inserted the second set without deleting the first is caught by the count —
+    while one that deleted the wrong rows is caught by nothing else.
+    """
+    photo_id = str(uuid4())
+    await store_faces(session, photo_id, [IDENTICAL, ORTHOGONAL])
+    replaced = await stored_faces(session, photo_id)
+
+    await store_faces(session, photo_id, [FOUR_FIFTHS, THREE_FIFTHS, OPPOSITE])
+
+    rows = await stored_faces(session, photo_id)
+    assert len(rows) == 3
+    assert not {row.id for row in rows} & {row.id for row in replaced}
+    assert sorted(row.embedding[0] for row in rows) == pytest.approx([-3.0, 3.0, 4.0])
+
+
+async def test_another_photos_rows_are_left_alone(session: AsyncSession) -> None:
+    """The delete is scoped to the photograph being written.
+
+    A replacement missing its ``WHERE`` is not a smaller result — it is every
+    face the service has ever stored, replaced by one photograph's — so this
+    states the half the count cannot: the other photograph's rows are still the
+    ones it had.
+    """
+    ours, theirs = str(uuid4()), str(uuid4())
+    await store_faces(session, theirs, [IDENTICAL])
+    untouched = await stored_faces(session, theirs)
+
+    await store_faces(session, ours, [ORTHOGONAL])
+
+    kept = await stored_faces(session, theirs)
+    assert [row.id for row in kept] == [row.id for row in untouched]
+    assert len(await stored_faces(session, ours)) == 1
+
+
+async def test_a_repeated_call_leaves_the_photo_with_the_same_rows(session: AsyncSession) -> None:
+    """A redelivered job's second write is the same state, not a second copy.
+
+    The rows are rewritten rather than recognised — the delete takes the first
+    set and the insert writes the same vectors again — so what is idempotent is
+    the state a reader sees: the same count, the same vectors, the same
+    identity. The surrogate ids are not preserved and nothing asks them to be:
+    no part of this service carries a row's id anywhere.
+    """
+    photo_id, event_id = str(uuid4()), str(uuid4())
+    embeddings = [IDENTICAL, ORTHOGONAL]
+    await store_faces(session, photo_id, embeddings, event_id=event_id)
+    first = await stored_faces(session, photo_id)
+
+    await store_faces(session, photo_id, embeddings, event_id=event_id)
+
+    rows = await stored_faces(session, photo_id)
+    assert len(rows) == len(first) == 2
+    assert sorted(row.embedding[0] for row in rows) == pytest.approx(
+        sorted(row.embedding[0] for row in first)
+    )
+    assert {row.event_id for row in rows} == {event_id}
+
+
+async def test_a_refused_face_leaves_the_photos_earlier_rows(
+    session: AsyncSession, engine: AsyncEngine
+) -> None:
+    """A write that cannot be inserted does not take the rows it was replacing with it.
+
+    The delete and the insert are one transaction ending in one commit, and this
+    is the test that says so: one embedding of the wrong width is refused by the
+    column's own ``vector(128)``, and the state another session sees is the
+    photograph's previous rows — same count, same ids — because nothing was
+    committed. Without that placement the delete would have landed first, and a
+    failed write on a redelivered job would have destroyed the faces the
+    photograph had. Nothing afterwards recovers those: a face no longer stored
+    is a face no later registration can be matched against.
+
+    Read from a session of its own, because the aborted transaction is this
+    one's — the rows asserted on are the committed ones, which is what the next
+    delivery, and the scan for a late registration, would find.
+    """
+    photo_id = str(uuid4())
+    await store_faces(session, photo_id, [IDENTICAL, ORTHOGONAL])
+    stored = await stored_faces(session, photo_id)
+
+    with pytest.raises(DataError, match=r"128 dimensions"):
+        await store_faces(session, photo_id, [IDENTICAL, [0.5] * (EMBEDDING_DIM - 1)])
+
+    async with create_session_factory(engine)() as other:
+        rows = await stored_faces(other, photo_id)
+    assert len(rows) == 2
+    assert {row.id for row in rows} == {row.id for row in stored}
+
+
 # ── nearest_users ─────────────────────────────────────────────────────────────
 
 
@@ -477,6 +667,99 @@ async def test_rows_all_beyond_max_distance_return_no_matches(session: AsyncSess
     await register(session, uuid4(), OPPOSITE)
 
     assert await matches(session, max_distance=0.5) == []
+
+
+# ── nearest_event_faces ───────────────────────────────────────────────────────
+
+
+async def test_nearest_event_faces_orders_by_ascending_cosine_distance(
+    session: AsyncSession,
+) -> None:
+    """Four faces in four events, inserted farthest-first so the order is the distance's.
+
+    The distances are the exact fractions the module's constants were chosen for
+    — ``1 - 1``, ``1 - 4/5``, ``1 - 3/5`` and ``1 - (-3/5)`` — worked out by hand
+    rather than read back out of the query the probe runs. Each face carries the
+    event and the photograph it was found in, and the four are in four different
+    events, so what comes back is one answer spanning events rather than one
+    event's answer.
+    """
+    at = {
+        "opposite": (str(uuid4()), str(uuid4())),
+        "three_fifths": (str(uuid4()), str(uuid4())),
+        "four_fifths": (str(uuid4()), str(uuid4())),
+        "identical": (str(uuid4()), str(uuid4())),
+    }
+    for name, embedding in (
+        ("opposite", OPPOSITE),
+        ("three_fifths", THREE_FIFTHS),
+        ("four_fifths", FOUR_FIFTHS),
+        ("identical", IDENTICAL),
+    ):
+        event_id, photo_id = at[name]
+        await store_faces(session, photo_id, [embedding], event_id=event_id)
+
+    found = await scan(session)
+
+    assert found == [
+        (*at["identical"], pytest.approx(0.0)),
+        (*at["four_fifths"], pytest.approx(0.2)),
+        (*at["three_fifths"], pytest.approx(0.4)),
+        (*at["opposite"], pytest.approx(1.6)),
+    ]
+
+
+async def test_rows_of_another_identity_triple_are_not_candidates(session: AsyncSession) -> None:
+    """A face from another pipeline is never ranked, and an empty answer is not an error.
+
+    A model change replaces the encoder and a preprocessing change moves the
+    vectors, so a row stored under any other triple — here one under another
+    ``model_name``, one under another ``model_version`` and one under another
+    ``preprocessing_version`` — is not comparable with the query and is not a
+    candidate. Each impostor is the vector *closest* to the query, at distance
+    zero, so a filter missing any one of the three conjuncts would return it
+    rather than merely leave it out.
+
+    The table is populated and the answer is empty, which is the one thing this
+    probe does differently from ``nearest_users``: that function raises
+    ``IncompatibleVectorError`` for this shape, because for it a populated table
+    with no comparable row means the stored vectors are unusable. A user who
+    appears in no stored photograph is not an error, so the scan has to be able
+    to say so with an empty list.
+    """
+    await store_faces(session, str(uuid4()), [IDENTICAL], model_name="some_other_model")
+    await store_faces(session, str(uuid4()), [IDENTICAL], model_version="2.0")
+    await store_faces(session, str(uuid4()), [IDENTICAL], preprocessing_version="2.0")
+
+    assert await scan(session) == []
+
+
+async def test_k_bounds_the_number_of_faces(session: AsyncSession) -> None:
+    """``k`` cuts the answer at the far end, so what is left out is the farthest rows.
+
+    The cap is a window over the ordering rather than an arbitrary subset, which
+    is what makes a small ``k`` a smaller answer instead of a different one: with
+    ``k=2`` the two nearest faces come back and the two farther ones are the ones
+    left out. The four are stored farthest-first, so the pair that comes back is
+    not the pair that was written first.
+    """
+    nearest, second, third, farthest = (str(uuid4()) for _ in range(4))
+    for photo_id, embedding in (
+        (farthest, OPPOSITE),
+        (third, THREE_FIFTHS),
+        (second, FOUR_FIFTHS),
+        (nearest, IDENTICAL),
+    ):
+        await store_faces(session, photo_id, [embedding])
+
+    found = await scan(session, k=2)
+
+    assert [photo_id for _, photo_id, _ in found] == [nearest, second]
+
+
+async def test_an_empty_table_returns_no_faces(session: AsyncSession) -> None:
+    """Nothing has been stored yet — a valid empty answer, never an error."""
+    assert await scan(session) == []
 
 
 # ── the engine's ceilings ─────────────────────────────────────────────────────

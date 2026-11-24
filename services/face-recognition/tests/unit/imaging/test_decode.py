@@ -366,3 +366,28 @@ def test_a_four_channel_image_is_decoded_to_three_channels() -> None:
 
     assert decoded.shape == (_SIDE, _SIDE, 3)
     assert decoded[0, 0].tolist() == [200, 20, 30]
+
+
+def test_the_decoded_raster_is_contiguous() -> None:
+    """The array the engine gets is one dlib's binding will take.
+
+    ``cv2.imdecode`` returns a fresh raster and ``cvtColor`` returns another, so
+    this holds today without anyone arranging it. It is pinned because the
+    failure when it stops holding is unreadable: ``face_recognition``'s binding
+    takes a C-contiguous array, and handed a *view* it raises
+    ``compute_face_descriptor(): incompatible function arguments`` — an error
+    naming argument types, which points at the pixels or the weights rather than
+    at the layout. Measured while writing this against
+    ``tests/data/sample_face.jpg``: the same crop as a slice of the decoded
+    image detects no face or raises, and as a contiguous array detects one every
+    time.
+
+    The risk this guards is a future decode that slices or transposes its way to
+    an answer. Nothing does that now, and a decode that did would be quietly
+    handing the detector an array it half-accepts — so the assertion is on the
+    property the engine depends on rather than on the two OpenCV calls that
+    happen to provide it.
+    """
+    decoded = decode_rgb(_png_bytes(_rgb()), max_image_pixels=_CAP)
+
+    assert decoded.flags.c_contiguous

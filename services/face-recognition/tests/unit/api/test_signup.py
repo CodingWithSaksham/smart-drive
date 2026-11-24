@@ -17,6 +17,7 @@ import builtins
 import io
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from unittest.mock import AsyncMock
 import cv2
 import numpy as np
 import pytest
+from botocore.exceptions import EndpointConnectionError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
@@ -201,6 +203,58 @@ class StubRepository:
         self.completed = True
 
 
+@dataclass
+class StubScanRequester:
+    """The flow's one call to the queue, recorded instead of sent.
+
+    ``user_ids`` is what "a registration asks for exactly one scan, naming the
+    user it registered" is read off. ``stored_by_then`` is the ordering half:
+    the stub is given the repository it is about, and every call records whether
+    the vector had been written by the time it was made — so an enqueue moved in
+    front of the commit fails here instead of passing against a stub that
+    answers happily either way. ``failure`` is what a queue that will not take
+    the message does.
+    """
+
+    repository: StubRepository | None = None
+    failure: Exception | None = None
+    user_ids: list[uuid.UUID] = field(default_factory=list)
+    stored_by_then: list[bool] = field(default_factory=list)
+
+    async def __call__(self, user_id: uuid.UUID) -> None:
+        self.user_ids.append(user_id)
+        if self.repository is not None:
+            self.stored_by_then.append(self.repository.completed)
+        # A real suspension, like the write's: the flow must await this call,
+        # not schedule it and answer before it has happened.
+        await asyncio.sleep(0)
+        if self.failure is not None:
+            raise self.failure
+
+
+@dataclass
+class StallingScanRequester:
+    """A queue that takes the call and then never answers — the stall a bound is for.
+
+    The shape is a blackholed route or a stalled proxy rather than a refusal: the
+    connection is accepted, so nothing raises, and the caller waits on an answer
+    that is not coming. ``cancelled`` records whether the flow gave up on the
+    call, which is the difference between a bound and a wait that happened to end.
+    """
+
+    stall_seconds: float
+    user_ids: list[uuid.UUID] = field(default_factory=list)
+    cancelled: bool = False
+
+    async def __call__(self, user_id: uuid.UUID) -> None:
+        self.user_ids.append(user_id)
+        try:
+            await asyncio.sleep(self.stall_seconds)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
 # A scenario builder: it arranges the doubles for one failure path and hands
 # back the settings and the upload that path needs.
 Prepare = Callable[[StubEngine, StubRepository], tuple[Config, UploadFile]]
@@ -255,13 +309,22 @@ async def _register(
     engine: StubEngine,
     session: AsyncMock,
     settings: Config = config,
+    scan_requester: signup.ScanRequester | None = None,
 ) -> signup.RegistrationResult:
+    """One registration through the flow.
+
+    The scan requester is optional here because most tests are about a refusal
+    or a check that happens before the queue is reached at all; the tests that
+    are about the scan pass their own. What stands in otherwise is a stub, never
+    a client: nothing in this module may open a connection.
+    """
     return await signup.register_face(
         upload,
         user_id=_USER_ID,
         engine=engine,
         session=session,
         settings=settings,
+        scan_requester=StubScanRequester() if scan_requester is None else scan_requester,
     )
 
 
@@ -888,6 +951,189 @@ async def test_the_embedding_identity_is_recorded_from_config_on_every_write(
     assert call["model_version"] == settings.face_model_version
     assert call["preprocessing_version"] == settings.recorded_preprocessing_version
     assert call["preprocessing_version"] == "2.0+det=hog+jit=1"
+
+
+# ── The retroactive scan a registration asks for ──────────────────────────────
+
+
+async def test_a_registration_asks_for_one_scan_naming_the_user_it_registered(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """A user who registers after an event must still see that event's photographs.
+
+    The message is the only thing that asks for the scan, so exactly one has to
+    be sent, and it has to name the user this registration was for: a second
+    request would scan the table twice for one answer, and a request naming
+    somebody else would look for faces the caller never registered.
+    """
+    engine.faces = [_face(seed=3)]
+    requester = StubScanRequester(repository=repository)
+
+    result = await _register(
+        _upload(_png_bytes(_rgb())),
+        engine=engine,
+        session=session,
+        scan_requester=requester,
+    )
+
+    assert result.user_id == _USER_ID
+    assert requester.user_ids == [_USER_ID]
+
+
+async def test_the_scan_is_asked_for_after_the_vector_is_stored(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """The message asks the worker to match a vector, so the vector comes first.
+
+    A message sent before the commit asks about a row that may never exist —
+    the write can still fail, and what is left is a scan for a user who is not
+    registered. The stub records what the write had done by the time it was
+    called, which is the ordering asserted here rather than the absence of an
+    exception.
+    """
+    engine.faces = [_face(seed=3)]
+    requester = StubScanRequester(repository=repository)
+
+    await _register(
+        _upload(_png_bytes(_rgb())),
+        engine=engine,
+        session=session,
+        scan_requester=requester,
+    )
+
+    # The positive control first: the write did complete, so ``stored_by_then``
+    # is a reading of the order rather than of a flow that stored nothing.
+    assert repository.completed is True
+    assert requester.stored_by_then == [True]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(
+            EndpointConnectionError(endpoint_url="http://localhost:4566"),
+            id="a-queue-client-failure",
+        ),
+        pytest.param(RuntimeError("the queue client is not usable"), id="anything-else"),
+    ],
+)
+async def test_a_scan_request_that_could_not_be_sent_leaves_the_registration_successful(
+    failure: Exception,
+    caplog: pytest.LogCaptureFixture,
+    engine: StubEngine,
+    repository: StubRepository,
+    session: AsyncMock,
+) -> None:
+    """A missed scan is a missed scan, not a failed registration.
+
+    The vector is stored by the time the queue is asked, so the user *is*
+    registered: a queue that is down must not turn that into a failed
+    registration. Nothing may escape from the enqueue — whatever it raised — and
+    the failure is a record instead. Both halves of that record are asserted:
+    the failure's type reaches the log, and its *text* does not, because a
+    botocore error renders the request it failed, credentials included.
+    """
+    engine.faces = [_face(seed=3)]
+    requester = StubScanRequester(failure=failure)
+
+    with caplog.at_level(logging.WARNING):
+        result = await _register(
+            _upload(_png_bytes(_rgb())),
+            engine=engine,
+            session=session,
+            scan_requester=requester,
+        )
+
+    assert result.user_id == _USER_ID
+    assert repository.completed is True  # the registration stands
+    assert requester.user_ids == [_USER_ID]  # and the scan was actually asked for
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "api.signup" and record.levelno == logging.WARNING
+    ]
+    assert warnings, "the enqueue failed and nothing said so"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(type(failure).__name__ in message for message in messages)
+    # The type and never the text: a queue-client failure renders the request it
+    # failed, and for a signing failure that request is the credential scope.
+    assert all(str(failure) not in message for message in messages)
+
+
+async def test_a_refused_registration_asks_for_no_scan(
+    engine: StubEngine, repository: StubRepository, session: AsyncMock
+) -> None:
+    """Nothing was stored, so there is nothing to ask about — and no message sent.
+
+    An enqueue that ran before the checks passed would send a request for a
+    registration that never happened, which the worker would then scan for and
+    find nothing.
+    """
+    engine.faces = []  # no face in the photo: the registration is refused
+    requester = StubScanRequester(repository=repository)
+
+    with pytest.raises(NoFaceDetectedError):
+        await _register(
+            _upload(_png_bytes(_rgb())),
+            engine=engine,
+            session=session,
+            scan_requester=requester,
+        )
+
+    assert requester.user_ids == []
+    assert repository.completed is False
+
+
+async def test_a_scan_request_that_never_answers_cannot_hold_the_registration(
+    caplog: pytest.LogCaptureFixture,
+    engine: StubEngine,
+    repository: StubRepository,
+    session: AsyncMock,
+) -> None:
+    """The send is awaited before the 201, so an unbounded one is an unbounded answer.
+
+    A queue endpoint that accepts the connection and then says nothing is the
+    state a client with botocore's own defaults treats as ordinary: a minute to
+    connect, a minute to read, and retries on top, so the user's registration
+    would stand behind the client's whole budget before the flow got to answer.
+    Swallowing the failure is not enough on its own — what reaches the user is
+    the *latency* — so the flow bounds the await itself, and what it must leave
+    behind is the shape the swallow already gives: the vector stays, the answer
+    stands, and the record names the failure's type.
+
+    The stall is longer than the flow's own bound (5 seconds), so a flow without
+    one waits it out in full and the elapsed assertion is what says so; the
+    second of slack over the bound is the scheduler's, which is what makes this a
+    reading of the bound rather than a flake. What was given up on is asserted
+    too, so a stall that merely ended is not read as a bound.
+    """
+    engine.faces = [_face(seed=3)]
+    requester = StallingScanRequester(stall_seconds=7.0)
+    started = time.monotonic()
+
+    with caplog.at_level(logging.WARNING):
+        result = await _register(
+            _upload(_png_bytes(_rgb())),
+            engine=engine,
+            session=session,
+            scan_requester=requester,
+        )
+
+    elapsed = time.monotonic() - started
+    assert result.user_id == _USER_ID
+    assert repository.completed is True  # the registration stands
+    assert requester.user_ids == [_USER_ID]  # and the scan was actually asked for
+    assert elapsed < 6.0, f"the registration waited {elapsed:.1f}s on a stalled queue"
+    assert requester.cancelled is True, "the send was waited out rather than given up on"
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "api.signup" and record.levelno == logging.WARNING
+    ]
+    assert warnings, "the send timed out and nothing said so"
+    assert any("TimeoutError" in record.getMessage() for record in warnings)
 
 
 # ── Privacy ───────────────────────────────────────────────────────────────────

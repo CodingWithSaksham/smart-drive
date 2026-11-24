@@ -3,26 +3,36 @@
 Two processes from one image:
 
 - **the API** (`uvicorn main:app`) — registers a user's face from one uploaded
-  photo, and answers the probes;
-- **the worker** (`python worker.py`) — consumes event-photo jobs from SQS, finds
-  the faces in each photo, matches them against the registered users, and
-  publishes a result.
+  photo, answers the probes, and asks the worker for that user's retroactive
+  scan;
+- **the worker** (`python worker.py`) — consumes event-photo jobs and scan
+  requests from SQS, finds the faces in each photo, matches them against the
+  registered users, and publishes a result or a presence.
 
 A registration keeps a 128-dimensional vector and the identity of what produced
-it, and nothing else. An event photo is decoded, matched and dropped: this
-service never writes an object, never stores a photo, a crop or an event face,
-and publishes back to the queue only a result that carries the job's correlation
-and outcome — the matching part of it, `matches`, being a `{user_id, distance}`
-list and nothing else.
+it, and nothing else. An event photo is decoded, matched and dropped, and this
+service never writes an object and never keeps the photo or a crop of it — but
+each face detected in it leaves one 128-d vector behind in `event_faces`, so a
+user who registers later is still matched against photographs the service has
+already forgotten. What it publishes to the queue carries no image, no crop and
+no vector: a result carries the job's correlation and its outcome, with
+`matches` a `{user_id, distance}` list and nothing else, and a scan answers a
+registration with one presence per photograph it finds the user in.
 
 ```
 Events ──job──▶ job queue ──▶ worker ──▶ B2/S3 (read the photo)
                                │              │
                                │       decode, detect, embed, match
+                               │              │
+                               │    event_faces: one row per detected face
                                ▼
                           result queue ──result──▶ Events
+                               ▲
+                     presence ─┘   (a scan's answer, below)
 
 Clients ──▶ Caddy /api/faces/* ──▶ API (registration, /healthz, /ready)
+                                     │
+                                     └──scan_request──▶ job queue
 ```
 
 ## Contents
@@ -32,33 +42,54 @@ Clients ──▶ Caddy /api/faces/* ──▶ API (registration, /healthz, /rea
 | `docs/contracts.md` | the job and result payloads, the fixtures, every invalid example and why |
 | `docs/readiness.md` | what each process reports, and what it deliberately does not check |
 | `docs/model-upgrade.md` | everything that must happen before a change that moves the embedding space |
+| `docs/retroactive-matching.md` | how a user who registers after an event still sees its photographs, and what that costs |
 | `.env.example` | every setting, with the container and host values side by side |
 
-**The Events producer and consumer do not exist yet.** Nothing enqueues a job
-and nothing reads a result, so the queue contract is documented and asserted
-against `schemas/fixtures/` rather than round-tripped against a peer. The worker
-itself is exercised end to end — `tests/integration/test_worker_e2e.py` drives it
-against LocalStack — but that is this service talking to itself.
+**The Events service exists, and it is the peer on both hops** — it publishes a
+job for every uploaded photo and consumes the results queue, `presence` messages
+included. The contract is pinned from both ends: by `schemas/fixtures/`, which
+this service asserts against and the peer vendors and asserts against its own
+decoder, and on this side by the round trip in
+`tests/integration/test_contracts_e2e.py`, which puts the documented bodies on a
+real queue and reads them back. No test runs the two services against each
+other, though: the worker is exercised end to end —
+`tests/integration/test_worker_e2e.py` drives it against LocalStack — but that is
+this service talking to itself.
 
-## What is never kept, in any sink
+## What is never kept, in any sink — and the one thing that is kept
 
 The photo a user registers is read once and dropped; the photos the worker
-fetches are read once and dropped. Concretely, in every place this service
-writes:
+fetches are read once and dropped, and neither is written anywhere. The faces
+detected in an event photo are the one thing that is not: one vector per face,
+in the table the database bullet below describes. Concretely, in every place
+this service writes:
 
 - **Logs** carry the job's correlation (`event_id`, `photo_id`, `job_key`, each
   cut at 128 characters), the stage, counts and failure *codes* — never image
   bytes, a crop, an embedding, a credential, a token or a signed URL. An
   exception is named by its type and its own text is never rendered, because
-  that is where a credential or a signed URL lives. The one line that names a
-  user id is the signup flow's `stored face embedding for user …`.
+  that is where a credential or a signed URL lives. The lines that name a user
+  id are the registration's own: the signup flow's `stored face embedding for
+  user …` and its warning when the scan could not be requested, plus the scan's
+  three — a request naming a user nobody has registered, a request whose stored
+  vector came from another pipeline, and the photograph count of a scan that
+  finished. None of them carries an image, a crop or a vector.
 - **Metric labels**: the only label this service defines is `category`, whose
   values come from a closed vocabulary of its own failure codes — anything else
   is counted as `other`. No user id, and no object key, is ever a label.
-- **The database** holds one row per registered user (the user id, the 128-d
-  vector, the triple identifying what produced it, timestamps) and the job
-  ledger keyed by `job_key`. No photo, no crop, no event face, no signed URL, no
-  credential.
+- **The database** holds three tables, and one of them is new.
+  `user_face_embeddings` is still one row per registered user (the user id, the
+  128-d vector, the triple identifying what produced it, timestamps) and
+  `processed_jobs` is still the job ledger keyed by `job_key`; neither holds a
+  photo, a crop, a signed URL or a credential. `event_faces` is **one 128-d
+  vector per face detected in an event photograph** — the photograph's two
+  identifiers, the vector, the same identity triple and a timestamp, for a
+  photograph this service has otherwise processed and forgotten. That row is
+  **biometric data about people who have not registered**: a face, reduced to a
+  vector, kept after the photograph it came from was dropped, and it is the
+  whole mechanism by which a user who registers later is shown the events they
+  missed. Nothing deletes it except a reprocess of the same photograph, which
+  replaces its rows; see Limitations.
 - **Object storage** is read-only here: no code path in this service writes an
   object.
 - **API responses** carry the user id and the identity of the stored vector on
@@ -68,15 +99,17 @@ writes:
 The queue contracts enforce the same rule at the boundary: `bucket` and
 `object_key` are bare names, and a `://` anywhere in them is refused; unknown
 fields are refused at every level, so a producer cannot smuggle an image, a
-vector or a signed URL into a job; and a result's `matches` carry a user id and
-a distance and nothing else — the message around them carries the correlation
-and the outcome, never a photo, a vector or a URL.
+vector or a signed URL into a job; a result's `matches` carry a user id and a
+distance and nothing else; and a `presence` carries a photograph's two
+identifiers, the user and the distance, while the `scan_request` that produces
+it carries a user and a moment. None of the four carries a photo, a vector or a
+URL.
 
 ## HTTP
 
 | Route | Auth | What it does |
 |---|---|---|
-| `POST /faces/register` | Bearer access token | Registers the token's user from one uploaded photo (`multipart/form-data`, field `image`) and answers `201` with the id and the identity of the vector now stored. |
+| `POST /faces/register` | Bearer access token | Registers the token's user from one uploaded photo (`multipart/form-data`, field `image`), answers `201` with the id and the identity of the vector now stored, and asks the worker for the user's retroactive scan. |
 | `GET /healthz` | none | Liveness. Answers `200` always and checks nothing. |
 | `GET /ready` | none | Readiness. `200` when the model is loaded and the database answers as one this service can use, `503` otherwise, naming which check failed. |
 | `GET /metrics` | none | Prometheus exposition. Served in-network; deliberately not published at the edge (see below). |
@@ -102,11 +135,18 @@ API, while the probes sit at the root and take the full `/api/faces` strip.
 One job names one photo by `bucket` + `object_key`; the message carries the
 location and never the bytes. In order: the worker fetches the object (only from
 a bucket in `S3_ALLOWED_BUCKETS`), decodes it once, detects every face and embeds
-each one, asks PostgreSQL for the `MATCH_NEIGHBOURS` registered users nearest to
-each face while dropping anyone past `MATCH_MAX_DISTANCE` cosine distance,
-collapses the answer to one entry per user at that user's smallest distance, and
-publishes the result. Nothing is persisted on that path: faces, crops and
-vectors stay in the process, and the photo is never written anywhere.
+each one, writes one `event_faces` row per detected face, asks PostgreSQL for the
+`MATCH_NEIGHBOURS` registered users nearest to each face while dropping anyone
+past `MATCH_MAX_DISTANCE` cosine distance, collapses the answer to one entry per
+user at that user's smallest distance, and publishes the result.
+
+**The faces are written before the match and before the publish, and that order
+is the point.** The photo is let go when the job ends, so the vectors the
+detector produced are the only thing about it that outlives the job — and a
+publish that failed is redelivered, which means the photograph's faces have to
+be durable by the time a result could be sent at all. Everything else on that
+path stays in the process: the decoded raster, the crops and the photo itself
+are never written anywhere.
 
 The score is a **distance**: lower is better, `0.0` is identical, and nothing is
 ever relabelled a `confidence` — the two rank in opposite directions.
@@ -119,9 +159,44 @@ photo whose faces match nobody, both produce `completed` with an empty `matches`
 list — that is how Events tells "processed, nothing found" apart from "still
 pending". Only a permanent failure produces `failed`.
 
+## A registration the event never saw
+
+A user who registers after an event must still see that event's photographs, and
+the rows the pipeline left in `event_faces` are what makes that possible. The
+registration puts one `scan_request` on the job queue — the only message on it
+this service produces for itself, carrying the user and the moment and nothing
+else — and the worker matches that user's stored vector against every stored
+face. The answer is one entry per **photograph**, at the closest of that user's
+faces in it, and each entry is published as a `presence` naming the photograph,
+the user and the distance; Events attaches the match to the photograph those two
+identifiers name. Nothing is scoped to an event, deliberately: what a user wants
+is every photograph of themselves, including the ones from events they had
+forgotten, and the answer groups by event downstream.
+
+The scan has a tolerance of its own, `RETROACTIVE_MAX_DISTANCE`, and it is not
+`MATCH_MAX_DISTANCE` — Configuration says why the reverse direction cannot
+borrow the forward one's number.
+
+A scan request is answered by the rules that already apply to that queue. A
+publish that fails leaves the message undeleted, for redelivery, rather than
+recording a scan that lost messages; a request naming a user who is gone, or one
+whose stored vector was produced by another pipeline, is acknowledged without a
+scan, because no redelivery can change either; and nothing but presences is
+published in answer to one, because a presence answers no job and there is no
+result for it to carry.
+
+**A presence adds, and nothing takes one back.** Events applies it as an upsert
+keyed on the photograph and the user, so a redelivery corrects a distance rather
+than adding a second match, and a later result for the same photograph leaves it
+alone: a result replaces only the matches the forward path wrote, because a
+result produced before the user registered could not have named them at all. The
+consequence is the one a deployment is choosing along with the rest of this — a
+false accept is permanent, and nothing short of deleting the photograph or its
+event removes it. See Limitations.
+
 ## Retries, the last delivery, and the dead-letter queue
 
-A message that parsed is one of two things. A **permanent** failure (the object
+A job that parsed is one of two things. A **permanent** failure (the object
 is not there, the bytes are not an image, the stored vectors are from another
 model) publishes a terminal `failed` result carrying the failure's code and then
 deletes the message. A **transient** one (a 5xx from B2, a decoder out of
@@ -187,6 +262,7 @@ refuses to start on one that is missing. These have **no default, deliberately**
 | `POSTGRES_DSN`, `SQS_JOB_QUEUE_URL`, `SQS_RESULTS_QUEUE_URL`, `JWKS_URL` | no value would be right for every deployment |
 | `S3_ALLOWED_BUCKETS` | a JSON list of the buckets this service may read from; the fetch is refused for any other name |
 | `MATCH_MAX_DISTANCE`, `MATCH_NEIGHBOURS` | the deployment owns the tolerance, and a default would silently decide who matches whom |
+| `RETROACTIVE_MAX_DISTANCE` | the scan's tolerance, and not the forward one's: it is one face against every face this service has ever stored, so its false accepts scale with the size of `event_faces`, and nothing here has calibrated that |
 
 **`MATCH_MAX_DISTANCE` is a cosine distance, and the value a local run ships
 (0.078) is a development placeholder, not a calibration.** dlib's familiar 0.6
@@ -199,6 +275,34 @@ the placeholder sits below it. No evaluation data ships with this repository, so
 **no number here is evidence about a population**: a deployment sets both values
 from its own data and its own false-accept/false-reject trade-off. There is
 deliberately no band table in this document to copy a number out of.
+
+**`RETROACTIVE_MAX_DISTANCE` has the same status and a weaker basis.** It is a
+cosine distance of the same kind, and it is a setting of its own because the
+scan compares in the opposite direction: one newly registered face against every
+face this service has ever stored. The number of comparisons therefore grows
+with the size of `event_faces` rather than with the size of one gallery, and so
+does the expected number of false accepts — a tolerance that would be defensible
+against fifty registered users is a different policy against a million stored
+faces. Nothing in this repository has calibrated that trade-off. The forward
+figure is not evidence about it either: the 0.108 the placeholder above sits
+under is 30 background patches of **one** photograph
+(`tests/unit/test_config.py`), which is not a population in any direction and
+certainly not across that many comparisons. The value a local run ships for this
+one is the forward placeholder repeated — same status, weaker basis: it was not
+derived from the reverse direction, and it is not a calibration.
+
+`RETROACTIVE_MAX_PROBES` does have a default, because it is not a policy about
+people. It bounds how far the scan's window may grow before it stops, as a
+number of candidates rather than a time, so one user's answer cannot differ from
+another's because of machine load; reaching it means the answer could not be
+proved complete, which the scan logs a warning about rather than failing the
+registration over. A deployment whose stored faces outnumber it raises it. The
+scan logs one other warning, for the answer it cannot prove either: a window that
+comes back shorter than it asked for is read as a table with nothing more in it,
+and when the farthest row in hand is still inside the tolerance that reading
+cannot be told apart from a walk pgvector stopped early — see §5 of
+`docs/retroactive-matching.md`, which is where the probe's own settings are
+recorded.
 
 Two things that look like settings and are not:
 
@@ -213,10 +317,17 @@ Two things that look like settings and are not:
   paragraph — it is the one change in this service that can corrupt every match
   silently.
 
-The API holds **no storage credentials**: no route of it reads an object. The
+The API holds **no storage credentials**: no route of it reads an object, and the
 bucket is read by the worker alone, which takes its key pair from
 `B2_ACCESS_KEY_ID`/`B2_SECRET_ACCESS_KEY` when both are set and otherwise from
-botocore's standard chain. SQS has no key pair in the configuration at all.
+botocore's standard chain. It does hold a **queue client**, because a
+registration sends one scan request to SQS — so that process needs the same
+standard chain, from `AWS_*` variables or from the instance or task role a
+deployment gave it. A deployment that gives it neither does not fail loudly: the
+send fails, the registration logs it and answers `201` anyway, because a
+registration that stands must not be reported as one that failed, and every scan
+is lost behind that. SQS itself has no key pair in the configuration at all, for
+either process: the chain is where both of them get one.
 
 ## Running it
 
@@ -314,14 +425,20 @@ it reaches the database. With `.env` in place:
 
 ```bash
 uv run alembic upgrade head
-uv run uvicorn main:app
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
+  uv run uvicorn main:app
 ```
 
-The worker is the second process, and it needs AWS credentials **in its
-environment**: its queue client uses botocore's standard chain and this service
-carries no key for it (production supplies an instance or task role, which is
-why nothing here is configured). `B2_ENDPOINT_URL` in the host-run `.env` is
-what points object storage at LocalStack.
+**Both processes need AWS credentials in their environment** from here: each
+builds a queue client whose botocore chain has nothing else to offer on a host —
+no instance profile, no task role — and this service carries no key of its own
+(production supplies a role, which is why nothing here is configured). The API's
+chain is what signs its scan request; without one the process still starts and
+every registration loses its scan with a warning. LocalStack accepts any key
+pair, so the sentinels are enough for both.
+
+The worker is the second process, and `B2_ENDPOINT_URL` in the host-run `.env`
+is what points its object storage at LocalStack:
 
 ```bash
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 uv run python worker.py
@@ -415,13 +532,37 @@ per-stage records are all fields in that JSON, not prose.
 
 Said out loud, because a reader deploying this should know them:
 
-- **The Events producer and consumer do not exist.** The queue contract is
-  documented in `docs/contracts.md` and asserted by `tests/unit/test_contracts.py`
-  against the fixtures; it has never been round-tripped with the service on the
-  other end.
+- **Event faces are kept for ever, and nothing but a reprocess deletes them.**
+  Every face detected in an event photo is a row in `event_faces` that outlives
+  the job that wrote it and the photograph it was detected in; the only thing
+  that removes or rewrites those rows is a reprocess of the same photograph,
+  which deletes them first and re-detects — so a reprocess whose detector finds
+  no face deletes a photograph's rows without writing any. **This is biometric
+  data about people who have not registered with this service**, and an
+  unbounded retention period is the version of that which is hardest to defend.
+  `docs/retroactive-matching.md` §6 states retention as an open input and
+  nothing in this repository has answered it.
+- **The legal basis has not been researched.** GDPR and BIPA do not reach a
+  service operated in India only; the governing regime is the DPDP Act 2023,
+  which has not been researched for this design. Nothing here should be read as
+  having answered it (§6).
+- **A retroactive match can never be withdrawn.** A false accept from the scan
+  is permanent: nothing removes it short of deleting the photograph or its
+  event — not a reprocess, not a later result, not a rerun of the scan — and a
+  deployment turning the scan on is choosing that. Events' side of the rule is
+  in `docs/contracts.md`.
+- **The two services have never been run against each other.** Both exist, and
+  the queue contract is pinned by the fixtures each side asserts against, but no
+  test in this repository runs the two together: this side's round trip in
+  `tests/integration/test_contracts_e2e.py` puts the documented bodies on a real
+  queue and reads them back itself.
 - **The match threshold ships as a placeholder.** 0.078 is a development value
   chosen to sit below the distances this repository can measure. It is not a
   calibration, and this service has never been run against real evaluation data.
+- **The scan's tolerance ships as a placeholder too, and on a weaker basis than
+  the forward one.** Nothing in this repository has calibrated the reverse
+  direction, and the forward figure — a measurement over one photograph — is not
+  evidence about it. See Configuration.
 - **The redrive policy is deployment-owned.** A deployment without it gets a
   worker that retries forever, never dead-letters anything, and reports none of
   that — see "Retries" above.

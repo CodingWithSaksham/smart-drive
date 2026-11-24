@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import sqs_client
 import worker
 
 pytestmark = pytest.mark.unit
@@ -80,7 +81,7 @@ def collaborators(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(worker, "create_engine", lambda dsn: database)
     monkeypatch.setattr(worker, "create_session_factory", lambda engine_: MagicMock())
     monkeypatch.setattr(worker, "_install_signal_handlers", lambda consumer: None)
-    monkeypatch.setattr(worker.aiobotocore.session, "get_session", lambda: session)
+    monkeypatch.setattr(sqs_client.aiobotocore.session, "get_session", lambda: session)
 
     recorded["engine"] = engine
     return recorded

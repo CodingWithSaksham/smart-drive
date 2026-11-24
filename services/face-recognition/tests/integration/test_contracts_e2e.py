@@ -2,12 +2,14 @@
 
 ``schemas/fixtures/`` is what ``docs/contracts.md`` quotes, and
 ``tests/unit/test_contracts.py`` asserts every fixture against the models. What
-no test could say until now is that the *documented* bodies are the ones that
-actually cross the queue: the contract has had no peer to round-trip with, since
-the Events service that produces jobs and consumes results does not exist yet.
+no test could say from the fixtures alone is that the *documented* bodies are the
+ones that actually cross the queue, so this module puts them there.
 
-So this module supplies the missing peer from the contract's own fixtures. The
-documented job body goes onto a real SQS queue, the real consumer runs it, the
+Each of the four message types is sent where it rides and read back through the
+dispatcher that owns that queue — the two the retroactive matching feature adds
+included, neither of which has a consumer yet — so the bytes are pinned across a
+real SQS hop and not merely against a model. The forward pipeline goes further:
+the documented job body is put on a real queue, the real consumer runs it, the
 real publisher sends it back, and what arrives is compared with the documented
 result bodies — one case per valid result fixture, so "completed with two
 matches", "completed, nobody matched" and "completed, no faces at all" are each
@@ -50,11 +52,20 @@ from database.session import create_engine, create_session_factory
 from indexer import sqs as indexer_sqs
 from indexer.inference import EMBEDDING_DIM, DetectedFace
 from indexer.sqs import JobConsumer
-from schemas.messages import Match, ResultMessage, parse_job_message, parse_result_message
+from schemas.messages import (
+    ContractError,
+    Match,
+    PresenceMessage,
+    ResultMessage,
+    ScanRequestMessage,
+    parse_job_queue_message,
+    parse_results_queue_message,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from pydantic import BaseModel
     from sqlalchemy.ext.asyncio import AsyncEngine
 
 pytestmark = pytest.mark.integration
@@ -82,6 +93,29 @@ _ROUND_TRIPS = [
     pytest.param("result_valid.json", 2, id="faces-matched-a-user"),
     pytest.param("result_valid_nobody_matched.json", 2, id="faces-matched-nobody"),
     pytest.param("result_valid_no_matches.json", 0, id="no-face-in-the-photo"),
+]
+
+# The two types retroactive matching adds: the documented body, the queue it
+# rides, the dispatcher that owns that queue and the model it must come back as.
+# Nothing consumes either type yet — the API enqueues a scan request and the
+# worker publishes a presence in later tasks — so what these cases pin is the half
+# that exists now: the documented bytes survive a real queue, and the dispatcher
+# of the queue they ride reads them back as the type they declare.
+_QUEUE_ROUND_TRIPS = [
+    pytest.param(
+        "scan_request_valid.json",
+        "jobs",
+        parse_job_queue_message,
+        ScanRequestMessage,
+        id="scan-request-on-the-job-queue",
+    ),
+    pytest.param(
+        "presence_valid.json",
+        "results",
+        parse_results_queue_message,
+        PresenceMessage,
+        id="presence-on-the-results-queue",
+    ),
 ]
 
 # Every job fixture except the one the contract accepts. Read from the directory
@@ -286,6 +320,43 @@ def consumer(
 # ── Both directions of the contract, on the wire ──────────────────────────────
 
 
+@pytest.mark.parametrize(("fixture_name", "queue", "parse", "model"), _QUEUE_ROUND_TRIPS)
+async def test_the_documented_new_types_cross_the_queue_they_ride(
+    fixture_name: str,
+    queue: str,
+    parse: Any,
+    model: type[BaseModel],
+    sqs: Any,
+    queues: Queues,
+) -> None:
+    """A scan request and a presence, sent and read back as the type they declare.
+
+    The body is the committed fixture *as text*, so what the queue carries is what
+    the documentation carries; the fixture's own model is the expectation, so the
+    comparison is field for field and a contract change that only updated one side
+    fails here. The second half is the rule the two queues exist under: the same
+    bytes are refused by the *other* queue's dispatcher, naming the type the body
+    declared — a result off the job queue would otherwise be read as a job, and
+    answering a message that was never a job is the failure this contract's
+    discriminator exists to prevent.
+    """
+    documented = model.model_validate_json(_read(fixture_name))
+    url = getattr(queues, queue)
+
+    await sqs.send_message(QueueUrl=url, MessageBody=_read(fixture_name))
+
+    messages = await _await_messages(sqs, url)
+    assert len(messages) == 1, f"expected one message, saw {len(messages)}"
+    published = parse(messages[0]["Body"])
+    assert type(published) is model
+    assert published == documented, "the queue changed a field of the documented body"
+
+    other_queue = parse_results_queue_message if queue == "jobs" else parse_job_queue_message
+    with pytest.raises(ContractError) as raised:
+        other_queue(messages[0]["Body"])
+    assert published.message_type in str(raised.value)
+
+
 @pytest.mark.parametrize(("fixture_name", "faces"), _ROUND_TRIPS)
 async def test_the_documented_job_round_trips_into_the_documented_result(
     fixture_name: str,
@@ -320,7 +391,7 @@ async def test_the_documented_job_round_trips_into_the_documented_result(
 
     messages = await _await_messages(sqs, queues.results)
     assert len(messages) == 1, f"expected one result, saw {len(messages)}"
-    published = parse_result_message(messages[0]["Body"])
+    published = parse_results_queue_message(messages[0]["Body"])
 
     # ``processed_at`` is the one field the publisher fills in; everything else is
     # the documented body, compared through the contract's own model.
@@ -345,7 +416,7 @@ async def test_the_documented_job_round_trips_into_the_documented_result(
 
 def _documented_job_is_answered_by(published: ResultMessage, job_body: str) -> None:
     """The result answers the job the fixture names, field for field."""
-    job = parse_job_message(job_body)
+    job = parse_job_queue_message(job_body)
     assert (published.job_key, published.event_id, published.photo_id) == (
         job.job_key,
         job.event_id,

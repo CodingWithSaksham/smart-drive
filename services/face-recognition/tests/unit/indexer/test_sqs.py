@@ -19,6 +19,14 @@ failures that carry no ``code`` of their own (R50) are pinned on both sides.
 
 The result bodies are asserted through the contract's own parser: what leaves the
 consumer has to be a message Events can read.
+
+**The job queue's second type is the section at the end of this file.** A scan
+request names a user rather than a photo, so it has no ``job_key`` and the ledger
+must never see it; what it needs instead is three more boundaries doubled — the
+registration read, the scan and the presences the scan's rows become. The
+presences are *not* stubbed: they go out through the same fake queue client the
+results do, and are read back through the contract, because that is the claim
+worth pinning — the worker puts messages on the queue that Events can read.
 """
 
 from __future__ import annotations
@@ -43,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import observability
 from config import Config
-from database.models import JOB_KEY_MAX_CHARS, JobStatus, ProcessedJob
+from database.models import JOB_KEY_MAX_CHARS, JobStatus, ProcessedJob, UserFaceEmbedding
 from database.repositories import IncompatibleVectorError
 from indexer import sqs as indexer_sqs
 from indexer.inference import EMBEDDING_DIM, DetectedFace, InferenceError
@@ -55,7 +63,9 @@ from schemas.messages import (
     ContractError,
     JobMessage,
     Match,
-    parse_result_message,
+    PresenceMessage,
+    ScanRequestMessage,
+    parse_results_queue_message,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +84,7 @@ _BUCKET = "smartdrive-event-photos"
 def _job(**overrides: Any) -> JobMessage:
     """A valid job message; the tests that vary a field name it."""
     values: dict[str, Any] = {
+        "message_type": "job",
         "schema_version": SCHEMA_VERSION,
         "job_key": _JOB_KEY,
         "event_id": _EVENT_ID,
@@ -103,6 +114,33 @@ def _message(
     if body is not None:
         message["Body"] = body
     return message
+
+
+_SCAN_USER = UUID("a1e6d4c2-7f38-4b90-8d21-5c9e0f7b6a43")
+
+# The two photographs the scan's stub answers with: one the user appears in, and
+# one they do not, so an assertion can tell a publish per row from a publish per
+# scan. Both are an event and a photo the job fixture above does not use.
+_SCAN_EVENT = "3c7d9e10-2b45-4f68-9a01-6d3e8f2b7c54"
+_SCAN_PHOTO = "f4b8a0d6-1e59-4c72-8b3f-9d0a6e2c5f71"
+
+
+def _scan_body(**overrides: Any) -> str:
+    """The body the API puts on the job queue when a user registers.
+
+    Built through the contract rather than written as JSON, so a test that varies
+    a field varies the message the API will really enqueue — the dispatcher is
+    what reads it, and a hand-written body could disagree with the model the
+    producer uses without anything noticing.
+    """
+    values: dict[str, Any] = {
+        "message_type": "scan_request",
+        "schema_version": SCHEMA_VERSION,
+        "user_id": _SCAN_USER,
+        "requested_at": 1730000000,
+    }
+    values.update(overrides)
+    return ScanRequestMessage(**values).model_dump_json()
 
 
 def _redrive_policy(max_receive_count: int) -> str:
@@ -167,37 +205,48 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
 def _gap_before_the_claim(monkeypatch: pytest.MonkeyPatch, clock: _Clock, seconds: float) -> None:
     """Make the time between this delivery's receive and its claim ``seconds``.
 
-    ``parse_job_message`` is one of the steps that really sits in that gap — the
-    others are opening a session and waiting for a concurrency slot — so moving
+    ``parse_job_queue_message`` is one of the steps that really sits in that gap —
+    the others are opening a session and waiting for a concurrency slot — so moving
     the clock there models the gap without adding a seam to the module for it.
     """
-    real_parse = indexer_sqs.parse_job_message
+    real_parse = indexer_sqs.parse_job_queue_message
 
     def slow_parse(body: Any) -> Any:
         clock.now += seconds
         return real_parse(body)
 
-    monkeypatch.setattr(indexer_sqs, "parse_job_message", slow_parse)
+    monkeypatch.setattr(indexer_sqs, "parse_job_queue_message", slow_parse)
 
 
 class FakeSqsClient:
     """The SQS seam: scripted receipts and a log of every call it was given.
 
-    ``calls`` is the ordered log — ``receive``, ``send``, ``delete``,
-    ``attributes`` — because the consumer's central rule is about the *order* of
-    two of them. ``sent`` keeps the bodies, and the message id it answers with is
-    derived from the body, so a test can tell which result a row recorded.
+    ``calls`` is the ordered log — ``receive``, ``send``, ``send_batch``,
+    ``delete``, ``attributes`` — because the consumer's central rule is about the
+    *order* of two of them. ``sent`` keeps the bodies, whether they went one at a
+    time or in a batch, and the message id it answers with is derived from the
+    body, so a test can tell which result a row recorded. ``sent_batches`` keeps
+    the batch as it was handed over, which is the only place a test can see how
+    many messages one call carried.
+
+    ``refused_batch`` is the queue's per-entry refusal: the N-th batch call comes
+    back with a ``Failed`` list naming its last entry instead of a delivered one.
+    That is the shape worth being able to reach, because ``SendMessageBatch``
+    reports it rather than refusing the call, and a test has to be able to show
+    what the consumer does with a batch that landed in part.
     """
 
     def __init__(self) -> None:
         self.received: list[dict[str, Any]] = []
         self.batches: list[list[dict[str, Any]]] = []
         self.sent: list[tuple[str, str]] = []
+        self.sent_batches: list[list[str]] = []
         self.deleted: list[str] = []
         self.calls: list[str] = []
         self.attributes_asked = 0
         self.redrive_policy: str | None = None
         self.send_failure: BaseException | None = None
+        self.refused_batch: int | None = None
         self._next_message_id = 0
 
     def script(self, *batches: list[dict[str, Any]]) -> None:
@@ -219,11 +268,30 @@ class FakeSqsClient:
         self.calls.append("send")
         if self.send_failure is not None:
             raise self.send_failure
+        self._delivered(str(kwargs["MessageBody"]))
+        return {"MessageId": self.sent[-1][0]}
+
+    async def send_message_batch(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append("send_batch")
+        entries = list(kwargs["Entries"])
+        self.sent_batches.append([str(entry["MessageBody"]) for entry in entries])
+        if self.refused_batch == len(self.sent_batches):
+            # Everything but the last entry was taken, which is what a partial
+            # batch looks like from the caller's side: a successful call whose
+            # ``Failed`` list names what did not land.
+            landed, refused = entries[:-1], entries[-1]
+            for entry in landed:
+                self._delivered(str(entry["MessageBody"]))
+            return {"Failed": [{"Id": str(refused["Id"]), "Code": "InternalError"}]}
+        for entry in entries:
+            self._delivered(str(entry["MessageBody"]))
+        return {}
+
+    def _delivered(self, body: str) -> None:
+        """One body that reached the queue: kept, with the id a send would answer with."""
         self._next_message_id += 1
-        body = str(kwargs["MessageBody"])
         message_id = f"msg-{json.loads(body)['photo_id']}-{self._next_message_id}"
         self.sent.append((message_id, body))
-        return {"MessageId": message_id}
 
     async def delete_message(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append("delete")
@@ -422,6 +490,77 @@ class StubMatcher:
         return list(self.matches)
 
 
+class StubUsers:
+    """``registered_user`` in memory: the rows a test seeds, and who was asked for.
+
+    The value it answers with is the model's own instance, built in memory rather
+    than substituted: the consumer reads three columns off it — the embedding and
+    the identity triple — and a double that answered a tuple or a stand-in object
+    would let a call site read a column the real row does not have.
+    """
+
+    def __init__(self, settings: Config) -> None:
+        self._settings = settings
+        self.rows: dict[UUID, UserFaceEmbedding] = {}
+        self.asked: list[UUID] = []
+
+    def seed(
+        self,
+        user_id: UUID,
+        *,
+        embedding: list[float] | None = None,
+        model_name: str | None = None,
+        model_version: str | None = None,
+        preprocessing_version: str | None = None,
+    ) -> None:
+        """The registration the read will find.
+
+        Under the deployed identity unless a test names another part of it, for
+        the reason the integration fixture writes with the settings' own triple:
+        a scan is only meaningful against a vector from the pipeline that
+        produced the faces, so a test that seeds a comparable registration should
+        not have to spell the identity out — and the test that seeds an
+        incomparable one says exactly which part moved.
+        """
+        self.rows[user_id] = UserFaceEmbedding(
+            user_id=user_id,
+            embedding=[0.5] * EMBEDDING_DIM if embedding is None else embedding,
+            model_name=self._settings.face_model_name if model_name is None else model_name,
+            model_version=(
+                self._settings.face_model_version if model_version is None else model_version
+            ),
+            preprocessing_version=(
+                self._settings.recorded_preprocessing_version
+                if preprocessing_version is None
+                else preprocessing_version
+            ),
+        )
+
+    async def __call__(self, session: Any, user_id: UUID) -> UserFaceEmbedding | None:
+        self.asked.append(user_id)
+        return self.rows.get(user_id)
+
+
+class StubScanner:
+    """``scan_faces`` in memory: the photographs a test says the scan found.
+
+    ``calls`` keeps what the consumer handed it — the session, the vector and the
+    settings — so a test can pin the vector as the *registration's* rather than
+    something the worker invented, and the settings as the deployment's rather
+    than a stand-in.
+    """
+
+    def __init__(self) -> None:
+        self.found: list[tuple[str, str, float]] = []
+        self.calls: list[tuple[Any, Any, Config]] = []
+
+    async def __call__(
+        self, session: Any, embedding: Any, *, settings: Config
+    ) -> list[tuple[str, str, float]]:
+        self.calls.append((session, embedding, settings))
+        return list(self.found)
+
+
 class StubSessionFactory:
     """Sessions for the ledger and the matcher — both of which are stubbed too.
 
@@ -450,7 +589,7 @@ class StubSessionFactory:
 def _only_result(client: FakeSqsClient) -> dict[str, Any]:
     """The single result body the client was handed, read through the contract."""
     assert len(client.sent) == 1, f"expected exactly one result, saw {len(client.sent)}"
-    return json.loads(parse_result_message(client.sent[0][1]).model_dump_json())
+    return json.loads(parse_results_queue_message(client.sent[0][1]).model_dump_json())
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -518,6 +657,22 @@ def detector(monkeypatch: pytest.MonkeyPatch) -> StubDetector:
 def matcher(monkeypatch: pytest.MonkeyPatch) -> StubMatcher:
     stub = StubMatcher()
     monkeypatch.setattr(indexer_sqs, "match_faces", stub)
+    return stub
+
+
+@pytest.fixture
+def users(monkeypatch: pytest.MonkeyPatch, settings: Config) -> StubUsers:
+    """The registration read, installed in place of the repository function."""
+    stub = StubUsers(settings)
+    monkeypatch.setattr(indexer_sqs, "registered_user", stub)
+    return stub
+
+
+@pytest.fixture
+def scanner(monkeypatch: pytest.MonkeyPatch) -> StubScanner:
+    """The scan, installed in place of ``indexer.retroactive.scan_faces``."""
+    stub = StubScanner()
+    monkeypatch.setattr(indexer_sqs, "scan_faces", stub)
     return stub
 
 
@@ -1681,7 +1836,7 @@ async def test_the_published_result_parses_back_through_the_contract(
     await consumer.poll_once()
 
     (_, body) = client.sent[0]
-    result = parse_result_message(body)
+    result = parse_results_queue_message(body)
     assert result.job_key == _JOB_KEY
     assert result.event_id == _EVENT_ID
     assert result.photo_id == _PHOTO_ID
@@ -2034,3 +2189,335 @@ async def test_a_message_with_no_body_is_refused_rather_than_raised_on(
     assert client.sent == []
     assert client.deleted == []
     assert consumer.counters.refused == 1
+
+
+# ── The scan a late registration asks for ─────────────────────────────────────
+
+
+def _presences(client: FakeSqsClient) -> list[PresenceMessage]:
+    """Every body the client was handed, read back as the presence it has to be.
+
+    Through the contract's own parser, like the results above: the claim is that
+    what the worker puts on the results queue is what the consumer reads, and a
+    body built by hand could satisfy an assertion this cannot. The parser accepts
+    either type that rides this queue, so the presence check is explicit — a
+    result published for a scan is the one substitution that would still parse.
+    """
+    parsed = [parse_results_queue_message(body) for _, body in client.sent]
+    assert all(isinstance(message, PresenceMessage) for message in parsed), parsed
+    return [message for message in parsed if isinstance(message, PresenceMessage)]
+
+
+async def test_a_scan_request_is_handled_without_the_ledger_ever_seeing_it(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    sessions: StubSessionFactory,
+    users: StubUsers,
+    scanner: StubScanner,
+    settings: Config,
+) -> None:
+    """The branch is before the claim: a scan request is read, scanned and answered, and never keyed.
+
+    ``processed_jobs`` is keyed by ``job_key`` and a scan request has none — the
+    contract does not give it one, because nothing about a registration
+    correlates with a photograph's job. Put through the job path it would be
+    claimed under a string the message does not carry, so the claim is the thing
+    this test asserts *never happened*, and the work it does instead is the point
+    of the message: read the user, scan the stored faces, publish one presence for
+    each photograph found, and acknowledge only then.
+
+    The presence is read back through the contract rather than asserted on the
+    stub, because the publish is the half that leaves this process: it carries
+    the event, the photograph and the user the scan found, and the distance the
+    scan reported, and it rides the same results queue a result does.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = [(_SCAN_EVENT, _SCAN_PHOTO, 0.12)]
+    client.script([_message(_scan_body())])
+
+    await consumer.poll_once()
+
+    assert ledger.claims == [], "a scan request has no job_key for the ledger to claim"
+    assert ledger.completed == [] and ledger.failed == []
+    assert sessions.opened == 1, "one session serves the read, the scan and nothing else"
+    assert users.asked == [_SCAN_USER]
+    # The vector is the registration's and the settings are the deployment's —
+    # the two things a scan is a function of — so a worker that scanned a
+    # default vector, or with its own notion of the identity, fails here.
+    assert scanner.calls == [(sessions.handed_out[0], users.rows[_SCAN_USER].embedding, settings)]
+
+    (presence,) = _presences(client)
+    assert (presence.event_id, presence.photo_id, presence.user_id) == (
+        _SCAN_EVENT,
+        _SCAN_PHOTO,
+        _SCAN_USER,
+    )
+    assert presence.distance == pytest.approx(0.12)
+    assert presence.schema_version == SCHEMA_VERSION
+    assert client.deleted == ["rh-1"], "acknowledged — but only once the presence was published"
+
+
+async def test_a_scan_publishes_one_presence_per_photograph_it_found(
+    consumer: JobConsumer, client: FakeSqsClient, users: StubUsers, scanner: StubScanner
+) -> None:
+    """One message per photograph, in the scan's own order, and the delete after the last one.
+
+    The scan has already collapsed a photograph's faces to one entry at its best
+    distance (``indexer/retroactive.py``), so a row here *is* a photograph: the
+    worker neither collapses nor deduplicates the rows it is handed, and a second
+    rule over evidence it cannot see would hide the day that stage's rule
+    changed. What the order of operations pins is the job path's own guarantee —
+    the acknowledgement is the last thing that happens, so a presence that never
+    left is never lost.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = [
+        (_SCAN_EVENT, _SCAN_PHOTO, 0.08),
+        (_SCAN_EVENT, f"{_SCAN_PHOTO}-b", 0.21),
+        ("evt-3", "photo-3", 0.33),
+    ]
+    client.script([_message(_scan_body())])
+
+    await consumer.poll_once()
+
+    published = _presences(client)
+    assert [(p.event_id, p.photo_id, p.distance) for p in published] == scanner.found
+    assert {p.user_id for p in published} == {_SCAN_USER}
+    assert [len(batch) for batch in client.sent_batches] == [3], (
+        f"three presences ride one call, not {client.calls}"
+    )
+    publishes = [index for index, call in enumerate(client.calls) if call == "send_batch"]
+    assert client.calls.index("delete") > max(publishes), (
+        f"the delete did not follow the last publish: {client.calls}"
+    )
+
+
+async def test_a_scan_publishes_more_presences_than_one_batch_holds_in_two_calls(
+    consumer: JobConsumer, client: FakeSqsClient, users: StubUsers, scanner: StubScanner
+) -> None:
+    """Eleven photographs are two queue calls, not eleven.
+
+    A scan's length is the number of photographs the user was found in, and
+    nothing bounds it: the whole table of stored faces is what it searches. One
+    ``send_message`` per photograph made that length a serial round trip each —
+    five thousand photographs is minutes of them — so the scan ran past the
+    bound on its own job, was cancelled mid-loop, and the redelivery after the
+    visibility window re-ran it from the first photograph to fail the same way.
+    The count of calls is what pins the fix; the split is what pins the maximum
+    SQS takes in one, since a batch of eleven would be refused outright.
+
+    The tail is a batch of one here, and it is published by the flush the scan
+    makes before it acknowledges: a held-back last presence would be a scan that
+    answered with one photograph missing and was deleted anyway.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = [
+        (_SCAN_EVENT, f"{_SCAN_PHOTO}-{index}", 0.1 + index / 100) for index in range(11)
+    ]
+    client.script([_message(_scan_body())])
+
+    await consumer.poll_once()
+
+    assert [len(batch) for batch in client.sent_batches] == [10, 1]
+    published = _presences(client)
+    assert [(p.event_id, p.photo_id) for p in published] == [
+        (_SCAN_EVENT, f"{_SCAN_PHOTO}-{index}") for index in range(11)
+    ], "the order the scan returned is the order the queue was handed"
+    assert client.deleted == ["rh-1"], "the tail went out before the request was acknowledged"
+
+
+async def test_a_scan_whose_second_batch_was_refused_deletes_nothing(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    users: StubUsers,
+    scanner: StubScanner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A batch that landed in part is a scan that has not answered, so nothing is acknowledged.
+
+    ``SendMessageBatch`` reports the entries it would not take in a ``Failed``
+    list instead of refusing the call, so a half-applied batch is something the
+    caller has to notice for itself — and it must, because the request's rule is
+    about every presence: the ones in the refused batch are photographs a
+    waiting user is never told about, and acknowledging the request would delete
+    the only thing that remembers to send them. The redelivery re-runs the scan
+    whole, which is what makes a partial batch safe: a presence is upserted onto
+    its own row downstream, so republishing one corrects a distance rather than
+    adding a match.
+
+    The first batch landed — ten of the eleven presences are on the queue — and
+    the test asserts the request is still where a redelivery will find it.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = [
+        (_SCAN_EVENT, f"{_SCAN_PHOTO}-{index}", 0.1 + index / 100) for index in range(11)
+    ]
+    client.refused_batch = 2
+    client.script([_message(_scan_body())])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    assert [len(batch) for batch in client.sent_batches] == [10, 1]
+    assert len(client.sent) == 10, "the refused entry never reached the queue"
+    assert client.deleted == [], "a presence is unsent, so the request is not acknowledged"
+    assert consumer.counters.published == 0, "a scan is not a completed publication"
+    assert consumer.counters.retried == 1
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert indexer_sqs.RESULTS_QUEUE_ERROR in text, "the failure is named for the queue it was from"
+
+
+async def test_a_scan_that_finds_no_photograph_is_still_acknowledged(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    users: StubUsers,
+    scanner: StubScanner,
+) -> None:
+    """An empty answer is an answer, and the request that asked for it is finished.
+
+    A user in no stored photograph is the *common* case rather than an edge one —
+    a registration before the first event, or one whose face resembles nothing
+    already indexed — and it is the case where an acknowledgement made
+    conditional on the scan's rows would be invisible: no presence is published
+    either way, so nothing else here would move. What the failure would look like
+    is a scan request redelivered to the account's redrive limit and carried to
+    the dead-letter queue, with an empty answer for an operator to find and no
+    counter to say so.
+
+    So the delete is asserted beside the silence, and the scan is asserted to
+    have run: a worker that skipped a user with no matches would pass on the
+    other two, which is the one shape this test has to tell apart from the
+    correct one.
+    """
+    users.seed(_SCAN_USER)
+    scanner.found = []
+    client.script([_message(_scan_body())])
+
+    await consumer.poll_once()
+
+    assert scanner.calls, "the scan ran; it found nothing, which is a result"
+    assert client.sent == []
+    assert client.deleted == ["rh-1"], "an empty answer still finishes the request"
+    assert ledger.claims == []
+    assert consumer.counters.retried == 0, "and nothing is left for another delivery"
+
+
+async def test_a_scan_request_for_a_user_who_is_gone_is_acknowledged(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    ledger: FakeLedger,
+    users: StubUsers,
+    scanner: StubScanner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A request naming nobody who is registered is not an error — and not a retry.
+
+    The user their request is about no longer exists: the registration can be
+    replaced or removed between the API's write and this delivery, and there is
+    nothing left to scan. Redelivering it cannot bring the row back, so the
+    message is acknowledged and the reason is logged; leaving it on the queue
+    would spend every delivery the redrive policy allows on a user who is gone,
+    and put a scan request in the dead-letter queue with nothing wrong with it.
+
+    The counters are asserted on both sides of the line because "not an error"
+    has to be observable: nothing is refused and nothing is deferred. The
+    request is still a message this consumer took and answered.
+    """
+    client.script([_message(_scan_body())])
+
+    with caplog.at_level(logging.INFO):
+        await consumer.poll_once()
+
+    assert users.asked == [_SCAN_USER], "the read was made, and it is what found nobody"
+    assert scanner.calls == [], "nothing is scanned for a user who is not registered"
+    assert client.sent == []
+    assert client.deleted == ["rh-1"]
+    assert ledger.claims == []
+    assert consumer.counters.refused == 0, "a missing user is not a refused message"
+    assert consumer.counters.retried == 0, "and not one worth another delivery"
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert str(_SCAN_USER) in text, "an operator reading the log needs the user it named"
+
+
+async def test_a_scan_for_a_user_registered_under_another_pipeline_publishes_nothing(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    users: StubUsers,
+    scanner: StubScanner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A vector from another model or preprocessing is not ranked — the distance would mean nothing.
+
+    The registration records the identity triple that produced its vector, and
+    this deployment searches the event faces written under its own. When the two
+    differ — the settings moved between the registration and the scan, which a
+    deploy in that window makes possible — every distance the scan returned would
+    be a number between two pipelines, and a false presence is worse than a
+    missed one: Events attaches it to a real photograph and a presence cannot be
+    withdrawn. So the scan is not run at all, the refusal is logged, and the
+    message is acknowledged, because no redelivery can change what is stored:
+    registering again is the only path back (``docs/model-upgrade.md`` §8).
+
+    The row the test seeds is the deployed identity in everything but the jitter
+    count — which is part of the recorded preprocessing version, and on its own
+    enough to make the two vectors incomparable.
+    """
+    users.seed(_SCAN_USER, preprocessing_version="1.0+det=hog+jit=50")
+    scanner.found = [(_SCAN_EVENT, _SCAN_PHOTO, 0.12)]
+    client.script([_message(_scan_body())])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    assert scanner.calls == [], "the vector was not ranked against another pipeline's faces"
+    assert client.sent == []
+    assert client.deleted == ["rh-1"], "acknowledged: re-registering is what fixes this"
+    records = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(str(_SCAN_USER) in record.getMessage() for record in records), (
+        "the skip is an operator's only evidence of it"
+    )
+
+
+async def test_a_scan_whose_presence_could_not_be_published_deletes_nothing(
+    consumer: JobConsumer,
+    client: FakeSqsClient,
+    users: StubUsers,
+    scanner: StubScanner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A batch the queue refuses outright leaves the message for redelivery.
+
+    A refusal of the call rather than of an entry, which is the other half of
+    what a batch can answer: nothing from it reached the queue, and the message
+    still may not be acknowledged — it is deleted only after the last publish
+    succeeded, and the scan is retried as a whole rather than resumed. That is
+    safe by construction rather than by luck: the consumer upserts a presence
+    onto its own row, so a redelivery republishes what did land and corrects it
+    instead of duplicating it. The counter is the operator's half of the same
+    fact — deferred, not refused — and the log names the queue that failed.
+
+    A worker that acknowledged the message here would drop every presence the
+    batch held, and nothing would ever report them.
+    """
+
+    async def refuse_the_batch(**kwargs: Any) -> dict[str, Any]:
+        raise ClientError(
+            {"Error": {"Code": "ServiceUnavailable", "Message": "try later"}}, "SendMessageBatch"
+        )
+
+    users.seed(_SCAN_USER)
+    scanner.found = [(_SCAN_EVENT, _SCAN_PHOTO, 0.08), (_SCAN_EVENT, f"{_SCAN_PHOTO}-b", 0.21)]
+    client.send_message_batch = refuse_the_batch  # type: ignore[method-assign]
+    client.script([_message(_scan_body())])
+
+    with caplog.at_level(logging.WARNING):
+        await consumer.poll_once()
+
+    assert client.sent == [], "nothing reached the queue"
+    assert client.deleted == [], "nothing is acknowledged while a presence is unsent"
+    assert consumer.counters.published == 0, "a scan is not a completed publication"
+    assert consumer.counters.retried == 1
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert indexer_sqs.RESULTS_QUEUE_ERROR in text

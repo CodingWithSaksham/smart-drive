@@ -14,6 +14,7 @@ from uuid import UUID
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from api.signup import ScanRequester
 from auth.exceptions import UnauthorizedException
 from config import Config
 from indexer.inference import InferenceEngine
@@ -77,8 +78,20 @@ def get_current_user_id(request: Request) -> UUID:
         raise UnauthorizedException("The token carries no user id") from exc
 
 
+def get_scan_requester(request: Request) -> ScanRequester:
+    """The process's send-only queue client: one registration, one scan request.
+
+    Built by the lifespan and closed with it, so this hands over the client the
+    process is already holding rather than opening a connection per request —
+    and the flow's use of it is a single ``send_message``, which is all the API
+    does with a queue: the worker owns the consuming half of the same queue.
+    """
+    return request.app.state.scan_requester
+
+
 ConfigDep = Annotated[Config, Depends(get_config)]
 CurrentUserIdDep = Annotated[UUID, Depends(get_current_user_id)]
 EngineDep = Annotated[AsyncEngine, Depends(get_engine)]
 FaceEngineDep = Annotated[InferenceEngine, Depends(get_face_engine)]
+ScanRequesterDep = Annotated[ScanRequester, Depends(get_scan_requester)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
