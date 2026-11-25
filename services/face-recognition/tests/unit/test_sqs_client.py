@@ -93,3 +93,22 @@ def test_every_send_runs_under_bounds_rather_than_botocores_defaults(
         bounds.connect_timeout + bounds.read_timeout
     )
     assert worst_case_send < config.job_timeout_seconds / 10
+
+
+def test_the_workers_long_poll_returns_inside_its_read_timeout(
+    session: StubSession,
+) -> None:
+    """A receive waits up to the poll before SQS answers, so the read bound must cover it.
+
+    With the plain three-second bound a 20-second long poll on an empty queue
+    timed out on every receive, and the worker restarted in a loop on its first
+    deploy. Its sends stay bounded under the job timeout all the same.
+    """
+    sqs_client.create_sqs_client(config, long_poll=True)
+
+    bounds = session.arguments["config"]
+    assert bounds.read_timeout > config.sqs_wait_time_seconds
+    worst_case_send = bounds.retries["total_max_attempts"] * (
+        bounds.connect_timeout + bounds.read_timeout
+    )
+    assert worst_case_send < config.job_timeout_seconds
