@@ -218,7 +218,7 @@ async def _serve_jobs() -> int:
         # The same client the API builds, from the same place: a worker pointed
         # somewhere else than the process enqueuing its jobs is a scan nobody
         # ever answers, and nothing else would say so.
-        async with create_sqs_client(config) as client:
+        async with create_sqs_client(config, long_poll=True) as client:
             consumer = JobConsumer(
                 client=client,
                 settings=config,

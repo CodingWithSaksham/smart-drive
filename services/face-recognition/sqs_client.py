@@ -59,7 +59,7 @@ _READ_TIMEOUT_SECONDS = 3
 _TOTAL_ATTEMPTS = 2
 
 
-def create_sqs_client(settings: Config) -> ClientCreatorContext:
+def create_sqs_client(settings: Config, *, long_poll: bool = False) -> ClientCreatorContext:
     """This deployment's SQS client, as the context manager its owner enters and closes.
 
     Returned unentered because the two processes hold it for different spans and
@@ -77,7 +77,15 @@ def create_sqs_client(settings: Config) -> ClientCreatorContext:
     throttle — a fraction of the 120 seconds a worker gives one job, with the
     registration that awaits a send before its 201 (``api.signup``) bounding that
     await a second time, and harder.
+
+    ``long_poll`` is the worker's: its receive waits up to
+    ``sqs_wait_time_seconds`` for a message before SQS answers, so a read bound
+    shorter than that times out on every empty queue. Its read timeout is the
+    poll plus the usual three seconds; its sends are still bounded, at the
+    default 20-second poll two attempts of 2 + 23 seconds, inside the job timeout. The API never
+    receives, so it keeps the tight bound.
     """
+    read_timeout = _READ_TIMEOUT_SECONDS + (settings.sqs_wait_time_seconds if long_poll else 0)
     session = aiobotocore.session.get_session()
     return session.create_client(
         "sqs",
@@ -85,7 +93,7 @@ def create_sqs_client(settings: Config) -> ClientCreatorContext:
         endpoint_url=str(settings.sqs_endpoint_url) if settings.sqs_endpoint_url else None,
         config=BotocoreConfig(
             connect_timeout=_CONNECT_TIMEOUT_SECONDS,
-            read_timeout=_READ_TIMEOUT_SECONDS,
+            read_timeout=read_timeout,
             retries={"mode": "standard", "total_max_attempts": _TOTAL_ATTEMPTS},
         ),
     )
