@@ -28,7 +28,7 @@ dependencies = [
     "face_recognition>=1.3.0",
     "face-recognition-models",
     # face_recognition_models imports pkg_resources, which setuptools provides.
-    "setuptools<81",
+    "setuptools<85",
     "psycopg>=3.3.6",
     "httpx2>=2.13.1",
 ]
