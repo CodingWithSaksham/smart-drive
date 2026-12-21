@@ -9,7 +9,7 @@
 #  One image runs both processes: the API by the CMD below, the worker through
 #  the command override in docker-compose.yml.
 
-FROM nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04 AS builder
+FROM nvidia/cuda:13.5.1-cudnn-devel-ubuntu22.04 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
   build-essential \
@@ -53,7 +53,7 @@ RUN so="$(find /app/.venv -name '_dlib_pybind11*.so' | head -n1)" \
   && ldd "$so" | grep -q libcublas
 
 
-FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04 AS runtime
+FROM nvidia/cuda:13.5.1-cudnn-runtime-ubuntu22.04 AS runtime
 
 # OpenBLAS and the OpenMP runtime dlib links against, libX11 because the dlib
 # sdist builds its GUI sources, and libpq because psycopg's pure-Python
