@@ -7,9 +7,9 @@ requires-python = ">=3.11"
 dependencies = [
     "aiobotocore>=3.9.2",
     "fastapi>=0.143.0",
-    "uvicorn>=0.54.0,<0.55",
+    "uvicorn>=0.54.0,<0.59",
     "python-multipart>=0.0.20,<1",
-    "prometheus-client>=0.26.0,<0.27",
+    "prometheus-client>=0.26.0,<0.28",
     "pydantic-settings>=2.15.0",
     # RS256 verification: pyjwt signs/verifies with this and the JWKS n/e are
     # turned into a key through it.
