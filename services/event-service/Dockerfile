@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 # git for fetching dependencies; gcc/musl-dev so the test target can link the
 # race detector (-race requires cgo). Build-stage only — the final distroless
